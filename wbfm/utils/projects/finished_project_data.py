@@ -760,6 +760,10 @@ class ProjectData:
                     # The nwb segmentations are only copied over if the project lacks them (fields_to_load below);
                     # do not read them into memory just to discard them (2 x ~20 GB for a 1667-volume Zimmer file)
                     initialization_kwargs['lazy_segmentation'] = True
+                if all(getattr(project_data, f, None) is not None for f in ('red_traces', 'green_traces', 'final_tracks')):
+                    # Same for the traces: they would be discarded. intermediate_global_tracks (the nwb centroids)
+                    # does not depend on them
+                    initialization_kwargs['load_traces'] = False
                 project_data_nwb = ProjectData.load_final_project_data_from_nwb(nwb_filename, **initialization_kwargs)
 
                 # First: raw data loaded from the nwb file
@@ -853,7 +857,7 @@ class ProjectData:
 
     @staticmethod
     def load_final_project_data_from_nwb(nwb_path: Union[str, os.PathLike], lazy_segmentation: Optional[bool] = None,
-                                         full_pynwb_read: Optional[bool] = None, **kwargs):
+                                         full_pynwb_read: Optional[bool] = None, load_traces: bool = True, **kwargs):
         """
         Like load_final_project_data_from_config, but for NWB files
 
@@ -872,6 +876,8 @@ class ProjectData:
             visible difference is in the raw pynwb object (obj._nwb_obj), whose CalciumSeriesSegmentationCoords then
             holds Seg_tpoint_0 only. If True, pynwb constructs everything. If None, read the environment variable
             WBFM_NWB_FULL_READ ('1'/'true' to enable).
+        load_traces: if False, do not build red_traces / green_traces (and final_tracks falls back to the centroids
+            only). Used by hybrid loading when the project already has its own traces.
         """
         if lazy_segmentation is None:
             lazy_segmentation = os.environ.get('WBFM_NWB_LAZY_SEGMENTATION', '').strip().lower() in ('1', 'true', 'yes')
@@ -943,12 +949,13 @@ class ProjectData:
 
         # Traces
         try:
-            # Load the traces, and the tracks using the same dataframes (they should all have xyz info)
-            both_df_traces = convert_nwb_to_trace_dataframe(nwb_obj)
-            # There may not be a reference, but there is always the signal
-            obj.green_traces = both_df_traces['Signal']
-            obj.red_traces = both_df_traces.get('Reference', obj.green_traces.copy())
-            obj.final_tracks = obj.red_traces.copy()
+            if load_traces:
+                # Load the traces, and the tracks using the same dataframes (they should all have xyz info)
+                both_df_traces = convert_nwb_to_trace_dataframe(nwb_obj)
+                # There may not be a reference, but there is always the signal
+                obj.green_traces = both_df_traces['Signal']
+                obj.red_traces = both_df_traces.get('Reference', obj.green_traces.copy())
+                obj.final_tracks = obj.red_traces.copy()
 
         except KeyError as e:
             obj.logger.info(f"Could not load traces from NWB file: {e}")
