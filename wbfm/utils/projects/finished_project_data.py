@@ -849,7 +849,7 @@ class ProjectData:
 
     @staticmethod
     def load_final_project_data_from_nwb(nwb_path: Union[str, os.PathLike], lazy_segmentation: Optional[bool] = None,
-                                         **kwargs):
+                                         full_pynwb_read: Optional[bool] = None, **kwargs):
         """
         Like load_final_project_data_from_config, but for NWB files
 
@@ -862,9 +862,17 @@ class ProjectData:
             on load (tens of GB for long recordings). If None, read the environment variable
             WBFM_NWB_LAZY_SEGMENTATION ('1'/'true' to enable).
             Lazy image data has crashed napari before (2f409136), so this stays opt-in.
+        full_pynwb_read: if False (default), pynwb skips the per-time-point centroid tables ('Seg_tpoint_<t>' in
+            CalciumSeriesSegmentationCoords, all but the referenced Seg_tpoint_0); the traces still get their
+            positions from them, read directly (see utils_nwb_read). This cuts ~30 s per 1700 volumes. The only
+            visible difference is in the raw pynwb object (obj._nwb_obj), whose CalciumSeriesSegmentationCoords then
+            holds Seg_tpoint_0 only. If True, pynwb constructs everything. If None, read the environment variable
+            WBFM_NWB_FULL_READ ('1'/'true' to enable).
         """
         if lazy_segmentation is None:
             lazy_segmentation = os.environ.get('WBFM_NWB_LAZY_SEGMENTATION', '').strip().lower() in ('1', 'true', 'yes')
+        if full_pynwb_read is None:
+            full_pynwb_read = os.environ.get('WBFM_NWB_FULL_READ', '').strip().lower() in ('1', 'true', 'yes')
 
         # Do not use a with block in order to keep the file open
         # This allows "weak" closing of the file
@@ -874,12 +882,13 @@ class ProjectData:
         from wbfm.utils.general.preprocessing.utils_preprocessing import PreprocessingSettings
         from wbfm.utils.nwb.utils_nwb_export import convert_nwb_to_trace_dataframe
 
-        from wbfm.utils.nwb.utils_nwb_read import single_type_map_copy
+        from wbfm.utils.nwb.utils_nwb_read import single_type_map_copy, NWBHDF5IOSkipPerTimepointTables
 
         # single_type_map_copy: hdmf 3.14 deep-copies the whole type map for every attribute set on every container
         # it constructs (most of the read time); see utils_nwb_read
+        io_class = NWBHDF5IO if full_pynwb_read else NWBHDF5IOSkipPerTimepointTables
         with single_type_map_copy():
-            nwb_io = NWBHDF5IO(nwb_path, mode='r', load_namespaces=True)
+            nwb_io = io_class(nwb_path, mode='r', load_namespaces=True)
             if isinstance(nwb_io, NWBFile):
                 obj.logger.debug('NWB file loaded successfully')
                 nwb_obj = nwb_io

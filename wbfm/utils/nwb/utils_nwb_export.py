@@ -35,6 +35,7 @@ from wbfm.utils.projects.finished_project_data import ProjectData
 from wbfm.utils.external.utils_neuron_names import int2name_neuron
 from wbfm.utils.projects.utils_project_status import check_all_needed_data_for_step
 from wbfm.utils.general.utils_filenames import get_sequential_filename
+from wbfm.utils.nwb.utils_nwb_read import read_plane_segmentation_voxel_masks
 
 
 def get_nwb_export_fname(project_data, output_folder, include_image_data: bool) -> str:
@@ -1087,8 +1088,12 @@ def _voxel_masks_to_position_dataframe(voxel_masks: dict) -> Tuple[pd.DataFrame,
         columns = pd.MultiIndex.from_product([list(id_mapping.values()), _VOXEL_MASK_FEATURES + ['label']])
         df_positions = pd.DataFrame(values, index=pd.Index(times), columns=columns).replace(0, np.nan)
         return df_positions, id_mapping
+    # Different numbers of rois per time point: pandas alignment fills the gaps
+    return _int_arrays_to_position_dataframe_general(arrays)
 
-    # General case (different numbers of rois per time point): pandas alignment fills the gaps
+
+def _int_arrays_to_position_dataframe_general(arrays: dict) -> Tuple[pd.DataFrame, dict]:
+    """Same as _voxel_masks_to_position_dataframe, for any number of rois per time point (slow: one frame each)"""
     _all_dfs = {}
     for t, arr in arrays.items():
         df = pd.DataFrame()
@@ -1119,7 +1124,7 @@ def convert_nwb_to_trace_dataframe(nwbfile):
     # Rois are the same for both channels
     activity = nwbfile.processing['CalciumActivity']
     try:
-        rois = activity['CalciumSeriesSegmentationCoords'].plane_segmentations
+        rois = activity['CalciumSeriesSegmentationCoords']
     except KeyError:
         # Flavell style
         # This is just one time point, we need the full list... I think it doesn't exist
@@ -1147,7 +1152,8 @@ def convert_nwb_to_trace_dataframe(nwbfile):
         if rois is not None:
             if df_positions is None:
                 # Positions are the same for both channels; read them once
-                voxel_masks = {name: r.voxel_mask.data[:] for name, r in rois.items()}
+                # Includes the per-time-point tables that NWBHDF5IOSkipPerTimepointTables left out of the pynwb object
+                voxel_masks = read_plane_segmentation_voxel_masks(rois, getattr(nwbfile, 'read_io', None))
                 df_positions, id_mapping = _voxel_masks_to_position_dataframe(voxel_masks)
             df_traces = df_positions.copy()
 
