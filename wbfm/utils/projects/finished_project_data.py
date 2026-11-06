@@ -874,12 +874,17 @@ class ProjectData:
         from wbfm.utils.general.preprocessing.utils_preprocessing import PreprocessingSettings
         from wbfm.utils.nwb.utils_nwb_export import convert_nwb_to_trace_dataframe
 
-        nwb_io = NWBHDF5IO(nwb_path, mode='r', load_namespaces=True)
-        if isinstance(nwb_io, NWBFile):
-            obj.logger.debug('NWB file loaded successfully')
-            nwb_obj = nwb_io
-        else:
-            nwb_obj = nwb_io.read()
+        from wbfm.utils.nwb.utils_nwb_read import single_type_map_copy
+
+        # single_type_map_copy: hdmf 3.14 deep-copies the whole type map for every attribute set on every container
+        # it constructs (most of the read time); see utils_nwb_read
+        with single_type_map_copy():
+            nwb_io = NWBHDF5IO(nwb_path, mode='r', load_namespaces=True)
+            if isinstance(nwb_io, NWBFile):
+                obj.logger.debug('NWB file loaded successfully')
+                nwb_obj = nwb_io
+            else:
+                nwb_obj = nwb_io.read()
 
         # Dummy project_config class (will give warnings)
         project_config = ModularProjectConfig(None)
