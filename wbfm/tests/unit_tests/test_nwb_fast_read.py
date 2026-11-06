@@ -136,3 +136,19 @@ def test_single_type_map_copy_restores_methods():
     after = (vars(pynwb.core.NWBMixin)['_get_type_map'], vars(hdmf.container.AbstractContainer)['_get_type_map'])
     assert before == after
     assert utils_nwb_read._patch_depth == 0
+
+
+def test_h5_file_with_path_references(synthetic_nwb):
+    import h5py
+    from wbfm.utils.nwb.utils_nwb_read import open_h5_file_for_reading
+    with open_h5_file_for_reading(synthetic_nwb) as f, h5py.File(synthetic_nwb, 'r') as f_plain:
+        spec_ref = f.attrs['.specloc']
+        spec = f[spec_ref]
+        assert spec.id == f_plain[spec_ref].id
+        assert spec.name == f_plain[spec_ref].name == '/specifications'
+        # Non-root targets are returned as h5py returns them
+        rois = f['processing/CalciumActivity/SignalFluorescence/SignalCalciumImResponseSeries/rois']
+        table = f[rois.attrs['table']]
+        assert table.id == f['processing/CalciumActivity/CalciumSeriesSegmentationCoords/Seg_tpoint_0'].id
+        # Plain paths are unaffected
+        assert f['processing'].name == '/processing'

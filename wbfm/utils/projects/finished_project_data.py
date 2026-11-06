@@ -886,13 +886,15 @@ class ProjectData:
         from wbfm.utils.general.preprocessing.utils_preprocessing import PreprocessingSettings
         from wbfm.utils.nwb.utils_nwb_export import convert_nwb_to_trace_dataframe
 
-        from wbfm.utils.nwb.utils_nwb_read import single_type_map_copy, NWBHDF5IOSkipPerTimepointTables
+        from wbfm.utils.nwb.utils_nwb_read import single_type_map_copy, NWBHDF5IOSkipPerTimepointTables, \
+            open_h5_file_for_reading
 
         # single_type_map_copy: hdmf 3.14 deep-copies the whole type map for every attribute set on every container
-        # it constructs (most of the read time); see utils_nwb_read
+        # it constructs (most of the read time); open_h5_file_for_reading: avoids h5py searching the whole file for
+        # the path of the cached spec group (minutes on files with image data). See utils_nwb_read
         io_class = NWBHDF5IO if full_pynwb_read else NWBHDF5IOSkipPerTimepointTables
         with single_type_map_copy():
-            nwb_io = io_class(nwb_path, mode='r', load_namespaces=True)
+            nwb_io = io_class(nwb_path, mode='r', load_namespaces=True, file=open_h5_file_for_reading(nwb_path))
             if isinstance(nwb_io, NWBFile):
                 obj.logger.debug('NWB file loaded successfully')
                 nwb_obj = nwb_io

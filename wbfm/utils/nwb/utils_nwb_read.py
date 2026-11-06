@@ -17,6 +17,11 @@ per time point, i.e. ~35 s for 1667 volumes, even after the fix above. The only 
 centroid table ``voxel_mask``. :class:`NWBHDF5IOSkipPerTimepointTables` therefore lets pynwb read everything
 except these per-time-point tables, and :func:`read_plane_segmentation_voxel_masks` reads their ``voxel_mask``
 datasets directly (one h5py dataset read each, which is also what pynwb does under the hood).
+
+Third, on files with image data (25 GB): hdmf asks h5py for the ``.name`` of the cached spec group, which it opens by
+dereferencing an object reference. Such objects have no known path, so HDF5 searches the whole file for one: ~55 s
+per call on the 25 GB Zimmer file, 5 calls per open. :class:`H5FileWithPathReferences` returns root-level reference
+targets opened by path instead.
 """
 import contextlib
 import logging
@@ -91,10 +96,40 @@ def single_type_map_copy():
                 _patch_originals.clear()
 
 
-def _referenced_paths(obj, exclude: str = None) -> set:
+class H5FileWithPathReferences(h5py.File):
     """
-    Absolute paths of the objects referenced by object-reference attributes of obj or anything below it, not
-    descending into the group at path exclude (nor following soft/external links).
+    h5py.File whose ``file[reference]`` returns the target opened by its path when the target is a direct child of
+    the root group (e.g. the cached spec group '/specifications').
+
+    Why: an object opened by dereferencing an object reference has no known path, so h5py's ``.name`` (HDF5's
+    H5Iget_name) searches the whole file for it, for that object and every child opened from it. hdmf does this
+    for the cached spec group on every open (once in read_builder, once per namespace in load_namespaces): ~1 s
+    each on the 38 MB Zimmer file and ~10-55 s each on the 25 GB file with image data. The object returned is
+    the same HDF5 object (same id); only its path is known.
+
+    Pass it to NWBHDF5IO via ``file=``; see open_h5_file_for_reading.
+    """
+
+    def __getitem__(self, name):
+        obj = super().__getitem__(name)
+        if isinstance(name, h5py.Reference) and not isinstance(name, h5py.RegionReference):
+            for key in super().__getitem__('/'):
+                if isinstance(self.get(key, getlink=True), h5py.HardLink) and self.get(key).id == obj.id:
+                    return super().__getitem__('/' + key)
+        return obj
+
+
+def open_h5_file_for_reading(path) -> H5FileWithPathReferences:
+    """Open an NWB file read-only the way hdmf's HDF5IO does (same chunk cache size), for NWBHDF5IO(file=...)"""
+    from hdmf.backends.hdf5.h5tools import RDCC_NBYTES
+    return H5FileWithPathReferences(path, 'r', rdcc_nbytes=RDCC_NBYTES)
+
+
+def _referenced_addresses(obj, exclude: str = None) -> set:
+    """
+    HDF5 addresses of the targets of object-reference attributes of obj or anything below it, not descending into
+    the group at path exclude (nor following soft/external links). Uses addresses, not names: the name of a
+    dereferenced object is expensive (see H5FileWithPathReferences).
     """
     targets = set()
     stack = [obj]
@@ -102,7 +137,7 @@ def _referenced_paths(obj, exclude: str = None) -> set:
         o = stack.pop()
         for value in o.attrs.values():
             if isinstance(value, h5py.Reference) and not isinstance(value, h5py.RegionReference) and value:
-                targets.add(o.file[value].name)
+                targets.add(h5py.h5o.get_info(o.file[value].id).addr)
         if isinstance(o, h5py.Group):
             for key in o:
                 if not isinstance(o.get(key, getlink=True), h5py.HardLink):
@@ -115,29 +150,26 @@ def _referenced_paths(obj, exclude: str = None) -> set:
 
 def find_per_timepoint_tables(h5_file: h5py.File, path: str = PER_TIMEPOINT_SEGMENTATION_PATH) -> Dict[str, str]:
     """
-    PlaneSegmentation groups (name -> absolute path) inside the ImageSegmentation at path that nothing outside
-    them references, i.e. that can be left out of the pynwb object without breaking references.
+    PlaneSegmentation groups (name -> absolute path) inside the ImageSegmentation at path that can be left out of
+    the pynwb object: all hard-linked children except the targets of object references from elsewhere in the same
+    processing module (Seg_tpoint_0, which the RoiResponseSeries 'rois' DynamicTableRegions point to).
 
-    Kept (not returned): tables that are the target of an object reference elsewhere in the file, e.g. Seg_tpoint_0,
-    which the RoiResponseSeries 'rois' DynamicTableRegions point to.
+    The children are not opened (opening 1667 groups costs ~25 s on the 25 GB file with image data): by the NWB
+    schema an ImageSegmentation only holds PlaneSegmentations, and the link table gives each child's address.
+    A reference from outside the processing module to a skipped table would still work: hdmf builds the target of a
+    reference on demand.
     """
     group = h5_file.get(path)
     if not isinstance(group, h5py.Group) or group.attrs.get('neurodata_type') != 'ImageSegmentation':
         return {}
-    # Only references from outside the per-time-point tables matter (each table's voxel_mask_index references its
-    # own voxel_mask); in wbfm files these are the 'rois' of the traces, pointing to Seg_tpoint_0
-    referenced = _referenced_paths(h5_file, exclude=group.name)
+    # Each table's voxel_mask_index references its own voxel_mask, so do not look inside the tables
+    referenced = _referenced_addresses(group.parent, exclude=group.name)
     out = {}
     for key in group:
-        link = group.get(key, getlink=True)
-        if not isinstance(link, h5py.HardLink):
+        link = group.id.links.get_info(key.encode())
+        if link.type != h5py.h5l.TYPE_HARD or link.u in referenced:
             continue
-        sub = group[key]
-        if not isinstance(sub, h5py.Group) or sub.attrs.get('neurodata_type') != 'PlaneSegmentation':
-            continue
-        if sub.name in referenced or 'voxel_mask' not in sub:
-            continue
-        out[key] = sub.name
+        out[key] = f"{group.name}/{key}"
     return out
 
 
@@ -203,7 +235,11 @@ def read_plane_segmentation_voxel_masks(image_segmentation, read_io: Optional[NW
         if key in from_pynwb:
             out[key] = from_pynwb[key]
         elif key in skipped:
-            out[key] = h5_file[skipped[key]]['voxel_mask'][:]
+            try:
+                voxel_mask = h5_file[f"{skipped[key]}/voxel_mask"]
+            except KeyError as e:
+                raise KeyError(f"{skipped[key]} has no voxel_mask; read with full_pynwb_read=True") from e
+            out[key] = voxel_mask[:]
     missing = set(from_pynwb) - set(out)
     if missing:
         raise ValueError(f"PlaneSegmentations {sorted(missing)} are in the pynwb object but not in "
