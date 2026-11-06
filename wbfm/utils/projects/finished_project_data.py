@@ -755,9 +755,13 @@ class ProjectData:
             nwb_filename = cfg_nwb.resolve_relative_path_from_config('nwb_filename')
             if nwb_filename is not None and os.path.exists(nwb_filename):
                 project_data.logger.info(f"Found nwb file at {nwb_filename}; attempting to load additional data or analysis")
-                initialization_kwargs = kwargs.get('initialization_kwargs', dict())
+                initialization_kwargs = dict(kwargs.get('initialization_kwargs') or {})
+                if project_data.segmentation is not None and project_data.raw_segmentation is not None:
+                    # The nwb segmentations are only copied over if the project lacks them (fields_to_load below);
+                    # do not read them into memory just to discard them (2 x ~20 GB for a 1667-volume Zimmer file)
+                    initialization_kwargs['lazy_segmentation'] = True
                 project_data_nwb = ProjectData.load_final_project_data_from_nwb(nwb_filename, **initialization_kwargs)
-                
+
                 # First: raw data loaded from the nwb file
                 nwb_preprocessing_class = project_data_nwb.project_config.get_preprocessing_class()
                 preprocessing_class = project_data.project_config.get_preprocessing_class()
