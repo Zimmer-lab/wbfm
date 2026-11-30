@@ -20,6 +20,7 @@ from scipy import ndimage as ndi
 from tifffile import tifffile
 from tqdm.auto import tqdm
 from types import SimpleNamespace
+from pathlib import Path
 
 from wbfm.utils.external.utils_zarr import zarr_reader_folder_or_zipstore
 from wbfm.utils.external.custom_errors import MustBeFiniteError, TiffFormatError
@@ -160,6 +161,18 @@ class PreprocessingSettings(RawFluorescenceData):
                 self.cfg_preprocessing.logger.warning("Alpha is not set in the yaml; will have to be calculated from data")
 
     @property
+    def is_single_channel(self) -> bool:
+        """
+        True if the project has only one fluorescence channel (see ModularProjectConfig.is_single_channel)
+
+        In that case the one channel is processed as 'red', and the red and green keys (background, alpha, preprocessed
+        data) hold the same values
+        """
+        if self.cfg_project is None:
+            return False
+        return self.cfg_project.is_single_channel
+
+    @property
     def background_is_ready(self):
         if not self.do_background_subtraction:
             return True
@@ -200,6 +213,9 @@ class PreprocessingSettings(RawFluorescenceData):
 
         folder_for_background = self.cfg_project.get_folder_with_background()
         logging.info(f"Attempting to find new background files in parent folder {folder_for_background}")
+        if self.is_single_channel:
+            self._find_single_channel_background_file(folder_for_background)
+            return
 
         for subfolder in folder_for_background.iterdir():
 
@@ -240,6 +256,54 @@ class PreprocessingSettings(RawFluorescenceData):
         # Actually load data
         _, _ = self.background_red, self.background_green
 
+    def _single_channel_raw_index(self) -> int:
+        """Which raw channel (0 or 1) a single-channel project uses; read from the raw data name (default 0)"""
+        fname, is_btf = self.cfg_project.get_raw_data_fname(red_not_green=True)
+        if fname is None:
+            return 0
+        fname = Path(fname)
+        # ndtiff: the raw 'filename' is the channel folder; btf: the file is inside the channel folder
+        names = [fname.name, fname.parent.name] if is_btf else [fname.name]
+        for n in names:
+            if n.endswith('_Ch1') or '_Ch1bigtiff' in n or '_Ch1_bigtiff' in n:
+                return 1
+        return 0
+
+    def _find_single_channel_background_file(self, folder_for_background):
+        """
+        Like the two-channel search in find_background_files_from_raw_data_path, but only requires the background of
+        the one raw channel, and stores it under both the red and green keys
+        """
+        channel_index = self._single_channel_raw_index()
+        background_fname = None
+        for subfolder in folder_for_background.iterdir():
+            n = subfolder.name
+            if 'BH' in n or not subfolder.is_dir():
+                continue
+            is_this_channel = ('background' in n and f'_Ch{channel_index}' in n) or \
+                              (f'background-channel-{channel_index}' in n)
+            if not is_this_channel:
+                continue
+            for file in subfolder.iterdir():
+                if file.is_file() and 'background' in file.name and file.name.endswith('.btf'):
+                    background_fname = str(file)
+                    logging.info(f"Found single-channel (Ch{channel_index}) background at: {file}")
+                    break
+            else:
+                raise FileNotFoundError(f"Could not find Ch{channel_index} background file within "
+                                        f"{folder_for_background}")
+        if background_fname is None:
+            raise FileNotFoundError(f"Could not find a Ch{channel_index} background folder in {folder_for_background}")
+
+        self.background_fname_red = background_fname
+        self.background_fname_green = background_fname
+        self.cfg_preprocessing.config['background_fname_red'] = background_fname
+        self.cfg_preprocessing.config['background_fname_green'] = background_fname
+        self.cfg_preprocessing.update_self_on_disk()
+
+        # Actually load data (only once; the green background is the same file)
+        _ = self.background_red
+
     def load_background(self, background_fname):
         num_frames = 10
         try:
@@ -268,6 +332,9 @@ class PreprocessingSettings(RawFluorescenceData):
 
     @property
     def alpha_is_ready(self):
+        if self.is_single_channel:
+            # Only one channel; the green alpha is a copy of the red one
+            return self.alpha_red is not None
         if self.alpha_red is not None and self.alpha_green is not None:
             return True
         else:
@@ -294,6 +361,10 @@ class PreprocessingSettings(RawFluorescenceData):
         if which_channel == 'red':
             self.alpha_red = alpha
             self.cfg_preprocessing.config['alpha_red'] = alpha
+            if self.is_single_channel:
+                # Same data under both names
+                self.alpha_green = alpha
+                self.cfg_preprocessing.config['alpha_green'] = alpha
         elif which_channel == 'green':
             self.alpha_green = alpha
             self.cfg_preprocessing.config['alpha_green'] = alpha
@@ -317,6 +388,10 @@ class PreprocessingSettings(RawFluorescenceData):
         # warp_mat = get_precalculated_camera_alignment_matrix()
 
     def calculate_warp_mat(self, project_config):
+        if self.is_single_channel:
+            logging.info("Single-channel project; there is no camera alignment to calculate")
+            self._camera_alignment_matrix = None
+            return
         valid_methods = ['data', 'dots', 'grid']
         assert self.camera_alignment_method in valid_methods, \
             f"Invalid method found {self.camera_alignment_method}, must be one of {valid_methods}"
@@ -434,8 +509,10 @@ class PreprocessingSettings(RawFluorescenceData):
     def save_all_warp_matrices(self):
         with open(self.path_to_previous_warp_matrices, 'wb') as f:
             pickle.dump(self.all_warp_matrices, f)
-        with open(self.path_to_camera_alignment_matrix, 'wb') as f:
-            pickle.dump(self.camera_alignment_matrix, f)
+        if self.path_to_camera_alignment_matrix is not None:
+            # Not set for single-channel projects, which have no camera alignment
+            with open(self.path_to_camera_alignment_matrix, 'wb') as f:
+                pickle.dump(self.camera_alignment_matrix, f)
 
     def load_all_warp_matrices(self):
         """
@@ -588,11 +665,14 @@ class PreprocessingSettings(RawFluorescenceData):
             num_slices = dat.shape[0]
         return num_slices
 
-    def get_path_to_preprocessed_data(self, red_not_green=True, DEBUG=False) -> str:
+    def get_path_to_preprocessed_data(self, red_not_green=True, DEBUG=False) -> Optional[str]:
         """
         Like get_raw_data_fname, but for preprocessed data
 
         Was previously just a direct config file lookup, but it has been moved and now checks both places
+
+        Returns None if neither the new nor the old style key is set (previously this returned the string "None")
+        For single-channel projects, both channels point to the same file
 
         Parameters
         ----------
@@ -613,13 +693,15 @@ class PreprocessingSettings(RawFluorescenceData):
                                                       f"Checking old style")
             # Then check old style
             if red_not_green:
-                fname = str(self.cfg_project.resolve_relative_path_from_config('preprocessed_red'))
+                fname = self.cfg_project.resolve_relative_path_from_config('preprocessed_red')
             else:
-                fname = str(self.cfg_project.resolve_relative_path_from_config('preprocessed_green'))
+                fname = self.cfg_project.resolve_relative_path_from_config('preprocessed_green')
         else:
             if DEBUG:
                 self.cfg_preprocessing.logger.warning(f"Found preprocessed data using new style at {fname}")
 
+        if fname is None:
+            return None
         return str(fname)
 
     def __repr__(self):
