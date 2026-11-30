@@ -17,6 +17,7 @@ No tracking is used. The idea:
 Shift convention: s[t, tile] (z, y, x) such that volume_t(r + s) ~ reference(r) for r in the tile.
 """
 import logging
+import time
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from typing import List, Optional, Tuple
@@ -84,10 +85,29 @@ def _ncc(a, b, valid):
     return float((a * b).sum() / den) if den > 0 else np.nan
 
 
+def _read_volume(video_fname, video, t, n_retries: int = 5, wait_s: float = 5.0):
+    """
+    Return (video[t] as an array, video). On an OSError (transient I/O errors on network mounts, seen on CIFS under
+    parallel load) reopen the store and retry, with linearly increasing waits.
+    """
+    for attempt in range(n_retries + 1):
+        try:
+            return np.asarray(video[t]), video
+        except OSError:
+            if attempt == n_retries:
+                raise
+            time.sleep(wait_s * (attempt + 1))
+            video = zarr_reader_folder_or_zipstore(video_fname)
+
+
 def _mip_chunk(args):
     video_fname, t0, t1 = args
     video = zarr_reader_folder_or_zipstore(video_fname)
-    return t0, np.stack([np.asarray(video[t]).max(axis=0) for t in range(t0, t1)])
+    mips = []
+    for t in range(t0, t1):
+        vol, video = _read_volume(video_fname, video, t)
+        mips.append(vol.max(axis=0))
+    return t0, np.stack(mips)
 
 
 def compute_mips(video_fname: str, start: int, end: int, n_workers: int = 12, chunk: int = 25) -> np.ndarray:
@@ -245,7 +265,8 @@ def _reference_chunk(args):
     win_acc, win_w, win_max = None, None, None
     n_in_win = 0
     for i, t in enumerate(range(t0, t1)):
-        vol = np.asarray(video[t]).astype(np.float32)
+        vol, video = _read_volume(video_fname, video, t)
+        vol = vol.astype(np.float32)
         if acc is None:
             acc = np.zeros_like(vol)
             wacc = np.zeros_like(vol)
@@ -640,7 +661,7 @@ def _correct_chunk(args):
     ny, nx = video.shape[2:]
     yy, xx = np.meshgrid(np.arange(ny, dtype=np.float32), np.arange(nx, dtype=np.float32), indexing='ij')
     for t in range(t0, t1):
-        vol = np.asarray(video[t])
+        vol, video = _read_volume(video_fname, video, t)
         field = dense_shift_field(shifts[t - t0], centers, active, (ny, nx))
         coords = np.stack([yy + field[0], xx + field[1]])
         bg = float(np.median(vol))
@@ -714,7 +735,12 @@ def segment_video_using_reference(preprocessing_cfg, segment_cfg, project_cfg, c
     abs_mask_fname = segment_cfg.resolve_relative_path(mask_fname, prepend_subfolder=False)
     tracks_fname = None
     if params.get('write_identity_tracks', True):
-        tracks_fname = project_cfg.get_tracking_config().resolve_relative_path_from_config('final_3d_tracks_df')
+        tracking_cfg = project_cfg.get_tracking_config()
+        if not tracking_cfg.config.get('final_3d_tracks_df', None):
+            # Fresh projects have no final tracks yet; use the same name as the usual tracking pipeline
+            tracking_cfg.config['final_3d_tracks_df'] = '3-tracking/postprocessing/combined_3d_tracks.h5'
+            tracking_cfg.update_self_on_disk()
+        tracks_fname = tracking_cfg.resolve_relative_path_from_config('final_3d_tracks_df')
     project_cfg.logger.info(f"Reference segmentation of {video_fname} (volumes 0-{num_frames}); "
                             f"intermediate results in {out_dir}")
     run_reference_segmentation(video_fname, 0, num_frames, out_dir, n_total=num_frames,
