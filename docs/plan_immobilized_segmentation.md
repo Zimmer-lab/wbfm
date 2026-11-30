@@ -1,0 +1,306 @@
+# Plan: better segmentation for immobilized recordings without a reference channel
+
+Status (2026-11-30): Phase 0 implemented (`wbfm/utils/segmentation/util/utils_segmentation_proxies.py`,
+script `wbfm/utils/segmentation/scripts/score_segmentation_proxies.py`); first Phase 1 probe done. See
+"Phase 0 results" below. **Important correction:** the recordings are not fully still (see "Motion").
+
+## Problem
+
+In immobilized (or nearly immobilized) recordings the worm barely moves, but the pipeline still segments every
+volume independently with StarDist. When the only signal is a time-varying (activity) channel, the set of detected
+neurons follows activity: dim or quiet neurons drop in and out, masks change shape, and the tracker then has to
+stitch together an unstable segmentation. Since the anatomy is essentially fixed, we can do much better by either
+(a) segmenting a temporally pooled image (max / short-time max projection) instead of single volumes, or
+(b) building consensus masks from the per-volume masks by agreement across time.
+
+## What the data look like (measured 2026-11-30)
+
+All numbers from sampled volumes. The "motion" column is a *global* phase cross-correlation of xy max projections
+vs volume 0, which turned out to be misleading (see "Motion" below).
+
+| Project | Volumes | Motion | Signal over time | Mask stability (foreground IoU, vol 100 -> 101 / 110 / 600) | Objects/volume |
+|---|---|---|---|---|---|
+| cmos `..._L30_E40_worm8` | 1125 | <= 0.5 px | bleaches ~50% (p99.9 317 -> 163), no loss | 0.86 / 0.75 / **0.23** | 170 -> 137 |
+| cmos `..._dual_E20_worm9` | 2375 | <= 1 px in the good part | **signal lost from ~vol 1400-1550 on** | 0.87 / 0.82 / **0.32** | 165 -> 0 |
+| emccd `..._L24_E40_worm5` | 1249 | jumps of 10-140 px (unverified, see below) | bleaches ~50% | 0.86 / 0.86 / 0.21 | 170 -> 146 |
+| emccd `..._L24_E40_worm6` | 1249 | jumps of 5-100 px | bleaches ~60% | 0.86 / **0.18** / 0.16 | 171 -> 149 |
+| emccd `..._L24_E40_worm7` | 1249 | jumps of 5-50 px | bleaches ~50% | 0.89 / 0.88 / 0.19 | 159 -> 165 |
+
+Paths: cmos projects under `/lisc/data/scratch/neurobiology/zimmer/yadav/pinky_first_trial/cmos/project/`,
+emccd projects under `/lisc/data/scratch/neurobiology/zimmer/yadav/pinky_first_trial/emccd/project/`.
+
+Observations:
+- **Only one real channel.** In worm5-8, Ch0 and Ch1 are identical (pixel correlation 1.0; `copy_ch0_to_ch1.sh`
+  duplicated them). In worm9 ("dual") the two files correlate at 0.95 per pixel over time, consistent with the same
+  activity image seen through two filters. So there is no static reference channel to fall back on.
+- **Masks are unstable.** Foreground IoU after 600 volumes is 0.2-0.3. Part of this is real (non-rigid) motion, see
+  below, but the per-volume segmentation also flickers.
+- **worm9's "signal loss" is the worm crawling out of the field of view**: from ~volume 1050 on the kymograph shows
+  it moving, and by ~1500 it is gone. This also makes step 4 fail ("All neurons were dropped with a threshold of
+  0.75"). Use it only truncated to ~1000 volumes.
+- **The emccd recordings have real jumps** (worm6: foreground IoU drops to 0.18 within 10 volumes), though some of
+  the large phase-correlation shifts may be failures on activity-dominated images. They are the stress test for drift
+  handling, not the first target.
+- All recordings bleach substantially, so every proxy that uses intensity must be computed on detrended / dF/F traces.
+
+### Motion (corrected after looking at kymographs)
+
+Global registration said "< 1 px" because a large, nearly static bright region dominates the correlation. Kymographs
+(max over z and x per row, for every 2nd volume) show:
+- **worm8**: slow non-rigid drift, plus step events around volumes ~330 and ~500 where parts of the worm shift by
+  ~40-50 px in y while the bright central band barely moves.
+- **worm9**: nearly still until ~1000 apart from a step around volume ~330; from ~1050 the worm crawls away.
+- Consequently the max-of-window-means image of worm9 (0-1400) is full of streaks, and static masks cannot be used
+  without motion correction. **Motion correction (old Phase 3) has to move into Phase 1.** Motion checks must be
+  local (patch-wise / kymograph-based), never a single global shift.
+
+**Datasets to use:**
+1. Development: **worm8** (cmos, single channel, no signal loss, but non-rigid drift and two step events).
+2. Second dataset: **worm9, volumes 0-~1000** only.
+3. Drift / stress test: **emccd worm5-7** (worm5 and worm7 also have a `neuropal/` folder, which may later give a
+   partial identity check).
+4. Raw data without projects also exist in `pinky_first_trial/20261126/{cmos,cmos_beamsplit,cmos_dual,emccd}`.
+
+## Related code to reuse
+
+- **eats-worm short-time max projection (tmip)**, https://github.com/focolab/eats-worm, `eats_worm/Extractor.py`,
+  `BlobThreadTracker.calc_blob_threads` with `algorithm` containing `'tmip'`:
+  per volume median + gaussian filter, optional phase-correlation registration to the previous volume (accumulated
+  offset so all windows are aligned to t=0), then max over `window_size` (default 10) consecutive volumes, peak
+  finding (`peak_local_max` with anisotropy, `min_distance` ~9) on each tmip, and linking of peaks across windows by
+  distance with `Spool.reel` (`eats_worm/Threads.py`, with infill of missed detections and merging of colliding
+  threads). Key idea to borrow: the detection unit is a short window, not a single volume, which makes neurons that
+  are only briefly active visible while still tolerating slow drift.
+- **BarlowTrack label propagation** (`barlow_track` repo):
+  - `barlow_track/utils/utils_label_propagation.py`: `multi_seed_propagation` (kNN graph over all objects in all
+    volumes, clamped label propagation from several seed volumes), `align_all`, `fuse_labels_per_time`.
+  - `barlow_track/utils/utils_tracking.py`: `WormClusterTracker.track_using_label_propagation_clusterer` (full
+    recipe with spectral synchronization into one consensus labeling and per-object confidence).
+  - `barlow_track/utils/utils_consistency.py`: `labelprop_consistency` / `tracker_consistency`, GT-free metrics
+    (`agree_mean`, `agree_p10`, `conf_mean`, `assigned_frac`, `dup_frac`, `complete_tracks_50/90`) that ranked
+    networks by tracking accuracy with Spearman ~0.93 on Samuel recordings.
+- This repo: `segment_video_using_config_3d` (`wbfm/utils/segmentation/util/utils_pipeline.py`), StarDist model
+  `students_and_lukas_3d_zarr`, `perform_post_processing_3d` (keeps the brightest `max_number_of_objects`), and
+  `calc_metadata_full_video` for the downstream metadata.
+
+## Phase 0: GT-free evaluation harness (do first)
+
+One script, `score_masks(project, masks, volumes=None) -> DataFrame`, that scores any per-volume mask array on any
+project, so that the baseline and every new method are compared the same way. Restrict to volumes with signal.
+
+Static masks would trivially win on "stability", so the core proxies must not reward that by construction:
+
+1. **Split-half reproducibility.** Build masks from odd vs. even volumes (and from first vs. second half, which also
+   tests drift / bleaching). Report matched-IoU distribution and the fraction of neurons found in both halves.
+2. **Within-mask voxel coherence.** Correlation of each voxel's (detrended) time series with its mask's mean trace.
+   Low median = mask includes background or a neighbour; a bimodal voxel-correlation structure = two merged neurons.
+3. **Neighbour correlation.** Fraction of spatially adjacent mask pairs whose traces correlate > 0.9: likely one
+   neuron split in two, or crosstalk.
+4. **Trace noise.** High-frequency noise from first differences (MAD of diff / std of detrended trace). Flickering
+   masks put jumps into traces; this is where per-volume segmentation should look worst.
+5. **Coverage.** Number of neurons with >= 90% valid volumes, and fraction of the strongest temporal-std /
+   local-correlation-image signal that falls outside every mask (missed neurons).
+6. **Label-propagation consistency** (for the per-volume / per-window variants, Phase 2): `agree_mean`, `dup_frac`,
+   `complete_tracks_90` from `utils_consistency`.
+7. Optional cheap sanity check: hand-annotate a few crops of the reference image in napari (~30 neurons) and report
+   IoU; use only if the proxies disagree.
+
+Deliverable: baseline table for worm8 and worm9[0:1000] using the existing `4-traces/reindexed_masks` (the raw
+per-volume masks have no identities, so the tracked, re-indexed masks are the honest baseline).
+
+### Phase 0 results (2026-11-30)
+
+Implemented as `compute_segmentation_proxies` in `wbfm/utils/segmentation/util/utils_segmentation_proxies.py`, CLI
+`wbfm/utils/segmentation/scripts/score_segmentation_proxies.py` (~5 min per run with 8 workers; two streaming passes
+over the video; also writes the mean / max-of-window-means / activity reference images and the raw traces).
+
+First Phase 1 probe: StarDist (`students_and_lukas_3d_zarr`, unchanged thresholds) run once on a pooled image, the
+masks then used unchanged for every volume, **without motion correction**.
+
+| | worm8 baseline | worm8 static (mean img) | worm8 static (max of window means) | worm9[0:1000] baseline | worm9 static (mean) | worm9 static (max of window means) |
+|---|---|---|---|---|---|---|
+| labels | 171 | 198 | 220 (cap) | 163 | 107 | 167 |
+| labels present >= 90% | 91 | 198 | 220 | 142 | 107 | 167 |
+| centroid wander (um, median) | 1.6 | 0 | 0 | 2.6 | 0 | 0 |
+| jump fraction (mean) | 0.012 | 0 | 0 | 0.006 | 0 | 0 |
+| relative noise (median) | 0.029 | 0.018 | 0.041 | 0.024 | 0.018 | 0.022 |
+| SNR (median) | 2.3 | 6.1 | 21.5 | 1.2 | 16.1 | 18.8 |
+| voxel corr (median) | 0.10 | 0.43 | 0.63 | -0.01 | 0.56 | 0.70 |
+| adjacent pairs corr > 0.9 | 0% | 3% | 4% | 0% | 0% | 6% |
+| coverage, top-100 mean-image peaks | 0.67 | 0.93 | 0.80 | 0.55 | 0.53 | 0.10 |
+| coverage, top-100 activity peaks | 0.42 | 0.71 | 0.68 | 0.54 | 0.45 | 0.30 |
+
+Interpretation, including what the proxies get wrong:
+- **Baseline identities mostly drift rather than jump.** The wander (1.6-2.6 um, i.e. most labels drift more than
+  2 um) is mostly real motion: jumps > 2 um between consecutive volumes are rare (~1%). So the tracker is following
+  the motion reasonably well, and the per-volume baseline problem is mainly mask flicker (noisy traces, labels
+  missing in ~7% of volumes), not identity swaps.
+- **Footprint-based proxies are confounded by motion.** Voxel coherence and split-half IoU need a fixed footprint;
+  when a neuron moves by more than its size (worm9 baseline footprint = 0 voxels) they penalize the baseline for
+  motion, and they favour static masks because motion artifacts are coherent across a mask's voxels. Likewise SNR:
+  motion artifacts in static-mask traces inflate the "signal". These proxies are only fair in motion-corrected
+  coordinates. Motion-robust ones: jump fraction, relative noise, presence, coverage.
+- **Static masks without motion correction are not usable**, even though most traces agree with the tracked baseline
+  (worm8: 100 static masks have a baseline label within 2 um; median trace correlation 0.96). Static traces are
+  visibly smoother, but after the step events (~volumes 330 and 500) several decay towards 0 as the neuron drifts out
+  of its mask, and one mask picks up a 13x transient from a neighbour drifting in (figure: scratch
+  `proxies_v2/worm8_traces.png`).
+- The mean image is a better pooled image than max-of-window-means where there is motion: the max smears moving
+  neurons into streaks (worm9 coverage 0.10).
+
+**Consequence for the plan:** motion correction is a prerequisite for Phase 1 and 2, not an add-on. Next step options
+(cheapest first):
+1. **Use the existing tracks as a motion field.** The baseline's tracked centroids rarely jump, so they are good
+   control points: interpolate a per-volume displacement field (e.g. thin-plate spline or smoothed nearest-neighbour)
+   and warp the static masks (or the volumes) per volume. Cheap, and reuses work the pipeline already did.
+2. **Windowed references** (eats-worm style): segment a mean/tmip image per short window, where motion is small, and
+   link windows by label propagation (Phase 2), then build consensus masks per window.
+3. **Image-based non-rigid registration** of every volume to a reference (piecewise-rigid / optical flow on
+   window means), then static masks in the reference frame.
+
+### Phase 1 implemented (2026-11-30): local motion correction + mask propagation, no tracking
+
+Code: `wbfm/utils/segmentation/util/utils_reference_segmentation.py` (`run_reference_segmentation`), CLI
+`wbfm/utils/segmentation/scripts/segment_with_reference.py`. About 10-12 min per recording with 16 workers.
+
+1. z max projections of all volumes (kept in memory, ~1.3 GB).
+2. **Tile tracking**: overlapping 128 px xy tiles; a tile is "active" if it has >= 2 neuron-like DoG peaks that
+   are also bright in the raw image (counting peaks rather than bright area keeps thin structures like the ventral
+   cord; the raw-brightness check rejects alignment-padding edges). Each active tile is followed through 5-volume
+   window means, searching around its previous position against a slowly updated template. A fixed anchor with
+   whole-tile phase correlation failed (shifts up to ~50 px, i.e. half a tile; fixed-pattern noise locks it at 0).
+3. **Per-volume refinement** of the tile shifts against the window mean: gives twitch detection.
+4. **Motion-corrected reference**: every tile of every volume is read at its shifted position and blended
+   (piecewise rigid, z untouched). Removes the streaks of the unregistered pooled images.
+5. **StarDist once** on the registered mean (thresholds unchanged, brightest 220 kept).
+6. **Per-mask refinement**, sequential in time: prediction = previous shift + local tile motion; search only
+   +-4 px around it with normalized template matching against the fixed reference patch. The small radius stops
+   masks hopping to the next neuron in periodic structures (worm9 ventral cord: steps > 4 px dropped from 0.5% to
+   0.1% of windows).
+7. **Propagation**: masks moved rigidly into every volume; left out where the local match is poor (window quality
+   < 0.5) or the nearest tile twitches in that volume (~0.2% of mask-volumes).
+8. **Tracks**: labels are identities, exported as a final-tracks table (`tracks_propagated.h5`, columns z, x, y,
+   likelihood, raw_segmentation_id, volume; x = image axis 1) so the traces step can match by index.
+
+| | worm8 baseline | worm8 propagated | worm9[0:1000] baseline | worm9 propagated |
+|---|---|---|---|---|
+| neurons | 171 | 184 | 163 | 177 |
+| present in >= 90% of volumes | 91 | 154 | 142 | 176 |
+| jumps > 2 um between volumes (mean frac) | 0.012 | 0 | 0.006 | 0 |
+| relative noise (median) | 0.029 | 0.013 | 0.024 | 0.008 |
+| SNR (median, scale-free) | 2.3 | 3.6 | 1.2 | 2.0 |
+| adjacent pairs corr > 0.9 | 0 | 0 | 0 | 0 |
+| coverage top-100 mean / activity peaks | 0.67 / 0.42 | 0.70 / 0.42 | 0.55 / 0.54 | 0.57 / 0.55 |
+| median mask size (voxels) | 533 | 667 | 619 | 694 |
+
+Trace agreement with the tracked baseline (neurons matched within 2 um): worm8 median correlation 0.98 (118
+neurons, same in every SNR tercile). worm9 only ~0.55, but worm9 has little activity in volumes 0-1000 (most traces
+within +-10%), so correlation is dominated by slow trends and noise; mask overlays on the images (head and ventral
+cord, volumes 50/320/600/950) show the propagated masks on the neurons.
+
+**Through the real pipeline (step 4).** Test projects in
+`/lisc/data/scratch/neurobiology/zimmer/fieseler/segmentation_for_immob/<project>_refseg` (made with
+`create_project_from_reference_segmentation`: config copy via `make_project_like`, preprocessed videos read from the
+original project, raw segmentation = propagated masks, final tracks = `tracks_propagated.h5`; worm9 with
+`num_frames: 1000`). `4-make_final_traces.py` ran without errors on both, including paper traces.
+Neurons with >= 50% valid volumes (`calc_default_traces`): worm8 158 -> 176 (median valid fraction 0.954 -> 0.999);
+worm9 137 -> 176 (the original is evaluated over all 2375 volumes, so not a like-for-like comparison).
+
+**Full motion correction (alternative to moving the masks).** `write_motion_corrected_video` warps every volume
+into the reference frame with a dense per-pixel shift field interpolated from the tile shifts (not blended rigid
+tiles, which would double neurons where neighbouring tiles move differently). worm8: 12 GB zarr in the test
+project's `dat/`; its kymograph is flat through the steps at ~330 and ~500. Static reference masks on the corrected
+video, scored in the corrected frame (where all proxies are valid):
+
+| worm8 | baseline | propagated masks | corrected video + static masks | corrected + union masks |
+|---|---|---|---|---|
+| neurons / present >= 90% | 171 / 91 | 184 / 154 | 184 / 184 | 199 / 199 |
+| relative noise | 0.029 | 0.013 | 0.014 | 0.015 |
+| SNR | 2.3 | 3.6 | 3.4 | 3.3 |
+| voxel corr (median / p10) | 0.10 / -0.01 | 0.18 / 0.06* | 0.31 / 0.15 | 0.31 / 0.16 |
+| adjacent pairs corr > 0.9 | 0 | 0 | 0 | 3% |
+| coverage top-100 / top-200 activity peaks | 0.42 / 0.24* | 0.42 / 0.23* | 0.54 / 0.50 | 0.55 / 0.52 |
+
+\* computed in uncorrected coordinates, so confounded by motion.
+
+Mask propagation and video correction give practically the same trace quality. Correction keeps every mask in
+every volume (no twitch gaps), makes all proxies valid and can be inspected in napari, at the cost of ~12 GB per
+recording. "Union masks" = mean-image masks plus 15 masks from the registered max-of-window-means image that do
+not overlap them (for neurons that are only briefly active): a small coverage gain, but 3% of adjacent pairs then
+correlate > 0.9, so some additions are probably duplicates; not adopted yet. Even in the corrected frame only
+~54% of the top-100 activity peaks are inside a mask, which still needs a look (missed neurons vs non-neuronal
+signal).
+
+Known limitations / next steps:
+- Masks are ~25% larger than the per-volume baseline (StarDist on a smoother image); check whether eroding them
+  improves noise without losing signal.
+- z motion is not corrected (2D tile shifts); neurons leaving the imaged volume fade instead of being flagged.
+- Not yet run through the real pipeline: needs a project copy whose raw segmentation is the propagated label video
+  and whose final tracks are `tracks_propagated.h5`, then the traces step (and, for comparison, the normal tracker).
+- `refine_per_volume` is single-threaded and takes 5-8 min; easy to parallelize over windows.
+- The emccd recordings (worm5-7) are untested.
+
+## Phase 1: Segment pooled images, then reuse the masks for every volume
+
+Build reference volumes and run the existing StarDist model on them (tune `prob_thresh` / `nms_thresh`, since pooled
+images are smoother and brighter than the training data):
+
+- **A. Global max projection** over all good volumes. Simplest. Caveats: max is noise-biased (it grows with the
+  number of volumes) and bleaching means early volumes dominate; mitigate with a high percentile (e.g. 99th) instead
+  of the max, and by bleach-correcting first.
+- **B. Max of short-window means:** average non-overlapping windows of ~5-10 volumes (denoise), then max over the
+  window means. Keeps briefly active neurons, suppresses shot noise.
+- **C. Temporal std / local correlation image** (CaImAn style), alone or stacked with A/B. Highlights active neurons
+  that are dim at baseline.
+
+Then copy the single mask volume into every volume of `masks.zarr` (same format, so metadata, tracking and traces run
+unchanged). Because identity is now fixed, add a **"track by identity"** shortcut that writes the final tracks
+directly from the mask centroids and skips tracklets / BarlowTrack entirely for still recordings.
+
+Score A/B/C (and combinations) against the baseline with Phase 0.
+
+## Phase 2: Consensus masks from agreement across time
+
+Use either the existing per-volume masks (~1125 x 165 = 185k objects for worm8) or, cheaper and less noisy,
+StarDist masks of **eats-worm-style tmip windows** (~110 windows x ~170 objects).
+
+1. Nodes = objects; features = physical-unit centroid (x, y, z in um), plus optionally log-volume and intensity, or
+   Barlow embeddings if a model is available. For still recordings the centroid alone may already be enough.
+2. Run `multi_seed_propagation` + spectral synchronization (`track_using_label_propagation_clusterer`) to get one
+   consensus label and a confidence per object.
+3. For each consensus label, vote over its member masks voxel-wise and keep voxels present in >= q of the volumes
+   where the label is present (q ~ 0.5, tune with Phase 0). Resolve overlaps between labels by the higher vote.
+4. Report the consistency metrics; `dup_frac` directly flags over-segmentation (two objects with the same label in
+   the same volume).
+5. Sanity baseline: plain HDBSCAN on centroids. If it matches label propagation on worm8, keep the simpler method for
+   still data and reserve label propagation for drifting data.
+
+Also try the union of Phase 1 and Phase 2 masks: the consensus catches neurons that never stand out in a pooled image,
+and the pooled image catches neurons StarDist misses in noisy single volumes.
+
+## Phase 3: Drift handling (emccd worm5-7)
+
+1. First get a per-volume motion trace (registration on all volumes, plus patch-wise shifts for non-rigid motion) and
+   confirm which of the large phase-correlation shifts are real.
+2. Options, in order of complexity:
+   - per-window references (as in tmip, registered to t=0 with accumulated offsets) linked by label propagation
+     (Phase 2) instead of a single global reference;
+   - apply the per-volume rigid (or piecewise-rigid) shift to the fixed masks;
+   - per-neuron local refinement: allow each fixed mask to shift by up to ~2 px per volume via local template
+     matching.
+3. Use the split-half and first-vs-second-half proxies to decide whether drift handling is needed at all.
+
+## Phase 4: Pipeline integration
+
+- New option in `segment_config.yaml`, e.g. `segmentation_type: static_reference` / `temporal_consensus`, with
+  parameters (reference type, window size, vote threshold), dispatched from `segment_video_using_config_3d`.
+- Output stays a per-volume `masks.zarr` plus metadata so all downstream steps work; plus the optional
+  track-by-identity shortcut that writes `3-tracking` outputs directly.
+- A project-level "valid volumes" range, so that signal loss (worm9) does not break step 4.
+- Run on worm8, worm9 (truncated), then emccd worm5-7, and record the Phase 0 tables before/after.
+
+## Open questions
+
+- Recording duration / volume rate for worm8 and the emccd data (worm9 is ~2.1 volumes/s); sets the tmip window size.
+- Are the large shifts in the emccd recordings real motion? (Phase 3, step 1.)
+- ~~What caused the signal loss in worm9?~~ The worm crawls out of the field of view from ~volume 1050.

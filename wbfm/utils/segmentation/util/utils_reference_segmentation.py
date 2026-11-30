@@ -1,0 +1,665 @@
+"""
+Reference-image segmentation with local (per-tile) motion correction and mask propagation, for (nearly)
+immobilized recordings without a static reference channel. See docs/plan_immobilized_segmentation.md.
+
+No tracking is used. The idea:
+    1. Split the field of view into overlapping xy tiles (full z). For every volume and tile, estimate a rigid 3D
+       shift against a reference by phase correlation on band-pass (DoG) filtered images, which is mostly insensitive
+       to activity-driven brightness changes. Also record a match quality (normalized cross-correlation after shift).
+    2. Build a motion-corrected reference: each tile of each volume is read at its shifted location and blended into
+       the reference frame (piecewise rigid); poorly matched tiles (twitches, leaving the field of view) are skipped.
+       Iterate once (re-estimate shifts against the corrected reference).
+    3. Segment the reference once (StarDist).
+    4. Propagate: every mask is moved rigidly into each volume by the shift interpolated at its centroid; masks whose
+       local match quality is too low in a volume are left out of that volume. Labels are identical in all volumes,
+       so the result is also a tracking.
+
+Shift convention: s[t, tile] (z, y, x) such that volume_t(r + s) ~ reference(r) for r in the tile.
+"""
+import logging
+from concurrent.futures import ProcessPoolExecutor
+from dataclasses import dataclass
+from typing import List, Optional, Tuple
+
+import numpy as np
+from scipy import ndimage
+from skimage.registration import phase_cross_correlation
+
+from wbfm.utils.external.utils_zarr import zarr_reader_folder_or_zipstore
+
+
+@dataclass
+class TileGrid:
+    shape: Tuple[int, int, int]  # (z, y, x) of the full volume
+    size: int = 128
+    stride: int = 64
+
+    @property
+    def tiles(self) -> List[Tuple[int, int, int, int]]:
+        _, ny, nx = self.shape
+        ys = list(range(0, max(ny - self.size, 0) + 1, self.stride))
+        xs = list(range(0, max(nx - self.size, 0) + 1, self.stride))
+        if ys[-1] + self.size < ny:
+            ys.append(ny - self.size)
+        if xs[-1] + self.size < nx:
+            xs.append(nx - self.size)
+        return [(y, y + self.size, x, x + self.size) for y in ys for x in xs]
+
+    @property
+    def centers(self) -> np.ndarray:
+        return np.array([((y0 + y1) / 2, (x0 + x1) / 2) for y0, y1, x0, x1 in self.tiles])
+
+
+def dog_filter(vol: np.ndarray, sigma_low=(0.5, 1.5, 1.5), sigma_high=(1.5, 5.0, 5.0)) -> np.ndarray:
+    v = vol.astype(np.float32)
+    return ndimage.gaussian_filter(v, sigma_low) - ndimage.gaussian_filter(v, sigma_high)
+
+
+def extract_shifted(vol: np.ndarray, tile, shift_zyx) -> Tuple[np.ndarray, np.ndarray]:
+    """Return vol[tile + shift] (z shifted as well), zero-padded outside the volume, and the in-bounds mask."""
+    y0, y1, x0, x1 = tile
+    nz, ny, nx = vol.shape
+    dz, dy, dx = [int(round(s)) for s in shift_zyx]
+    out = np.zeros((nz, y1 - y0, x1 - x0), dtype=vol.dtype)
+    valid = np.zeros(out.shape, dtype=bool)
+    sz0, sz1 = max(dz, 0), min(nz + dz, nz)
+    sy0, sy1 = max(y0 + dy, 0), min(y1 + dy, ny)
+    sx0, sx1 = max(x0 + dx, 0), min(x1 + dx, nx)
+    if sz1 <= sz0 or sy1 <= sy0 or sx1 <= sx0:
+        return out, valid
+    tz0, ty0, tx0 = sz0 - dz, sy0 - (y0 + dy), sx0 - (x0 + dx)
+    sl_t = np.s_[tz0:tz0 + (sz1 - sz0), ty0:ty0 + (sy1 - sy0), tx0:tx0 + (sx1 - sx0)]
+    out[sl_t] = vol[sz0:sz1, sy0:sy1, sx0:sx1]
+    valid[sl_t] = True
+    return out, valid
+
+
+def _ncc(a, b, valid):
+    a, b = a[valid], b[valid]
+    if a.size < 100:
+        return np.nan
+    a = a - a.mean()
+    b = b - b.mean()
+    den = np.sqrt((a * a).sum() * (b * b).sum())
+    return float((a * b).sum() / den) if den > 0 else np.nan
+
+
+def _mip_chunk(args):
+    video_fname, t0, t1 = args
+    video = zarr_reader_folder_or_zipstore(video_fname)
+    return t0, np.stack([np.asarray(video[t]).max(axis=0) for t in range(t0, t1)])
+
+
+def compute_mips(video_fname: str, start: int, end: int, n_workers: int = 12, chunk: int = 25) -> np.ndarray:
+    """z max projection of every volume, (n_t, y, x), same dtype as the video."""
+    args = [(video_fname, a, min(a + chunk, end)) for a in range(start, end, chunk)]
+    with ProcessPoolExecutor(n_workers) as ex:
+        res = sorted(ex.map(_mip_chunk, args), key=lambda r: r[0])
+    return np.concatenate([r[1] for r in res])
+
+
+def dog2d(img: np.ndarray, sigma_low=1.5, sigma_high=5.0) -> np.ndarray:
+    v = img.astype(np.float32)
+    return ndimage.gaussian_filter(v, sigma_low) - ndimage.gaussian_filter(v, sigma_high)
+
+
+def _extract2d(img, tile, shift_yx):
+    """img[tile + shift] (2d), zero-padded, and the in-bounds mask."""
+    ext, valid = extract_shifted(img[None], tile, (0, shift_yx[0], shift_yx[1]))
+    return ext[0], valid[0]
+
+
+def _residual_shift(template, ext, upsample=2):
+    ret = phase_cross_correlation(template, ext, upsample_factor=upsample, normalization=None,
+                                  return_error=False)
+    ret = ret[0] if isinstance(ret, tuple) else ret
+    return -np.asarray(ret, dtype=np.float32)
+
+
+def active_tiles_2d(mean_mip: np.ndarray, grid: TileGrid, min_peaks: int = 2, k_noise: float = 8.0,
+                    k_raw: float = 10.0, border: int = 16) -> np.ndarray:
+    """
+    Tiles with enough structure to track: at least min_peaks neuron-like local maxima in the DoG-filtered image
+    (above k_noise robust noise levels). Counting peaks rather than bright area keeps thin, sparse structures such as
+    the ventral cord trackable.
+    """
+    from skimage.feature import peak_local_max
+    d = dog2d(mean_mip)
+    noise = 1.4826 * np.median(np.abs(d - np.median(d)))
+    peaks = peak_local_max(d, min_distance=4, threshold_abs=k_noise * max(noise, 1e-6), exclude_border=border)
+    # Peaks must also be clearly above background in the raw image (rejects alignment-padding edges, fixed pattern)
+    bg = np.median(mean_mip)
+    raw_noise = 1.4826 * np.median(np.abs(mean_mip - bg))
+    peaks = peaks[mean_mip[peaks[:, 0], peaks[:, 1]] > bg + k_raw * max(raw_noise, 1.0)]
+    out = []
+    for y0, y1, x0, x1 in grid.tiles:
+        inside = (peaks[:, 0] >= y0) & (peaks[:, 0] < y1) & (peaks[:, 1] >= x0) & (peaks[:, 1] < x1)
+        out.append(inside.sum() >= min_peaks)
+    return np.array(out)
+
+
+def _regularize(shifts_k, quality_k, centers, active, max_dev=8.0, min_quality=0.3, radius=200.0):
+    """Replace tile shifts that disagree with their neighbours (and have low quality) by the neighbour median."""
+    out = shifts_k.copy()
+    idx = np.flatnonzero(active)
+    for j in idx:
+        d = np.linalg.norm(centers[idx] - centers[j], axis=1)
+        nb = idx[(d > 0) & (d <= radius)]
+        nb = nb[~np.isnan(shifts_k[nb, 0])]
+        if len(nb) < 2:
+            continue
+        med = np.median(shifts_k[nb], axis=0)
+        bad = np.isnan(shifts_k[j, 0]) or (np.max(np.abs(shifts_k[j] - med)) > max_dev and
+                                           (np.isnan(quality_k[j]) or quality_k[j] < min_quality))
+        if bad:
+            out[j] = med
+    return out
+
+
+def track_tiles(mips: np.ndarray, grid: TileGrid, active: np.ndarray, window: int = 5, alpha: float = 0.1,
+                min_quality_update: float = 0.5, upsample: int = 2):
+    """
+    Follow every active tile through time on window means of the (DoG-filtered) MIPs.
+    Each window is searched around the previous window's shift, against a slowly updated template.
+
+    Returns window_shifts (n_windows, n_tiles, 2) (y, x), window_quality (n_windows, n_tiles), window_starts.
+    """
+    tiles, centers = grid.tiles, grid.centers
+    starts = np.arange(0, mips.shape[0], window)
+    n_w = len(starts)
+    shifts = np.full((n_w, len(tiles), 2), np.nan, dtype=np.float32)
+    quality = np.full((n_w, len(tiles)), np.nan, dtype=np.float32)
+    templates = {}
+    for k, a in enumerate(starts):
+        d = dog2d(mips[a:a + window].astype(np.float32).mean(0))
+        for j in np.flatnonzero(active):
+            y0, y1, x0, x1 = tiles[j]
+            if k == 0:
+                templates[j] = d[y0:y1, x0:x1].copy()
+                shifts[0, j] = 0
+                quality[0, j] = 1
+                continue
+            p = shifts[k - 1, j]
+            ext, valid = _extract2d(d, tiles[j], p)
+            r = _residual_shift(templates[j], ext, upsample)
+            if np.max(np.abs(r)) > (y1 - y0) / 4:
+                r = np.zeros(2, dtype=np.float32)  # implausible jump between consecutive windows
+            s = p + r
+            ext, valid = _extract2d(d, tiles[j], s)
+            shifts[k, j] = s
+            quality[k, j] = _ncc(templates[j], ext, valid)
+        if k > 0:
+            shifts[k] = _regularize(shifts[k], quality[k], centers, active)
+            for j in np.flatnonzero(active):
+                if quality[k, j] >= min_quality_update:
+                    ext, valid = _extract2d(d, tiles[j], shifts[k, j])
+                    templates[j] = np.where(valid, (1 - alpha) * templates[j] + alpha * ext, templates[j])
+    return shifts, quality, starts
+
+
+def refine_per_volume(mips: np.ndarray, grid: TileGrid, active: np.ndarray, window_shifts: np.ndarray,
+                      window_starts: np.ndarray, window: int = 5, max_residual: float = 12.0, upsample: int = 2):
+    """
+    Per-volume shifts: start from the window shifts interpolated in time, then estimate a residual on the single
+    volume against that window's mean (fast motion / twitches). Quality is the NCC against the window mean, so a
+    twitch shows up as low quality or a large residual.
+
+    Returns shifts (n_t, n_tiles, 2), quality (n_t, n_tiles), residual (n_t, n_tiles, 2).
+    """
+    tiles = grid.tiles
+    n_t = mips.shape[0]
+    centers_t = window_starts + (window - 1) / 2
+    shifts = np.full((n_t, len(tiles), 2), np.nan, dtype=np.float32)
+    quality = np.full((n_t, len(tiles)), np.nan, dtype=np.float32)
+    resid = np.full((n_t, len(tiles), 2), np.nan, dtype=np.float32)
+    act = np.flatnonzero(active)
+    interp = np.stack([np.stack([np.interp(np.arange(n_t), centers_t, window_shifts[:, j, c]) for c in range(2)], -1)
+                       for j in act], 1)
+    for k, a in enumerate(window_starts):
+        wm = dog2d(mips[a:a + window].astype(np.float32).mean(0))
+        for t in range(a, min(a + window, n_t)):
+            d = dog2d(mips[t])
+            for jj, j in enumerate(act):
+                ref, _ = _extract2d(wm, tiles[j], window_shifts[k, j])
+                p = interp[t, jj]
+                ext, valid = _extract2d(d, tiles[j], p)
+                r = _residual_shift(ref, ext, upsample)
+                if np.max(np.abs(r)) > max_residual:
+                    r = np.zeros(2, dtype=np.float32)
+                ext, valid = _extract2d(d, tiles[j], p + r)
+                shifts[t, j] = p + r
+                resid[t, j] = r
+                quality[t, j] = _ncc(ref, ext, valid)
+    return shifts, quality, resid
+
+
+def _tile_weight(size, nz):
+    w = np.hanning(size + 2)[1:-1].astype(np.float32)
+    return np.broadcast_to(np.outer(w, w)[None], (nz, size, size))
+
+
+def _reference_chunk(args):
+    video_fname, t0, t1, tiles, shifts, use, window = args
+    video = zarr_reader_folder_or_zipstore(video_fname)
+    acc, wacc = None, None
+    win_acc, win_w, win_max = None, None, None
+    n_in_win = 0
+    for i, t in enumerate(range(t0, t1)):
+        vol = np.asarray(video[t]).astype(np.float32)
+        if acc is None:
+            acc = np.zeros_like(vol)
+            wacc = np.zeros_like(vol)
+            win_acc, win_w = np.zeros_like(vol), np.zeros_like(vol)
+            win_max = np.zeros_like(vol)
+            w_tile = _tile_weight(tiles[0][1] - tiles[0][0], vol.shape[0])
+        for j, tile in enumerate(tiles):
+            if not use[i, j]:
+                continue
+            y0, y1, x0, x1 = tile
+            ext, valid = extract_shifted(vol, tile, shifts[i, j])
+            w = w_tile * valid
+            acc[:, y0:y1, x0:x1] += ext * w
+            wacc[:, y0:y1, x0:x1] += w
+            win_acc[:, y0:y1, x0:x1] += ext * w
+            win_w[:, y0:y1, x0:x1] += w
+        n_in_win += 1
+        if n_in_win == window or t == t1 - 1:
+            with np.errstate(invalid='ignore', divide='ignore'):
+                m = np.where(win_w > 0, win_acc / np.maximum(win_w, 1e-6), 0)
+            np.maximum(win_max, m, out=win_max)
+            win_acc[:] = 0
+            win_w[:] = 0
+            n_in_win = 0
+    return acc, wacc, win_max
+
+
+def build_registered_reference(video_fname: str, start: int, end: int, grid: TileGrid, shifts: np.ndarray,
+                               use: np.ndarray, n_workers: int = 12, chunk: int = 50, window: int = 10):
+    """
+    Motion-corrected mean and max-of-window-means images in the reference frame.
+    shifts: (n_t, n_tiles, 3) with NaN for unusable tiles; use: (n_t, n_tiles) bool.
+    """
+    assert chunk % window == 0
+    tiles = grid.tiles
+    shifts = np.nan_to_num(shifts)
+    args = [(video_fname, a, min(a + chunk, end), tiles, shifts[a - start:min(a + chunk, end) - start],
+             use[a - start:min(a + chunk, end) - start], window) for a in range(start, end, chunk)]
+    acc, wacc, wmax = None, None, None
+    with ProcessPoolExecutor(n_workers) as ex:
+        for a, w, m in ex.map(_reference_chunk, args):
+            if acc is None:
+                acc, wacc, wmax = a, w, m
+            else:
+                acc += a
+                wacc += w
+                np.maximum(wmax, m, out=wmax)
+    with np.errstate(invalid='ignore', divide='ignore'):
+        mean = np.where(wacc > 0, acc / np.maximum(wacc, 1e-6), np.nan)
+    return mean, wmax, wacc
+
+
+def active_tiles_from_reference(ref: np.ndarray, grid: TileGrid, min_rel_signal: float = 0.15) -> np.ndarray:
+    """Tiles with enough structure (DoG energy) to estimate a shift."""
+    d = dog_filter(ref)
+    e = np.array([np.std(d[:, y0:y1, x0:x1]) for y0, y1, x0, x1 in grid.tiles])
+    return e >= min_rel_signal * e.max()
+
+
+def interpolate_shift_at(points_yx: np.ndarray, centers: np.ndarray, shifts_t: np.ndarray, quality_t: np.ndarray,
+                         min_quality: float = 0.0, k: int = 4, power: float = 4.0) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    Inverse-distance-weighted shift at each point from the k nearest tiles with a valid shift (any shift dim).
+    The high power keeps the estimate close to the nearest tile, so that neighbouring tiles that move differently
+    are not averaged much. Returns (shift (n_points, dim), quality of the nearest valid tile (n_points,)).
+    """
+    ok = ~np.isnan(shifts_t[:, 0]) & ~np.isnan(quality_t) & (quality_t >= min_quality)
+    out = np.full((len(points_yx), shifts_t.shape[1]), np.nan)
+    q_out = np.full(len(points_yx), np.nan)
+    if ok.sum() == 0:
+        return out, q_out
+    c, s, q = centers[ok], shifts_t[ok], quality_t[ok]
+    d = np.linalg.norm(points_yx[:, None, :] - c[None], axis=2)
+    kk = min(k, len(c))
+    idx = np.argsort(d, axis=1)[:, :kk]
+    dd = np.take_along_axis(d, idx, axis=1)
+    w = 1.0 / np.maximum(dd, 1.0) ** power
+    out = (s[idx] * w[..., None]).sum(1) / w.sum(1, keepdims=True)
+    q_out = q[idx[:, 0]]
+    return out, q_out
+
+
+def fill_tile_shifts(shifts: np.ndarray, quality: np.ndarray, centers: np.ndarray, active: np.ndarray):
+    """Give every tile (also inactive ones) a shift and quality, interpolated from the active tiles per volume."""
+    out_s = shifts.copy()
+    out_q = quality.copy()
+    inactive = np.flatnonzero(~active)
+    for t in range(shifts.shape[0]):
+        s_t = np.where(active[:, None], shifts[t], np.nan)
+        q_t = np.where(active, quality[t], np.nan)
+        out_s[t, inactive], out_q[t, inactive] = interpolate_shift_at(centers[inactive], centers, s_t, q_t)
+    return out_s, out_q
+
+
+def mask_shifts_per_window(mips: np.ndarray, window_starts: np.ndarray, window: int, ref_mip: np.ndarray,
+                           centroids_yx: np.ndarray, tile_window_shifts: np.ndarray, centers: np.ndarray,
+                           active: np.ndarray, patch: int = 64, search_radius: int = 4, min_match: float = 0.3):
+    """
+    Local refinement per mask, sequential in time: predict the mask's shift in each window as its previous shift plus
+    the local tile motion since the previous window, then search only within +-search_radius px of that prediction
+    for the best normalized match between a patch around the mask (DoG of the window-mean MIP) and the same patch of
+    the motion-corrected reference MIP. The small search radius prevents hopping to a neighbouring neuron in
+    periodic structures (e.g. the ventral cord); the fixed template prevents drift from accumulating.
+
+    Returns shifts (n_windows, n_masks, 2) and quality (n_windows, n_masks) (NCC of the patch after the shift).
+    """
+    ref_d = dog2d(ref_mip)
+    h = patch // 2
+    ny, nx = ref_mip.shape
+    boxes = []
+    for cy, cx in centroids_yx:
+        y0 = int(np.clip(round(cy) - h, 0, ny - patch))
+        x0 = int(np.clip(round(cx) - h, 0, nx - patch))
+        boxes.append((y0, y0 + patch, x0, x0 + patch))
+    templates = [ref_d[y0:y1, x0:x1] for y0, y1, x0, x1 in boxes]
+    n_w, n_m = len(window_starts), len(centroids_yx)
+    shifts = np.full((n_w, n_m, 2), np.nan, dtype=np.float32)
+    quality = np.full((n_w, n_m), np.nan, dtype=np.float32)
+    import cv2
+    R = search_radius
+    tile_q = np.where(active[None], 1.0, np.nan) * np.ones(tile_window_shifts.shape[:2])
+    prev, prev_tiles = None, None
+    for k, a in enumerate(window_starts):
+        d = dog2d(mips[a:a + window].astype(np.float32).mean(0))
+        s_tiles = np.where(active[:, None], tile_window_shifts[k], np.nan)
+        pred_tiles, _ = interpolate_shift_at(centroids_yx, centers, s_tiles, tile_q[k])
+        if prev is None:
+            pred = pred_tiles
+        else:
+            # Continuity: previous position of this mask plus the local motion of the tiles since then
+            pred = np.where(np.isnan(prev), pred_tiles, prev + (pred_tiles - prev_tiles))
+        for m, (y0, y1, x0, x1) in enumerate(boxes):
+            p = pred[m]
+            if np.isnan(p[0]):
+                continue
+            p = np.round(p)
+            region, _ = _extract2d(d, (y0 - R, y1 + R, x0 - R, x1 + R), p)
+            res = cv2.matchTemplate(region.astype(np.float32), templates[m].astype(np.float32),
+                                    cv2.TM_CCOEFF_NORMED)
+            if not np.isfinite(res).any():
+                shifts[k, m] = p
+                continue
+            iy, ix = np.unravel_index(np.nanargmax(np.where(np.isfinite(res), res, -np.inf)), res.shape)
+            q = float(res[iy, ix])
+            # Weak matches (quiet neighbourhood) only follow the tiles
+            shifts[k, m] = p + np.array([iy - R, ix - R]) if q >= min_match else p
+            quality[k, m] = q
+        prev, prev_tiles = shifts[k].astype(np.float64), pred_tiles
+    return shifts, quality
+
+
+def twitch_flags(centroids_yx: np.ndarray, centers: np.ndarray, active: np.ndarray, vol_quality: np.ndarray,
+                 vol_residual: np.ndarray, min_quality: float = 0.9, max_residual: float = 1.5) -> np.ndarray:
+    """
+    (n_t, n_masks) True where the nearest active tile shows fast local motion in that single volume (low match
+    quality against its window mean, or a large residual shift): a twitch. Masks are left out there rather than
+    placed from the (smoother) window shifts.
+    """
+    n_t = vol_quality.shape[0]
+    out = np.zeros((n_t, len(centroids_yx)), dtype=bool)
+    c = centers[active]
+    nearest = np.argmin(np.linalg.norm(centroids_yx[:, None] - c[None], axis=2), axis=1)
+    q = vol_quality[:, active][:, nearest]
+    r = np.linalg.norm(vol_residual[:, active][:, nearest], axis=2)
+    out |= (q < min_quality) | (r > max_residual)
+    return out
+
+
+def _propagate_chunk(args):
+    out_fname, t0, t1, coords_list, labels, shifts, ok, shape = args
+    import zarr
+    z = zarr.open(out_fname, mode='r+')
+    for i, t in enumerate(range(t0, t1)):
+        vol = np.zeros(shape, dtype=np.uint16)
+        for m, (c, lab) in enumerate(zip(coords_list, labels)):
+            if not ok[i, m]:
+                continue
+            dy, dx = int(round(shifts[i, m, 0])), int(round(shifts[i, m, 1]))
+            zz, yy, xx = c[:, 0], c[:, 1] + dy, c[:, 2] + dx
+            keep = (yy >= 0) & (yy < shape[1]) & (xx >= 0) & (xx < shape[2])
+            vol[zz[keep], yy[keep], xx[keep]] = lab
+        z[t] = vol
+    return t0
+
+
+def propagate_masks_to_zarr(masks_ref: np.ndarray, shifts: np.ndarray, ok: np.ndarray, out_fname: str,
+                            start: int, n_total: int, n_workers: int = 12, chunk: int = 25):
+    """
+    Write a label video (n_total, z, y, x) where volume t contains every reference mask moved rigidly by
+    shifts[t - start, m] (y, x); masks with ok == False are left out. Volumes outside [start, end) stay empty.
+    Labels are the reference labels, identical in all volumes.
+    """
+    import zarr
+    from skimage.measure import regionprops
+    props = regionprops(masks_ref)
+    labels = [p.label for p in props]
+    coords_list = [p.coords for p in props]
+    z = zarr.open(out_fname, mode='w', shape=(n_total,) + masks_ref.shape, chunks=(1,) + masks_ref.shape,
+                  dtype=np.uint16)
+    end = start + shifts.shape[0]
+    args = [(out_fname, a, min(a + chunk, end), coords_list, labels, shifts[a - start:min(a + chunk, end) - start],
+             ok[a - start:min(a + chunk, end) - start], masks_ref.shape) for a in range(start, end, chunk)]
+    with ProcessPoolExecutor(n_workers) as ex:
+        list(ex.map(_propagate_chunk, args))
+    return z
+
+
+def run_reference_segmentation(video_fname: str, start: int, end: int, out_dir, n_total: Optional[int] = None,
+                               stardist_model_name: str = 'students_and_lukas_3d_zarr', max_objects: int = 220,
+                               window: int = 5, tile_size: int = 128, tile_stride: int = 64,
+                               min_tile_quality: float = 0.7, min_mask_quality: float = 0.5, n_workers: int = 12):
+    """
+    Full segmentation-only pipeline (no tracking): motion map -> motion-corrected reference -> StarDist once ->
+    per-mask refinement -> propagated label video `propagated_masks.zarr` in out_dir (labels identical in all
+    volumes, so it doubles as a tracking). Intermediate results are saved in out_dir.
+    """
+    from pathlib import Path
+    from skimage.measure import regionprops
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    n_total = end if n_total is None else n_total
+    n_t = end - start
+
+    mips = compute_mips(video_fname, start, end, n_workers=n_workers)
+    nz = zarr_reader_folder_or_zipstore(video_fname).shape[1]
+    grid = TileGrid((nz,) + mips.shape[1:], size=tile_size, stride=tile_stride)
+    active = active_tiles_2d(mips[:20].astype(np.float32).mean(0), grid)
+    logging.info(f"{len(grid.tiles)} tiles, {active.sum()} active")
+    ws, wq, starts = track_tiles(mips, grid, active, window=window)
+    vs, vq, vr = refine_per_volume(mips, grid, active, ws, starts, window=window)
+    np.savez(out_dir / 'motion.npz', window_shifts=ws, window_quality=wq, window_starts=starts, shifts=vs,
+             quality=vq, residual=vr, active=active, tiles=np.array(grid.tiles), centers=grid.centers,
+             start=start, end=end)
+
+    s_full, q_full = fill_tile_shifts(vs, vq, grid.centers, active)
+    use = q_full >= min_tile_quality
+    s3 = np.concatenate([np.zeros(s_full.shape[:2] + (1,), np.float32), s_full], axis=2)
+    ref_mean, ref_wmax, _ = build_registered_reference(video_fname, start, end, grid, s3, use, n_workers=n_workers)
+    ref_mean = np.nan_to_num(ref_mean, nan=float(np.nanmedian(ref_mean)))
+    np.save(out_dir / 'ref_mean.npy', ref_mean.astype(np.float32))
+    np.save(out_dir / 'ref_wmax.npy', ref_wmax.astype(np.float32))
+
+    from wbfm.utils.segmentation.util.utils_pipeline import initialize_stardist_model, perform_post_processing_3d
+    from wbfm.utils.segmentation.util.utils_model import segment_with_stardist_3d
+    model = initialize_stardist_model(stardist_model_name, verbose=0)
+    masks = segment_with_stardist_3d(ref_mean, model).astype(np.uint16)
+    masks = perform_post_processing_3d(masks, ref_mean, to_remove_dim_slices=True, max_number_of_objects=max_objects)
+    np.save(out_dir / 'masks_ref.npy', masks)
+    props = regionprops(masks)
+    labels = np.array([p.label for p in props])
+    cents = np.array([p.centroid[1:] for p in props])
+    logging.info(f"{len(labels)} masks in the reference")
+
+    mws, mwq = mask_shifts_per_window(mips, starts, window, ref_mean.max(0), cents, ws, grid.centers, active)
+    wc = starts + (window - 1) / 2
+    tt = np.arange(n_t)
+    shifts = np.stack([np.stack([np.interp(tt, wc, mws[:, m, c]) for c in range(2)], -1)
+                       for m in range(len(labels))], 1)
+    nearest_w = np.clip(np.searchsorted(wc, tt), 0, len(wc) - 1)
+    ok = (mwq[nearest_w] >= min_mask_quality) & ~np.isnan(shifts[..., 0])
+    twitch = twitch_flags(cents, grid.centers, active, vq, vr)
+    logging.info(f"Twitch flags on {twitch.mean():.4f} of mask-volumes")
+    ok &= ~twitch
+    np.savez(out_dir / 'mask_shifts.npz', labels=labels, centroids=cents, window_shifts=mws, window_quality=mwq,
+             shifts=shifts, ok=ok)
+    propagate_masks_to_zarr(masks, shifts, ok, str(out_dir / 'propagated_masks.zarr'), start, n_total,
+                            n_workers=n_workers)
+    logging.info(f"Propagated {len(labels)} masks; present in {ok.mean():.3f} of mask-volumes")
+    df_tracks = tracks_from_propagation(masks, labels, shifts, ok, mwq[nearest_w], start, n_total)
+    df_tracks.to_hdf(out_dir / 'tracks_propagated.h5', key='df_with_missing')
+    return out_dir / 'propagated_masks.zarr'
+
+
+def tracks_from_propagation(masks_ref: np.ndarray, labels: np.ndarray, shifts: np.ndarray, ok: np.ndarray,
+                            quality: np.ndarray, start: int, n_total: int):
+    """
+    Final-tracks DataFrame (same layout as 3-tracking/postprocessing/combined_3d_tracks.h5) from propagated masks.
+
+    Every reference mask is one neuron (neuron_001, ... in label order) whose identity is fixed by construction.
+    Per volume: z, x, y (pipeline convention: x = image axis 1, y = image axis 2) = reference centroid + shift,
+    likelihood = local match quality, raw_segmentation_id = the mask label in the propagated label video, and
+    volume = mask size. Volumes where the mask is left out (ok == False) or outside [start, start + n_t) are NaN.
+    Use together with the propagated label video as raw segmentation; the traces step then matches by index.
+
+    shifts: (n_t, n_masks, 2) as (axis1, axis2); ok, quality: (n_t, n_masks).
+    """
+    import pandas as pd
+    from skimage.measure import regionprops
+    props = {p.label: p for p in regionprops(masks_ref)}
+    n_t = shifts.shape[0]
+    index = np.arange(n_total)
+    cols, data = [], []
+    for m, lab in enumerate(labels):
+        p = props[int(lab)]
+        cz, c1, c2 = p.centroid
+        valid = np.zeros(n_total, bool)
+        valid[start:start + n_t] = ok[:, m]
+        full = lambda v: np.concatenate([np.full(start, np.nan), v, np.full(n_total - start - n_t, np.nan)])
+        z = np.where(valid, cz, np.nan)
+        x = np.where(valid, full(c1 + shifts[:, m, 0]), np.nan)
+        y = np.where(valid, full(c2 + shifts[:, m, 1]), np.nan)
+        lik = np.where(valid, full(quality[:, m]), np.nan)
+        seg_id = np.where(valid, float(lab), np.nan)
+        vol = np.where(valid, float(p.area), np.nan)
+        name = f"neuron_{m + 1:03d}"
+        for c, v in zip(['z', 'x', 'y', 'likelihood', 'raw_segmentation_id', 'volume'], [z, x, y, lik, seg_id, vol]):
+            cols.append((name, c))
+            data.append(v)
+    df = pd.DataFrame(np.array(data).T, index=index, columns=pd.MultiIndex.from_tuples(cols, names=[None, 'coords']))
+    return df
+
+
+def create_project_from_reference_segmentation(src_project_config: str, refseg_dir: str, target_parent: str,
+                                               target_suffix: str = '_refseg', num_frames: Optional[int] = None):
+    """
+    Make a test project whose raw segmentation and final tracks come from run_reference_segmentation, so that the
+    normal traces step (step 4) can run on it. Config files are copied with make_project_like; the preprocessed
+    videos stay in (and are read from) the source project. Nothing in the source project is modified.
+
+    num_frames: set the project's number of volumes (e.g. to drop a final part without signal); default: all.
+    Returns the new project_config.yaml path.
+    """
+    import shutil
+    import zarr
+    from pathlib import Path
+    from wbfm.utils.projects.project_config_classes import make_project_like, ModularProjectConfig
+    from wbfm.utils.projects.finished_project_data import ProjectData
+    from wbfm.utils.segmentation.util.utils_metadata import calc_metadata_full_video
+
+    refseg_dir = Path(refseg_dir)
+    make_project_like(str(src_project_config), str(target_parent), steps_to_keep=['preprocessing'],
+                      target_suffix=target_suffix, verbose=0)
+    new_dir = Path(target_parent) / (Path(src_project_config).parent.name + target_suffix)
+    new_cfg_fname = new_dir / 'project_config.yaml'
+    cfg = ModularProjectConfig(str(new_cfg_fname))
+    if num_frames is not None:
+        cfg.config.setdefault('deprecated_dataset_params', {})['num_frames'] = int(num_frames)
+        cfg.update_self_on_disk()
+
+    # Raw segmentation = propagated label video (labels are identities)
+    seg_cfg = cfg.get_segmentation_config()
+    masks_fname = Path(seg_cfg.resolve_relative_path_from_config('output_masks'))
+    if masks_fname.exists():
+        shutil.rmtree(masks_fname)
+    shutil.copytree(refseg_dir / 'propagated_masks.zarr', masks_fname)
+
+    # Segmentation metadata, computed like the normal segmentation step (on the red channel)
+    p = ProjectData.load_final_project_data(str(new_cfg_fname))
+    masks = zarr.open(str(masks_fname), mode='r')
+    n = masks.shape[0] if num_frames is None else min(int(num_frames), masks.shape[0])
+    calc_metadata_full_video(list(range(n)), masks, p.red_data,
+                             seg_cfg.resolve_relative_path_from_config('output_metadata'))
+
+    # Final tracks (highest precedence 'automatic' slot)
+    track_cfg = cfg.get_tracking_config()
+    tracks_fname = Path(track_cfg.resolve_relative_path_from_config('final_3d_tracks_df'))
+    tracks_fname.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy(refseg_dir / 'tracks_propagated.h5', tracks_fname)
+    return new_cfg_fname
+
+
+def dense_shift_field(shifts_t: np.ndarray, centers: np.ndarray, active: np.ndarray, shape_yx, step: int = 16,
+                      power: float = 4.0) -> np.ndarray:
+    """
+    Smooth per-pixel shift field (2, ny, nx) (axis1, axis2) for one volume, interpolated from the active tiles'
+    shifts (inverse-distance weighting on a coarse grid, then bilinear upsampling). Unlike blending rigid tiles,
+    every pixel gets one shift, so tiles moving differently do not produce double images.
+    """
+    ny, nx = shape_yx
+    gy = np.arange(0, ny + step, step, dtype=np.float64)
+    gx = np.arange(0, nx + step, step, dtype=np.float64)
+    pts = np.stack(np.meshgrid(gy, gx, indexing='ij'), -1).reshape(-1, 2)
+    s = np.where(active[:, None], shifts_t, np.nan)
+    q = np.where(active, 1.0, np.nan)
+    coarse, _ = interpolate_shift_at(pts, centers, s, q, power=power)
+    coarse = np.nan_to_num(coarse).reshape(len(gy), len(gx), 2)
+    out = np.empty((2, ny, nx), dtype=np.float32)
+    for c in range(2):
+        out[c] = ndimage.zoom(coarse[..., c], (len(gy) * step / len(gy), len(gx) * step / len(gx)), order=1)[:ny, :nx]
+    return out
+
+
+def _correct_chunk(args):
+    video_fname, out_fname, t0, t1, shifts, centers, active, start = args
+    import zarr
+    video = zarr_reader_folder_or_zipstore(video_fname)
+    out = zarr.open(out_fname, mode='r+')
+    ny, nx = video.shape[2:]
+    yy, xx = np.meshgrid(np.arange(ny, dtype=np.float32), np.arange(nx, dtype=np.float32), indexing='ij')
+    for t in range(t0, t1):
+        vol = np.asarray(video[t])
+        field = dense_shift_field(shifts[t - t0], centers, active, (ny, nx))
+        coords = np.stack([yy + field[0], xx + field[1]])
+        bg = float(np.median(vol))
+        corrected = np.empty_like(vol)
+        for z in range(vol.shape[0]):
+            corrected[z] = np.round(ndimage.map_coordinates(vol[z].astype(np.float32), coords, order=1,
+                                                            mode='constant', cval=bg)).astype(vol.dtype)
+        out[t - start] = corrected
+    return t0
+
+
+def write_motion_corrected_video(video_fname: str, start: int, end: int, shifts: np.ndarray, centers: np.ndarray,
+                                 active: np.ndarray, out_fname: str, n_workers: int = 12, chunk: int = 25):
+    """
+    Warp every volume in [start, end) into the reference frame: corrected_t(r) = volume_t(r + s_t(r)) with the dense
+    field from the per-volume tile shifts (n_t, n_tiles, 2). z is not corrected. Written as a zarr (n_t, z, y, x).
+    """
+    import zarr
+    video = zarr_reader_folder_or_zipstore(video_fname)
+    zarr.open(out_fname, mode='w', shape=(end - start,) + video.shape[1:], chunks=(1,) + video.shape[1:],
+              dtype=video.dtype)
+    args = [(video_fname, out_fname, a, min(a + chunk, end), shifts[a - start:min(a + chunk, end) - start],
+             centers, active, start) for a in range(start, end, chunk)]
+    with ProcessPoolExecutor(n_workers) as ex:
+        list(ex.map(_correct_chunk, args))
+    return out_fname
