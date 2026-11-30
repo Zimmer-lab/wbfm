@@ -905,39 +905,26 @@ class ProjectData:
         # Fluorescence data
         preprocessing_settings = PreprocessingSettings()
         obj.project_config._preprocessing_class = preprocessing_settings
+        from wbfm.utils.nwb.utils_nwb_export import nwb_calcium_data_to_red_green
         if 'CalciumImageSeries' in nwb_obj.acquisition:
-            # Transpose data from TXYZC to TZXY (splitting the channel)
-            dat = nwb_obj.acquisition['CalciumImageSeries'].data
-            chunks = (1, ) + dat.shape[1:-1] + (1,)
-            if len(dat.shape) == 5 and dat.shape[-1] >= 2:
-                obj.red_data = da.from_array(dat, chunks=chunks)[..., 0].transpose((0, 3, 1, 2))
-                obj.green_data = da.from_array(dat, chunks=chunks)[..., 1].transpose((0, 3, 1, 2))
-                obj.logger.debug(f"Loaded red and green data from NWB file: {obj.red_data.shape}")
-
-                # Load this into the raw data as well; needed for certain steps
-                preprocessing_settings._raw_red_data = da.from_array(dat, chunks=chunks)[..., 0].transpose((0, 3, 1, 2))
-                preprocessing_settings._raw_green_data = da.from_array(dat, chunks=chunks)[..., 1].transpose((0, 3, 1, 2))
-
-                if dat.shape[-1] > 2:
-                    obj.logger.warning(f"Expected 1 or 2 channels in CalciumImageSeries, found {dat.shape[-1]}; ignoring extras")
-            elif (len(dat.shape) == 5 and dat.shape[-1] == 1) or (len(dat.shape) == 4):
-                # Then only one channel present; set both to be this data
-                obj.red_data = da.from_array(dat, chunks=chunks).squeeze().transpose((0, 3, 1, 2))
-                obj.green_data = da.from_array(dat, chunks=chunks).squeeze().transpose((0, 3, 1, 2))
-
-                preprocessing_settings._raw_red_data = da.from_array(dat, chunks=chunks).squeeze().transpose((0, 3, 1, 2))
-                preprocessing_settings._raw_green_data = da.from_array(dat, chunks=chunks).squeeze().transpose((0, 3, 1, 2))
+            # Transpose data from TXYZC (or TXYZ) to TZXY, splitting the channels; one channel is used for both
+            red, green, n_channels = nwb_calcium_data_to_red_green(nwb_obj.acquisition['CalciumImageSeries'].data)
+            obj.red_data, obj.green_data = red, green
+            # Load this into the raw data as well; needed for certain steps
+            preprocessing_settings._raw_red_data, preprocessing_settings._raw_green_data = red, green
+            if n_channels == 1:
                 obj._is_single_channel = True
-                obj.logger.debug("WARNING, only one video channel found; setting both channels as this data")
-                obj.logger.debug(f"Loaded data from NWB file: {obj.red_data.shape}")
+                obj.logger.debug("Only one video channel found; using it as both red and green (single channel)")
+            elif n_channels > 2:
+                obj.logger.warning(f"Expected 1 or 2 channels in CalciumImageSeries, found {n_channels}; ignoring extras")
+            obj.logger.debug(f"Loaded data from NWB file: {obj.red_data.shape}")
 
         if 'RawCalciumImageSeries' in nwb_obj.acquisition:
             # Load this, but it's not actually part of the main ProjectData class
-            # Transpose data from TXYZC to TZXY (splitting the channel)
-            chunks = (1, ) + nwb_obj.acquisition['RawCalciumImageSeries'].data.shape[1:-1] + (1,)
-            preprocessing_settings._raw_red_data = da.from_array(nwb_obj.acquisition['RawCalciumImageSeries'].data, chunks=chunks)[..., 0].transpose((0, 3, 1, 2))
-            preprocessing_settings._raw_green_data = da.from_array(nwb_obj.acquisition['RawCalciumImageSeries'].data, chunks=chunks)[..., 1].transpose(
-                (0, 3, 1, 2))
+            red, green, n_channels = nwb_calcium_data_to_red_green(nwb_obj.acquisition['RawCalciumImageSeries'].data)
+            preprocessing_settings._raw_red_data, preprocessing_settings._raw_green_data = red, green
+            if n_channels == 1 and 'CalciumImageSeries' not in nwb_obj.acquisition:
+                obj._is_single_channel = True
 
         # Traces
         try:
