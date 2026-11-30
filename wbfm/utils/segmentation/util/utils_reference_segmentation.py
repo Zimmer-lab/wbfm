@@ -554,8 +554,10 @@ def run_reference_segmentation(video_fname: str, start: int, end: int, out_dir, 
     twitch = twitch_flags(cents, grid.centers, active, vq, vr)
     logging.info(f"Twitch flags on {twitch.mean():.4f} of mask-volumes")
     ok &= ~twitch
+    # ok already includes the twitch flags; they are also saved separately (why a mask is left out), together with
+    # the per-volume quality that becomes the tracks' likelihood
     np.savez(out_dir / 'mask_shifts.npz', labels=labels, centroids=cents, window_shifts=mws, window_quality=mwq,
-             shifts=shifts, ok=ok)
+             shifts=shifts, ok=ok, twitch=twitch, quality=mwq[nearest_w], window=window)
     masks_out_fname = str(out_dir / 'propagated_masks.zarr') if masks_out_fname is None else str(masks_out_fname)
     propagate_masks_to_zarr(masks, shifts, ok, masks_out_fname, start, n_total, n_workers=n_workers)
     logging.info(f"Propagated {len(labels)} masks; present in {ok.mean():.3f} of mask-volumes")
