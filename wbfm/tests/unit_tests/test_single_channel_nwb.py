@@ -1,0 +1,320 @@
+"""
+NWB export / import of single-channel projects (dataset_params.single_channel), plus a two-channel regression test.
+
+Everything is built in memory (a few neurons, a handful of tiny volumes) and written to tmp_path; no cluster data.
+The ProjectData attributes used by nwb_using_project_data are provided by a small stand-in object, following the
+single-channel convention: red and green are the same data and two-channel trace modes raise ValueError.
+"""
+from types import SimpleNamespace
+
+import dask.array as da
+import h5py
+import numpy as np
+import pandas as pd
+import pytest
+
+import wbfm.utils.nwb.utils_nwb_export as nwb_export
+from wbfm.utils.nwb.utils_nwb_export import (SINGLE_CHANNEL_DFF_TRACE_MODE, TWO_CHANNEL_DFF_TRACE_MODE,
+                                             get_nwb_paper_trace_modes, nwb_calcium_data_to_red_green,
+                                             nwb_using_project_data)
+from wbfm.utils.projects.finished_project_data import ProjectData
+
+# Distinct sizes > 1, so axis mix-ups and squeezes are caught
+T, Z, X, Y = 6, 3, 8, 10
+NEURONS = ['neuron_001', 'neuron_002', 'neuron_003']
+SINGLE_CHANNEL_MODES = ('red', 'green', SINGLE_CHANNEL_DFF_TRACE_MODE)
+
+
+def _tracking_df(rng, intensity_scale):
+    """Traces dataframe as in red_traces / green_traces: columns (neuron, feature), index = time."""
+    cols = {}
+    for i, name in enumerate(NEURONS):
+        cols[(name, 'area')] = rng.integers(5, 20, T).astype(float)
+        cols[(name, 'intensity_image')] = intensity_scale * rng.random(T)
+        cols[(name, 'label')] = np.full(T, i + 1, dtype=float)
+        cols[(name, 'x')] = np.full(T, 1.0 + i)
+        cols[(name, 'y')] = np.full(T, 2.0 + i)
+        cols[(name, 'z')] = np.full(T, 1.0)
+    df = pd.DataFrame(cols)
+    df.columns = pd.MultiIndex.from_tuples(df.columns)
+    return df
+
+
+def _final_tracks():
+    cols = {}
+    for i, name in enumerate(NEURONS):
+        cols[(name, 'x')] = np.full(T, 1.0 + i)
+        cols[(name, 'y')] = np.full(T, 2.0 + i)
+        cols[(name, 'z')] = np.full(T, 1.0)
+        cols[(name, 'likelihood')] = np.ones(T)
+        cols[(name, 'raw_segmentation_id')] = np.full(T, i + 1, dtype=float)
+    df = pd.DataFrame(cols)
+    df.columns = pd.MultiIndex.from_tuples(df.columns)
+    return df
+
+
+def _paper_traces(rng, offset):
+    return pd.DataFrame({name: offset + rng.random(T) for name in NEURONS})
+
+
+class _FakeProjectData:
+    """The subset of ProjectData that nwb_using_project_data uses."""
+
+    def __init__(self, single_channel: bool, seed=0):
+        rng = np.random.default_rng(seed)
+        self.shortened_name = 'synthetic_single' if single_channel else 'synthetic_two'
+        self.raw_data_dir = 'not_a_parseable_name'
+        self.project_config = SimpleNamespace(
+            is_single_channel=single_channel,
+            get_nwb_config=self._no_nwb_config,
+            get_raw_data_config=lambda: SimpleNamespace(has_valid_self_path=False),
+            get_preprocessing_class=lambda: self.preprocessing,
+        )
+        self.physical_unit_conversion = SimpleNamespace(grid_spacing=[0.3, 0.3, 1.5], volumes_per_second=3.5,
+                                                        frames_per_second=10.0)
+        self.data_cacher = SimpleNamespace(raise_if_caches_stale=lambda: None)
+        self.worm_posture_class = SimpleNamespace(has_full_kymograph=False)
+
+        green_video = rng.integers(0, 1000, (T, Z, X, Y)).astype(np.uint16)
+        self.green_data = green_video
+        self.green_traces = _tracking_df(rng, 100.0)
+        if single_channel:
+            # Convention: one channel aliased to both names
+            self.red_data = self.green_data
+            self.red_traces = self.green_traces
+        else:
+            self.red_data = rng.integers(0, 1000, (T, Z, X, Y)).astype(np.uint16)
+            self.red_traces = _tracking_df(rng, 50.0)
+
+        seg = np.zeros((T, Z, X, Y), dtype=np.uint8)
+        for i in range(len(NEURONS)):
+            seg[:, 1, 1 + i, 2 + i] = i + 1
+        self.segmentation = seg
+        self.final_tracks = _final_tracks()
+
+        modes = SINGLE_CHANNEL_MODES if single_channel else ('red', 'green', TWO_CHANNEL_DFF_TRACE_MODE)
+        self.paper_traces = {mode: _paper_traces(rng, 10.0 * (j + 1)) for j, mode in enumerate(modes)}
+        self.paper_trace_calls = []
+
+        raw_red = da.from_array(self.red_data + 1)
+        raw_green = raw_red if single_channel else da.from_array(self.green_data + 1)
+        self.preprocessing = SimpleNamespace(
+            open_raw_data_as_4d_dask=lambda red_not_green=True: raw_red if red_not_green else raw_green)
+
+    @staticmethod
+    def _no_nwb_config():
+        raise FileNotFoundError("no nwb config in this synthetic project")
+
+    def neuron_name_to_manual_id_mapping(self, **kwargs):
+        return {}
+
+    def calc_paper_traces(self, channel_mode='dr_over_r_50', **kwargs):
+        self.paper_trace_calls.append(channel_mode)
+        if channel_mode not in self.paper_traces:
+            raise ValueError(f"channel_mode {channel_mode} not valid for this (synthetic) project")
+        return self.paper_traces[channel_mode].copy()
+
+
+@pytest.fixture
+def full_export(monkeypatch):
+    monkeypatch.setattr(nwb_export, 'check_all_needed_data_for_step', lambda *args, **kwargs: True)
+
+    def _export(project, output_folder, include_image_data=True):
+        _, fname = nwb_using_project_data(project, include_image_data=include_image_data,
+                                          output_folder=str(output_folder))
+        return fname
+    return _export
+
+
+def _load(fname):
+    project = ProjectData.load_final_project_data_from_nwb(fname)
+    return project
+
+
+def _close(project):
+    if getattr(project, '_nwb_io', None) is not None:
+        project._nwb_io.close()
+
+
+def _expected_trace_matrix(project, mode):
+    return project.paper_traces[mode][NEURONS].to_numpy()
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Single channel
+# ---------------------------------------------------------------------------------------------------------------
+
+def test_paper_trace_modes_per_channel():
+    assert get_nwb_paper_trace_modes(False) == {'red': 'red', 'green': 'green', 'ratio': TWO_CHANNEL_DFF_TRACE_MODE}
+    assert get_nwb_paper_trace_modes(True) == {'green': 'green', 'ratio': SINGLE_CHANNEL_DFF_TRACE_MODE}
+
+
+def test_single_channel_export_structure(tmp_path, full_export):
+    project = _FakeProjectData(single_channel=True)
+    fname = full_export(project, tmp_path)
+
+    # Only single-channel trace modes are requested (two-channel modes would raise on a real project)
+    assert sorted(set(project.paper_trace_calls)) == sorted(['green', SINGLE_CHANNEL_DFF_TRACE_MODE])
+
+    with h5py.File(fname, 'r') as f:
+        # One channel, stored once: TXYZC with C = 1
+        dat = f['acquisition/CalciumImageSeries/data']
+        assert dat.shape == (T, X, Y, Z, 1)
+        np.testing.assert_array_equal(dat[..., 0], project.green_data.transpose((0, 2, 3, 1)))
+
+        module = f['processing/CalciumActivity']
+        assert 'ReferenceFluorescence' not in module
+        assert 'SignalFluorescence' in module
+        assert 'SignalDFoF' in module
+        assert list(module['order_optical_channels/channels'][:].astype(str)) == ['488.0-525.0-50.0m']
+
+        # Signal = background-subtracted channel trace, DFoF = single-channel dF/F
+        signal = module['SignalFluorescence/SignalCalciumImResponseSeries/data'][:]
+        dff = module['SignalDFoF/SignalCalciumImResponseSeries/data'][:]
+        np.testing.assert_allclose(signal, _expected_trace_matrix(project, 'green'))
+        np.testing.assert_allclose(dff, _expected_trace_matrix(project, SINGLE_CHANNEL_DFF_TRACE_MODE))
+        description = module['SignalDFoF/SignalCalciumImResponseSeries'].attrs['description']
+        assert 'dF/F' in description and SINGLE_CHANNEL_DFF_TRACE_MODE in description
+
+        # One optical channel (the GCaMP signal) on the imaging volume
+        optical = [k for k in f['general/optophysiology/CalciumImVol'].keys() if k not in ('order_optical_channels',)]
+        assert 'GFP-GCaMP' in optical and 'mScarlet' not in optical
+
+
+def test_single_channel_export_without_image_data(tmp_path, full_export):
+    project = _FakeProjectData(single_channel=True)
+    fname = full_export(project, tmp_path, include_image_data=False)
+    with h5py.File(fname, 'r') as f:
+        assert 'CalciumImageSeries' not in f['acquisition']
+        module = f['processing/CalciumActivity']
+        assert 'ReferenceFluorescence' not in module
+        assert list(module['order_optical_channels/channels'][:].astype(str)) == ['488.0-525.0-50.0m']
+
+
+def test_single_channel_round_trip(tmp_path, full_export):
+    project = _FakeProjectData(single_channel=True)
+    fname = full_export(project, tmp_path)
+
+    loaded = _load(fname)
+    try:
+        # The loader duplicates the one channel into red and green, in pipeline order (TZXY)
+        assert loaded.red_data.shape == (T, Z, X, Y)
+        np.testing.assert_array_equal(np.asarray(loaded.red_data), project.green_data)
+        np.testing.assert_array_equal(np.asarray(loaded.green_data), project.green_data)
+
+        # Signal traces come from SignalDFoF; red falls back to a copy of them (no Reference in the file)
+        green = loaded.green_traces.xs('intensity_image', level=1, axis=1)[NEURONS].to_numpy()
+        red = loaded.red_traces.xs('intensity_image', level=1, axis=1)[NEURONS].to_numpy()
+        np.testing.assert_allclose(green, _expected_trace_matrix(project, SINGLE_CHANNEL_DFF_TRACE_MODE))
+        np.testing.assert_allclose(red, green)
+
+        assert loaded.segmentation.shape == (T, Z, X, Y)
+        np.testing.assert_array_equal(np.asarray(loaded.segmentation), project.segmentation)
+        assert loaded.physical_unit_conversion.volumes_per_second == pytest.approx(3.5)
+        assert set(loaded.final_tracks.columns.get_level_values(0)) >= set(NEURONS)
+    finally:
+        _close(loaded)
+
+
+def test_single_channel_paper_traces_neuron_sets_must_match(tmp_path, full_export):
+    project = _FakeProjectData(single_channel=True)
+    project.paper_traces[SINGLE_CHANNEL_DFF_TRACE_MODE] = project.paper_traces[SINGLE_CHANNEL_DFF_TRACE_MODE][
+        NEURONS[:2]]
+    with pytest.raises(ValueError, match='Neuron sets differ'):
+        full_export(project, tmp_path)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Two channels (regression: structure must not change)
+# ---------------------------------------------------------------------------------------------------------------
+
+def test_two_channel_export_structure(tmp_path, full_export):
+    project = _FakeProjectData(single_channel=False)
+    fname = full_export(project, tmp_path)
+
+    assert sorted(set(project.paper_trace_calls)) == sorted(['red', 'green', TWO_CHANNEL_DFF_TRACE_MODE])
+
+    with h5py.File(fname, 'r') as f:
+        dat = f['acquisition/CalciumImageSeries/data']
+        assert dat.shape == (T, X, Y, Z, 2)
+        np.testing.assert_array_equal(dat[..., 0], project.red_data.transpose((0, 2, 3, 1)))
+        np.testing.assert_array_equal(dat[..., 1], project.green_data.transpose((0, 2, 3, 1)))
+        assert f['acquisition/CalciumImageSeries'].attrs['comments'] == \
+            "GFP-GCaMP channel is the GCaMP signal, mScarlet is the reference signal"
+
+        module = f['processing/CalciumActivity']
+        assert set(module.keys()) == {'CalciumSeriesSegmentation', 'CalciumSeriesSegmentationCoords', 'NeuronIDs',
+                                      'NeuronCentroids', 'NeuronSegmentationID', 'ReferenceFluorescence',
+                                      'SignalDFoF', 'SignalFluorescence', 'order_optical_channels'}
+        assert list(module['order_optical_channels/channels'][:].astype(str)) == \
+            ['561.0-617.0-73.0m', '488.0-525.0-50.0m']
+
+        ref = module['ReferenceFluorescence/ReferenceCalciumImResponseSeries/data'][:]
+        signal = module['SignalFluorescence/SignalCalciumImResponseSeries/data'][:]
+        dff = module['SignalDFoF/SignalCalciumImResponseSeries/data'][:]
+        np.testing.assert_allclose(ref, _expected_trace_matrix(project, 'red'))
+        np.testing.assert_allclose(signal, _expected_trace_matrix(project, 'green'))
+        np.testing.assert_allclose(dff, _expected_trace_matrix(project, TWO_CHANNEL_DFF_TRACE_MODE))
+        assert module['SignalDFoF/SignalCalciumImResponseSeries'].attrs['description'] == \
+            'dR/R50 fluorescence activity for calcium imaging data'
+
+        optical = list(f['general/optophysiology/CalciumImVol'].keys())
+        assert 'GFP-GCaMP' in optical and 'mScarlet' in optical
+
+
+def test_two_channel_round_trip(tmp_path, full_export):
+    project = _FakeProjectData(single_channel=False)
+    fname = full_export(project, tmp_path)
+
+    loaded = _load(fname)
+    try:
+        np.testing.assert_array_equal(np.asarray(loaded.red_data), project.red_data)
+        np.testing.assert_array_equal(np.asarray(loaded.green_data), project.green_data)
+        red = loaded.red_traces.xs('intensity_image', level=1, axis=1)[NEURONS].to_numpy()
+        np.testing.assert_allclose(red, _expected_trace_matrix(project, 'red'))
+    finally:
+        _close(loaded)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Raw-data-only export (incomplete projects) and the channel splitting helper for import
+# ---------------------------------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize('single_channel', [True, False])
+def test_raw_only_export(tmp_path, monkeypatch, single_channel):
+    monkeypatch.setattr(nwb_export, 'check_all_needed_data_for_step', lambda *args, **kwargs: False)
+    project = _FakeProjectData(single_channel=single_channel)
+    _, fname = nwb_using_project_data(project, include_image_data=True, output_folder=str(tmp_path))
+
+    n_channels = 1 if single_channel else 2
+    with h5py.File(fname, 'r') as f:
+        dat = f['acquisition/RawCalciumImageSeries/data']
+        assert dat.shape == (T, X, Y, Z, n_channels)
+        np.testing.assert_array_equal(dat[..., 0], (project.red_data + 1).transpose((0, 2, 3, 1)))
+        if not single_channel:
+            np.testing.assert_array_equal(dat[..., 1], (project.green_data + 1).transpose((0, 2, 3, 1)))
+        assert len(f['processing/CalciumActivity/order_optical_channels/channels']) == n_channels
+
+    if not single_channel:
+        # The current loader splits RawCalciumImageSeries with [..., 0] / [..., 1], so only C = 2 loads
+        loaded = _load(fname)
+        try:
+            raw_red = loaded.project_config.get_preprocessing_class()._raw_red_data
+            np.testing.assert_array_equal(np.asarray(raw_red), project.red_data + 1)
+        finally:
+            _close(loaded)
+
+
+@pytest.mark.parametrize('shape', [(T, X, Y, Z, 1), (T, X, Y, Z), (1, X, Y, 1, 1), (T, X, Y, Z, 2)])
+def test_nwb_calcium_data_to_red_green(shape):
+    rng = np.random.default_rng(1)
+    dat = rng.integers(0, 100, shape).astype(np.uint16)
+    red, green, n_channels = nwb_calcium_data_to_red_green(dat)
+
+    expected_tzxy = (shape[0], shape[3], shape[1], shape[2])
+    assert red.shape == expected_tzxy and green.shape == expected_tzxy
+    dat_5d = dat if len(shape) == 5 else dat[..., np.newaxis]
+    assert n_channels == dat_5d.shape[-1]
+    np.testing.assert_array_equal(np.asarray(red), dat_5d[..., 0].transpose((0, 3, 1, 2)))
+    green_index = 1 if n_channels > 1 else 0
+    np.testing.assert_array_equal(np.asarray(green), dat_5d[..., green_index].transpose((0, 3, 1, 2)))

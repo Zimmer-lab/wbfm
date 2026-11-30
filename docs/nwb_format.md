@@ -250,6 +250,14 @@ This writes (among other things):
 - Segmentation, centroids, and red/green/ratio traces under `processing['CalciumActivity']`.
 - Behavior data under `processing['Behavior']` / `processing['BF_NIR']`.
 
+Single-channel projects (`dataset_params.single_channel: true`, see
+[single_channel_design.md](single_channel_design.md)) are exported with one channel only:
+`CalciumImageSeries` (and `RawCalciumImageSeries`) have **C = 1** (the GFP-GCaMP signal, one
+optical channel in `order_optical_channels`), there is **no** `ReferenceFluorescence`, and
+`SignalDFoF` holds the single-channel dF/F (`SINGLE_CHANNEL_DFF_TRACE_MODE` in
+`utils_nwb_export.py`) instead of dR/R50. On import, the one channel is loaded as both red and
+green.
+
 ---
 
 ## Related documentation
