@@ -231,14 +231,70 @@ correlate > 0.9, so some additions are probably duplicates; not adopted yet. Eve
 ~54% of the top-100 activity peaks are inside a mask, which still needs a look (missed neurons vs non-neuronal
 signal).
 
+### Pipeline option and batch end-to-end runs (2026-11-30)
+
+`segmentation_type: reference_propagation` in `segment_config.yaml` runs all of the above as step 1
+(`segment_video_using_reference`): masks to `1-segmentation/masks.zarr` with the usual metadata, intermediates in
+`1-segmentation/reference_segmentation/`, and identity tracks written to the tracking config's `final_3d_tracks_df`
+(default `3-tracking/postprocessing/combined_3d_tracks.h5` for fresh projects), so step 4 runs directly after
+step 1. Optional parameters under `reference_segmentation_params` (window, tile size/stride, quality thresholds,
+n_workers, write_identity_tracks).
+
+Batch in `/lisc/data/scratch/neurobiology/zimmer/fieseler/segmentation_for_immob/` (`batch_scripts/`, code pinned
+in a git worktree): existing projects as config copies reusing their preprocessing (`existing_projects/`, steps 1
+and 4), and raw recordings from scratch (`raw_e2e/`, 0a -> 0b -> 1 -> 4). Scores from the step-4 outputs (raw red
+integration traces, `calc_default_traces(channel_mode='red', min_nonnan=None)`; script
+`score_e2e.py`-style: valid fraction per neuron, relative noise = median |dF| / F):
+
+| recording | neurons orig / refseg | valid >= 50% | valid >= 90% | relative noise |
+|---|---|---|---|---|
+| emccd worm5 | 164 / 180 | 163 / 179 | 114 / 146 | 0.030 / 0.010 |
+| emccd worm6 | 169 / 208 | 165 / 151 | 67 / 88 | 0.032 / 0.011 |
+| emccd worm7 | 160 / 158 | 155 / 157 | 114 / 140 | 0.035 / 0.009 |
+| 20261126/cmos worm1 | 185 / 191 | 172 / 184 | 118 / 134 | 0.041 / 0.007 |
+| 20261126/cmos worm2 | 198 / 209 | 187 / 207 | 129 / 184 | 0.037 / 0.007 |
+| 20261126/cmos worm4 | 179 / 192 | 174 / 181 | 121 / 126 | 0.037 / 0.007 |
+
+**Single channel, from raw data** (`single_channel_e2e/`, 0a with `dataset_params.single_channel=True`, then 0b, 1,
+4): cmos worm8's red integration traces are identical to the two-channel run's (all 176 neurons matched, r = 1.000);
+`red_traces == green_traces`, the default mode is `df_over_f_50`, and `ratio` raises. 20261126/emccd worm1 keeps
+fewer neurons than its tracked original (107 vs 142 >= 50% valid; relative noise 0.012 vs 0.031): the worm deforms
+over the recording (see limitations).
+
+**Is the mask quality gate right?** Replaying the per-mask stage on emccd worm1 and scoring placement by
+centre-surround contrast in the window mean (positive = mask on a blob): kept mask-windows 0.27, dropped ones 0.00,
+so the gate removes misplaced masks rather than dim or active ones. The per-mask refinement places masks much better
+than the tiles alone (median contrast 0.125 vs 0.029), and neither a stricter refinement threshold nor leaking
+towards the tile prediction helps. A gate relative to each mask's own typical quality would keep 174 instead of 109
+masks but also many misplaced windows; not adopted.
+
+Problems found and fixed on the way:
+- **Stage jumps** (20261126/cmos worm3): a 50 px rigid jump at volume 35 moved every tile beyond the quarter-tile
+  search range at once, and tile tracking never re-locked (tile quality ~0 for the rest of the recording; masks
+  survived only through the per-mask search). `track_tiles` now registers consecutive window means rigidly first
+  and adds a large jump that clearly improves the match to every tile's prediction (`_global_step`); unit test
+  `test_reference_segmentation_tracking.py`.
+- **Transient CIFS read errors** (`OSError: [Errno 5]` reading the zipped zarr under parallel load; the file was
+  fine when re-read): volume reads now retry with a reopened store.
+- **Raw data config only inside the channel folders** (20261126/emccd): 0a now falls back to `*_Ch0/config.yaml`
+  for two-channel data too.
+- `20261126/cmos_dual` has no raw data `config.yaml` anywhere (exposure only in the folder name), so 0a refuses to
+  create projects; skipped, as is `cmos_beamsplit` (different raw layout).
+
 Known limitations / next steps:
+- **Posture changes beyond the reference** (emccd worm6): from about volume 650 the masks' match against the single
+  reference drops (window quality < 0.5 for 35-53% of masks vs ~9% before), so many masks are left out in the second
+  half; the tracked original keeps more neurons >= 50% valid (165 vs 151). Same in 20261126/emccd worm1 (placement
+  contrast halves in the second half; 107 vs 142). Needs several references (per epoch), linked e.g. by label
+  propagation (Phase 2/3), or tile motion that follows the deformation better.
+- **Local motion artifacts** (emccd worm5): ~10% of neurons have dips coupled to frame-to-frame motion (correlation
+  with motion magnitude at the 10th percentile -0.22 vs -0.09 for the original; median ~0 for both, and none in
+  20261126/cmos worm2). These show up as touching neighbour pairs with correlated high-passed traces (19 of 78 close
+  pairs > 0.7). Possible fix: NaN volumes where a mask's local speed is high (extend `twitch_flags`).
 - Masks are ~25% larger than the per-volume baseline (StarDist on a smoother image); check whether eroding them
   improves noise without losing signal.
 - z motion is not corrected (2D tile shifts); neurons leaving the imaged volume fade instead of being flagged.
-- Not yet run through the real pipeline: needs a project copy whose raw segmentation is the propagated label video
-  and whose final tracks are `tracks_propagated.h5`, then the traces step (and, for comparison, the normal tracker).
 - `refine_per_volume` is single-threaded and takes 5-8 min; easy to parallelize over windows.
-- The emccd recordings (worm5-7) are untested.
 
 ## Phase 1: Segment pooled images, then reuse the masks for every volume
 
