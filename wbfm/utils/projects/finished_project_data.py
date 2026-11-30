@@ -18,7 +18,8 @@ from scipy import signal
 from scipy.signal import detrend
 from sklearn.decomposition import PCA
 
-from wbfm.utils.general.utils_paper import PaperDataCache, apply_figure_settings, paper_trace_settings
+from wbfm.utils.general.utils_paper import PaperDataCache, apply_figure_settings, paper_trace_settings, \
+    default_channel_mode, channel_mode_for_project
 from wbfm.utils.general.utils_behavior_annotation import BehaviorCodes
 from wbfm.utils.external.utils_jupyter import executing_in_notebook
 from wbfm.utils.external.utils_zarr import zarr_reader_folder_or_zipstore
@@ -164,6 +165,9 @@ class ProjectData:
     # EXPERIMENTAL (but tested)
     use_custom_padded_dataframe: bool = False
     _use_physical_time: bool = False  # Relies on hardcoded volumes per second
+
+    # Overrides the project config flag (see is_single_channel); set by loaders without a config file, e.g. nwb
+    _is_single_channel: Optional[bool] = None
 
     # Caching
     data_cacher: PaperDataCache = None
@@ -680,7 +684,20 @@ class ProjectData:
 
             if red_traces is not None:
                 red_traces.replace(0, np.nan, inplace=True)
+            if green_traces is not None:
                 green_traces.replace(0, np.nan, inplace=True)
+
+        if cfg.is_single_channel:
+            # One channel, aliased to both names (docs/single_channel_design.md); normally both config keys already
+            # point to the same files, but be robust if only one of them is set or written
+            if green_data is None:
+                green_data = red_data
+            elif red_data is None:
+                red_data = green_data
+            if green_traces is None and red_traces is not None:
+                green_traces = red_traces.copy()
+            elif red_traces is None and green_traces is not None:
+                red_traces = green_traces.copy()
 
         obj.all_used_fnames.extend([red_dat_fname, green_dat_fname, red_traces_fname, green_traces_fname,
                                     seg_fname_raw, seg_fname])
@@ -910,6 +927,7 @@ class ProjectData:
 
                 preprocessing_settings._raw_red_data = da.from_array(dat, chunks=chunks).squeeze().transpose((0, 3, 1, 2))
                 preprocessing_settings._raw_green_data = da.from_array(dat, chunks=chunks).squeeze().transpose((0, 3, 1, 2))
+                obj._is_single_channel = True
                 obj.logger.debug("WARNING, only one video channel found; setting both channels as this data")
                 obj.logger.debug(f"Loaded data from NWB file: {obj.red_data.shape}")
 
@@ -928,6 +946,9 @@ class ProjectData:
             # There may not be a reference, but there is always the signal
             obj.green_traces = both_df_traces['Signal']
             obj.red_traces = both_df_traces.get('Reference', obj.green_traces.copy())
+            if 'Reference' not in both_df_traces:
+                # No ReferenceFluorescence: single-channel recording (ratio modes would be meaningless)
+                obj._is_single_channel = True
             obj.final_tracks = obj.red_traces.copy()
 
         except KeyError as e:
@@ -1015,7 +1036,8 @@ class ProjectData:
 
         Parameters
         ----------
-        channel_mode - red, green, ratio, df_over_f_20, ratio_df_over_f_20, dr_over_r_20, linear_model
+        channel_mode - red, green, ratio, df_over_f_20, df_over_f_50, ratio_df_over_f_20, dr_over_r_20, linear_model
+            Single-channel projects (self.is_single_channel) only allow red, green, df_over_f_20 and df_over_f_50
         calculation_mode - integration (raw sum of pixels), volume, mean, z, likelihood (from the tracks dataframe)
         neuron_name - example: 'neuron_001'
         remove_outliers - try to remove spiking outliers
@@ -1049,6 +1071,7 @@ class ProjectData:
             filter_mode=filter_mode,
             bleach_correct=bleach_correct,
             alternate_dataframe_folder=alternate_dataframe_folder,
+            single_channel=self.is_single_channel,
             **kwargs
         )
         y = self._trace_plotter.calculate_traces(neuron_name)
@@ -1058,6 +1081,33 @@ class ProjectData:
     def neuron_names(self):
         """All names of neurons"""
         return get_names_from_df(self.red_traces)
+
+    @property
+    def is_single_channel(self) -> bool:
+        """
+        True for projects with only one fluorescence channel; see ModularProjectConfig.is_single_channel
+
+        Then red_data / green_data (and red_traces / green_traces) are the same data, and two-channel trace modes
+        (ratio, dr_over_r_*, ...) raise a ValueError.
+
+        Precedence: self._is_single_channel if set (e.g. by load_final_project_data_from_nwb), else the project
+        config flag; projects without a valid config file are treated as two-channel.
+        Trace code should use this property, not the config one (which raises without a config file).
+        """
+        if self._is_single_channel is not None:
+            return bool(self._is_single_channel)
+        cfg = self.project_config
+        if cfg is None or not getattr(cfg, 'has_valid_self_path', False):
+            return False
+        try:
+            return bool(cfg.is_single_channel)
+        except (AttributeError, FileNotFoundError, IncompleteConfigFileError):
+            return False
+
+    @property
+    def default_channel_mode(self) -> str:
+        """'dr_over_r_50' for two-channel projects, 'df_over_f_50' (bleach-corrected dF/F) for single-channel"""
+        return default_channel_mode(self.is_single_channel)
 
     def well_tracked_neuron_names(self, min_nonnan=0.5, remove_invalid_neurons=False,
                                   confidence_threshold=1,
@@ -1194,7 +1244,7 @@ class ProjectData:
 
         Uses the currently recommended 'best' settings (which are the default):
         opt = dict(
-            channel_mode='dr_over_r_50',
+            channel_mode='dr_over_r_50',  # 'df_over_f_50' for single-channel projects (self.default_channel_mode)
             calculation_mode='integration',
             remove_outliers=True,
             filter_mode='rolling_mean',
@@ -1230,7 +1280,7 @@ class ProjectData:
         # There are currently several cached versions of the data, depending on the residual, interpolation,
         # and channel options
         if use_paper_options:
-            channel_mode = kwargs.get('channel_mode', 'dr_over_r_50')
+            channel_mode = kwargs.get('channel_mode', self.default_channel_mode)
             df = self.calc_paper_traces(channel_mode=channel_mode, residual_mode=residual_mode,
                                         interpolate_nan=interpolate_nan)
             # Most postprocessing is not done on these traces, but these are allowed
@@ -1245,7 +1295,7 @@ class ProjectData:
             return df
 
         opt = dict(
-            channel_mode='dr_over_r_50',
+            channel_mode=self.default_channel_mode,
             calculation_mode='integration',
             remove_outliers=True,
             filter_mode='rolling_mean',
@@ -1397,7 +1447,8 @@ class ProjectData:
     def calc_indices_to_remove_using_ppca(self):
         return self.data_cacher.calc_indices_to_remove_using_ppca()
 
-    def calc_paper_traces(self, channel_mode='dr_over_r_50', residual_mode=None, **kwargs):
+    def calc_paper_traces(self, channel_mode=None, residual_mode=None, **kwargs):
+        """channel_mode=None means self.default_channel_mode; see PaperDataCache.paper_trace_dispatcher"""
         return self.data_cacher.paper_trace_dispatcher(channel_mode=channel_mode, residual_mode=residual_mode, **kwargs)
 
     def calc_all_paper_traces(self):
@@ -1407,7 +1458,12 @@ class ProjectData:
         return all_traces_dict
 
     def copy_paper_traces_to_main_folder(self):
-        """Copy all paper traces from the .cache folder to the traces folder"""
+        """
+        Copy all paper traces from the .cache folder to the traces folder
+
+        paper_traces.h5 holds the default traces (self.default_channel_mode: dR/R for two-channel projects,
+        bleach-corrected dF/F for single-channel projects); see PaperDataCache.list_of_paper_trace_methods
+        """
         source_folder = self.data_cacher.cache_dir
         target_folder = self.project_config.get_traces_config().absolute_subfolder
         # Copy a set of .h5 files
@@ -1581,7 +1637,8 @@ class ProjectData:
                                                              confidence_threshold=0)
         original_neuron_name = name_mapping.get(neuron_name, neuron_name)
 
-        df = self.calc_default_traces(channel_mode='ratio', calculation_mode='integration',
+        channel_mode = channel_mode_for_project('ratio', self.is_single_channel)
+        df = self.calc_default_traces(channel_mode=channel_mode, calculation_mode='integration',
                                       neuron_names=(original_neuron_name, ), **kwargs)
         # At this point, get the name of the neuron that was actually used
         t, y = df.index, df[original_neuron_name]
@@ -1593,7 +1650,7 @@ class ProjectData:
                        aspect='auto', vmin=-0.06, vmax=0.06)
         axes[0].set_ylabel("Segment (0=nose)")
         axes[1].plot(t, y)
-        axes[1].set_ylabel("Ratio (green/red)")
+        axes[1].set_ylabel("Ratio (green/red)" if channel_mode == 'ratio' else channel_mode)
         plt.xlabel("Time (frames)")
         plt.xlim(0, self.num_frames)
         self.shade_axis_using_behavior()
@@ -1763,7 +1820,7 @@ class ProjectData:
 
         Example with a loaded project:
 
-        t, y = project_data.calculate_traces(channel_mode='ratio',
+        t, y = project_data.calculate_traces(channel_mode=project_data.default_channel_mode,
                                              calculation_mode='integration',
                                              neuron_name='neuron_001')
         plt.plot(t, y)
@@ -3039,7 +3096,7 @@ def rename_manual_ids_from_excel_in_project(project_data: ProjectData, dryrun=Fa
 
     # Instead of using the dictionary (which has updates), use the current (outdated) columns of the trace dataframe
     # Then convert back to original names, then finally to the new updated names
-    opt = paper_trace_settings()
+    opt = paper_trace_settings(single_channel=project_data.is_single_channel)
     df_old_manual_names = project_data.calc_default_traces(**opt)
     opt['rename_neurons_using_manual_ids'] = False
     df_raw_names = project_data.calc_default_traces(**opt)

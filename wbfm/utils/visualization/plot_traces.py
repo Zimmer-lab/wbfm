@@ -14,7 +14,7 @@ from sklearn.decomposition import PCA
 from pandas.errors import IndexingError
 
 from wbfm.utils.general.utils_paper import paper_trace_settings, paper_figure_page_settings, \
-    apply_figure_settings, behavior_name_mapping
+    apply_figure_settings, behavior_name_mapping, channel_mode_for_project
 from wbfm.utils.general.utils_behavior_annotation import BehaviorCodes, options_for_ethogram, shade_using_behavior
 from wbfm.utils.external.custom_errors import NoNeuronsError, NoBehaviorAnnotationsError
 from wbfm.utils.external.utils_matplotlib import get_twin_axis
@@ -136,8 +136,10 @@ def make_grid_plot_from_project(project_data: ProjectData,
     if trace_kwargs is None:
         trace_kwargs = {}
     if channel_mode == 'all':
+        # Single-channel projects: red and green are the same data, and ratios are meaningless
+        single_channel = getattr(project_data, 'is_single_channel', False)
         # First, completely raw data
-        all_modes = ['red', 'green']
+        all_modes = ['red'] if single_channel else ['red', 'green']
         opt = dict(project_data=project_data,
                    calculation_mode=calculation_mode,
                    color_using_behavior=color_using_behavior,
@@ -146,7 +148,7 @@ def make_grid_plot_from_project(project_data: ProjectData,
         for mode in all_modes:
             make_grid_plot_from_project(channel_mode=mode, **opt)
         # Second, remove outliers and filter
-        all_modes = ['ratio']
+        all_modes = [channel_mode_for_project('ratio', single_channel)]
         opt['remove_outliers'] = True
         opt['filter_mode'] = 'rolling_mean'
         for mode in all_modes:
@@ -732,7 +734,8 @@ def make_heatmap_using_project(project_data: ProjectData, to_save=True, plot_kwa
 
     """
 
-    default_trace_kwargs = dict(interpolate_nan=True, filter_mode='rolling_mean', channel_mode='dr_over_r_20')
+    channel_mode = channel_mode_for_project('dr_over_r_20', getattr(project_data, 'is_single_channel', False))
+    default_trace_kwargs = dict(interpolate_nan=True, filter_mode='rolling_mean', channel_mode=channel_mode)
     if trace_kwargs is not None:
         default_trace_kwargs.update(trace_kwargs)
     trace_kwargs = default_trace_kwargs
@@ -803,7 +806,7 @@ def make_default_summary_plots_using_config(proj_dat: ProjectData):
     plt.ioff()
     _ensure_noninteractive_backend_for_batch(logger)
     logger.info("Making default grid plots")
-    grid_opt = paper_trace_settings()
+    grid_opt = paper_trace_settings(single_channel=proj_dat.is_single_channel)
     grid_opt['channel_mode'] = 'all'
     grid_opt['min_nonnan'] = None
     grid_opt['interpolate_nan'] = False
@@ -856,7 +859,8 @@ def make_default_triggered_average_plots(project_cfg, to_save=True):
     project_data.verbose = 0
     all_triggers = dict(reversal=BehaviorCodes.REV, forward=BehaviorCodes.FWD)
     # Build triggered average class
-    trace_opt = dict(channel_mode='ratio', calculation_mode='integration', min_nonnan=0.8)
+    channel_mode = channel_mode_for_project('ratio', project_data.is_single_channel)
+    trace_opt = dict(channel_mode=channel_mode, calculation_mode='integration', min_nonnan=0.8)
     df = project_data.calc_default_traces(**trace_opt)
     trigger_opt = dict(min_lines=2, ind_preceding=20, state=None)
     min_significant = 20
@@ -957,7 +961,8 @@ def make_pirouette_split_triggered_average_plots(project_cfg, to_save=True):
     project_data.verbose = 0
     all_triggers = dict(reversal=1, forward=0)
     # Build triggered average class
-    trace_opt = dict(channel_mode='ratio', calculation_mode='integration', min_nonnan=0.8)
+    channel_mode = channel_mode_for_project('ratio', project_data.is_single_channel)
+    trace_opt = dict(channel_mode=channel_mode, calculation_mode='integration', min_nonnan=0.8)
     df = project_data.calc_default_traces(**trace_opt)
     trigger_opt = dict(min_lines=2, ind_preceding=20)
     min_significant = 5

@@ -60,7 +60,9 @@ class OutlierRemoval:
         coords = ['z', 'x', 'y']
         if names is None:
             names = project_data.well_tracked_neuron_names(min_nonnan=min_nonnan)
-        df_traces = project_data.calc_default_traces(channel_mode='ratio', neuron_names=tuple(names))
+        from wbfm.utils.general.utils_paper import channel_mode_for_project
+        channel_mode = channel_mode_for_project('ratio', getattr(project_data, 'is_single_channel', False))
+        df_traces = project_data.calc_default_traces(channel_mode=channel_mode, neuron_names=tuple(names))
 
         all_zxy = project_data.red_traces.loc[:, (names, coords)].copy()
         z_to_xy_ratio = project_data.physical_unit_conversion.z_to_xy_ratio
