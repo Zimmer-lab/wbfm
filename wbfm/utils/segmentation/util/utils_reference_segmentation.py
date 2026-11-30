@@ -456,11 +456,13 @@ def propagate_masks_to_zarr(masks_ref: np.ndarray, shifts: np.ndarray, ok: np.nd
 def run_reference_segmentation(video_fname: str, start: int, end: int, out_dir, n_total: Optional[int] = None,
                                stardist_model_name: str = 'students_and_lukas_3d_zarr', max_objects: int = 220,
                                window: int = 5, tile_size: int = 128, tile_stride: int = 64,
-                               min_tile_quality: float = 0.7, min_mask_quality: float = 0.5, n_workers: int = 12):
+                               min_tile_quality: float = 0.7, min_mask_quality: float = 0.5, n_workers: int = 12,
+                               masks_out_fname: Optional[str] = None, tracks_out_fname: Optional[str] = None):
     """
     Full segmentation-only pipeline (no tracking): motion map -> motion-corrected reference -> StarDist once ->
-    per-mask refinement -> propagated label video `propagated_masks.zarr` in out_dir (labels identical in all
-    volumes, so it doubles as a tracking). Intermediate results are saved in out_dir.
+    per-mask refinement -> propagated label video (labels identical in all volumes, so it doubles as a tracking)
+    and the matching final-tracks table. Intermediate results are saved in out_dir; the label video and tracks go to
+    masks_out_fname / tracks_out_fname (default: propagated_masks.zarr / tracks_propagated.h5 in out_dir).
     """
     from pathlib import Path
     from skimage.measure import regionprops
@@ -511,12 +513,14 @@ def run_reference_segmentation(video_fname: str, start: int, end: int, out_dir, 
     ok &= ~twitch
     np.savez(out_dir / 'mask_shifts.npz', labels=labels, centroids=cents, window_shifts=mws, window_quality=mwq,
              shifts=shifts, ok=ok)
-    propagate_masks_to_zarr(masks, shifts, ok, str(out_dir / 'propagated_masks.zarr'), start, n_total,
-                            n_workers=n_workers)
+    masks_out_fname = str(out_dir / 'propagated_masks.zarr') if masks_out_fname is None else str(masks_out_fname)
+    propagate_masks_to_zarr(masks, shifts, ok, masks_out_fname, start, n_total, n_workers=n_workers)
     logging.info(f"Propagated {len(labels)} masks; present in {ok.mean():.3f} of mask-volumes")
     df_tracks = tracks_from_propagation(masks, labels, shifts, ok, mwq[nearest_w], start, n_total)
-    df_tracks.to_hdf(out_dir / 'tracks_propagated.h5', key='df_with_missing')
-    return out_dir / 'propagated_masks.zarr'
+    tracks_out_fname = out_dir / 'tracks_propagated.h5' if tracks_out_fname is None else Path(tracks_out_fname)
+    tracks_out_fname.parent.mkdir(parents=True, exist_ok=True)
+    df_tracks.to_hdf(tracks_out_fname, key='df_with_missing')
+    return masks_out_fname
 
 
 def tracks_from_propagation(masks_ref: np.ndarray, labels: np.ndarray, shifts: np.ndarray, ok: np.ndarray,
@@ -663,3 +667,70 @@ def write_motion_corrected_video(video_fname: str, start: int, end: int, shifts:
     with ProcessPoolExecutor(n_workers) as ex:
         list(ex.map(_correct_chunk, args))
     return out_fname
+
+
+def segment_video_using_reference(preprocessing_cfg, segment_cfg, project_cfg, continue_from_frame=None,
+                                  DEBUG: bool = False) -> None:
+    """
+    Pipeline step 1 for segment_config `segmentation_type: reference_propagation` (immobilized recordings).
+
+    Writes the propagated label video to `output_masks` and its metadata to `output_metadata` (same files and
+    metadata calculation as the 3d segmentation), intermediate results to `<output_folder>/reference_segmentation`,
+    and, if `write_identity_tracks` (default True), the matching final tracks to the tracking config's
+    `final_3d_tracks_df`, so that steps 2-3 can be skipped and step 4 run directly.
+
+    Optional settings in segment_config, under `reference_segmentation_params` (defaults in brackets):
+        window [5], tile_size [128], tile_stride [64], min_tile_quality [0.7], min_mask_quality [0.5],
+        n_workers [12], write_identity_tracks [True]
+    The number of masks kept is postprocessing_params.max_number_of_objects [220].
+    """
+    from pathlib import Path
+    import zarr
+    from wbfm.utils.segmentation.util.utils_config_files import _unpack_config_file
+    from wbfm.utils.segmentation.util.utils_metadata import calc_metadata_full_video
+    from wbfm.utils.projects.finished_project_data import ProjectData
+
+    if continue_from_frame is not None:
+        raise NotImplementedError("continue_from_frame is not supported for reference_propagation")
+    (mask_fname, metadata_fname, stardist_model_name, verbose, video_path, _, _, sum_red_and_green,
+     segment_on_green) = _unpack_config_file(preprocessing_cfg, segment_cfg, project_cfg, DEBUG)
+    if sum_red_and_green:
+        raise NotImplementedError("sum_red_and_green_channels is not supported for reference_propagation")
+    params = segment_cfg.config.get('reference_segmentation_params', None) or {}
+    max_objects = segment_cfg.config.get('postprocessing_params', {}).get('max_number_of_objects', 220) or 220
+
+    preprocessing = project_cfg.get_preprocessing_class()
+    video_fname = preprocessing.get_path_to_preprocessed_data(red_not_green=not segment_on_green)
+    video_fname = str(Path(project_cfg.project_dir) / video_fname) if not Path(video_fname).is_absolute() \
+        else str(video_fname)
+    num_frames = zarr_reader_folder_or_zipstore(video_fname).shape[0]
+    if project_cfg.num_frames is not None:
+        num_frames = min(num_frames, int(project_cfg.num_frames))
+    if DEBUG:
+        num_frames = min(num_frames, 50)
+
+    out_dir = Path(segment_cfg.resolve_relative_path(segment_cfg.config['output_folder'], prepend_subfolder=False))
+    out_dir = out_dir / 'reference_segmentation'
+    abs_mask_fname = segment_cfg.resolve_relative_path(mask_fname, prepend_subfolder=False)
+    tracks_fname = None
+    if params.get('write_identity_tracks', True):
+        tracks_fname = project_cfg.get_tracking_config().resolve_relative_path_from_config('final_3d_tracks_df')
+    project_cfg.logger.info(f"Reference segmentation of {video_fname} (volumes 0-{num_frames}); "
+                            f"intermediate results in {out_dir}")
+    run_reference_segmentation(video_fname, 0, num_frames, out_dir, n_total=num_frames,
+                               stardist_model_name=stardist_model_name, max_objects=max_objects,
+                               window=params.get('window', 5), tile_size=params.get('tile_size', 128),
+                               tile_stride=params.get('tile_stride', 64),
+                               min_tile_quality=params.get('min_tile_quality', 0.7),
+                               min_mask_quality=params.get('min_mask_quality', 0.5),
+                               n_workers=params.get('n_workers', 12),
+                               masks_out_fname=abs_mask_fname, tracks_out_fname=tracks_fname)
+    segment_cfg.update_self_on_disk()
+
+    # Metadata exactly as for the 3d segmentation (on the red channel)
+    project_dat = ProjectData.load_final_project_data_from_config(project_cfg)
+    masks_zarr = zarr.open(abs_mask_fname, mode='r')
+    calc_metadata_full_video(list(range(num_frames)), masks_zarr, project_dat.red_data,
+                             segment_cfg.resolve_relative_path(metadata_fname, prepend_subfolder=False))
+    project_cfg.logger.info(f"Done with reference segmentation: {abs_mask_fname}"
+                            + (f"; identity tracks: {tracks_fname}" if tracks_fname else ""))

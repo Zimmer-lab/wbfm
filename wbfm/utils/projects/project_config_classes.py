@@ -658,6 +658,18 @@ class ModularProjectConfig(ConfigFileWithProjectContext):
         return self.get_preprocessing_class().get_num_slices_robust()
 
     @property
+    def is_single_channel(self) -> bool:
+        """
+        True for recordings with only one fluorescence channel (dataset_params.single_channel).
+
+        Convention: the one channel is preprocessed once and stored under BOTH the red and green keys (same file), so
+        structural code that reads "red" and activity code that reads "green" both work. Two-channel trace modes
+        (ratio, dr_over_r_*, ...) are meaningless for such projects and must not be used; see
+        docs/single_channel_design.md.
+        """
+        return bool(self.config.get('dataset_params', {}).get('single_channel', False))
+
+    @property
     def num_frames(self):
         """Only for backwards compatibility; function is now in PreprocessingSettings"""
         return self.get_preprocessing_class().num_frames

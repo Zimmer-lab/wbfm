@@ -3,7 +3,8 @@
 # Parameters
 ###################
 self_path: 1-segmentation/segment_config.yaml
-segmentation_type: 3d
+segmentation_type: 3d # '3d', '2d', or 'reference_propagation' (immobilized recordings: segment a motion-corrected
+                      # reference once and propagate the masks; also writes identity tracks, so steps 2-3 can be skipped)
 
 # Segmentation and image preprocessing
 segmentation_params:

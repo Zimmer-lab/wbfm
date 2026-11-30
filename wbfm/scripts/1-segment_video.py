@@ -68,5 +68,10 @@ def segment_video(_config, _run):
             segment_video_using_config_3d(**opt)
         elif mode == "2d":
             segment_video_using_config_2d(**opt)
+        elif mode == "reference_propagation":
+            # Immobilized recordings: segment a motion-corrected reference once, propagate masks (no tracking needed)
+            from wbfm.utils.segmentation.util.utils_reference_segmentation import segment_video_using_reference
+            segment_video_using_reference(**opt)
         else:
-            raise ValueError(f"Unknown segmentation_type; expected '2d' or '3d' instead of {mode}")
+            raise ValueError(f"Unknown segmentation_type; expected '2d', '3d' or 'reference_propagation' "
+                             f"instead of {mode}")
