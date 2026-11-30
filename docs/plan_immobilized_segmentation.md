@@ -253,6 +253,7 @@ integration traces, `calc_default_traces(channel_mode='red', min_nonnan=None)`; 
 | emccd worm7 | 160 / 158 | 155 / 157 | 114 / 140 | 0.035 / 0.009 |
 | 20261126/cmos worm1 | 185 / 191 | 172 / 184 | 118 / 134 | 0.041 / 0.007 |
 | 20261126/cmos worm2 | 198 / 209 | 187 / 207 | 129 / 184 | 0.037 / 0.007 |
+| 20261126/cmos worm3 (after the jump fix) | 199 / 220 | 192 / 218 | 155 / 181 | 0.039 / 0.008 |
 | 20261126/cmos worm4 | 179 / 192 | 174 / 181 | 121 / 126 | 0.037 / 0.007 |
 
 **Single channel, from raw data** (`single_channel_e2e/`, 0a with `dataset_params.single_channel=True`, then 0b, 1,
@@ -271,7 +272,7 @@ masks but also many misplaced windows; not adopted.
 Problems found and fixed on the way:
 - **Stage jumps** (20261126/cmos worm3): a 50 px rigid jump at volume 35 moved every tile beyond the quarter-tile
   search range at once, and tile tracking never re-locked (tile quality ~0 for the rest of the recording; masks
-  survived only through the per-mask search). `track_tiles` now registers consecutive window means rigidly first
+  survived only through the per-mask search; 149 masks >= 50% valid, 218 after the fix). `track_tiles` now registers consecutive window means rigidly first
   and adds a large jump that clearly improves the match to every tile's prediction (`_global_step`); unit test
   `test_reference_segmentation_tracking.py`.
 - **Transient CIFS read errors** (`OSError: [Errno 5]` reading the zipped zarr under parallel load; the file was
