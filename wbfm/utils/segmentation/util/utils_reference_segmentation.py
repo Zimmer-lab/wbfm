@@ -13,6 +13,9 @@ No tracking is used. The idea:
     4. Propagate: every mask is moved rigidly into each volume by the shift interpolated at its centroid; masks whose
        local match quality is too low in a volume are left out of that volume. Labels are identical in all volumes,
        so the result is also a tracking.
+    5. In the pipeline (segment_video_using_reference): the identity tracks become the final tracks, and tracklets
+       (split where a mask is left out) plus their matches are written for the GUI and manual correction
+       (write_reference_tracklets_using_config; utils/tracklets/utils_identity_tracklets.py).
 
 Shift convention: s[t, tile] (z, y, x) such that volume_t(r + s) ~ reference(r) for r in the tile.
 """
@@ -607,6 +610,96 @@ def tracks_from_propagation(masks_ref: np.ndarray, labels: np.ndarray, shifts: n
     return df
 
 
+def identity_tracks_from_saved_outputs(refseg_dir, n_total: Optional[int] = None):
+    """
+    Rebuild the final-tracks table of `run_reference_segmentation` from its saved intermediate results in refseg_dir
+    (masks_ref.npy, mask_shifts.npz, motion.npz), i.e. exactly what step 1 wrote as final tracks, independently of
+    any later change to the project's final tracks (e.g. after manual correction).
+
+    Older mask_shifts.npz files lack the per-volume quality; it is then recomputed from window_quality and the window
+    starts in motion.npz, as in run_reference_segmentation.
+    n_total: number of volumes of the table (default: start + number of propagated volumes, as in the pipeline step)
+    """
+    from pathlib import Path
+    refseg_dir = Path(refseg_dir)
+    ms = np.load(refseg_dir / 'mask_shifts.npz')
+    masks_ref = np.load(refseg_dir / 'masks_ref.npy')
+    motion = np.load(refseg_dir / 'motion.npz')
+    shifts, ok, labels = ms['shifts'], ms['ok'], ms['labels']
+    n_t = shifts.shape[0]
+    start = int(motion['start'])
+    if 'quality' in ms.files:
+        quality = ms['quality']
+    else:
+        starts = motion['window_starts']
+        window = int(ms['window']) if 'window' in ms.files else \
+            (int(starts[1] - starts[0]) if len(starts) > 1 else n_t)
+        wc = starts + (window - 1) / 2
+        nearest_w = np.clip(np.searchsorted(wc, np.arange(n_t)), 0, len(wc) - 1)
+        quality = ms['window_quality'][nearest_w]
+    n_total = start + n_t if n_total is None else n_total
+    return tracks_from_propagation(masks_ref, labels, shifts, ok, quality, start, n_total)
+
+
+def reference_segmentation_dir(segment_cfg):
+    """Folder with the intermediate results of the reference segmentation (<output_folder>/reference_segmentation)."""
+    from pathlib import Path
+    out_dir = segment_cfg.resolve_relative_path(segment_cfg.config['output_folder'], prepend_subfolder=False)
+    return Path(out_dir) / 'reference_segmentation'
+
+
+def write_reference_tracklets_using_config(project_cfg, df_tracks=None, check_final_tracks: bool = True):
+    """
+    Tracklets and tracklet matches for a `reference_propagation` project, so that the tracklet machinery (trace
+    explorer GUI with tracklets, manual correction, 3b+update_after_manual_annotation.py) works although steps 2 and 3
+    are skipped. One tracklet per neuron and run of volumes where its mask is present; it is split wherever the mask
+    is left out (mask_shifts.npz `ok` == False: twitches and poorly matched windows). Every tracklet is matched to its
+    neuron, so final tracks rebuilt from tracklets + matches equal the identity tracks.
+
+    Called at the end of step 1; can be rerun on a finished project (only the step-1 outputs and the segmentation
+    metadata are needed, step 1 is not rerun).
+
+    df_tracks: identity tracks (default: rebuilt from the saved step-1 outputs, see identity_tracks_from_saved_outputs)
+    check_final_tracks: if df_tracks is rebuilt, compare it with the project's current final tracks and warn if they
+        differ (expected only after manual correction)
+
+    Returns (tracklets filename, matches filename); see save_tracklets_and_matches_using_config for the config keys.
+    """
+    from wbfm.utils.segmentation.util.utils_metadata import DetectedNeurons
+    from wbfm.utils.tracklets.utils_identity_tracklets import tracklets_from_identity_tracks, \
+        save_tracklets_and_matches_using_config
+    segment_cfg = project_cfg.get_segmentation_config()
+    if df_tracks is None:
+        refseg_dir = reference_segmentation_dir(segment_cfg)
+        project_cfg.logger.info(f"Rebuilding the identity tracks from {refseg_dir}")
+        df_tracks = identity_tracks_from_saved_outputs(refseg_dir)
+        if check_final_tracks:
+            _compare_with_final_tracks(project_cfg, df_tracks)
+    metadata = DetectedNeurons(segment_cfg.resolve_relative_path_from_config('output_metadata'))
+    df_tracklets, global2tracklet = tracklets_from_identity_tracks(df_tracks, metadata)
+    return save_tracklets_and_matches_using_config(project_cfg, df_tracklets, global2tracklet)
+
+
+def _compare_with_final_tracks(project_cfg, df_tracks) -> Optional[bool]:
+    import pandas as pd
+    from pathlib import Path
+    fname = project_cfg.get_tracking_config().resolve_relative_path_from_config('final_3d_tracks_df')
+    if fname is None or not Path(fname).exists():
+        project_cfg.logger.info("No final tracks to compare the rebuilt identity tracks with")
+        return None
+    df_final = pd.read_hdf(fname)
+    same = df_final.shape[0] == df_tracks.shape[0] and set(df_tracks.columns).issubset(df_final.columns)
+    if same:
+        a = df_final[df_tracks.columns].to_numpy(dtype=float)
+        same = bool(np.allclose(a, df_tracks.to_numpy(dtype=float), equal_nan=True))
+    if same:
+        project_cfg.logger.info(f"The rebuilt identity tracks equal the final tracks in {fname}")
+    else:
+        project_cfg.logger.warning(f"The final tracks in {fname} differ from the identity tracks of step 1 (expected "
+                                   f"after manual correction); tracklets are made from the step-1 identity tracks")
+    return same
+
+
 def create_project_from_reference_segmentation(src_project_config: str, refseg_dir: str, target_parent: str,
                                                target_suffix: str = '_refseg', num_frames: Optional[int] = None):
     """
@@ -722,7 +815,9 @@ def segment_video_using_reference(preprocessing_cfg, segment_cfg, project_cfg, c
     Writes the propagated label video to `output_masks` and its metadata to `output_metadata` (same files and
     metadata calculation as the 3d segmentation), intermediate results to `<output_folder>/reference_segmentation`,
     and, if `write_identity_tracks` (default True), the matching final tracks to the tracking config's
-    `final_3d_tracks_df`, so that steps 2-3 can be skipped and step 4 run directly.
+    `final_3d_tracks_df`, so that steps 2-3 can be skipped and step 4 run directly. In that case tracklets and
+    tracklet matches are written as well (`write_reference_tracklets_using_config`), for the GUI and manual
+    correction.
 
     Optional settings in segment_config, under `reference_segmentation_params` (defaults in brackets):
         window [5], tile_size [128], tile_stride [64], min_tile_quality [0.7], min_mask_quality [0.5],
@@ -782,5 +877,10 @@ def segment_video_using_reference(preprocessing_cfg, segment_cfg, project_cfg, c
     masks_zarr = zarr.open(abs_mask_fname, mode='r')
     calc_metadata_full_video(list(range(num_frames)), masks_zarr, project_dat.red_data,
                              segment_cfg.resolve_relative_path(metadata_fname, prepend_subfolder=False))
+
+    # Tracklets + matches for the GUI and manual correction (they need the metadata written just above)
+    if tracks_fname is not None:
+        import pandas as pd
+        write_reference_tracklets_using_config(project_cfg, df_tracks=pd.read_hdf(tracks_fname))
     project_cfg.logger.info(f"Done with reference segmentation: {abs_mask_fname}"
-                            + (f"; identity tracks: {tracks_fname}" if tracks_fname else ""))
+                            + (f"; identity tracks and tracklets: {tracks_fname}" if tracks_fname else ""))
