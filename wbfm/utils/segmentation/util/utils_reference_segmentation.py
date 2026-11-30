@@ -176,11 +176,28 @@ def _regularize(shifts_k, quality_k, centers, active, max_dev=8.0, min_quality=0
     return out
 
 
+def _global_step(prev: np.ndarray, cur: np.ndarray, min_jump: float = 8.0, min_gain: float = 0.2) -> np.ndarray:
+    """
+    Rigid shift g (y, x) of the whole DoG image between consecutive windows, such that cur(r + g) ~ prev(r).
+    Returned only for a large jump that clearly improves the match (e.g. a stage move, which shifts every tile beyond
+    the per-tile search range at once); otherwise zero, and the tiles follow slow, non-rigid motion on their own.
+    """
+    zero = np.zeros(2, dtype=np.float32)
+    g = _residual_shift(prev, cur, upsample=1)
+    if np.max(np.abs(g)) < min_jump:
+        return zero
+    full = (0, prev.shape[0], 0, prev.shape[1])
+    ext, valid = _extract2d(cur, full, g)
+    gain = _ncc(prev, ext, valid) - _ncc(prev, cur, np.ones(prev.shape, dtype=bool))
+    return g if gain > min_gain else zero
+
+
 def track_tiles(mips: np.ndarray, grid: TileGrid, active: np.ndarray, window: int = 5, alpha: float = 0.1,
                 min_quality_update: float = 0.5, upsample: int = 2):
     """
     Follow every active tile through time on window means of the (DoG-filtered) MIPs.
-    Each window is searched around the previous window's shift, against a slowly updated template.
+    Each window is searched around the previous window's shift (plus a global step if the whole image jumped, see
+    `_global_step`), against a slowly updated template.
 
     Returns window_shifts (n_windows, n_tiles, 2) (y, x), window_quality (n_windows, n_tiles), window_starts.
     """
@@ -190,8 +207,13 @@ def track_tiles(mips: np.ndarray, grid: TileGrid, active: np.ndarray, window: in
     shifts = np.full((n_w, len(tiles), 2), np.nan, dtype=np.float32)
     quality = np.full((n_w, len(tiles)), np.nan, dtype=np.float32)
     templates = {}
+    d_prev = None
     for k, a in enumerate(starts):
         d = dog2d(mips[a:a + window].astype(np.float32).mean(0))
+        g = _global_step(d_prev, d) if k > 0 else np.zeros(2, dtype=np.float32)
+        if np.any(g != 0):
+            logging.info(f"Global jump of {g} px detected at window {k} (volume {a})")
+        d_prev = d
         for j in np.flatnonzero(active):
             y0, y1, x0, x1 = tiles[j]
             if k == 0:
@@ -199,7 +221,7 @@ def track_tiles(mips: np.ndarray, grid: TileGrid, active: np.ndarray, window: in
                 shifts[0, j] = 0
                 quality[0, j] = 1
                 continue
-            p = shifts[k - 1, j]
+            p = shifts[k - 1, j] + g
             ext, valid = _extract2d(d, tiles[j], p)
             r = _residual_shift(templates[j], ext, upsample)
             if np.max(np.abs(r)) > (y1 - y0) / 4:
