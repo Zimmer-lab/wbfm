@@ -1,0 +1,178 @@
+"""
+Tracklets and tracklet matches (global2tracklet) from final tracks whose identities are already fixed, e.g. the
+mask propagation of `segmentation_type: reference_propagation` (see utils_reference_segmentation.py), where steps 2
+and 3 are skipped.
+
+Each neuron's track is cut into tracklets at every gap (volumes where the neuron is NaN, i.e. where the mask was left
+out: twitches or a poor local match), and every tracklet is matched to its neuron. Rebuilding final tracks from the
+tracklets and matches gives back the input tracks exactly (see `tracks_from_tracklets_and_matches`), so the usual
+tracklet machinery (trace explorer GUI, manual corrections, 3b+update_after_manual_annotation.py) works on such
+projects.
+
+Files (the "automatic" slots that ProjectData reads; manual corrections are saved elsewhere and take precedence):
+    training config `df_3d_tracklets` (default 2-training_data/all_tracklets.pickle): sparse tracklet DataFrame
+    tracking config `global2tracklet_matches_fname` (default 3-tracking/global2tracklet.pickle): dict
+        neuron name -> list of tracklet names
+"""
+import logging
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+import numpy as np
+import pandas as pd
+
+from wbfm.utils.external.utils_neuron_names import int2name_tracklet
+from wbfm.utils.general.high_performance_pandas import get_names_from_df
+from wbfm.utils.tracklets.training_data_from_tracklets import tracklet_dataframe_column_names
+
+DEFAULT_TRACKLETS_FNAME = '2-training_data/all_tracklets.pickle'
+DEFAULT_GLOBAL2TRACKLET_FNAME = '3-tracking/global2tracklet.pickle'
+
+
+def _runs_of_true(mask: np.ndarray) -> List[Tuple[int, int]]:
+    """[start, end) positions of every run of consecutive True values."""
+    d = np.diff(np.concatenate([[0], mask.astype(np.int8), [0]]))
+    return list(zip(np.flatnonzero(d == 1), np.flatnonzero(d == -1)))
+
+
+def _metadata_lookup(segmentation_metadata, t) -> Tuple[dict, Optional[pd.Series]]:
+    """For volume t: mask label -> position in the metadata table (raw_neuron_ind_in_list), and the brightnesses."""
+    if segmentation_metadata is None:
+        return {}, None
+    md = getattr(segmentation_metadata, 'segmentation_metadata', segmentation_metadata)
+    try:
+        df_t = md[t]
+    except (KeyError, IndexError):
+        return {}, None
+    if df_t is None or len(df_t) == 0:
+        return {}, None
+    return {int(lab): i for i, lab in enumerate(df_t.index)}, df_t['total_brightness']
+
+
+def tracklets_from_identity_tracks(df_tracks: pd.DataFrame, segmentation_metadata=None
+                                   ) -> Tuple[pd.DataFrame, Dict[str, List[str]]]:
+    """
+    One tracklet per run of consecutive volumes in which a neuron is present (non-NaN z), matched to that neuron.
+
+    Parameters
+    ----------
+    df_tracks: final tracks, columns (neuron_XXX, [z, x, y, likelihood, raw_segmentation_id, volume]), index = volumes
+    segmentation_metadata: DetectedNeurons (or its dict of per-volume DataFrames), used for the tracklet columns
+        raw_neuron_ind_in_list and brightness_red. These are NaN where the mask label is not in the metadata of that
+        volume (the propagated mask was completely covered by a neighbour or left the field of view), or everywhere if
+        no metadata is given.
+
+    Returns
+    -------
+    df_tracklets: sparse DataFrame in the format of step 2 (columns (tracklet_XXXXXXX, tracklet_dataframe_column_names),
+        same index as df_tracks). z, x, y, likelihood, raw_segmentation_id and volume are copied from the tracks.
+    global2tracklet: neuron name -> list of its tracklet names (in time order); every neuron is a key, also if it has
+        no tracklet.
+    """
+    column_names = tracklet_dataframe_column_names()
+    neuron_names = get_names_from_df(df_tracks)
+    index = df_tracks.index
+    n_t = len(index)
+
+    lookups = {}
+
+    def lookup(t):
+        if t not in lookups:
+            lookups[t] = _metadata_lookup(segmentation_metadata, t)
+        return lookups[t]
+
+    data = {}
+    global2tracklet = {}
+    i_tracklet = 0
+    for neuron in neuron_names:
+        df_neuron = df_tracks[neuron]
+        global2tracklet[neuron] = []
+        valid = df_neuron['z'].notna().to_numpy()
+        for start, end in _runs_of_true(valid):
+            name = int2name_tracklet(i_tracklet)
+            i_tracklet += 1
+            global2tracklet[neuron].append(name)
+            values = {c: df_neuron[c].to_numpy(dtype=float)[start:end] for c in df_neuron.columns
+                      if c in column_names}
+            seg_ids = values['raw_segmentation_id']
+            ind_in_list = np.full(end - start, np.nan)
+            brightness = np.full(end - start, np.nan)
+            for k, (t, seg_id) in enumerate(zip(index[start:end], seg_ids)):
+                label_to_i, bright = lookup(t)
+                i = label_to_i.get(int(seg_id), None) if not np.isnan(seg_id) else None
+                if i is not None:
+                    ind_in_list[k] = i
+                    brightness[k] = float(bright.iat[i])
+            values['raw_neuron_ind_in_list'] = ind_in_list
+            values['brightness_red'] = brightness
+            for c in column_names:
+                full = np.full(n_t, np.nan)
+                if c in values:
+                    full[start:end] = values[c]
+                data[(name, c)] = pd.arrays.SparseArray(full, fill_value=np.nan)
+
+    if len(data) == 0:
+        raise ValueError("No neuron is present in any volume; no tracklets can be made")
+    df_tracklets = pd.DataFrame(data, index=index)
+    df_tracklets.columns = pd.MultiIndex.from_tuples(df_tracklets.columns, names=['bodyparts', 'coords'])
+    return df_tracklets, global2tracklet
+
+
+def tracks_from_tracklets_and_matches(df_tracklets: pd.DataFrame, global2tracklet: Dict[str, List[str]],
+                                      coords: Optional[List[str]] = None) -> pd.DataFrame:
+    """
+    Final tracks from tracklets and their matches: per neuron, the union of its tracklets (dense; neurons in sorted
+    order). This is what the tracklet -> track combination of step 3b does, without its matching and bookkeeping;
+    used to check that tracklets and matches are consistent with the tracks they were made from.
+
+    coords: which tracklet columns to keep (default: those of combined_3d_tracks.h5)
+    """
+    if coords is None:
+        coords = ['z', 'x', 'y', 'likelihood', 'raw_segmentation_id', 'volume']
+    cols, data = [], []
+    for neuron in sorted(global2tracklet.keys()):
+        combined = pd.DataFrame(np.nan, index=df_tracklets.index, columns=coords)
+        for name in global2tracklet[neuron]:
+            tracklet = df_tracklets[name][coords]
+            if hasattr(tracklet, 'sparse'):
+                tracklet = tracklet.sparse.to_dense()
+            combined = combined.combine_first(tracklet)[coords]
+        for c in coords:
+            cols.append((neuron, c))
+            data.append(combined[c].to_numpy(dtype=float))
+    return pd.DataFrame(np.array(data).T, index=df_tracklets.index,
+                        columns=pd.MultiIndex.from_tuples(cols, names=[None, 'coords']))
+
+
+def save_tracklets_and_matches_using_config(project_cfg, df_tracklets: pd.DataFrame,
+                                            global2tracklet: Dict[str, List[str]]) -> Tuple[str, str]:
+    """
+    Write tracklets and matches to the automatic slots the project loader reads (training config `df_3d_tracklets`,
+    tracking config `global2tracklet_matches_fname`; defaults as in new projects), overwriting earlier automatic
+    files, and update both configs on disk. Manual-correction files are never touched; if they exist they still take
+    precedence when loading, which is logged as a warning.
+
+    Returns the absolute filenames (tracklets, matches).
+    """
+    train_cfg = project_cfg.get_training_config()
+    track_cfg = project_cfg.get_tracking_config()
+
+    tracklets_rel = train_cfg.config.get('df_3d_tracklets', None) or DEFAULT_TRACKLETS_FNAME
+    tracklets_fname = train_cfg.pickle_data_in_local_project(df_tracklets, tracklets_rel, custom_writer=pd.to_pickle)
+    train_cfg.config['df_3d_tracklets'] = str(train_cfg.unresolve_absolute_path(tracklets_fname))
+    train_cfg.update_self_on_disk()
+
+    matches_rel = track_cfg.config.get('global2tracklet_matches_fname', None) or DEFAULT_GLOBAL2TRACKLET_FNAME
+    matches_fname = track_cfg.pickle_data_in_local_project(global2tracklet, matches_rel)
+    track_cfg.config['global2tracklet_matches_fname'] = str(track_cfg.unresolve_absolute_path(matches_fname))
+    track_cfg.update_self_on_disk()
+
+    for key in ['manual_correction_tracklets_df_fname', 'manual_correction_global2tracklet_fname',
+                'wiggle_split_tracklets_df_fname']:
+        fname = track_cfg.resolve_relative_path_from_config(key)
+        if fname is not None and Path(fname).exists():
+            logging.warning(f"{key} exists ({fname}) and takes precedence over the tracklets / matches just written")
+    num_tracklets = sum(len(v) for v in global2tracklet.values())
+    project_cfg.logger.info(f"Wrote {num_tracklets} tracklets for {len(global2tracklet)} neurons to {tracklets_fname} "
+                            f"and their matches to {matches_fname}")
+    return tracklets_fname, matches_fname
