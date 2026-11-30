@@ -405,7 +405,11 @@ def generate_output_data_names(cfg):
         except FileNotFoundError as e:
             raise RawDataFormatError(f"Could not find either raw data files or nwb file; original error: {e}")
     out_fname_red = str(cfg.resolve_relative_path(os.path.join("dat", f"{red_fname.stem}_preprocessed.zarr")))
-    out_fname_green = str(cfg.resolve_relative_path(os.path.join("dat", f"{green_fname.stem}_preprocessed.zarr")))
+    if cfg.is_single_channel:
+        # Only one channel is preprocessed, and both names refer to it
+        out_fname_green = out_fname_red
+    else:
+        out_fname_green = str(cfg.resolve_relative_path(os.path.join("dat", f"{green_fname.stem}_preprocessed.zarr")))
     return out_fname_red, out_fname_green
 
 

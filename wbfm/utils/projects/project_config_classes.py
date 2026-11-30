@@ -380,6 +380,11 @@ class ModularProjectConfig(ConfigFileWithProjectContext):
         if fname is None:
             raise FileNotFoundError
         fname = Path(fname).joinpath('config.yaml')
+        if not fname.exists() and self.is_single_channel:
+            # Single-channel raw data may only have the config inside the channel (ndtiff) folder itself
+            red_fname, is_btf = self.get_raw_data_fname(red_not_green=True)
+            if red_fname is not None and not is_btf:
+                fname = Path(red_fname).joinpath('config.yaml')
         if not fname.exists():
             raise FileNotFoundError
         return str(fname)
