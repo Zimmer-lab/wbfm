@@ -139,10 +139,17 @@ def test_single_channel_raw_config_inside_channel_folder(tmp_path):
     assert Path(cfg.get_local_raw_data_config_filename()).exists()
 
 
-def test_two_channel_raw_config_inside_channel_folder_still_rejected(tmp_path):
-    """Unchanged behavior for two-channel recordings: the raw data config must be in the parent folder"""
+def test_two_channel_raw_config_inside_channel_folder(tmp_path):
+    """Two-channel recordings with the raw data config only inside the channel folders (e.g. 20261126/emccd)"""
+    cfg, parent = create(tmp_path, channels=(0, 1), raw_config_in_parent=False, raw_config_in_channel=True)
+    assert not cfg.is_single_channel
+    assert cfg.config['physical_units']['exposure_time'] == 12
+    assert Path(cfg.get_local_raw_data_config_filename()).exists()
+
+
+def test_no_raw_config_anywhere_rejected(tmp_path):
     with pytest.raises(IncompleteConfigFileError):
-        create(tmp_path, channels=(0, 1), raw_config_in_parent=False, raw_config_in_channel=True)
+        create(tmp_path, channels=(0, 1), raw_config_in_parent=False, raw_config_in_channel=False)
 
 
 def test_no_channels_still_fails(tmp_path):
