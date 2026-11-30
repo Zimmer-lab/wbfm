@@ -1,6 +1,28 @@
 # Single-channel recordings
 
-Status: design (2026-11-30), implementation in progress on branch `immobilized-reference-segmentation`.
+Status (2026-11-30): implemented on branch `immobilized-reference-segmentation`:
+- creation / preprocessing: `pipeline/project_initialization.py` (`_resolve_single_channel`,
+  `_alias_green_to_red_preprocessed_data`), `PreprocessingSettings.is_single_channel` and single-channel background /
+  alpha / warp-matrix handling; tests `test_single_channel_creation.py`, `test_single_channel_preprocessing.py`
+- loading / traces: `ProjectData.is_single_channel` (robust for NWB-loaded projects) and `default_channel_mode`;
+  channel-aware defaults and guards in `utils_paper.py` (`default_channel_mode`, `channel_mode_for_project`,
+  `raise_if_two_channel_mode_on_single_channel`), `TracePlotter(single_channel=...)`, new mode `df_over_f_50`
+  (F0 = median, exponential bleach correction per trace) and `paper_traces_f20`; step 4 reads the video once;
+  synthetic project fixture `wbfm/tests/fixtures/synthetic_project.py`; tests `test_single_channel_traces.py`
+- NWB: one Signal channel, no Reference (`utils_nwb_export.py`), loader uses `nwb_calcium_data_to_red_green`;
+  tests `test_single_channel_nwb.py`
+- 59 new tests pass; the existing unit tests fail exactly as before (21 failures + 2 collection errors, all
+  pre-existing: missing `pymc` / `parameterized`, cluster paths, `test_triggered_averages`, ...).
+- Two-channel step-4 output was verified byte-identical on a synthetic project, and the two-channel NWB structure
+  identical, before vs after.
+
+Usage: `0a-create_new_project.py` detects a raw folder with a single `*_Ch0` or `*_Ch1` automatically; to treat a
+two-channel folder (e.g. Ch1 a copy of Ch0) as single-channel pass `dataset_params.single_channel=True`.
+
+Known pre-existing issues found on the way (not fixed, they would change two-channel outputs): background
+subtraction is switched off after the first volume (`perform_preprocessing`'s `finally:`); the last volume of every
+trace is NaN (`match_segmentation_and_tracks_using_config` stops one frame early); interpolated paper traces are not
+reproducible without a fixed `np.random` seed (PPCA).
 
 ## Why
 
