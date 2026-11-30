@@ -270,8 +270,14 @@ class NapariTraceExplorer(QtWidgets.QWidget):
         self.formlayout3 = QtWidgets.QFormLayout(self.groupBox2TraceCalculation)
 
         self.changeChannelDropdown = QtWidgets.QComboBox()
-        self.changeChannelDropdown.addItems(['green', 'red', 'ratio', 'linear_model', 'df_over_f_20', 'dr_over_r_20'])
-        self.changeChannelDropdown.setCurrentText('ratio')
+        if self.dat.is_single_channel:
+            # Two-channel modes (ratio, ...) raise on single-channel projects
+            self.changeChannelDropdown.addItems(['green', 'df_over_f_50', 'df_over_f_20'])
+            self.changeChannelDropdown.setCurrentText(self.dat.default_channel_mode)
+        else:
+            self.changeChannelDropdown.addItems(['green', 'red', 'ratio', 'linear_model', 'df_over_f_20',
+                                                 'dr_over_r_20'])
+            self.changeChannelDropdown.setCurrentText('ratio')
         self.changeChannelDropdown.currentIndexChanged.connect(self.update_trace_subplot)
         self.formlayout3.addRow("Trace calculation mode:", self.changeChannelDropdown)
 
