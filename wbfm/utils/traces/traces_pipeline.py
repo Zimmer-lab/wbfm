@@ -38,6 +38,8 @@ def _save_traces_as_hdf_and_update_configs(final_neuron_names: list,
                                            df_red: pd.DataFrame,
                                            traces_cfg: SubfolderConfigFile) -> None:
     # Save traces (red and green) and neuron names
+    # Note: both files are always written (snakemake targets and status checks need them); for single-channel
+    # projects they are identical
     # csv doesn't work well when some entries are lists
     red_fname = Path('4-traces').joinpath('red_traces.h5')
     traces_cfg.save_data_in_local_project(df_red, str(red_fname))

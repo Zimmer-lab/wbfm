@@ -101,16 +101,20 @@ def extract_traces_using_config(project_data: ProjectData,
                                 DEBUG=False):
     """
     Final step that loops through original data and extracts traces using labeled masks
+
+    Single-channel projects: the one channel (red_data, which is the same as green_data) is read once, and identical
+    red and green trace files are written (both are expected by later steps)
     """
     project_cfg = project_data.project_config
     traces_cfg = project_cfg.get_traces_config()
     coords, reindexed_masks, frame_list, params_start_volume = \
         _unpack_configs_for_extraction(project_cfg, traces_cfg)
 
+    single_channel = project_data.is_single_channel
     opt = dict(name_mode=name_mode, reindexed_masks=reindexed_masks,
                frame_list=frame_list, params_start_volume=params_start_volume,
                red_video=project_data.red_data,
-               green_video=project_data.green_data)
+               green_video=None if single_channel else project_data.green_data)
     try:
         red_all_neurons, green_all_neurons = region_props_all_volumes(**opt)
     except OSError as e:
@@ -119,8 +123,11 @@ def extract_traces_using_config(project_data: ProjectData,
         opt['max_workers'] = 1
         red_all_neurons, green_all_neurons = region_props_all_volumes(**opt)
 
-    df_green = _convert_nested_dict_to_dataframe(coords, frame_list, green_all_neurons)
     df_red = _convert_nested_dict_to_dataframe(coords, frame_list, red_all_neurons)
+    if single_channel:
+        df_green = df_red.copy()
+    else:
+        df_green = _convert_nested_dict_to_dataframe(coords, frame_list, green_all_neurons)
 
     final_neuron_names = get_names_from_df(df_red)
 
