@@ -564,6 +564,9 @@ class TrackletAndSegmentationAnnotator:
             self.gt_mismatches = calc_all_mismatches_between_ground_truth_and_pairs(project_data, minimum_confidence=0.7)
         except ModuleNotFoundError:
             pass
+        except FileNotFoundError as e:
+            # No frame-pair matches (step 2 skipped, e.g. reference_propagation segmentation): nothing to compare
+            self.logger.info(f"No raw frame-pair matches; ground truth mismatches are not calculated ({e})")
 
     @property
     def combined_global2tracklet_dict(self):
