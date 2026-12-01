@@ -334,7 +334,15 @@ Correcting a project, same as for tracked projects:
    3b matching (without `only_use_previous_matches`) raises a clear error instead, since there is nothing to match
    against.
 
-Notes: the ground-truth mismatch view of the GUI needs frame-pair matches from step 2 and is skipped. Single-channel
+Checked on a copy of 20261126/cmos worm2 (`segmentation_for_immob/tracklet_tests/`): 582 tracklets for 211 neurons
+written from the saved step-1 outputs (38 s); rebuilt identity tracks and tracks from tracklets + matches equal the
+step-1 final tracks; step 4 rerun gives identical red / green traces, matches and paper traces. A GUI-backend
+correction there (neuron_010 cut from volume 400 on), saved and propagated with the 3b update, changes only that
+neuron's final tracks; the update drops the 2 neurons that are never present (no tracklets), as for tracked projects.
+
+Notes: the ground-truth mismatch view of the GUI needs frame-pair matches from step 2 and is skipped. A tracklet
+split alone does not mark the annotator as changed (pre-existing); the GUI's split buttons attach the new half to the
+neuron, which does. Single-channel
 projects now get single-channel trace modes in the GUI's channel dropdown (the default `ratio` raised).
 Segmentation edits in the GUI (split / merge masks) use the usual mechanism and were not specifically tested here.
 
