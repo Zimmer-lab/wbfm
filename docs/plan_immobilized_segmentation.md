@@ -297,6 +297,47 @@ Known limitations / next steps:
 - z motion is not corrected (2D tile shifts); neurons leaving the imaged volume fade instead of being flagged.
 - `refine_per_volume` is single-threaded and takes 5-8 min; easy to parallelize over windows.
 
+### Tracklets, GUI and manual correction (2026-12-01)
+
+Steps 2 and 3 are skipped, so step 1 now also writes what the tracklet machinery (trace explorer with tracklets,
+manual correction, `3b+update_after_manual_annotation.py`) needs. Code: `write_reference_tracklets_using_config`
+(`utils_reference_segmentation.py`) and `wbfm/utils/tracklets/utils_identity_tracklets.py`.
+
+Files written at the end of step 1 (when `write_identity_tracks` is on, the default):
+- **Tracklets**: training config `df_3d_tracklets` (default `2-training_data/all_tracklets.pickle`), sparse, same
+  format as step 2 (z, x, y, likelihood, raw_neuron_ind_in_list, raw_segmentation_id, brightness_red, volume). One
+  tracklet per neuron and run of volumes where its mask is present: a neuron is split wherever its mask is left out
+  (`ok == False` in `mask_shifts.npz`: twitches and poorly matched windows). z, x, y, likelihood,
+  raw_segmentation_id and volume are copied from the final tracks; raw_neuron_ind_in_list / brightness_red come from
+  the segmentation metadata and are NaN where a propagated mask is completely covered by a neighbour or outside the
+  image (~0.5% of present mask-volumes in 20261126/cmos worm2).
+- **Matches**: tracking config `global2tracklet_matches_fname` (default `3-tracking/global2tracklet.pickle`),
+  neuron -> its tracklets (every neuron is a key). Final tracks rebuilt from tracklets + matches equal the step-1
+  final tracks exactly.
+- `mask_shifts.npz` additionally stores `twitch` (already included in `ok`), the per-volume `quality` (the tracks'
+  likelihood) and `window`.
+
+Finished projects (step 1 not rerun): `python wbfm/scripts/postprocessing/1+tracklets_from_reference_segmentation.py
+with project_path=<project_config.yaml>` rebuilds the step-1 identity tracks from `1-segmentation/reference_segmentation`
+(masks_ref.npy, mask_shifts.npz, motion.npz; older files without `quality` work too), checks them against the current
+final tracks (a warning if they differ, e.g. after correction) and writes tracklets + matches. Manual-correction
+files are never touched; if they exist they keep precedence.
+
+Correcting a project, same as for tracked projects:
+1. `python wbfm/gui/trace_explorer.py -p <project_config.yaml> --load_tracklets --force_tracklets_to_be_sparse`;
+   correct in "tracklets" mode (split a tracklet, remove it from a neuron, attach it to another neuron, ...) and
+   save. This writes the manual-correction tracklets and matches (`manual_correction_tracklets_df_fname`,
+   `manual_correction_global2tracklet_fname`), which take precedence when loading.
+2. `python wbfm/scripts/postprocessing/3b+update_after_manual_annotation.py with project_path=...`: tracklets ->
+   new final tracks (`combined_3d_tracks-1.h5`, `final_3d_tracks_df` updated; the step-1 file is kept), consolidated
+   tracklets, then step 4. Without global tracks (no step 3a) 3b now uses the project's number of volumes; the full
+   3b matching (without `only_use_previous_matches`) raises a clear error instead, since there is nothing to match
+   against.
+
+Notes: the ground-truth mismatch view of the GUI needs frame-pair matches from step 2 and is skipped. Single-channel
+projects now get single-channel trace modes in the GUI's channel dropdown (the default `ratio` raised).
+Segmentation edits in the GUI (split / merge masks) use the usual mechanism and were not specifically tested here.
+
 ## Phase 1: Segment pooled images, then reuse the masks for every volume
 
 Build reference volumes and run the existing StarDist model on them (tune `prob_thresh` / `nms_thresh`, since pooled
