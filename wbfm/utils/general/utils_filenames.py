@@ -414,9 +414,13 @@ def generate_output_data_names(cfg):
 
 
 def get_location_of_installed_project():
-    from pip._internal.commands.show import search_packages_info
-    package_info = next(search_packages_info(['wbfm']))
-    return package_info.location
+    """
+    Folder that contains the wbfm package that is actually running (the repo root for an editable install).
+
+    Uses this file's location rather than pip's record of the install, so that running another checkout via
+    PYTHONPATH (e.g. a branch clone on the cluster) also uses that checkout's project defaults.
+    """
+    return str(Path(__file__).resolve().parents[3])
 
 
 def get_location_of_new_project_defaults():
