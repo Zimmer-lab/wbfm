@@ -103,22 +103,39 @@ def _read_volume(video_fname, video, t, n_retries: int = 5, wait_s: float = 5.0)
             video = zarr_reader_folder_or_zipstore(video_fname)
 
 
+def block_max(vol: np.ndarray, block: int) -> np.ndarray:
+    """Per-plane maximum over non-overlapping block x block xy blocks: (z, y // block, x // block)."""
+    nz, ny, nx = vol.shape
+    by, bx = ny // block, nx // block
+    return vol[:, :by * block, :bx * block].reshape(nz, by, block, bx, block).max(axis=(2, 4))
+
+
 def _mip_chunk(args):
-    video_fname, t0, t1 = args
+    video_fname, t0, t1, block = args
     video = zarr_reader_folder_or_zipstore(video_fname)
-    mips = []
+    mips, blocks = [], []
     for t in range(t0, t1):
         vol, video = _read_volume(video_fname, video, t)
         mips.append(vol.max(axis=0))
-    return t0, np.stack(mips)
+        if block:
+            blocks.append(block_max(vol, block))
+    return t0, np.stack(mips), (np.stack(blocks) if block else None)
 
 
-def compute_mips(video_fname: str, start: int, end: int, n_workers: int = 12, chunk: int = 25) -> np.ndarray:
-    """z max projection of every volume, (n_t, y, x), same dtype as the video."""
-    args = [(video_fname, a, min(a + chunk, end)) for a in range(start, end, chunk)]
+def compute_mips(video_fname: str, start: int, end: int, n_workers: int = 12, chunk: int = 25,
+                 block: Optional[int] = None):
+    """
+    z max projection of every volume, (n_t, y, x), same dtype as the video.
+    With block: also return the per-plane block maxima of every volume, (n_t, z, y // block, x // block), which are
+    what the z motion is estimated from (see track_tiles_z), so that the video is read only once.
+    """
+    args = [(video_fname, a, min(a + chunk, end), block) for a in range(start, end, chunk)]
     with ProcessPoolExecutor(n_workers) as ex:
         res = sorted(ex.map(_mip_chunk, args), key=lambda r: r[0])
-    return np.concatenate([r[1] for r in res])
+    mips = np.concatenate([r[1] for r in res])
+    if not block:
+        return mips
+    return mips, np.concatenate([r[2] for r in res])
 
 
 def dog2d(img: np.ndarray, sigma_low=1.5, sigma_high=5.0) -> np.ndarray:
@@ -276,6 +293,127 @@ def refine_per_volume(mips: np.ndarray, grid: TileGrid, active: np.ndarray, wind
                 resid[t, j] = r
                 quality[t, j] = _ncc(ref, ext, valid)
     return shifts, quality, resid
+
+
+def tile_z_profiles(blocks: np.ndarray, grid: TileGrid, active: np.ndarray, shifts_yx: np.ndarray,
+                    block: int) -> np.ndarray:
+    """
+    z profile of every active tile in every volume: the mean over the tile's blocks (at its xy-shifted position) of the
+    per-plane block maximum minus that plane's background (median block maximum of the volume). Block maxima pick out
+    the neurons, so the profile is the depth distribution of the tile's neurons; a z movement of that part of the worm
+    shifts it.
+
+    blocks: (n_t, z, by, bx) from compute_mips(block=...); shifts_yx: (n_t, n_tiles, 2) per-volume xy shifts.
+    Returns (n_t, n_tiles, z), NaN for inactive tiles or tiles shifted out of the field of view.
+    """
+    n_t, nz, by, bx = blocks.shape
+    b = blocks.astype(np.float32)
+    b -= np.median(b, axis=(2, 3), keepdims=True)
+    out = np.full((n_t, len(grid.tiles), nz), np.nan, dtype=np.float32)
+    for j in np.flatnonzero(active):
+        y0, y1, x0, x1 = grid.tiles[j]
+        for t in range(n_t):
+            dy, dx = shifts_yx[t, j]
+            if np.isnan(dy):
+                continue
+            ya, yb = int(np.clip(round((y0 + dy) / block), 0, by)), int(np.clip(round((y1 + dy) / block), 0, by))
+            xa, xb = int(np.clip(round((x0 + dx) / block), 0, bx)), int(np.clip(round((x1 + dx) / block), 0, bx))
+            if (yb - ya) * (xb - xa) < 4:
+                continue
+            out[t, j] = b[t, :, ya:yb, xa:xb].mean(axis=(1, 2))
+    return out
+
+
+def profile_z_shift(template: np.ndarray, profiles: np.ndarray, max_shift: float = 4.0, step: float = 0.1,
+                    min_overlap: float = 0.6) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    Sub-plane shift s of each profile such that profile(z + s) ~ template(z) (the shift convention of this module),
+    by maximizing the correlation over a grid of candidate shifts (linear interpolation; only the planes inside the
+    volume after shifting are compared).
+
+    template: (..., nz) broadcastable against profiles (..., nz). Returns (shift, correlation), both profiles.shape[:-1].
+    """
+    nz = profiles.shape[-1]
+    zs = np.arange(nz, dtype=np.float64)
+    cand = np.arange(-max_shift, max_shift + step / 2, step)
+    best_s = np.full(profiles.shape[:-1], np.nan)
+    best_c = np.full(profiles.shape[:-1], -np.inf)
+    tmpl = np.broadcast_to(template, profiles.shape)
+    for s in cand:
+        src = zs + s
+        g = (src >= 0) & (src <= nz - 1)
+        if g.sum() < min_overlap * nz:
+            continue
+        i0 = np.clip(np.floor(src[g]).astype(int), 0, nz - 2)
+        f = src[g] - i0
+        p = profiles[..., i0] * (1 - f) + profiles[..., i0 + 1] * f
+        a = tmpl[..., g]
+        a = a - a.mean(-1, keepdims=True)
+        p = p - p.mean(-1, keepdims=True)
+        with np.errstate(invalid='ignore', divide='ignore'):
+            c = (a * p).sum(-1) / np.sqrt((a * a).sum(-1) * (p * p).sum(-1))
+        better = c > best_c
+        best_s = np.where(better, s, best_s)
+        best_c = np.where(better, c, best_c)
+    best_c[~np.isfinite(best_c)] = np.nan
+    best_s[np.isnan(best_c)] = np.nan
+    return best_s, best_c
+
+
+def track_tiles_z(blocks: np.ndarray, grid: TileGrid, active: np.ndarray, shifts_yx: np.ndarray,
+                  window_starts: np.ndarray, window: int, block: int, max_shift: float = 4.0,
+                  min_quality: float = 0.8, max_dev: float = 1.0, n_template_windows: int = 2):
+    """
+    Local z motion: for every active tile and window, the z shift of the tile's window-mean z profile against its
+    profile at the start of the recording (the reference frame, as for the xy shifts). Being per tile, a z movement of
+    only part of the worm (a drooping nose, the tail) moves only the masks there.
+
+    Each window is matched on its own (no accumulation, so no drift); estimates are then median-filtered over 3
+    windows (removes single-window outliers but keeps steps), and a tile whose shift is NaN, or differs from its
+    neighbours' median by more than max_dev planes with a match below min_quality, takes the neighbour median.
+
+    Returns z_window_shifts (n_windows, n_tiles) and z_window_quality (n_windows, n_tiles), NaN for inactive tiles.
+    """
+    prof = tile_z_profiles(blocks, grid, active, shifts_yx, block)
+    n_w = len(window_starts)
+    wprof = np.stack([np.nanmean(prof[a:a + window], axis=0) for a in window_starts])   # (n_w, n_tiles, nz)
+    template = np.nanmean(wprof[:n_template_windows], axis=0)                             # (n_tiles, nz)
+    zs, zq = profile_z_shift(template[None], wprof, max_shift=max_shift)
+    zs = np.where(active[None], zs, np.nan)
+    zq = np.where(active[None], zq, np.nan)
+    missing = np.isnan(zs)
+    import pandas as pd
+    zs = pd.DataFrame(zs).ffill().bfill().fillna(0.0).values   # bridge single missing windows before filtering
+    zs = ndimage.median_filter(zs, size=(3, 1), mode='nearest')
+    zs = np.where(active[None] & ~missing, zs, np.nan)
+    for k in range(n_w):
+        zs[k] = _regularize(zs[k][:, None], zq[k], grid.centers, active, max_dev=max_dev,
+                            min_quality=min_quality)[:, 0]
+    return zs.astype(np.float32), zq.astype(np.float32)
+
+
+def z_shifts_per_volume(z_window_shifts: np.ndarray, z_window_quality: np.ndarray, window_starts: np.ndarray,
+                        window: int, n_t: int, centers: np.ndarray, active: np.ndarray) -> np.ndarray:
+    """Per-volume z shift of every tile (n_t, n_tiles): interpolated in time between window centres, and filled for
+    inactive tiles from their active neighbours."""
+    wc = window_starts + (window - 1) / 2
+    tt = np.arange(n_t)
+    out = np.full((n_t, len(centers)), np.nan, dtype=np.float32)
+    for j in np.flatnonzero(active):
+        v = z_window_shifts[:, j]
+        g = ~np.isnan(v)
+        if g.any():
+            out[:, j] = np.interp(tt, wc[g], v[g])
+    q = np.where(np.isnan(out), np.nan, 1.0)
+    filled, _ = fill_tile_shifts(out[..., None], q, centers, active)
+    return np.nan_to_num(filled[..., 0]).astype(np.float32)
+
+
+def z_shifts_at(points_yx: np.ndarray, z_tile_shifts: np.ndarray, centers: np.ndarray) -> np.ndarray:
+    """Per-volume z shift at each point (n_t, n_points), from the per-volume tile z shifts (n_t, n_tiles)."""
+    q = np.ones(z_tile_shifts.shape[1])
+    return np.stack([interpolate_shift_at(points_yx, centers, z_tile_shifts[t][:, None], q)[0][:, 0]
+                     for t in range(z_tile_shifts.shape[0])]).astype(np.float32)
 
 
 def _tile_weight(size, nz):
@@ -461,7 +599,7 @@ def twitch_flags(centroids_yx: np.ndarray, centers: np.ndarray, active: np.ndarr
 
 
 def _propagate_chunk(args):
-    out_fname, t0, t1, coords_list, labels, shifts, ok, shape = args
+    out_fname, t0, t1, coords_list, labels, shifts, ok, shape, shifts_z = args
     import zarr
     z = zarr.open(out_fname, mode='r+')
     for i, t in enumerate(range(t0, t1)):
@@ -470,19 +608,21 @@ def _propagate_chunk(args):
             if not ok[i, m]:
                 continue
             dy, dx = int(round(shifts[i, m, 0])), int(round(shifts[i, m, 1]))
-            zz, yy, xx = c[:, 0], c[:, 1] + dy, c[:, 2] + dx
-            keep = (yy >= 0) & (yy < shape[1]) & (xx >= 0) & (xx < shape[2])
+            dz = 0 if shifts_z is None else int(round(shifts_z[i, m]))
+            zz, yy, xx = c[:, 0] + dz, c[:, 1] + dy, c[:, 2] + dx
+            keep = (zz >= 0) & (zz < shape[0]) & (yy >= 0) & (yy < shape[1]) & (xx >= 0) & (xx < shape[2])
             vol[zz[keep], yy[keep], xx[keep]] = lab
         z[t] = vol
     return t0
 
 
 def propagate_masks_to_zarr(masks_ref: np.ndarray, shifts: np.ndarray, ok: np.ndarray, out_fname: str,
-                            start: int, n_total: int, n_workers: int = 12, chunk: int = 25):
+                            start: int, n_total: int, n_workers: int = 12, chunk: int = 25,
+                            shifts_z: Optional[np.ndarray] = None):
     """
     Write a label video (n_total, z, y, x) where volume t contains every reference mask moved rigidly by
-    shifts[t - start, m] (y, x); masks with ok == False are left out. Volumes outside [start, end) stay empty.
-    Labels are the reference labels, identical in all volumes.
+    shifts[t - start, m] (y, x) and, if given, shifts_z[t - start, m] planes (rounded); masks with ok == False are
+    left out. Volumes outside [start, end) stay empty. Labels are the reference labels, identical in all volumes.
     """
     import zarr
     from skimage.measure import regionprops
@@ -492,8 +632,9 @@ def propagate_masks_to_zarr(masks_ref: np.ndarray, shifts: np.ndarray, ok: np.nd
     z = zarr.open(out_fname, mode='w', shape=(n_total,) + masks_ref.shape, chunks=(1,) + masks_ref.shape,
                   dtype=np.uint16)
     end = start + shifts.shape[0]
-    args = [(out_fname, a, min(a + chunk, end), coords_list, labels, shifts[a - start:min(a + chunk, end) - start],
-             ok[a - start:min(a + chunk, end) - start], masks_ref.shape) for a in range(start, end, chunk)]
+    sl = lambda a: slice(a - start, min(a + chunk, end) - start)
+    args = [(out_fname, a, min(a + chunk, end), coords_list, labels, shifts[sl(a)], ok[sl(a)], masks_ref.shape,
+             None if shifts_z is None else shifts_z[sl(a)]) for a in range(start, end, chunk)]
     with ProcessPoolExecutor(n_workers) as ex:
         list(ex.map(_propagate_chunk, args))
     return z
@@ -503,12 +644,16 @@ def run_reference_segmentation(video_fname: str, start: int, end: int, out_dir, 
                                stardist_model_name: str = 'students_and_lukas_3d_zarr', max_objects: int = 220,
                                window: int = 5, tile_size: int = 128, tile_stride: int = 64,
                                min_tile_quality: float = 0.7, min_mask_quality: float = 0.5, n_workers: int = 12,
-                               masks_out_fname: Optional[str] = None, tracks_out_fname: Optional[str] = None):
+                               masks_out_fname: Optional[str] = None, tracks_out_fname: Optional[str] = None,
+                               track_z: bool = True, z_block: int = 16):
     """
     Full segmentation-only pipeline (no tracking): motion map -> motion-corrected reference -> StarDist once ->
     per-mask refinement -> propagated label video (labels identical in all volumes, so it doubles as a tracking)
     and the matching final-tracks table. Intermediate results are saved in out_dir; the label video and tracks go to
     masks_out_fname / tracks_out_fname (default: propagated_masks.zarr / tracks_propagated.h5 in out_dir).
+
+    track_z: also follow local z motion per tile (track_tiles_z) and move the masks in z; otherwise masks keep the
+    reference planes.
     """
     from pathlib import Path
     from skimage.measure import regionprops
@@ -517,20 +662,31 @@ def run_reference_segmentation(video_fname: str, start: int, end: int, out_dir, 
     n_total = end if n_total is None else n_total
     n_t = end - start
 
-    mips = compute_mips(video_fname, start, end, n_workers=n_workers)
+    if track_z:
+        mips, blocks = compute_mips(video_fname, start, end, n_workers=n_workers, block=z_block)
+    else:
+        mips, blocks = compute_mips(video_fname, start, end, n_workers=n_workers), None
     nz = zarr_reader_folder_or_zipstore(video_fname).shape[1]
     grid = TileGrid((nz,) + mips.shape[1:], size=tile_size, stride=tile_stride)
     active = active_tiles_2d(mips[:20].astype(np.float32).mean(0), grid)
     logging.info(f"{len(grid.tiles)} tiles, {active.sum()} active")
     ws, wq, starts = track_tiles(mips, grid, active, window=window)
     vs, vq, vr = refine_per_volume(mips, grid, active, ws, starts, window=window)
+    s_full, q_full = fill_tile_shifts(vs, vq, grid.centers, active)
+    if track_z:
+        zws, zwq = track_tiles_z(blocks, grid, active, s_full, starts, window, z_block)
+        z_full = z_shifts_per_volume(zws, zwq, starts, window, n_t, grid.centers, active)
+        logging.info(f"z motion per tile: median |dz| {np.nanmedian(np.abs(z_full)):.2f} planes, "
+                     f"max {np.nanmax(np.abs(z_full)):.2f}")
+    else:
+        zws = zwq = np.full(ws.shape[:2], np.nan, dtype=np.float32)
+        z_full = np.zeros(s_full.shape[:2], dtype=np.float32)
     np.savez(out_dir / 'motion.npz', window_shifts=ws, window_quality=wq, window_starts=starts, shifts=vs,
              quality=vq, residual=vr, active=active, tiles=np.array(grid.tiles), centers=grid.centers,
-             start=start, end=end)
+             start=start, end=end, z_window_shifts=zws, z_window_quality=zwq, z_shifts=z_full)
 
-    s_full, q_full = fill_tile_shifts(vs, vq, grid.centers, active)
     use = q_full >= min_tile_quality
-    s3 = np.concatenate([np.zeros(s_full.shape[:2] + (1,), np.float32), s_full], axis=2)
+    s3 = np.concatenate([z_full[..., None], s_full], axis=2)
     ref_mean, ref_wmax, _ = build_registered_reference(video_fname, start, end, grid, s3, use, n_workers=n_workers)
     ref_mean = np.nan_to_num(ref_mean, nan=float(np.nanmedian(ref_mean)))
     np.save(out_dir / 'ref_mean.npy', ref_mean.astype(np.float32))
@@ -559,12 +715,16 @@ def run_reference_segmentation(video_fname: str, start: int, end: int, out_dir, 
     ok &= ~twitch
     # ok already includes the twitch flags; they are also saved separately (why a mask is left out), together with
     # the per-volume quality that becomes the tracks' likelihood
+    # z: from the tiles at the mask's xy position in the reference (the local z motion of that part of the worm)
+    shifts_z = z_shifts_at(cents, z_full, grid.centers)
     np.savez(out_dir / 'mask_shifts.npz', labels=labels, centroids=cents, window_shifts=mws, window_quality=mwq,
-             shifts=shifts, ok=ok, twitch=twitch, quality=mwq[nearest_w], window=window)
+             shifts=shifts, ok=ok, twitch=twitch, quality=mwq[nearest_w], window=window, shifts_z=shifts_z)
     masks_out_fname = str(out_dir / 'propagated_masks.zarr') if masks_out_fname is None else str(masks_out_fname)
-    propagate_masks_to_zarr(masks, shifts, ok, masks_out_fname, start, n_total, n_workers=n_workers)
+    propagate_masks_to_zarr(masks, shifts, ok, masks_out_fname, start, n_total, n_workers=n_workers,
+                            shifts_z=shifts_z)
     logging.info(f"Propagated {len(labels)} masks; present in {ok.mean():.3f} of mask-volumes")
-    df_tracks = tracks_from_propagation(masks, labels, shifts, ok, mwq[nearest_w], start, n_total)
+    df_tracks = tracks_from_propagation(masks, labels, shifts, ok, mwq[nearest_w], start, n_total,
+                                        shifts_z=shifts_z)
     tracks_out_fname = out_dir / 'tracks_propagated.h5' if tracks_out_fname is None else Path(tracks_out_fname)
     tracks_out_fname.parent.mkdir(parents=True, exist_ok=True)
     df_tracks.to_hdf(tracks_out_fname, key='df_with_missing')
@@ -572,12 +732,13 @@ def run_reference_segmentation(video_fname: str, start: int, end: int, out_dir, 
 
 
 def tracks_from_propagation(masks_ref: np.ndarray, labels: np.ndarray, shifts: np.ndarray, ok: np.ndarray,
-                            quality: np.ndarray, start: int, n_total: int):
+                            quality: np.ndarray, start: int, n_total: int, shifts_z: Optional[np.ndarray] = None):
     """
     Final-tracks DataFrame (same layout as 3-tracking/postprocessing/combined_3d_tracks.h5) from propagated masks.
 
     Every reference mask is one neuron (neuron_001, ... in label order) whose identity is fixed by construction.
-    Per volume: z, x, y (pipeline convention: x = image axis 1, y = image axis 2) = reference centroid + shift,
+    Per volume: z, x, y (pipeline convention: x = image axis 1, y = image axis 2) = reference centroid + shift
+    (z: + shifts_z, the same rounded plane shift as in the propagated label video, if given),
     likelihood = local match quality, raw_segmentation_id = the mask label in the propagated label video, and
     volume = mask size. Volumes where the mask is left out (ok == False) or outside [start, start + n_t) are NaN.
     Use together with the propagated label video as raw segmentation; the traces step then matches by index.
@@ -596,7 +757,8 @@ def tracks_from_propagation(masks_ref: np.ndarray, labels: np.ndarray, shifts: n
         valid = np.zeros(n_total, bool)
         valid[start:start + n_t] = ok[:, m]
         full = lambda v: np.concatenate([np.full(start, np.nan), v, np.full(n_total - start - n_t, np.nan)])
-        z = np.where(valid, cz, np.nan)
+        dz = np.zeros(n_t) if shifts_z is None else np.round(shifts_z[:, m])
+        z = np.where(valid, full(cz + dz), np.nan)
         x = np.where(valid, full(c1 + shifts[:, m, 0]), np.nan)
         y = np.where(valid, full(c2 + shifts[:, m, 1]), np.nan)
         lik = np.where(valid, full(quality[:, m]), np.nan)
@@ -638,7 +800,8 @@ def identity_tracks_from_saved_outputs(refseg_dir, n_total: Optional[int] = None
         nearest_w = np.clip(np.searchsorted(wc, np.arange(n_t)), 0, len(wc) - 1)
         quality = ms['window_quality'][nearest_w]
     n_total = start + n_t if n_total is None else n_total
-    return tracks_from_propagation(masks_ref, labels, shifts, ok, quality, start, n_total)
+    shifts_z = ms['shifts_z'] if 'shifts_z' in ms.files else None
+    return tracks_from_propagation(masks_ref, labels, shifts, ok, quality, start, n_total, shifts_z=shifts_z)
 
 
 def reference_segmentation_dir(segment_cfg):
@@ -821,7 +984,7 @@ def segment_video_using_reference(preprocessing_cfg, segment_cfg, project_cfg, c
 
     Optional settings in segment_config, under `reference_segmentation_params` (defaults in brackets):
         window [5], tile_size [128], tile_stride [64], min_tile_quality [0.7], min_mask_quality [0.5],
-        n_workers [12], write_identity_tracks [True]
+        n_workers [12], write_identity_tracks [True], track_z [True] (follow local z motion), z_block [16]
     The number of masks kept is postprocessing_params.max_number_of_objects [220].
     """
     from pathlib import Path
@@ -869,6 +1032,7 @@ def segment_video_using_reference(preprocessing_cfg, segment_cfg, project_cfg, c
                                min_tile_quality=params.get('min_tile_quality', 0.7),
                                min_mask_quality=params.get('min_mask_quality', 0.5),
                                n_workers=params.get('n_workers', 12),
+                               track_z=params.get('track_z', True), z_block=params.get('z_block', 16),
                                masks_out_fname=abs_mask_fname, tracks_out_fname=tracks_fname)
     segment_cfg.update_self_on_disk()
 
