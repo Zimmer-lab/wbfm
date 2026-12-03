@@ -196,11 +196,15 @@ def _regularize(shifts_k, quality_k, centers, active, max_dev=8.0, min_quality=0
     return out
 
 
-def _global_step(prev: np.ndarray, cur: np.ndarray, min_jump: float = 8.0, min_gain: float = 0.2) -> np.ndarray:
+def _global_step(prev: np.ndarray, cur: np.ndarray, min_jump: float = 8.0, min_gain: float = 0.2,
+                 block: int = 128, min_block_fraction: float = 0.8) -> np.ndarray:
     """
     Rigid shift g (y, x) of the whole DoG image between consecutive windows, such that cur(r + g) ~ prev(r).
     Returned only for a large jump that clearly improves the match (e.g. a stage move, which shifts every tile beyond
     the per-tile search range at once); otherwise zero, and the tiles follow slow, non-rigid motion on their own.
+    The jump must also be global: in at least min_block_fraction of the blocks (block x block px) that contain
+    signal, the shifted image must match better than the unshifted one. Otherwise (e.g. only one of two worms in the
+    field moved) it is zero, and the tiles that moved have to follow on their own.
     """
     zero = np.zeros(2, dtype=np.float32)
     g = _residual_shift(prev, cur, upsample=1)
@@ -209,7 +213,92 @@ def _global_step(prev: np.ndarray, cur: np.ndarray, min_jump: float = 8.0, min_g
     full = (0, prev.shape[0], 0, prev.shape[1])
     ext, valid = _extract2d(cur, full, g)
     gain = _ncc(prev, ext, valid) - _ncc(prev, cur, np.ones(prev.shape, dtype=bool))
-    return g if gain > min_gain else zero
+    if gain <= min_gain:
+        return zero
+    ny, nx = prev.shape
+    blocks = [(y, min(y + block, ny), x, min(x + block, nx)) for y in range(0, ny, block) for x in range(0, nx, block)]
+    energy = np.array([np.sum(prev[y0:y1, x0:x1] ** 2) for y0, y1, x0, x1 in blocks])
+    better = []
+    for (y0, y1, x0, x1), e in zip(blocks, energy):
+        if e < 0.1 * energy.max():
+            continue
+        p, v = prev[y0:y1, x0:x1], valid[y0:y1, x0:x1]
+        if v.mean() < 0.5:
+            continue    # the shifted block is mostly outside the image
+        better.append(_ncc(p, ext[y0:y1, x0:x1], v) > _ncc(p, cur[y0:y1, x0:x1], np.ones(p.shape, dtype=bool)))
+    return g if better and np.mean(better) >= min_block_fraction else zero
+
+
+def global_offsets_per_volume(mips: np.ndarray, min_jump: float = 8.0, min_gain: float = 0.2,
+                              n_confirm: int = 2) -> np.ndarray:
+    """
+    Per-volume rigid offset G (n_t, 2) (y, x) of the whole field, piecewise constant: it changes only at an abrupt
+    jump of the whole image between two consecutive volumes (e.g. a stage or sample move), with the shift convention
+    of this module: mips[t](r + G[t]) ~ mips[0](r).
+
+    The window-based tracking (track_tiles) averages `window` volumes, so a jump inside a window would blur that
+    window and be spread over several volumes by the interpolation between window centres; removing the jumps per
+    volume first (apply_global_offsets) keeps every window consistent.
+    A jump (see `_global_step`) is kept only if the next n_confirm volumes show the same jump against the last volume
+    before it, so a single odd volume is not taken for a move (it is then left to the per-volume quality checks; the
+    next volume is compared with the volume before the odd one). Only abrupt jumps are taken: motion spread over
+    several volumes (e.g. a worm sliding) is left to the tile tracking.
+    """
+    n_t = mips.shape[0]
+    G = np.zeros((n_t, 2), dtype=np.float32)
+    cache = {}
+
+    def dog(t):
+        if t not in cache:
+            cache[t] = dog2d(mips[t])
+        return cache[t]
+
+    i_prev, skipped = 0, False
+    for t in range(1, n_t):
+        g = _global_step(dog(i_prev), dog(t), min_jump=min_jump, min_gain=min_gain)
+        if np.any(g != 0):
+            later = [_global_step(dog(i_prev), dog(u), min_jump=min_jump, min_gain=min_gain)
+                     for u in range(t + 1, min(t + 1 + n_confirm, n_t))]
+            if all(np.max(np.abs(gl - g)) <= 2 for gl in later):
+                G[t:] += g
+                logging.info(f"Global jump of {g} px between volumes {i_prev} and {t}")
+                i_prev, skipped = t, False
+            elif not skipped:
+                skipped = True      # possibly a single odd volume: compare the next one with the volume before it
+            else:
+                i_prev, skipped = t, False
+        else:
+            i_prev, skipped = t, False
+        for k in [k for k in cache if k < i_prev]:
+            cache.pop(k)
+    return G
+
+
+def apply_global_offsets(mips: np.ndarray, offsets: np.ndarray) -> np.ndarray:
+    """mips[t](r + offsets[t]) for every volume (integer offsets, exact), i.e. the MIPs with the global jumps of
+    global_offsets_per_volume removed; pixels moved in from outside the image are filled with the volume's median."""
+    out = mips.copy()
+    for t in np.flatnonzero(np.any(offsets != 0, axis=1)):
+        out[t] = ndimage.shift(mips[t], -np.round(offsets[t]), order=0, mode='constant',
+                               cval=float(np.median(mips[t])))
+    return out
+
+
+def estimate_tile_motion(mips: np.ndarray, grid: TileGrid, active: np.ndarray, window: int = 5):
+    """
+    Tile motion per window and per volume: global jumps are removed per volume first (global_offsets_per_volume),
+    then the tiles are tracked on window means (track_tiles) and refined per volume (refine_per_volume).
+
+    Returns window_shifts, window_quality, window_starts (in the jump-corrected frame, i.e. without the global
+    offsets), per-volume shifts (n_t, n_tiles, 2) in the original frame (global offset included), per-volume quality,
+    residual, the global offsets (n_t, 2) and the jump-corrected MIPs.
+    """
+    offsets = global_offsets_per_volume(mips)
+    mips_c = apply_global_offsets(mips, offsets) if np.any(offsets != 0) else mips
+    ws, wq, starts = track_tiles(mips_c, grid, active, window=window)
+    vs, vq, vr = refine_per_volume(mips_c, grid, active, ws, starts, window=window)
+    vs = vs + offsets[:, None, :]
+    return ws, wq, starts, vs, vq, vr, offsets, mips_c
 
 
 def track_tiles(mips: np.ndarray, grid: TileGrid, active: np.ndarray, window: int = 5, alpha: float = 0.1,
@@ -737,8 +826,9 @@ def run_reference_segmentation(video_fname: str, start: int, end: int, out_dir, 
     grid = TileGrid((nz,) + mips.shape[1:], size=tile_size, stride=tile_stride)
     active = active_tiles_2d(mips[:20].astype(np.float32).mean(0), grid)
     logging.info(f"{len(grid.tiles)} tiles, {active.sum()} active")
-    ws, wq, starts = track_tiles(mips, grid, active, window=window)
-    vs, vq, vr = refine_per_volume(mips, grid, active, ws, starts, window=window)
+    # Global jumps (stage / sample moves) are removed per volume before the window-based tracking; ws and the mask
+    # window shifts below are in that jump-corrected frame, the per-volume shifts include the offsets again
+    ws, wq, starts, vs, vq, vr, offsets, mips_c = estimate_tile_motion(mips, grid, active, window=window)
     s_full, q_full = fill_tile_shifts(vs, vq, grid.centers, active)
     if track_z:
         zws, zwq, zprof, ztmpl = track_tiles_z(blocks, grid, active, s_full, starts, window, z_block,
@@ -753,7 +843,7 @@ def run_reference_segmentation(video_fname: str, start: int, end: int, out_dir, 
     np.savez(out_dir / 'motion.npz', window_shifts=ws, window_quality=wq, window_starts=starts, shifts=vs,
              quality=vq, residual=vr, active=active, tiles=np.array(grid.tiles), centers=grid.centers,
              start=start, end=end, z_window_shifts=zws, z_window_quality=zwq, z_shifts=z_full,
-             z_window_profiles=zprof, z_template=ztmpl, z_jump_penalty=z_jump_penalty)
+             z_window_profiles=zprof, z_template=ztmpl, z_jump_penalty=z_jump_penalty, global_offsets=offsets)
 
     use = q_full >= min_tile_quality
     s3 = np.concatenate([z_full[..., None], s_full], axis=2)
@@ -773,11 +863,11 @@ def run_reference_segmentation(video_fname: str, start: int, end: int, out_dir, 
     cents = np.array([p.centroid[1:] for p in props])
     logging.info(f"{len(labels)} masks in the reference")
 
-    mws, mwq = mask_shifts_per_window(mips, starts, window, ref_mean.max(0), cents, ws, grid.centers, active)
+    mws, mwq = mask_shifts_per_window(mips_c, starts, window, ref_mean.max(0), cents, ws, grid.centers, active)
     wc = starts + (window - 1) / 2
     tt = np.arange(n_t)
     shifts = np.stack([np.stack([np.interp(tt, wc, mws[:, m, c]) for c in range(2)], -1)
-                       for m in range(len(labels))], 1)
+                       for m in range(len(labels))], 1) + offsets[:, None, :]
     nearest_w = np.clip(np.searchsorted(wc, tt), 0, len(wc) - 1)
     ok = (mwq[nearest_w] >= min_mask_quality) & ~np.isnan(shifts[..., 0])
     twitch = twitch_flags(cents, grid.centers, active, vq, vr)
