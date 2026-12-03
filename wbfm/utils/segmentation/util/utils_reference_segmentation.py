@@ -324,22 +324,23 @@ def tile_z_profiles(blocks: np.ndarray, grid: TileGrid, active: np.ndarray, shif
     return out
 
 
-def profile_z_shift(template: np.ndarray, profiles: np.ndarray, max_shift: float = 4.0, step: float = 0.1,
-                    min_overlap: float = 0.6) -> Tuple[np.ndarray, np.ndarray]:
+def profile_z_correlations(template: np.ndarray, profiles: np.ndarray, max_shift: float = 4.0, step: float = 0.1,
+                           min_overlap: float = 0.6) -> Tuple[np.ndarray, np.ndarray]:
     """
-    Sub-plane shift s of each profile such that profile(z + s) ~ template(z) (the shift convention of this module),
-    by maximizing the correlation over a grid of candidate shifts (linear interpolation; only the planes inside the
-    volume after shifting are compared).
+    Correlation of each profile with the template for a grid of candidate sub-plane shifts s, such that
+    profile(z + s) ~ template(z) (the shift convention of this module); linear interpolation, and only the planes
+    inside the volume after shifting are compared.
 
-    template: (..., nz) broadcastable against profiles (..., nz). Returns (shift, correlation), both profiles.shape[:-1].
+    template: (..., nz) broadcastable against profiles (..., nz).
+    Returns (candidates (n_cand,), correlation (*profiles.shape[:-1], n_cand)), NaN where not computable (too little
+    overlap, or a flat / missing profile).
     """
     nz = profiles.shape[-1]
     zs = np.arange(nz, dtype=np.float64)
     cand = np.arange(-max_shift, max_shift + step / 2, step)
-    best_s = np.full(profiles.shape[:-1], np.nan)
-    best_c = np.full(profiles.shape[:-1], -np.inf)
+    corr = np.full(profiles.shape[:-1] + (len(cand),), np.nan)
     tmpl = np.broadcast_to(template, profiles.shape)
-    for s in cand:
+    for k, s in enumerate(cand):
         src = zs + s
         g = (src >= 0) & (src <= nz - 1)
         if g.sum() < min_overlap * nz:
@@ -351,45 +352,111 @@ def profile_z_shift(template: np.ndarray, profiles: np.ndarray, max_shift: float
         a = a - a.mean(-1, keepdims=True)
         p = p - p.mean(-1, keepdims=True)
         with np.errstate(invalid='ignore', divide='ignore'):
-            c = (a * p).sum(-1) / np.sqrt((a * a).sum(-1) * (p * p).sum(-1))
-        better = c > best_c
-        best_s = np.where(better, s, best_s)
-        best_c = np.where(better, c, best_c)
-    best_c[~np.isfinite(best_c)] = np.nan
-    best_s[np.isnan(best_c)] = np.nan
+            corr[..., k] = (a * p).sum(-1) / np.sqrt((a * a).sum(-1) * (p * p).sum(-1))
+    corr[~np.isfinite(corr)] = np.nan
+    return cand, corr
+
+
+def profile_z_shift(template: np.ndarray, profiles: np.ndarray, max_shift: float = 4.0, step: float = 0.1,
+                    min_overlap: float = 0.6) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    Sub-plane shift s of each profile such that profile(z + s) ~ template(z), by maximizing the correlation over a grid
+    of candidate shifts (profile_z_correlations), independently for each profile.
+
+    template: (..., nz) broadcastable against profiles (..., nz). Returns (shift, correlation), both profiles.shape[:-1].
+    """
+    cand, corr = profile_z_correlations(template, profiles, max_shift=max_shift, step=step, min_overlap=min_overlap)
+    has = ~np.all(np.isnan(corr), axis=-1)
+    k = np.argmax(np.where(np.isnan(corr), -np.inf, corr), axis=-1)
+    best_s = np.where(has, cand[k], np.nan)
+    best_c = np.where(has, np.take_along_axis(np.nan_to_num(corr, nan=-np.inf), k[..., None], -1)[..., 0], np.nan)
     return best_s, best_c
+
+
+def continuous_shift_path(corr: np.ndarray, cand: np.ndarray, jump_penalty: float) -> np.ndarray:
+    """
+    The sequence of shifts (one per window) that maximizes
+        sum_k corr[k, s_k]  -  jump_penalty * sum_k |s_k - s_(k-1)|      (penalty per plane of change)
+    (dynamic programming / Viterbi), instead of the best shift of every window on its own.
+
+    A z profile can match the template at more than one shift (layers of neurons about 2 planes apart), so the
+    per-window best can flip between two peaks for a few windows although nothing moved. Here a change of the shift
+    has to be paid for by a higher correlation over enough windows: brief flips are ignored, while a real, sustained
+    movement (also an abrupt one) is followed after a window or two.
+
+    corr: (n_w, n_cand) from profile_z_correlations, NaN = not computable; a window without any value carries no
+    information (0 for all candidates). Returns the shift per window (n_w,).
+    """
+    n_w, n_c = corr.shape
+    score = np.where(np.isnan(corr), -1.0, corr)
+    score[np.all(np.isnan(corr), axis=1)] = 0.0
+    trans = jump_penalty * np.abs(cand[:, None] - cand[None, :])        # (from, to)
+    acc = score[0].copy()
+    back = np.zeros((n_w, n_c), dtype=np.int32)
+    for k in range(1, n_w):
+        tot = acc[:, None] - trans
+        back[k] = np.argmax(tot, axis=0)
+        acc = tot[back[k], np.arange(n_c)] + score[k]
+    path = np.zeros(n_w, dtype=np.int32)
+    path[-1] = int(np.argmax(acc))
+    for k in range(n_w - 1, 0, -1):
+        path[k - 1] = back[k, path[k]]
+    return cand[path]
 
 
 def track_tiles_z(blocks: np.ndarray, grid: TileGrid, active: np.ndarray, shifts_yx: np.ndarray,
                   window_starts: np.ndarray, window: int, block: int, max_shift: float = 4.0,
-                  min_quality: float = 0.8, max_dev: float = 1.0, n_template_windows: int = 2):
+                  min_quality: float = 0.8, max_dev: float = 1.0, n_template_windows: int = 2,
+                  jump_penalty: float = 0.15, return_profiles: bool = False):
     """
     Local z motion: for every active tile and window, the z shift of the tile's window-mean z profile against its
     profile at the start of the recording (the reference frame, as for the xy shifts). Being per tile, a z movement of
     only part of the worm (a drooping nose, the tail) moves only the masks there.
 
-    Each window is matched on its own (no accumulation, so no drift); estimates are then median-filtered over 3
-    windows (removes single-window outliers but keeps steps), and a tile whose shift is NaN, or differs from its
-    neighbours' median by more than max_dev planes with a match below min_quality, takes the neighbour median.
+    Every window is compared with the template (no accumulation, so no drift), and the shifts of a tile over the whole
+    recording are chosen together (continuous_shift_path): a change costs jump_penalty per plane of correlation, so
+    that brief flips to a second matching peak are ignored while real movements are followed. Then a tile whose shift
+    is NaN, or differs from its neighbours' median by more than max_dev planes with a match below min_quality, takes
+    the neighbour median.
 
-    Returns z_window_shifts (n_windows, n_tiles) and z_window_quality (n_windows, n_tiles), NaN for inactive tiles.
+    Returns z_window_shifts (n_windows, n_tiles) and z_window_quality (n_windows, n_tiles; the correlation at the
+    chosen shift), NaN for inactive tiles; with return_profiles also the window profiles (n_windows, n_tiles, nz) and
+    the template (n_tiles, nz), to rerun the matching offline.
     """
     prof = tile_z_profiles(blocks, grid, active, shifts_yx, block)
     n_w = len(window_starts)
     wprof = np.stack([np.nanmean(prof[a:a + window], axis=0) for a in window_starts])   # (n_w, n_tiles, nz)
     template = np.nanmean(wprof[:n_template_windows], axis=0)                             # (n_tiles, nz)
-    zs, zq = profile_z_shift(template[None], wprof, max_shift=max_shift)
-    zs = np.where(active[None], zs, np.nan)
-    zq = np.where(active[None], zq, np.nan)
-    missing = np.isnan(zs)
-    import pandas as pd
-    zs = pd.DataFrame(zs).ffill().bfill().fillna(0.0).values   # bridge single missing windows before filtering
-    zs = ndimage.median_filter(zs, size=(3, 1), mode='nearest')
-    zs = np.where(active[None] & ~missing, zs, np.nan)
+    zs, zq = z_shifts_from_profiles(wprof, template, active, max_shift=max_shift, jump_penalty=jump_penalty)
     for k in range(n_w):
         zs[k] = _regularize(zs[k][:, None], zq[k], grid.centers, active, max_dev=max_dev,
                             min_quality=min_quality)[:, 0]
+    if return_profiles:
+        return zs.astype(np.float32), zq.astype(np.float32), wprof.astype(np.float32), template.astype(np.float32)
     return zs.astype(np.float32), zq.astype(np.float32)
+
+
+def z_shifts_from_profiles(wprof: np.ndarray, template: np.ndarray, active: np.ndarray, max_shift: float = 4.0,
+                           jump_penalty: float = 0.15) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    Per tile, the continuous z shift path (continuous_shift_path) of the window profiles (n_w, n_tiles, nz) against the
+    template (n_tiles, nz), and the correlation at the chosen shifts. Windows without a profile and inactive tiles are
+    NaN. (The step of track_tiles_z before the spatial regularization; separate so it can be rerun from saved
+    profiles.)
+    """
+    cand, corr = profile_z_correlations(template[None], wprof, max_shift=max_shift)     # (n_w, n_tiles, n_cand)
+    n_w, n_tiles = corr.shape[:2]
+    zs = np.full((n_w, n_tiles), np.nan)
+    zq = np.full((n_w, n_tiles), np.nan)
+    for j in np.flatnonzero(active):
+        missing = np.all(np.isnan(corr[:, j]), axis=1)
+        if missing.all():
+            continue
+        path = continuous_shift_path(corr[:, j], cand, jump_penalty)
+        k = np.clip(np.round((path - cand[0]) / (cand[1] - cand[0])).astype(int), 0, len(cand) - 1)
+        zs[:, j] = np.where(missing, np.nan, path)
+        zq[:, j] = np.where(missing, np.nan, corr[np.arange(n_w), j, k])
+    return zs, zq
 
 
 def z_shifts_per_volume(z_window_shifts: np.ndarray, z_window_quality: np.ndarray, window_starts: np.ndarray,
@@ -645,7 +712,7 @@ def run_reference_segmentation(video_fname: str, start: int, end: int, out_dir, 
                                window: int = 5, tile_size: int = 128, tile_stride: int = 64,
                                min_tile_quality: float = 0.7, min_mask_quality: float = 0.5, n_workers: int = 12,
                                masks_out_fname: Optional[str] = None, tracks_out_fname: Optional[str] = None,
-                               track_z: bool = True, z_block: int = 16):
+                               track_z: bool = True, z_block: int = 16, z_jump_penalty: float = 0.15):
     """
     Full segmentation-only pipeline (no tracking): motion map -> motion-corrected reference -> StarDist once ->
     per-mask refinement -> propagated label video (labels identical in all volumes, so it doubles as a tracking)
@@ -653,7 +720,7 @@ def run_reference_segmentation(video_fname: str, start: int, end: int, out_dir, 
     masks_out_fname / tracks_out_fname (default: propagated_masks.zarr / tracks_propagated.h5 in out_dir).
 
     track_z: also follow local z motion per tile (track_tiles_z) and move the masks in z; otherwise masks keep the
-    reference planes.
+    reference planes. z_jump_penalty: cost of a z change per plane (see continuous_shift_path).
     """
     from pathlib import Path
     from skimage.measure import regionprops
@@ -674,16 +741,19 @@ def run_reference_segmentation(video_fname: str, start: int, end: int, out_dir, 
     vs, vq, vr = refine_per_volume(mips, grid, active, ws, starts, window=window)
     s_full, q_full = fill_tile_shifts(vs, vq, grid.centers, active)
     if track_z:
-        zws, zwq = track_tiles_z(blocks, grid, active, s_full, starts, window, z_block)
+        zws, zwq, zprof, ztmpl = track_tiles_z(blocks, grid, active, s_full, starts, window, z_block,
+                                               jump_penalty=z_jump_penalty, return_profiles=True)
         z_full = z_shifts_per_volume(zws, zwq, starts, window, n_t, grid.centers, active)
         logging.info(f"z motion per tile: median |dz| {np.nanmedian(np.abs(z_full)):.2f} planes, "
                      f"max {np.nanmax(np.abs(z_full)):.2f}")
     else:
         zws = zwq = np.full(ws.shape[:2], np.nan, dtype=np.float32)
+        zprof = ztmpl = np.zeros(0, dtype=np.float32)
         z_full = np.zeros(s_full.shape[:2], dtype=np.float32)
     np.savez(out_dir / 'motion.npz', window_shifts=ws, window_quality=wq, window_starts=starts, shifts=vs,
              quality=vq, residual=vr, active=active, tiles=np.array(grid.tiles), centers=grid.centers,
-             start=start, end=end, z_window_shifts=zws, z_window_quality=zwq, z_shifts=z_full)
+             start=start, end=end, z_window_shifts=zws, z_window_quality=zwq, z_shifts=z_full,
+             z_window_profiles=zprof, z_template=ztmpl, z_jump_penalty=z_jump_penalty)
 
     use = q_full >= min_tile_quality
     s3 = np.concatenate([z_full[..., None], s_full], axis=2)
@@ -984,7 +1054,8 @@ def segment_video_using_reference(preprocessing_cfg, segment_cfg, project_cfg, c
 
     Optional settings in segment_config, under `reference_segmentation_params` (defaults in brackets):
         window [5], tile_size [128], tile_stride [64], min_tile_quality [0.7], min_mask_quality [0.5],
-        n_workers [12], write_identity_tracks [True], track_z [True] (follow local z motion), z_block [16]
+        n_workers [12], write_identity_tracks [True], track_z [True] (follow local z motion), z_block [16],
+        z_jump_penalty [0.15] (cost per plane of a z change; see continuous_shift_path)
     The number of masks kept is postprocessing_params.max_number_of_objects [220].
     """
     from pathlib import Path
@@ -1033,6 +1104,7 @@ def segment_video_using_reference(preprocessing_cfg, segment_cfg, project_cfg, c
                                min_mask_quality=params.get('min_mask_quality', 0.5),
                                n_workers=params.get('n_workers', 12),
                                track_z=params.get('track_z', True), z_block=params.get('z_block', 16),
+                               z_jump_penalty=params.get('z_jump_penalty', 0.15),
                                masks_out_fname=abs_mask_fname, tracks_out_fname=tracks_fname)
     segment_cfg.update_self_on_disk()
 

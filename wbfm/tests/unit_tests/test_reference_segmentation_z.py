@@ -86,3 +86,49 @@ def test_masks_and_tracks_move_in_z(tmp_path):
     # without z shifts: unchanged behaviour
     df0 = tracks_from_propagation(masks, np.array([1]), shifts, ok, np.ones((n_t, 1)), 0, n_t)
     assert isinstance(df0, pd.DataFrame) and np.allclose(df0['neuron_001']['z'].values, 8.5)
+
+
+def _two_peak_correlations(n_w, true_at, false_at, cand, c_true=0.9, c_false=0.85, width=0.4):
+    """Correlation curves with a true peak (moving as true_at[k]) and a second peak (false_at[k])"""
+    corr = np.zeros((n_w, len(cand)))
+    for k in range(n_w):
+        ct = c_true[k] if np.ndim(c_true) else c_true
+        cf = c_false[k] if np.ndim(c_false) else c_false
+        corr[k] = np.maximum(ct * np.exp(-(cand - true_at[k]) ** 2 / (2 * width ** 2)),
+                             cf * np.exp(-(cand - false_at[k]) ** 2 / (2 * width ** 2)))
+    return corr
+
+
+def test_brief_flip_to_second_peak_is_ignored():
+    """Layers ~2 planes apart give a second matching peak; for a few windows it wins, although nothing moved"""
+    from wbfm.utils.segmentation.util.utils_reference_segmentation import continuous_shift_path
+    cand = np.arange(-4, 4.05, 0.1)
+    n_w = 40
+    c_false = np.full(n_w, 0.8)
+    c_false[[10, 11, 20, 21, 22]] = 0.95                         # the second peak wins in these windows
+    corr = _two_peak_correlations(n_w, np.zeros(n_w), np.full(n_w, -2.2), cand, c_false=c_false)
+    assert np.sum(np.abs(cand[np.argmax(corr, 1)]) > 1) == 5        # what a per-window argmax would do
+    path = continuous_shift_path(corr, cand, jump_penalty=0.15)
+    assert np.max(np.abs(path)) < 0.15
+
+
+def test_real_jump_and_drift_are_followed():
+    from wbfm.utils.segmentation.util.utils_reference_segmentation import continuous_shift_path
+    cand = np.arange(-4, 4.05, 0.1)
+    n_w = 60
+    true_at = np.where(np.arange(n_w) < 30, 0.0, 1.2)            # abrupt jump of 1.2 planes (as in a real recording)
+    true_at = true_at + np.linspace(0, 0.6, n_w)                  # plus a slow drift
+    corr = _two_peak_correlations(n_w, true_at, true_at - 2.0, cand, c_false=0.8)
+    path = continuous_shift_path(corr, cand, jump_penalty=0.15)
+    assert np.max(np.abs(path[2:28] - true_at[2:28])) < 0.15
+    assert np.max(np.abs(path[31:] - true_at[31:])) < 0.15       # followed within a window
+
+
+def test_missing_windows_do_not_break_the_path():
+    from wbfm.utils.segmentation.util.utils_reference_segmentation import continuous_shift_path
+    cand = np.arange(-4, 4.05, 0.1)
+    corr = _two_peak_correlations(20, np.full(20, 0.5), np.full(20, -1.5), cand)
+    corr[5:8] = np.nan
+    corr[:, :10] = np.nan                                         # candidates without enough overlap
+    path = continuous_shift_path(corr, cand, jump_penalty=0.15)
+    assert np.allclose(path, 0.5, atol=0.11)
