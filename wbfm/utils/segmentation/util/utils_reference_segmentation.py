@@ -1039,7 +1039,8 @@ def run_reference_segmentation(video_fname: str, start: int, end: int, out_dir, 
                                masks_out_fname: Optional[str] = None, tracks_out_fname: Optional[str] = None,
                                track_z: bool = True, z_block: int = 16, z_jump_penalty: float = 0.15,
                                max_overlap_fraction: float = 0.5, min_kept_fraction: float = 0.5,
-                               epoch_volumes: Optional[int] = None, epoch_step: int = 100):
+                               epoch_volumes: Optional[int] = None, epoch_step: int = 100,
+                               motion_model: str = 'tiles', flow_mask_patch: int = 32, flow_mask_search: int = 0):
     """
     Full segmentation-only pipeline (no tracking): motion map -> motion-corrected reference -> StarDist once ->
     per-mask refinement -> propagated label video (labels identical in all volumes, so it doubles as a tracking)
@@ -1055,9 +1056,20 @@ def run_reference_segmentation(video_fname: str, start: int, end: int, out_dir, 
     recordings (2026-12-03) it did not place the masks better than the full reference (worse in ~58% of the
     mask-windows where the two differ) and made the quality gate less selective; see
     docs/plan_immobilized_segmentation.md.
+    motion_model: 'tiles' (rigid xy tiles, track_tiles) or 'flow' (dense optical flow chained over the window means;
+    utils_reference_segmentation_flow). With 'flow', the tile grid is still used for the per-volume quality (twitch
+    flags, which volumes / regions go into the reference) and the z model; the reference is built by warping every
+    volume with its flow field, and the mask shifts are the flow over each mask's footprint, with quality = NCC of a
+    flow_mask_patch px patch around the mask between the warped window mean and the reference MIP (gate:
+    min_mask_quality), optionally refined by a search of +-flow_mask_search px (0: no search). Epoch templates are not
+    supported with 'flow'.
     """
     from pathlib import Path
     from skimage.measure import regionprops
+    if motion_model not in ('tiles', 'flow'):
+        raise ValueError(f"motion_model must be 'tiles' or 'flow', not {motion_model}")
+    if motion_model == 'flow' and epoch_volumes:
+        raise NotImplementedError("epoch_volumes is not supported with motion_model='flow'")
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     n_total = end if n_total is None else n_total
@@ -1073,7 +1085,12 @@ def run_reference_segmentation(video_fname: str, start: int, end: int, out_dir, 
     logging.info(f"{len(grid.tiles)} tiles, {active.sum()} active")
     # Global jumps (stage / sample moves) are removed per volume before the window-based tracking; ws and the mask
     # window shifts below are in that jump-corrected frame, the per-volume shifts include the offsets again
-    ws, wq, starts, vs, vq, vr, offsets, mips_c = estimate_tile_motion(mips, grid, active, window=window)
+    if motion_model == 'flow':
+        from wbfm.utils.segmentation.util import utils_reference_segmentation_flow as F
+        ws, wq, starts, vs, vq, vr, offsets, mips_c, wflows = F.estimate_flow_motion(mips, grid, active, window=window)
+    else:
+        ws, wq, starts, vs, vq, vr, offsets, mips_c = estimate_tile_motion(mips, grid, active, window=window)
+        wflows = None
     s_full, q_full = fill_tile_shifts(vs, vq, grid.centers, active)
     if track_z:
         zws, zwq, zprof, ztmpl = track_tiles_z(blocks, grid, active, s_full, starts, window, z_block,
@@ -1088,14 +1105,24 @@ def run_reference_segmentation(video_fname: str, start: int, end: int, out_dir, 
     np.savez(out_dir / 'motion.npz', window_shifts=ws, window_quality=wq, window_starts=starts, shifts=vs,
              quality=vq, residual=vr, active=active, tiles=np.array(grid.tiles), centers=grid.centers,
              start=start, end=end, z_window_shifts=zws, z_window_quality=zwq, z_shifts=z_full,
-             z_window_profiles=zprof, z_template=ztmpl, z_jump_penalty=z_jump_penalty, global_offsets=offsets)
+             z_window_profiles=zprof, z_template=ztmpl, z_jump_penalty=z_jump_penalty, global_offsets=offsets,
+             motion_model=motion_model)
+    if wflows is not None:
+        # the window flows, every 4th pixel (for diagnostics; the full fields are recomputed if needed)
+        np.savez_compressed(out_dir / 'flow.npz', window_flows=wflows[:, :, ::4, ::4].astype(np.float16), step=4,
+                            window_starts=starts, window=window)
 
     use = q_full >= min_tile_quality
     s3 = np.concatenate([z_full[..., None], s_full], axis=2)
     # epochs are built from whole chunks of the reference pass: chunks no longer than the epoch step (multiple of 10)
     chunk = 50 if not epoch_volumes else int(max(10, min(50, epoch_step) // 10 * 10))
-    res = build_registered_reference(video_fname, start, end, grid, s3, use, n_workers=n_workers, chunk=chunk,
-                                     return_chunks=bool(epoch_volumes))
+    if motion_model == 'flow':
+        res = F.build_registered_reference_flow(video_fname, start, end, wflows, starts, window, offsets, grid, use,
+                                                z_tile_shifts=z_full if track_z else None, n_workers=n_workers,
+                                                chunk=chunk)
+    else:
+        res = build_registered_reference(video_fname, start, end, grid, s3, use, n_workers=n_workers, chunk=chunk,
+                                         return_chunks=bool(epoch_volumes))
     ref_mean, ref_wmax = res[0], res[1]
     chunks = res[3] if epoch_volumes else None
     ref_mean = np.nan_to_num(ref_mean, nan=float(np.nanmedian(ref_mean)))
@@ -1128,8 +1155,14 @@ def run_reference_segmentation(video_fname: str, start: int, end: int, out_dir, 
                      f"{np.median(mag):.2f} px, 95th percentile {np.percentile(mag, 95):.2f} px, max {mag.max():.1f} px; "
                      f"placed by a direct match {np.mean(ep_link == EPOCH_DIRECT):.3f}, chained "
                      f"{np.mean(ep_link == EPOCH_CHAINED):.3f}, not matched {np.mean(ep_link == EPOCH_KEPT):.3f}")
-    mws, mwq = mask_shifts_per_window(mips_c, starts, window, ref_mean.max(0), cents, ws, grid.centers, active,
-                                      **ep_kw)
+    if motion_model == 'flow':
+        feet = [np.unique(p.coords[:, 1:], axis=0) for p in props]
+        mws, mwq = F.mask_shifts_from_flow(mips_c, starts, window, ref_mean.max(0), cents, feet, wflows,
+                                           patch=flow_mask_patch, search_radius=flow_mask_search)
+        del wflows
+    else:
+        mws, mwq = mask_shifts_per_window(mips_c, starts, window, ref_mean.max(0), cents, ws, grid.centers, active,
+                                          **ep_kw)
     wc = starts + (window - 1) / 2
     tt = np.arange(n_t)
     shifts = np.stack([np.stack([np.interp(tt, wc, mws[:, m, c]) for c in range(2)], -1)
@@ -1447,7 +1480,9 @@ def segment_video_using_reference(preprocessing_cfg, segment_cfg, project_cfg, c
         n_workers [12], write_identity_tracks [True], track_z [True] (follow local z motion), z_block [16],
         z_jump_penalty [0.15] (cost per plane of a z change; see continuous_shift_path),
         max_number_of_objects [220] (masks kept in the reference; immobilized recordings including the tail),
-        max_overlap_fraction [0.5] (overlap check; see place_masks_without_overlap)
+        max_overlap_fraction [0.5] (overlap check; see place_masks_without_overlap),
+        motion_model ['tiles'] ('flow': dense optical flow instead of rigid tiles, for deforming worms; see
+        run_reference_segmentation), flow_mask_patch [32], flow_mask_search [0]
     postprocessing_params.max_number_of_objects is not used here: its default (180) is meant for moving recordings.
     """
     from pathlib import Path
@@ -1500,6 +1535,9 @@ def segment_video_using_reference(preprocessing_cfg, segment_cfg, project_cfg, c
                   min_kept_fraction=params.get('min_kept_fraction', 0.5),
                   epoch_volumes=params.get('epoch_volumes', None),
                   epoch_step=params.get('epoch_step', 100),
+                  motion_model=params.get('motion_model', 'tiles') or 'tiles',
+                  flow_mask_patch=params.get('flow_mask_patch', 32),
+                  flow_mask_search=params.get('flow_mask_search', 0),
                   masks_out_fname=abs_mask_fname, tracks_out_fname=tracks_fname)
     if params.get('segment_volumes', None):
         # one reference per segment of the recording, linked by mask overlap (utils_reference_segmentation_segments)
