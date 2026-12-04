@@ -197,3 +197,65 @@ def test_flow_with_epochs_is_refused(tmp_path):
         run_reference_segmentation('unused', 0, 10, tmp_path, motion_model='flow', epoch_volumes=200)
     with pytest.raises(ValueError):
         run_reference_segmentation('unused', 0, 10, tmp_path, motion_model='affine')
+
+
+def test_slab_bounds_and_plane_fields():
+    assert F.slab_bounds(24, 6) == [(0, 7), (3, 10), (7, 14), (10, 17), (14, 21), (17, 24)]
+    assert F.slab_bounds(12, 1) == [(0, 12)]
+    slabs = [(0, 4), (4, 8)]                  # centres 1.5 and 5.5
+    sf = np.stack([np.zeros((2, 3, 3)), np.ones((2, 3, 3)) * 4]).astype(np.float32)
+    pf = F.plane_fields(sf, slabs, 8)
+    np.testing.assert_allclose(pf[:, 0, 0, 0], [0, 0, 0.5, 1.5, 2.5, 3.5, 4, 4])
+    # per-plane warp: each plane moved by its own field
+    vol = np.zeros((2, 16, 16), np.float32)
+    vol[0, 8, 6] = vol[1, 8, 10] = 1
+    f = np.zeros((2, 2, 16, 16), np.float32)
+    f[0, 1] = -2                                 # plane 0: content 2 px to the left (vol(r - 2) = ref(r))
+    f[1, 1] = 2
+    w, valid = F.warp_volume(vol, f)
+    assert w[0, 8, 8] == 1 and w[1, 8, 8] == 1 and valid.shape == (2, 16, 16)
+
+
+def _layered_video(n_t=40, amp=6.0, seed=3, nz=12, n=200):
+    """Two layers of neurons (planes 1-3 and 8-10), each neuron of the bright top layer right above one of the bottom
+    layer (as in the MIP of a dense ganglion), sliding in opposite x directions (a roll of the worm): one MIP flow
+    cannot follow both, a flow per slab of planes can."""
+    pos_top, amp_top, rng = _blobs(n=n, seed=seed, margin=24)
+    pos2 = np.concatenate([pos_top, pos_top + rng.uniform(-1.5, 1.5, pos_top.shape)])
+    amp_i = np.concatenate([2 * amp_top, amp_top])
+    top = np.arange(2 * n) < n
+    zs = np.where(top, rng.integers(1, 4, len(pos2)), rng.integers(8, 11, len(pos2)))
+    vols, disp = [], []
+    for t in range(n_t):
+        d = np.zeros((len(pos2), 2))
+        d[:, 1] = np.where(top, 1, -1) * amp * t / (n_t - 1)
+        disp.append(d)
+        v = np.zeros((nz, NY, NX), np.float32)
+        for z in range(nz):
+            sel = zs == z
+            if sel.any():
+                v[z] = _render2d((pos2 + d)[sel], amp_i[sel] * (1 + 0.2 * rng.uniform(-1, 1, sel.sum())))
+        vols.append(ndimage.gaussian_filter(v, (0.7, 0, 0)) + 100 + rng.normal(0, 3, v.shape))
+    return np.stack(vols), np.column_stack([zs, pos2]), np.stack(disp)
+
+
+def test_slab_flows_follow_layers_moving_apart(tmp_path, fake_stardist):
+    import zarr
+    from wbfm.utils.segmentation.util.utils_reference_segmentation import run_reference_segmentation
+    n_t = 40
+    vols, pos3, disp = _layered_video(n_t=n_t)
+    video = str(tmp_path / 'video.zarr')
+    z = zarr.open(video, mode='w', shape=vols.shape, chunks=(1,) + vols.shape[1:], dtype=np.uint16)
+    z[:] = vols.astype(np.uint16)
+    res = {}
+    for n_slabs in (4, 0):
+        out = tmp_path / f'slabs{n_slabs}'
+        run_reference_segmentation(video, 0, n_t, out, n_workers=2, motion_model='flow', flow_slabs=n_slabs,
+                                   track_z=False, max_objects=1000)
+        res[n_slabs] = _placement_error(out, pos3, disp, n_t)[0]
+    # masks that are one neuron and end on it (< 2 px): with one MIP flow the reference is blurred where the layers
+    # separate (fewer single-neuron masks), and fewer of those follow their layer
+    n_good = {k: int(np.sum(v < 2)) for k, v in res.items()}
+    assert n_good[4] > 200 and np.mean(res[4] < 2) > 0.85
+    assert n_good[4] > 1.5 * n_good[0]
+    assert np.load(tmp_path / 'slabs4' / 'flow.npz')['slab_flows'].shape[1] == 4

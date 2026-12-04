@@ -39,6 +39,21 @@ from wbfm.utils.external.utils_zarr import zarr_reader_folder_or_zipstore
 FARNEBACK_PARAMS = dict(pyr_scale=0.5, levels=5, winsize=9, iterations=5, poly_n=7, poly_sigma=1.5)
 
 
+class cv2_threads:
+    """Limit OpenCV's own thread pool (it otherwise uses every core, also inside each worker process)."""
+    def __init__(self, n: int):
+        self.n = n
+
+    def __enter__(self):
+        import cv2
+        self.prev = cv2.getNumThreads()
+        cv2.setNumThreads(int(self.n))
+
+    def __exit__(self, *exc):
+        import cv2
+        cv2.setNumThreads(self.prev)
+
+
 def _grid(shape_yx):
     ny, nx = shape_yx
     gy, gx = np.meshgrid(np.arange(ny, dtype=np.float32), np.arange(nx, dtype=np.float32), indexing='ij')
@@ -174,7 +189,7 @@ def flow_volume_quality(mips: np.ndarray, window_flows: np.ndarray, window_start
 
 
 def estimate_flow_motion(mips: np.ndarray, grid, active: np.ndarray, window: int = 5, sigma: float = 1.0,
-                         params: Optional[dict] = None):
+                         params: Optional[dict] = None, n_threads: int = 8):
     """
     The flow counterpart of estimate_tile_motion: whole-field jumps removed per volume (global_offsets_per_volume),
     chained window flows on the jump-corrected MIPs, and per tile (at the tile centres) the window and per-volume
@@ -183,16 +198,17 @@ def estimate_flow_motion(mips: np.ndarray, grid, active: np.ndarray, window: int
 
     Returns window_shifts (n_w, n_tiles, 2), window_quality (n_w, n_tiles; mean per-volume quality of the window),
     window_starts, per-volume shifts (n_t, n_tiles, 2; global offset included), per-volume quality, residual, the global
-    offsets (n_t, 2), the jump-corrected MIPs and the window flows (n_w, 2, y, x).
+    offsets (n_t, 2), the jump-corrected MIPs and the window flows (n_w, 2, y, x). n_threads: OpenCV threads.
     """
     from wbfm.utils.segmentation.util.utils_reference_segmentation import global_offsets_per_volume, \
         apply_global_offsets
     offsets = global_offsets_per_volume(mips)
     mips_c = apply_global_offsets(mips, offsets) if np.any(offsets != 0) else mips
-    flows, starts = chained_window_flows(mips_c, window, sigma=sigma, params=params)
-    n_t = mips.shape[0]
-    ws, vs = tile_shifts_from_flow(flows, starts, window, n_t, grid.centers, offsets)
-    vq, vr = flow_volume_quality(mips_c, flows, starts, window, grid, active)
+    with cv2_threads(n_threads):
+        flows, starts = chained_window_flows(mips_c, window, sigma=sigma, params=params)
+        n_t = mips.shape[0]
+        ws, vs = tile_shifts_from_flow(flows, starts, window, n_t, grid.centers, offsets)
+        vq, vr = flow_volume_quality(mips_c, flows, starts, window, grid, active)
     ws = np.where(active[None, :, None], ws, np.nan).astype(np.float32)
     vs = np.where(active[None, :, None], vs, np.nan).astype(np.float32)
     with np.errstate(invalid='ignore'):
@@ -212,6 +228,88 @@ def _window_slice(window_starts, window: int, a: int, b: int) -> slice:
     return slice(k0, max(k1, k0 + 1))
 
 
+def slab_bounds(nz: int, n_slabs: int) -> list:
+    """n_slabs overlapping slabs of planes [(z0, z1), ...] of equal thickness (about 2 nz / (n_slabs + 1)), the first
+    starting at plane 0 and the last ending at plane nz."""
+    th = max(1, min(nz, int(round(2 * nz / (n_slabs + 1)))))
+    return [(int(a), int(a) + th) for a in np.linspace(0, nz - th, n_slabs).round().astype(int)]
+
+
+def _slab_chunk(args):
+    from wbfm.utils.segmentation.util.utils_reference_segmentation import _read_volume
+    video_fname, t0, t1, window, slabs, offsets = args
+    video = zarr_reader_folder_or_zipstore(video_fname)
+    out = []
+    for a in range(t0, t1, window):
+        acc = None
+        n = 0
+        for t in range(a, min(a + window, t1)):
+            vol, video = _read_volume(video_fname, video, t)
+            sm = np.stack([vol[z0:z1].max(0) for z0, z1 in slabs]).astype(np.float32)
+            o = offsets[t - t0]
+            if np.any(o != 0):
+                sm = np.stack([ndimage.shift(p, -np.round(o), order=0, mode='constant', cval=float(np.median(p)))
+                               for p in sm])
+            acc = sm if acc is None else acc + sm
+            n += 1
+        out.append(acc / n)
+    return t0, np.stack(out)
+
+
+def slab_window_means(video_fname: str, start: int, end: int, window: int, slabs, offsets: Optional[np.ndarray] = None,
+                      n_workers: int = 12, chunk: Optional[int] = None) -> np.ndarray:
+    """
+    Window means (windows of `window` volumes from `start`) of the max projections of each slab of planes, with the
+    whole-field jump offsets (n_t, 2) removed per volume as in apply_global_offsets. Returns (n_w, n_slabs, y, x).
+    """
+    chunk = 5 * window if chunk is None else chunk
+    assert chunk % window == 0
+    n_t = end - start
+    offsets = np.zeros((n_t, 2), np.float32) if offsets is None else offsets
+    args = [(video_fname, a, min(a + chunk, end), window, slabs, offsets[a - start:min(a + chunk, end) - start])
+            for a in range(start, end, chunk)]
+    with ProcessPoolExecutor(n_workers) as ex:
+        res = sorted(ex.map(_slab_chunk, args), key=lambda r: r[0])
+    return np.concatenate([r[1] for r in res])
+
+
+def chained_slab_flows(slab_wm: np.ndarray, sigma: float = 1.0, params: Optional[dict] = None,
+                       n_threads: int = 8) -> np.ndarray:
+    """Chained window flows (as chained_window_flows) of every slab: (n_w, n_slabs, 2, y, x), stored as float16 (the
+    chain itself is accumulated in float32)."""
+    n_w, n_s = slab_wm.shape[:2]
+    out = np.zeros((n_w, n_s, 2) + slab_wm.shape[2:], dtype=np.float16)
+    grid = _grid(slab_wm.shape[2:])
+    with cv2_threads(n_threads):
+        for i in range(n_s):
+            chain = np.zeros((2,) + slab_wm.shape[2:], np.float32)
+            prev_in = flow_input(slab_wm[0, i], sigma)
+            for k in range(1, n_w):
+                cur_in = flow_input(slab_wm[k, i], sigma)
+                chain = compose_flows(chain, farneback(prev_in, cur_in, params), grid)
+                out[k, i] = chain
+                prev_in = cur_in
+    return out
+
+
+def plane_fields(slab_flow: np.ndarray, slabs, nz: int) -> np.ndarray:
+    """Per-plane xy field (nz, 2, y, x) from the slab fields (n_slabs, 2, y, x): linear interpolation between the slab
+    centres, constant beyond the first / last centre."""
+    sf = np.asarray(slab_flow, dtype=np.float32)
+    cz = np.array([(z0 + z1 - 1) / 2 for z0, z1 in slabs])
+    out = np.empty((nz, 2) + sf.shape[2:], np.float32)
+    for z in range(nz):
+        if len(cz) == 1 or z <= cz[0]:
+            out[z] = sf[0]
+        elif z >= cz[-1]:
+            out[z] = sf[-1]
+        else:
+            i1 = int(np.searchsorted(cz, z, side='right'))
+            a = (z - cz[i1 - 1]) / (cz[i1] - cz[i1 - 1])
+            out[z] = (1 - a) * sf[i1 - 1] + a * sf[i1]
+    return out
+
+
 def dense_z_field(z_tile_shifts_t: np.ndarray, centers: np.ndarray, shape_yx, step: int = 16) -> np.ndarray:
     """Per-pixel z shift (y, x) of one volume from the per-tile z shifts (same interpolation as z_shifts_at, on a
     coarse grid, then bilinear)."""
@@ -224,12 +322,15 @@ def dense_z_field(z_tile_shifts_t: np.ndarray, centers: np.ndarray, shape_yx, st
 
 
 def warp_volume(vol: np.ndarray, flow_yx: np.ndarray, z_field: Optional[np.ndarray] = None, grid=None):
-    """vol(z + dz(r), r + F(r)) (linear in z and xy) and the in-bounds mask (y, x) of the xy sampling. Planes
-    sampled outside the volume in z take the nearest plane."""
+    """vol(z + dz(r), r + F_z(r)) (linear in z and xy) and the in-bounds mask of the xy sampling. flow_yx: one field
+    (2, y, x) for all planes (mask (y, x)) or one per plane (nz, 2, y, x) (mask (nz, y, x)); the xy warp is applied per
+    plane before the z shift. Planes sampled outside the volume in z take the nearest plane."""
     nz, ny, nx = vol.shape
     gy, gx = _grid((ny, nx)) if grid is None else grid
-    xy = np.stack([warp2d(vol[z], flow_yx, cval=0.0, grid=(gy, gx)) for z in range(nz)])
-    sy, sx = gy + flow_yx[0], gx + flow_yx[1]
+    per_plane = flow_yx.ndim == 4
+    fz = (lambda z: flow_yx[z]) if per_plane else (lambda z: flow_yx)
+    xy = np.stack([warp2d(vol[z], fz(z), cval=0.0, grid=(gy, gx)) for z in range(nz)])
+    sy, sx = gy + flow_yx[..., 0, :, :], gx + flow_yx[..., 1, :, :]
     valid = (sy >= 0) & (sy <= ny - 1) & (sx >= 0) & (sx <= nx - 1)
     if z_field is None or not np.any(z_field):
         return xy, valid
@@ -254,7 +355,7 @@ def _use_weight(use_t: np.ndarray, tiles, hann_sum: np.ndarray, w_tile: np.ndarr
 def _reference_chunk_flow(args):
     from wbfm.utils.segmentation.util.utils_reference_segmentation import _read_volume, _tile_weight
     (video_fname, t0, t1, start, window_flows, window_starts, window, offsets, z_tiles, centers, tiles, use,
-     ref_window) = args
+     ref_window, slabs) = args
     video = zarr_reader_folder_or_zipstore(video_fname)
     acc = wacc = win_acc = win_w = win_max = None
     n_in_win = 0
@@ -269,14 +370,18 @@ def _reference_chunk_flow(args):
             hann_sum = np.zeros(vol.shape[1:], np.float32)
             for y0, y1, x0, x1 in tiles:
                 hann_sum[y0:y1, x0:x1] += w_tile
-        f = volume_flow(window_flows, window_starts, window, t - start) + offsets[i][:, None, None]
+        f = volume_flow(window_flows, window_starts, window, t - start).astype(np.float32)
+        if slabs is not None:
+            f = plane_fields(f, slabs, vol.shape[0])
+        f = f + offsets[i][:, None, None]
         zf = dense_z_field(z_tiles[i], centers, vol.shape[1:]) if z_tiles is not None else None
         warped, valid = warp_volume(vol, f, zf, grid)
-        w = (_use_weight(use[i], tiles, hann_sum, w_tile) * valid)[None]
+        w = _use_weight(use[i], tiles, hann_sum, w_tile) * valid
+        w = np.broadcast_to(w, vol.shape)
         acc += warped * w
-        wacc += np.broadcast_to(w, acc.shape)
+        wacc += w
         win_acc += warped * w
-        win_w += np.broadcast_to(w, acc.shape)
+        win_w += w
         n_in_win += 1
         if n_in_win == ref_window or t == t1 - 1:
             with np.errstate(invalid='ignore', divide='ignore'):
@@ -291,11 +396,13 @@ def _reference_chunk_flow(args):
 def build_registered_reference_flow(video_fname: str, start: int, end: int, window_flows: np.ndarray,
                                     window_starts: np.ndarray, window: int, offsets: np.ndarray, grid,
                                     use: np.ndarray, z_tile_shifts: Optional[np.ndarray] = None,
-                                    n_workers: int = 12, chunk: int = 50, ref_window: int = 10):
+                                    n_workers: int = 12, chunk: int = 50, ref_window: int = 10, slabs=None):
     """
     Motion-corrected mean and max-of-window-means images in the reference frame (as build_registered_reference), with
     every volume warped by its flow field (+ jump offset) in xy and the dense tile z field; pixels are weighted by the
     Hann-blended use flags of the tiles (use: (n_t, n_tiles) bool, e.g. per-volume quality >= min_tile_quality).
+    With slabs, window_flows are the slab flows (n_w, n_slabs, 2, y, x) and every plane gets its own field
+    (plane_fields).
     Returns mean (NaN where no volume contributed), max of window means, weight sum.
     """
     assert chunk % ref_window == 0
@@ -308,9 +415,10 @@ def build_registered_reference_flow(video_fname: str, start: int, end: int, wind
         ws = _window_slice(window_starts, window, a - start, b - start)   # only the windows this chunk needs
         args.append((video_fname, a, b, start, window_flows[ws], np.asarray(window_starts)[ws], window,
                      offsets[sl(a)], None if z_tile_shifts is None else z_tile_shifts[sl(a)], centers, tiles,
-                     use[sl(a)], ref_window))
+                     use[sl(a)], ref_window, slabs))
     acc = wacc = wmax = None
-    with ProcessPoolExecutor(n_workers) as ex:
+    # one OpenCV thread per worker: set before forking (calling cv2.setNumThreads inside a forked worker can hang)
+    with cv2_threads(1), ProcessPoolExecutor(n_workers) as ex:
         for a, w, m in ex.map(_reference_chunk_flow, args):
             if acc is None:
                 acc, wacc, wmax = a, w, m
@@ -335,12 +443,15 @@ def mask_footprints(masks_ref: np.ndarray):
 
 def mask_shifts_from_flow(mips: np.ndarray, window_starts: np.ndarray, window: int, ref_mip: np.ndarray,
                           centroids_yx: np.ndarray, footprints, window_flows: np.ndarray, patch: int = 32,
-                          search_radius: int = 0):
+                          search_radius: int = 0, n_threads: int = 8, slab_flows: Optional[np.ndarray] = None,
+                          slabs=None, mask_coords=None, nz: Optional[int] = None):
     """
     Per window and mask: the flow averaged over the mask's xy footprint (the mask moves rigidly), and its quality, the
     NCC of a patch x patch DoG patch around the mask between the window mean warped into the reference frame and the
     reference MIP. With search_radius > 0, the patch is also searched within +-search_radius px in the warped frame
     and the offset of the best match is added (a residual the flow missed).
+    With slab_flows (n_w, n_slabs, 2, y, x), slabs, mask_coords (3D voxel coordinates per mask) and nz, the shift is
+    the per-plane field (plane_fields) averaged over the mask's voxels instead; the quality still uses window_flows.
     mips: jump-corrected. Returns shifts (n_windows, n_masks, 2), quality (n_windows, n_masks).
     """
     from wbfm.utils.segmentation.util.utils_reference_segmentation import dog2d, _mask_boxes, _match, _ncc
@@ -355,8 +466,13 @@ def mask_shifts_from_flow(mips: np.ndarray, window_starts: np.ndarray, window: i
     g = _grid(ref_mip.shape)
     for k, a in enumerate(window_starts):
         f = window_flows[k]
-        base = np.stack([f[:, fp[:, 0], fp[:, 1]].mean(1) for fp in footprints])
-        d = dog2d(warp2d(mips[a:a + window].astype(np.float32).mean(0), f, grid=g))
+        if slab_flows is not None:
+            pf = plane_fields(slab_flows[k], slabs, nz)
+            base = np.stack([pf[c[:, 0], :, c[:, 1], c[:, 2]].mean(0) for c in mask_coords])
+        else:
+            base = np.stack([f[:, fp[:, 0], fp[:, 1]].mean(1) for fp in footprints])
+        with cv2_threads(n_threads):
+            d = dog2d(warp2d(mips[a:a + window].astype(np.float32).mean(0), f, grid=g))
         for m in range(n_m):
             y0, y1, x0, x1 = boxes[m]
             if search_radius > 0:
