@@ -771,16 +771,19 @@ model has no anchor option). `flow_tests/flow_overlap/`:
 |---|---|---|---|---|---|---|---|
 | tiles, segments of 300 | 158 / 163 | 197 | 153 | 2.69/2.02/174 | 2.75/2.03/168 | 2.75/2.00/172 | 2.67/1.99/174 |
 | flow, single reference | - | - | - | 2.57/1.99/165 | 2.49/1.94/165 | 2.42/1.86/164 | 2.35/1.79/162 |
+| flow, segments of 300 | 159 / 160 | 196 | 153 | 2.54/1.99/174 | 2.74/2.07/168 | 2.70/2.03/170 | 2.62/1.96/172 |
 | flow, overlapping middle-anchored | 165 / 163 / 168 / 167 / 170 | 206 | 151 | 2.75/2.05/173 | 2.76/2.07/168 | 2.74/2.02/175 | 2.70/1.99/179 |
 
 - worm12: links 94-98% per boundary, chains consistent (647 / 0 inconsistent), re-ID check 0 overrides, 2
   additions, 4 flags of 833 links; placement as tiles segments (the drift of the single flow reference is gone).
-  Step 1: 22 min (6 runs) vs 15 min single reference.
+  Step 1: 22 min (6 runs) vs 13 min for flow segments of 300 and 15 min single reference (about 1.7x). On this
+  easy recording the gain over segments of 300 is small (links 94-98% vs 92-95%, placement Q1 / Q4 2.75 / 2.70 vs
+  2.54 / 2.62).
 
 **Recommendation.** The links fail mostly because the neuron is not in the other segment's reference (activity /
 segmentation differences), which no linker can fix, and second because the previous segment's masks have drifted by
 the end of a 300-volume chain. Overlapping middle-anchored segments halve the chain and link over a long overlap:
-more links, consistent chains, better placement, at ~1.4x the step-1 time. Keep IoU as the linker (the linking
+more links, consistent chains, better placement, at ~1.4-1.7x the step-1 time. Keep IoU as the linker (the linking
 mechanics are not the problem); use the SuperGlue + Barlow re-ID check as an option that mainly flags links for
 review (on overlapping runs it changes almost nothing). A locally rigid / affine model would not help on worm1 (the
 deformation is not rigid at 30-50 px).
