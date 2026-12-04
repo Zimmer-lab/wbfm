@@ -3172,6 +3172,10 @@ def slice_time_like_object(
     - load_cached=True will attempt to materialize properties/cached-properties before slicing.
     """
     new_obj = copy(obj) if copy_obj else obj
+    # methodtools' lru_cache keeps its per-instance cache in the instance __dict__ ('__wire|Class|method'), which a
+    # shallow copy shares: the sliced object would return the results cached on the full-length object
+    for nm in [k for k in vars(new_obj) if k.startswith('__wire|')]:
+        vars(new_obj).pop(nm)
 
     # materialize only known descriptors if requested
     if load_cached:
