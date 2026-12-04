@@ -134,3 +134,26 @@ def test_global_offsets_ignore_motion_spread_over_several_volumes():
     # every change of the offset is the image's own change between those two volumes (10 px), never the sum
     np.testing.assert_allclose(steps[changed - 1], np.diff(dys)[changed - 1], atol=1)
     assert np.abs(g).max() <= 11
+
+
+def test_track_tiles_follows_a_large_slide_of_most_of_the_field():
+    """A slide of the whole field by more than the per-tile search range, where a part (one block) does not move
+    along: the moving tiles follow it (global step searched per tile), the part that stayed keeps its position."""
+    rng = np.random.default_rng(3)
+    base = ndimage.gaussian_filter(rng.random((256, 512)), 2).astype(np.float32)
+    still = ndimage.gaussian_filter(rng.random((256, 512)), 2).astype(np.float32)
+    mips = []
+    for t in range(20):
+        dx = 0 if t < 5 else 60
+        img = np.roll(base, dx, axis=1).copy()
+        img[:, :128] = still[:, :128]          # a part of the field that does not move
+        mips.append(img)
+    mips = np.stack(mips)
+    grid = TileGrid(shape=(1,) + mips.shape[1:], size=64, stride=64)
+    active = np.ones(len(grid.tiles), bool)
+    ws, wq, starts = track_tiles(mips, grid, active, window=5)
+    cx = grid.centers[:, 1]
+    moving = (cx > 150) & (cx < 420)
+    assert np.allclose(ws[-1, moving, 1], 60, atol=1.5), ws[-1, moving, 1]
+    assert np.allclose(ws[-1, cx < 100, 1], 0, atol=1.5), ws[-1, cx < 100, 1]
+    assert np.nanmedian(wq[-1, moving | (cx < 100)]) > 0.8

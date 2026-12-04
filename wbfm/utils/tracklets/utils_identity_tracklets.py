@@ -49,10 +49,13 @@ def _metadata_lookup(segmentation_metadata, t) -> Tuple[dict, Optional[pd.Series
     return {int(lab): i for i, lab in enumerate(df_t.index)}, df_t['total_brightness']
 
 
-def tracklets_from_identity_tracks(df_tracks: pd.DataFrame, segmentation_metadata=None
+def tracklets_from_identity_tracks(df_tracks: pd.DataFrame, segmentation_metadata=None,
+                                   split_before: Optional[Dict[str, List[int]]] = None
                                    ) -> Tuple[pd.DataFrame, Dict[str, List[str]]]:
     """
     One tracklet per run of consecutive volumes in which a neuron is present (non-NaN z), matched to that neuron.
+    split_before: neuron name -> positions (in df_tracks' rows) where a new tracklet starts even if the neuron is
+        present on both sides (e.g. where its identity is uncertain); the tracklets are still matched to the neuron.
 
     Parameters
     ----------
@@ -88,7 +91,13 @@ def tracklets_from_identity_tracks(df_tracks: pd.DataFrame, segmentation_metadat
         df_neuron = df_tracks[neuron]
         global2tracklet[neuron] = []
         valid = df_neuron['z'].notna().to_numpy()
-        for start, end in _runs_of_true(valid):
+        runs = _runs_of_true(valid)
+        if split_before and split_before.get(neuron):
+            cuts = sorted(set(int(c) for c in split_before[neuron]))
+            runs = [(a, b) for start, end in runs
+                    for a, b in zip([start] + [c for c in cuts if start < c < end],
+                                    [c for c in cuts if start < c < end] + [end])]
+        for start, end in runs:
             name = int2name_tracklet(i_tracklet)
             i_tracklet += 1
             global2tracklet[neuron].append(name)
