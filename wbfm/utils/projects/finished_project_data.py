@@ -1061,6 +1061,8 @@ class ProjectData:
             single_channel=self.is_single_channel,
             **kwargs
         )
+        if self._trace_plotter.high_pass_sigma_seconds is not None and self._trace_plotter.volumes_per_second is None:
+            self._trace_plotter.volumes_per_second = self.physical_unit_conversion.volumes_per_second
         y = self._trace_plotter.calculate_traces(neuron_name)
         return self._trace_plotter.tspan, y
 
@@ -1252,7 +1254,9 @@ class ProjectData:
             tracking failure, and removes all activity at those times
         nan_using_ppca_manifold: Uses a dimensionality heuristic to remove single-neuron mistakes. See OutlierRemover
             Note: iterative algorithm that takes around a minute
-        high_pass_bleach_correct: Filters by removing very slow drifts, i.e. a gaussian of sigma = num_frames / 5
+        high_pass_bleach_correct: Filters by removing very slow drifts, i.e. a gaussian of sigma = num_frames / 5, or of
+            sigma = high_pass_sigma_seconds (a TracePlotter option, passed in kwargs) so it does not depend on the
+            recording length
         remove_tail_neurons: Removes neurons that are annotated with "tail" in the manual annotation
         remove_invalid_neurons: Removes neurons that are annotated with "invalid" in the Notes column of the manual annotation
         verbose

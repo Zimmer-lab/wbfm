@@ -48,6 +48,10 @@ class TracePlotter:
     filter_mode: str = 'no_filtering'
     bleach_correct: bool = True
     high_pass_bleach_correct: bool = False
+    # Width (sigma) of the high pass in seconds, so that it does not depend on the recording length; None: the old
+    # default of sigma = number of volumes / 5. Needs volumes_per_second
+    high_pass_sigma_seconds: float = None
+    volumes_per_second: float = None
     min_confidence: float = None
     background_per_pixel: float = None
     preprocess_volume_correction: bool = False  # Alternate way to subtract background
@@ -339,8 +343,13 @@ class TracePlotter:
 
         # Optional: final postprocessing to remove very slow drifts
         if self.high_pass_bleach_correct:
-            std = len(y) / 5.0
-            y = bleach_correct_gaussian_moving_average(y, std=std)
+            if self.high_pass_sigma_seconds is None:
+                y = bleach_correct_gaussian_moving_average(y, std=len(y) / 5.0)
+            else:
+                if not self.volumes_per_second:
+                    raise ValueError("high_pass_sigma_seconds needs volumes_per_second")
+                std = self.high_pass_sigma_seconds * self.volumes_per_second
+                y = bleach_correct_gaussian_moving_average(y, std=std, window=int(2 * np.ceil(4 * std) + 1))
 
         return y
 
