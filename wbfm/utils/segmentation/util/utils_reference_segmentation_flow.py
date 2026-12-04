@@ -100,25 +100,53 @@ def window_means(mips: np.ndarray, window: int) -> Tuple[np.ndarray, np.ndarray]
     return np.stack([mips[a:a + window].astype(np.float32).mean(0) for a in starts]), starts
 
 
+def anchor_window(n_w: int, anchor=0) -> int:
+    """Index of the anchor window (the reference frame of the chained flows): an index, 'start' (0) or 'middle' (the
+    middle window, so that no window is more than about half the run away from the reference)."""
+    if anchor == 'start' or anchor is None:
+        return 0
+    if anchor == 'middle':
+        return max(n_w - 1, 0) // 2
+    a = int(anchor)
+    if not 0 <= a < max(n_w, 1):
+        raise ValueError(f"anchor window {a} outside 0..{n_w - 1}")
+    return a
+
+
+def _chain(inputs, params, grid, anchor: int, out=None, steps=None):
+    """Chained flows of a sequence of flow inputs relative to inputs[anchor]: forward after the anchor (step k-1 -> k),
+    backward before it (step k+1 -> k), F_a->k(r) = F_a->k-+1(r) + step(r + F_a->k-+1(r))."""
+    n = len(inputs)
+    if out is None:
+        out = np.zeros((n, 2) + inputs[0].shape, dtype=np.float32)
+    chain = np.zeros((2,) + inputs[0].shape, np.float32)
+    for k in range(anchor + 1, n):
+        st = farneback(inputs[k - 1], inputs[k], params)
+        chain = compose_flows(chain, st, grid)
+        out[k] = chain
+        if steps is not None:
+            steps[k] = st
+    chain = np.zeros((2,) + inputs[0].shape, np.float32)
+    for k in range(anchor - 1, -1, -1):
+        chain = compose_flows(chain, farneback(inputs[k + 1], inputs[k], params), grid)
+        out[k] = chain
+    return out
+
+
 def chained_window_flows(mips: np.ndarray, window: int = 5, sigma: float = 1.0, params: Optional[dict] = None,
-                         return_steps: bool = False):
+                         return_steps: bool = False, anchor=0):
     """
-    Motion of every window relative to the first one, by chaining the flow between consecutive window means.
-    mips: (n_t, y, x), already without whole-field jumps. Returns window_flows (n_w, 2, y, x) (y, x components),
-    window_starts; with return_steps also the step flows (n_w, 2, y, x) (step k: window k-1 -> k, step 0 = 0).
+    Motion of every window relative to the anchor window (default the first one; see anchor_window), by chaining the
+    flow between consecutive window means. mips: (n_t, y, x), already without whole-field jumps. Returns window_flows
+    (n_w, 2, y, x) (y, x components), window_starts; with return_steps also the forward step flows (n_w, 2, y, x)
+    (step k: window k-1 -> k, for windows after the anchor; 0 elsewhere).
     """
     wm, starts = window_means(mips, window)
     grid = _grid(wm.shape[1:])
+    a = anchor_window(len(starts), anchor)
     flows = np.zeros((len(starts), 2) + wm.shape[1:], dtype=np.float32)
     steps = np.zeros_like(flows) if return_steps else None
-    prev_in = flow_input(wm[0], sigma)
-    for k in range(1, len(starts)):
-        cur_in = flow_input(wm[k], sigma)
-        st = farneback(prev_in, cur_in, params)
-        flows[k] = compose_flows(flows[k - 1], st, grid)
-        if return_steps:
-            steps[k] = st
-        prev_in = cur_in
+    _chain([flow_input(w, sigma) for w in wm], params, grid, a, out=flows, steps=steps)
     if return_steps:
         return flows, starts, steps
     return flows, starts
@@ -189,7 +217,7 @@ def flow_volume_quality(mips: np.ndarray, window_flows: np.ndarray, window_start
 
 
 def estimate_flow_motion(mips: np.ndarray, grid, active: np.ndarray, window: int = 5, sigma: float = 1.0,
-                         params: Optional[dict] = None, n_threads: int = 8):
+                         params: Optional[dict] = None, n_threads: int = 8, anchor=0):
     """
     The flow counterpart of estimate_tile_motion: whole-field jumps removed per volume (global_offsets_per_volume),
     chained window flows on the jump-corrected MIPs, and per tile (at the tile centres) the window and per-volume
@@ -199,13 +227,14 @@ def estimate_flow_motion(mips: np.ndarray, grid, active: np.ndarray, window: int
     Returns window_shifts (n_w, n_tiles, 2), window_quality (n_w, n_tiles; mean per-volume quality of the window),
     window_starts, per-volume shifts (n_t, n_tiles, 2; global offset included), per-volume quality, residual, the global
     offsets (n_t, 2), the jump-corrected MIPs and the window flows (n_w, 2, y, x). n_threads: OpenCV threads.
+    anchor: the window whose frame is the reference frame (anchor_window).
     """
     from wbfm.utils.segmentation.util.utils_reference_segmentation import global_offsets_per_volume, \
         apply_global_offsets
     offsets = global_offsets_per_volume(mips)
     mips_c = apply_global_offsets(mips, offsets) if np.any(offsets != 0) else mips
     with cv2_threads(n_threads):
-        flows, starts = chained_window_flows(mips_c, window, sigma=sigma, params=params)
+        flows, starts = chained_window_flows(mips_c, window, sigma=sigma, params=params, anchor=anchor)
         n_t = mips.shape[0]
         ws, vs = tile_shifts_from_flow(flows, starts, window, n_t, grid.centers, offsets)
         vq, vr = flow_volume_quality(mips_c, flows, starts, window, grid, active)
@@ -215,7 +244,9 @@ def estimate_flow_motion(mips: np.ndarray, grid, active: np.ndarray, window: int
         wq = np.stack([np.nanmean(vq[a:a + window], axis=0) if np.isfinite(vq[a:a + window]).any()
                        else np.full(vq.shape[1], np.nan) for a in starts]).astype(np.float32)
     mag = np.linalg.norm(flows[-1], axis=0)
-    logging.info(f"Chained flow over {len(starts)} windows: last window median |F| {np.median(mag):.1f} px, "
+    mag = np.maximum(mag, np.linalg.norm(flows[0], axis=0))
+    logging.info(f"Chained flow over {len(starts)} windows (anchor {anchor_window(len(starts), anchor)}): first / "
+                 f"last window median |F| {np.median(mag):.1f} px, "
                  f"max {mag.max():.1f} px; per-volume tile quality median {np.nanmedian(vq):.2f}")
     return ws, wq, starts, vs, vq, vr, offsets, mips_c, flows
 
@@ -274,21 +305,16 @@ def slab_window_means(video_fname: str, start: int, end: int, window: int, slabs
 
 
 def chained_slab_flows(slab_wm: np.ndarray, sigma: float = 1.0, params: Optional[dict] = None,
-                       n_threads: int = 8) -> np.ndarray:
-    """Chained window flows (as chained_window_flows) of every slab: (n_w, n_slabs, 2, y, x), stored as float16 (the
-    chain itself is accumulated in float32)."""
+                       n_threads: int = 8, anchor=0) -> np.ndarray:
+    """Chained window flows (as chained_window_flows, relative to the same anchor window) of every slab:
+    (n_w, n_slabs, 2, y, x), stored as float16 (the chain itself is accumulated in float32)."""
     n_w, n_s = slab_wm.shape[:2]
+    a = anchor_window(n_w, anchor)
     out = np.zeros((n_w, n_s, 2) + slab_wm.shape[2:], dtype=np.float16)
     grid = _grid(slab_wm.shape[2:])
     with cv2_threads(n_threads):
         for i in range(n_s):
-            chain = np.zeros((2,) + slab_wm.shape[2:], np.float32)
-            prev_in = flow_input(slab_wm[0, i], sigma)
-            for k in range(1, n_w):
-                cur_in = flow_input(slab_wm[k, i], sigma)
-                chain = compose_flows(chain, farneback(prev_in, cur_in, params), grid)
-                out[k, i] = chain
-                prev_in = cur_in
+            out[:, i] = _chain([flow_input(slab_wm[k, i], sigma) for k in range(n_w)], params, grid, a)
     return out
 
 

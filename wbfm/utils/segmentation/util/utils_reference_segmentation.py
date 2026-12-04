@@ -511,10 +511,11 @@ def continuous_shift_path(corr: np.ndarray, cand: np.ndarray, jump_penalty: floa
 def track_tiles_z(blocks: np.ndarray, grid: TileGrid, active: np.ndarray, shifts_yx: np.ndarray,
                   window_starts: np.ndarray, window: int, block: int, max_shift: float = 4.0,
                   min_quality: float = 0.8, max_dev: float = 1.0, n_template_windows: int = 2,
-                  jump_penalty: float = 0.15, return_profiles: bool = False):
+                  jump_penalty: float = 0.15, return_profiles: bool = False, template_start: int = 0):
     """
     Local z motion: for every active tile and window, the z shift of the tile's window-mean z profile against its
-    profile at the start of the recording (the reference frame, as for the xy shifts). Being per tile, a z movement of
+    profile at the start of the recording (the reference frame, as for the xy shifts; with template_start > 0 the
+    n_template_windows from that window on, e.g. the anchor window of a middle-anchored flow). Being per tile, a z movement of
     only part of the worm (a drooping nose, the tail) moves only the masks there.
 
     Every window is compared with the template (no accumulation, so no drift), and the shifts of a tile over the whole
@@ -530,7 +531,8 @@ def track_tiles_z(blocks: np.ndarray, grid: TileGrid, active: np.ndarray, shifts
     prof = tile_z_profiles(blocks, grid, active, shifts_yx, block)
     n_w = len(window_starts)
     wprof = np.stack([np.nanmean(prof[a:a + window], axis=0) for a in window_starts])   # (n_w, n_tiles, nz)
-    template = np.nanmean(wprof[:n_template_windows], axis=0)                             # (n_tiles, nz)
+    t0 = int(np.clip(template_start, 0, max(n_w - n_template_windows, 0)))
+    template = np.nanmean(wprof[t0:t0 + n_template_windows], axis=0)                      # (n_tiles, nz)
     zs, zq = z_shifts_from_profiles(wprof, template, active, max_shift=max_shift, jump_penalty=jump_penalty)
     for k in range(n_w):
         zs[k] = _regularize(zs[k][:, None], zq[k], grid.centers, active, max_dev=max_dev,
@@ -1041,7 +1043,7 @@ def run_reference_segmentation(video_fname: str, start: int, end: int, out_dir, 
                                max_overlap_fraction: float = 0.5, min_kept_fraction: float = 0.5,
                                epoch_volumes: Optional[int] = None, epoch_step: int = 100,
                                motion_model: str = 'tiles', flow_slabs: int = 6, flow_mask_patch: int = 32,
-                               flow_mask_search: int = 0):
+                               flow_mask_search: int = 0, anchor: str = 'start'):
     """
     Full segmentation-only pipeline (no tracking): motion map -> motion-corrected reference -> StarDist once ->
     per-mask refinement -> propagated label video (labels identical in all volumes, so it doubles as a tracking)
@@ -1067,6 +1069,9 @@ def run_reference_segmentation(video_fname: str, start: int, end: int, out_dir, 
     with quality = NCC of a flow_mask_patch px patch around the mask between the warped window-mean MIP and the
     reference MIP (gate: min_mask_quality), optionally refined by a search of +-flow_mask_search px (0: no search).
     Epoch templates are not supported with 'flow'.
+    anchor ('flow' only): 'start' (default) or 'middle': the window whose frame is the reference frame; the flows are
+    chained forward and backward from it and the z template is taken there, so with 'middle' no volume is more than
+    half the run away from the reference (half the accumulated drift at the ends).
     """
     from pathlib import Path
     from skimage.measure import regionprops
@@ -1074,6 +1079,10 @@ def run_reference_segmentation(video_fname: str, start: int, end: int, out_dir, 
         raise ValueError(f"motion_model must be 'tiles' or 'flow', not {motion_model}")
     if motion_model == 'flow' and epoch_volumes:
         raise NotImplementedError("epoch_volumes is not supported with motion_model='flow'")
+    if anchor not in ('start', 'middle'):
+        raise ValueError(f"anchor must be 'start' or 'middle', not {anchor}")
+    if anchor != 'start' and motion_model != 'flow':
+        raise NotImplementedError("anchor='middle' is only implemented for motion_model='flow'")
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     n_total = end if n_total is None else n_total
@@ -1091,12 +1100,13 @@ def run_reference_segmentation(video_fname: str, start: int, end: int, out_dir, 
     # window shifts below are in that jump-corrected frame, the per-volume shifts include the offsets again
     if motion_model == 'flow':
         from wbfm.utils.segmentation.util import utils_reference_segmentation_flow as F
-        ws, wq, starts, vs, vq, vr, offsets, mips_c, wflows = F.estimate_flow_motion(mips, grid, active, window=window)
+        ws, wq, starts, vs, vq, vr, offsets, mips_c, wflows = F.estimate_flow_motion(mips, grid, active, window=window,
+                                                                                  anchor=anchor)
         slabs, sflows = None, None
         if flow_slabs and flow_slabs >= 2:
             slabs = F.slab_bounds(nz, int(flow_slabs))
             swm = F.slab_window_means(video_fname, start, end, window, slabs, offsets, n_workers=n_workers)
-            sflows = F.chained_slab_flows(swm)
+            sflows = F.chained_slab_flows(swm, anchor=anchor)
             del swm
             logging.info(f"Chained flows of {len(slabs)} slabs {slabs}")
     else:
@@ -1105,7 +1115,9 @@ def run_reference_segmentation(video_fname: str, start: int, end: int, out_dir, 
     s_full, q_full = fill_tile_shifts(vs, vq, grid.centers, active)
     if track_z:
         zws, zwq, zprof, ztmpl = track_tiles_z(blocks, grid, active, s_full, starts, window, z_block,
-                                               jump_penalty=z_jump_penalty, return_profiles=True)
+                                               jump_penalty=z_jump_penalty, return_profiles=True,
+                                               template_start=F.anchor_window(len(starts), anchor)
+                                               if motion_model == 'flow' else 0)
         z_full = z_shifts_per_volume(zws, zwq, starts, window, n_t, grid.centers, active)
         logging.info(f"z motion per tile: median |dz| {np.nanmedian(np.abs(z_full)):.2f} planes, "
                      f"max {np.nanmax(np.abs(z_full)):.2f}")
@@ -1117,7 +1129,7 @@ def run_reference_segmentation(video_fname: str, start: int, end: int, out_dir, 
              quality=vq, residual=vr, active=active, tiles=np.array(grid.tiles), centers=grid.centers,
              start=start, end=end, z_window_shifts=zws, z_window_quality=zwq, z_shifts=z_full,
              z_window_profiles=zprof, z_template=ztmpl, z_jump_penalty=z_jump_penalty, global_offsets=offsets,
-             motion_model=motion_model)
+             motion_model=motion_model, anchor=anchor)
     if wflows is not None:
         # the window flows, every 4th pixel (for diagnostics; the full fields are recomputed if needed)
         np.savez_compressed(out_dir / 'flow.npz', window_flows=wflows[:, :, ::4, ::4].astype(np.float16), step=4,
@@ -1495,7 +1507,11 @@ def segment_video_using_reference(preprocessing_cfg, segment_cfg, project_cfg, c
         max_number_of_objects [220] (masks kept in the reference; immobilized recordings including the tail),
         max_overlap_fraction [0.5] (overlap check; see place_masks_without_overlap),
         motion_model ['tiles'] ('flow': dense optical flow instead of rigid tiles, for deforming worms; see
-        run_reference_segmentation), flow_slabs [6], flow_mask_patch [32], flow_mask_search [0]
+        run_reference_segmentation), flow_slabs [6], flow_mask_patch [32], flow_mask_search [0],
+        anchor ['start'] ('middle': reference frame at the middle window, flow only),
+        segment_volumes [None] (one reference per segment of that many volumes, linked; see
+        utils_reference_segmentation_segments), segment_overlap [10], segment_min_iou [0.3],
+        segment_link_volumes [30] (overlap volumes used for the links, evenly spaced)
     postprocessing_params.max_number_of_objects is not used here: its default (180) is meant for moving recordings.
     """
     from pathlib import Path
@@ -1552,6 +1568,7 @@ def segment_video_using_reference(preprocessing_cfg, segment_cfg, project_cfg, c
                   flow_slabs=params.get('flow_slabs', 6),
                   flow_mask_patch=params.get('flow_mask_patch', 32),
                   flow_mask_search=params.get('flow_mask_search', 0),
+                  anchor=params.get('anchor', 'start') or 'start',
                   masks_out_fname=abs_mask_fname, tracks_out_fname=tracks_fname)
     if params.get('segment_volumes', None):
         # one reference per segment of the recording, linked by mask overlap (utils_reference_segmentation_segments)
@@ -1560,7 +1577,8 @@ def segment_video_using_reference(preprocessing_cfg, segment_cfg, project_cfg, c
         run_reference_segmentation_in_segments(video_fname, 0, num_frames, out_dir, n_total=num_frames,
                                                segment_volumes=int(params['segment_volumes']),
                                                overlap=int(params.get('segment_overlap', 10)),
-                                               min_iou=float(params.get('segment_min_iou', 0.3)), **run_kw)
+                                               min_iou=float(params.get('segment_min_iou', 0.3)),
+                                               link_volumes=params.get('segment_link_volumes', 30), **run_kw)
     else:
         run_reference_segmentation(video_fname, 0, num_frames, out_dir, n_total=num_frames, **run_kw)
     segment_cfg.update_self_on_disk()

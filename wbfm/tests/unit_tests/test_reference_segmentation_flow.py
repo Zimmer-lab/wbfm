@@ -144,9 +144,9 @@ def fake_stardist(monkeypatch):
     monkeypatch.setattr(utils_pipeline, 'perform_post_processing_3d', lambda masks, *a, **k: masks)
 
 
-def _placement_error(out, pos3, disp, n_t):
-    """Per mask: distance of its propagated centroid in the last volume from the blob it covers in the first volume,
-    moved by the true displacement."""
+def _placement_error(out, pos3, disp, n_t, ref_volume: int = 0):
+    """Per mask: distance of its propagated centroid in the last volume from the blob it covers in the reference
+    (the frame of volume ref_volume), moved by the true displacement."""
     import zarr
     from skimage.measure import regionprops
     ms = np.load(out / 'mask_shifts.npz')
@@ -155,8 +155,9 @@ def _placement_error(out, pos3, disp, n_t):
     errs = []
     for p in regionprops(masks_ref):
         c = np.array(p.centroid[1:])
-        i = np.argmin(np.linalg.norm(pos3[:, 1:] - c, axis=1))
-        if np.linalg.norm(pos3[i, 1:] - c) > 2:      # the mask is not one blob (merged neighbours)
+        ref_pos = pos3[:, 1:] + disp[ref_volume]
+        i = np.argmin(np.linalg.norm(ref_pos - c, axis=1))
+        if np.linalg.norm(ref_pos[i] - c) > 2:      # the mask is not one blob (merged neighbours)
             continue
         where = np.argwhere(last == p.label)
         if len(where) == 0:
@@ -259,3 +260,60 @@ def test_slab_flows_follow_layers_moving_apart(tmp_path, fake_stardist):
     assert n_good[4] > 200 and np.mean(res[4] < 2) > 0.85
     assert n_good[4] > 1.5 * n_good[0]
     assert np.load(tmp_path / 'slabs4' / 'flow.npz')['slab_flows'].shape[1] == 4
+
+
+def test_anchor_window():
+    assert F.anchor_window(20, 'start') == 0 and F.anchor_window(20, 'middle') == 9
+    assert F.anchor_window(21, 'middle') == 10 and F.anchor_window(1, 'middle') == 0 and F.anchor_window(5, 3) == 3
+    with pytest.raises(ValueError):
+        F.anchor_window(5, 7)
+
+
+def test_middle_anchored_flows_are_relative_to_the_middle_window():
+    """Chained forward and backward from the middle window: zero there, the bend relative to the middle elsewhere, and
+    the slab flows in the same frame."""
+    n_t = 60
+    mips, pos = _bent_mips(n_t=n_t)
+    inner = np.all((pos > 20) & (pos < np.array([NY, NX]) - 20), axis=1)
+    pts = pos[inner]
+    flows, starts = F.chained_window_flows(mips, 5, anchor='middle')
+    a = F.anchor_window(len(starts), 'middle')
+    assert np.abs(flows[a]).max() == 0
+    amp = lambda k: 14.0 * (starts[k] + 2) / (n_t - 1)
+    # reference frame = window a: the true field of window k is that of the bend at amp(k) seen from the points
+    # moved to window a
+    pts_a = pts + _bend(pts, amp(a))
+    for k in (0, len(starts) - 1):
+        truth = _bend(pts, amp(k)) - _bend(pts, amp(a))
+        err = np.linalg.norm(F.sample_flow(flows[k], pts_a) - truth, axis=1)
+        assert np.median(err) < 0.7 and np.mean(err < 1.5) > 0.9, (k, np.median(err))
+    # anchor 0 gives the previous behaviour
+    f0, _ = F.chained_window_flows(mips, 5)
+    assert np.abs(f0[0]).max() == 0
+    sl = F.chained_slab_flows(F.window_means(mips, 5)[0][:, None], anchor='middle')
+    np.testing.assert_allclose(sl[:, 0].astype(np.float32), flows, atol=0.05)
+
+
+def test_middle_anchor_in_the_pipeline(tmp_path, fake_stardist):
+    import zarr
+    from wbfm.utils.segmentation.util.utils_reference_segmentation import run_reference_segmentation
+    n_t = 40
+    vols, pos3, disp = _bent_video(n_t=n_t)
+    video = str(tmp_path / 'video.zarr')
+    z = zarr.open(video, mode='w', shape=vols.shape, chunks=(1,) + vols.shape[1:], dtype=np.uint16)
+    z[:] = vols.astype(np.uint16)
+    out = tmp_path / 'middle'
+    run_reference_segmentation(video, 0, n_t, out, n_workers=2, motion_model='flow', track_z=False,
+                               max_objects=1000, anchor='middle')
+    ref_volume = 5 * F.anchor_window(n_t // 5, 'middle') + 2       # the centre of the anchor window
+    err, ms = _placement_error(out, pos3, disp, n_t, ref_volume=ref_volume)
+    assert len(err) > 50 and np.median(err) < 1.0 and np.mean(err < 2) > 0.85
+    assert ms['ok'].mean() > 0.9
+    assert str(np.load(out / 'motion.npz')['anchor']) == 'middle'
+    # the reference is in the frame of the middle: the masks barely move there, and move both ways from it
+    sh = np.linalg.norm(ms['shifts'], axis=2)
+    assert np.median(sh[n_t // 2]) < 1.0 and np.median(sh[0]) > 2.0 and np.median(sh[-1]) > 2.0
+    with pytest.raises(NotImplementedError):
+        run_reference_segmentation(video, 0, n_t, tmp_path / 'x', motion_model='tiles', anchor='middle')
+    with pytest.raises(ValueError):
+        run_reference_segmentation(video, 0, n_t, tmp_path / 'x', motion_model='flow', anchor='end')

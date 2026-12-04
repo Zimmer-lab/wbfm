@@ -138,3 +138,44 @@ def test_gated_masks_are_still_linked(tmp_path):
     la, lb, iou = overlap_iou(ungated_masks(tmp_path / 'a', shared, shape), ungated_masks(tmp_path / 'b', shared, shape),
                               shared)
     assert [(a, b) for a, b, _ in link_masks(la, lb, iou, 0.3)] == [(1, 1), (2, 2)]
+
+
+def test_stitch_ranges_and_link_volumes():
+    from wbfm.utils.segmentation.util.utils_reference_segmentation_segments import link_volume_subset, stitch_ranges
+    b = segment_bounds(0, 1249, 300, 10)
+    assert stitch_ranges(b) == [(0, 300), (300, 600), (600, 900), (900, 1249)]
+    # runs of 300 every 150, middle-anchored: switch half-way between the run middles
+    b = segment_bounds(0, 1249, 150, 150)
+    assert b[0] == (0, 150, 0, 300) and b[1] == (150, 300, 150, 450) and b[-1] == (1050, 1249, 1050, 1249)
+    r = stitch_ranges(b, 'middle')
+    assert r[0] == (0, 225) and r[1] == (225, 375) and r[-1][1] == 1249
+    assert all(a1 == b0 for (_, a1), (b0, _) in zip(r[:-1], r[1:]))
+    for (ca, cb), (_, _, ra, rb) in zip(r, b):
+        assert ra <= ca < cb <= rb
+    assert link_volume_subset(range(10), 30) == list(range(10))
+    v = link_volume_subset(range(150, 300), 30)
+    assert len(v) == 30 and v[0] == 150 and v[-1] == 299
+    assert link_volume_subset(range(5), None) == list(range(5))
+
+
+def test_middle_anchored_overlapping_segments(tmp_path, fake_stardist):
+    import zarr
+    from wbfm.tests.unit_tests.test_reference_segmentation_z import _volumes
+    vols = _volumes(n_t=40, jump_at=1000, activity=0.2)
+    video = str(tmp_path / 'video.zarr')
+    z = zarr.open(video, mode='w', shape=vols.shape, chunks=(1,) + vols.shape[1:], dtype=np.uint16)
+    z[:] = vols.astype(np.uint16)
+    out = tmp_path / 'refseg'
+    masks_fname, tracks = run_reference_segmentation_in_segments(
+        video, 0, 40, out, segment_volumes=10, overlap=10, n_workers=2, motion_model='flow', anchor='middle',
+        link_volumes=4, flow_slabs=0)
+    s = np.load(out / 'segments.npz')
+    assert s['bounds'].tolist() == [[0, 10, 0, 20], [10, 20, 10, 30], [20, 30, 20, 40], [30, 40, 30, 40]]
+    assert s['ranges'].tolist() == [[0, 15], [15, 25], [25, 32], [32, 40]] and str(s['anchor']) == 'middle'
+    n0 = len(np.load(out / 'segment_00' / 'mask_shifts.npz')['labels'])
+    for k in (1, 2, 3):
+        assert len(s[f'links_{k:02d}']) >= 0.9 * n0
+    assert segment_split_volumes(out) and all(v == [15, 25, 32] for v in segment_split_volumes(out).values())
+    # every volume of the stitched label video holds masks (from the run whose middle is nearest)
+    m = zarr.open(masks_fname, mode='r')
+    assert all(len(np.unique(np.asarray(m[t]))) > 0.8 * n0 for t in (0, 14, 15, 24, 25, 31, 32, 39))
