@@ -605,3 +605,86 @@ Test scripts and outputs: `segmentation_for_immob/nmf_tests/`.
   which a patch-wise rigid model cannot follow.
 - Conclusion: replace the xy tile motion by dense optical flow (window means of the MIPs, chained); within ~500
   volumes it is near perfect in worm1, later it degrades (z changes are not in a MIP flow).
+
+### Optical flow motion model: 2D, 3D or slabs (2026-12-04)
+
+Test scripts and outputs: `segmentation_for_immob/flow_tests/` (`flow3d.py`, results in `flow3d_results.csv`). All
+motion models chained window to window on 5-volume window means, evaluated against window 0 at six volumes:
+(a) the 3D residual shift of (8, 24, 24) DoG patches at the 3D neuron peaks of window 0 after warping the window mean
+back, and (b) the 3D placement ratio of StarDist masks of the first 20 volumes moved by the motion (mean over the
+mask's voxels, rounded), on the window mean (ratio >= 1.2 = well placed; 0.86 at window 0 for worm1, 0.92 worm12).
+
+emccd worm1, fraction of masks well placed (median ratio at the end), volumes 100 / 330 / 555 / 785 / 1010 / 1240:
+
+| motion | s / window pair | placement | 3D residual at the end, median xy px (<= 2 px) |
+|---|---|---|---|
+| tiles 128/64 + tile z (saved run) | - | 0.61 / 0.32 / 0.31 / 0.24 / 0.16 / 0.16 (0.92) | 8.4 (0.06) |
+| 2D Farneback on MIPs + tile z | 0.08 | 0.81 / 0.66 / 0.59 / 0.56 / 0.49 / 0.52 (1.25) | 4.8 (0.32) |
+| same, without z | 0.08 | 0.81 / 0.66 / 0.59 / 0.57 / 0.50 / 0.52 (1.25) | 5.0 (0.32) |
+| 2D + z per 32 px block (3D DoG match after the xy warp) | 0.16 | 0.81 / 0.66 / 0.59 / 0.56 / 0.52 / 0.56 (1.29) | 4.9 (0.34) |
+| 3D demons (SimpleITK, 2 levels) | 79 | 0.84 / 0.73 / 0.53 / 0.40 / 0.27 / 0.19 (1.00) | 2.5 (0.47) |
+| 3D TV-L1 (skimage, xy pyramid) | 143 | 0.80 / 0.54 / 0.46 / 0.42 / 0.30 / 0.21 (0.99) | 7.8 (0.10) |
+| 3D iLK (skimage, radius 4, xy pyramid) | 119 | 0.83 / 0.77 / 0.70 / 0.67 / 0.65 / 0.67 (1.46) | 2.8 (0.43) |
+| 3D iLK at half xy resolution (radius 3) | 16 | 0.83 / 0.78 / 0.72 / 0.66 / 0.61 / 0.60 (1.36) | 4.3 (0.31) |
+| **2D flow per slab of planes, 6 slabs** | 1.0 | 0.86 / 0.78 / 0.70 / 0.66 / 0.63 / 0.63 (1.41) | 4.0 (0.42) |
+| 6 slabs + z per block | 1.2 | 0.86 / 0.80 / 0.72 / 0.67 / 0.64 / 0.63 (1.35) | 3.8 (0.42) |
+| 4 slabs / 8 slabs + z per block | 0.9 / 1.4 | end 0.60 / 0.61 | |
+
+worm12 (little deformation), same volumes spread over its 937 volumes: tiles 0.88 -> 0.73 (end median 1.48), MIP flow +
+tile z 0.90 -> 0.78 (1.64), 6 slabs 0.91 -> 0.81 (1.72).
+
+- Why slabs: after the MIP flow, the 3D residual of worm1 depends on depth (volume 330: median 4.5 px in planes 4-8,
+  0.4 px in planes 12-20; `slabs_worm1.png`): parts of the worm at different depths move differently and one flow of
+  the projection follows the bright deep layer. A flow per slab of planes (max projection of 7 planes, 6 overlapping
+  slabs, interpolated per plane) costs ~6x the MIP flow and recovers most of what a 3D flow gains.
+- Chaining variants of the MIP flow make no difference (steps of 1, 2 or 4 windows; per-window intensity scaling);
+  re-anchoring every window to window 0 (residual flow against the first windows) is worse (end 0.42 / 0.28 well
+  placed with winsize 15 / 41).
+- The tile z model adds nothing to the MIP flow on these metrics; a z per block after the xy warp improves the z
+  residual (fraction <= 1 plane at the end 0.62 -> 0.69) but not the placement.
+- 3D flows: demons and TV-L1 align the DoG patterns (demons: best residual) but move the masks worse than 2D (they
+  fit intensity changes); iLK is the best 3D method and slightly better than 6 slabs late (0.67 vs 0.63 at the end)
+  at ~100x the cost (2 CPU-min per window pair, plus 3D window means in memory).
+- Per-mask refinement on top of the flow (search of +-2 / +-4 px of a 32 px patch in the warped frame) changes nothing
+  (end 0.51 / 0.52 well placed vs 0.51): the warped MIP already matches the reference; what is wrong is not visible
+  in the MIP. The patch NCC after warping is high for good and bad masks alike (>= 0.5: 97% of the well placed,
+  89% of the badly placed pass), so it is a weak gate.
+
+**Implementation** (`utils_reference_segmentation_flow.py`; `reference_segmentation_params.motion_model: flow`, default
+`tiles`; `flow_slabs` [6], `flow_mask_patch` [32], `flow_mask_search` [0]): whole-field jumps removed per volume as
+before; Farneback (pyr 0.5, 5 levels, winsize 9, 5 iterations, poly_n 7, sigma 1.5; input blurred sigma 1, scaled by
+each window's 50 / 99.8 percentiles) chained over the window means of the MIPs; the tile grid stays for the
+per-volume quality (NCC / residual of each volume against its window mean, both warped into the reference frame ->
+twitch flags and reference weights) and for the per-tile z model (fed with the flow at the tile centres). A second
+pass over the video gives the window means of 6 slab max projections (7 planes each, jump offsets removed), each
+with its own chained flow; per plane the field is interpolated between slab centres. The reference warps every
+volume with its per-plane fields (time-interpolated between windows) plus the dense tile z; mask shifts are the
+field averaged over the mask's voxels; the gate is the NCC of a 32 px DoG patch of the warped window-mean MIP against
+the reference MIP (min_mask_quality 0.5). No per-mask search (it did not help, see above). Not combined with epochs.
+Saved: `motion.npz` as before (tile shifts sampled from the flow, `motion_model`), `flow.npz` (window flows and slab
+flows every 4th pixel). Tests: `test_reference_segmentation_flow.py` (an S-bend within a tile that the tile model
+misses by 4.4 px median and the flow follows to 0.4 px; a twitch; two layers sliding apart, which one MIP flow
+cannot follow but 4 slabs can; end-to-end runs).
+
+**Real recordings** (steps 1 and 4 on config-only copies, `flow_tests/flow2d/` and `flow_tests/flow_segments/`;
+placement_check, per quarter: median ratio / q25 ratio / masks per volume):
+
+| recording | version | Q1 | Q2 | Q3 | Q4 |
+|---|---|---|---|---|---|
+| emccd worm1 | tiles, single reference (batch 7) | 1.70/1.13/108 | 1.64/1.05/103 | 1.63/1.04/103 | 1.51/0.99/94 |
+| | **flow, single reference** | 2.46/1.74/146 | 2.17/1.53/142 | 2.05/1.40/127 | 1.96/1.36/119 |
+| | tiles, segments of 300 | 2.18/1.66/146 | 2.46/1.85/151 | 2.50/1.89/139 | 2.63/1.94/143 |
+| | **flow, segments of 300** | 2.49/1.86/150 | 2.45/1.84/156 | 2.51/1.86/146 | 2.58/1.87/145 |
+| emccd worm12 | tiles, single reference (batch 7) | 2.60/1.90/169 | 2.66/1.96/168 | 2.60/1.95/167 | 2.48/1.89/165 |
+| | **flow, single reference** | 2.57/1.99/165 | 2.49/1.94/165 | 2.42/1.86/164 | 2.35/1.79/162 |
+| | tiles, segments of 300 | 2.69/2.02/174 | 2.75/2.03/168 | 2.75/2.00/172 | 2.67/1.99/174 |
+
+- worm1, single reference: flow lifts the placement of the whole recording (Q1 1.70 -> 2.46, Q4 1.51 -> 1.96) and
+  the masks per volume (94-108 -> 119-146), but still declines over time; late, 13% of the mask-volumes fail the
+  gate and 5% the overlap check (Q4: 82% present), where the chained flow has drifted / compressed.
+- worm1, segments: with flow the boundary links rise from 74 / 115 / 124 to 135 / 137 / 133 (of ~150 masks;
+  median IoU 0.68-0.75), so 196 global neurons instead of 274; placement as with tiles (Q1 better: 2.49 vs 2.18).
+- worm12 (almost no deformation): flow is slightly below tiles (Q4 2.35 vs 2.48 on this metric; on a single-volume
+  3D ratio with a 5x5 ring at 16 volumes the two are equal: median 1.76 vs 1.75, 0.90 vs 0.88 well placed in Q4).
+  Tiles with the per-mask search are already at the noise floor there; the chained flow accumulates a little drift.
+- Runtime of step 1 (shared machine): worm12 15 min, worm1 18 min single reference, 22 min in segments.
