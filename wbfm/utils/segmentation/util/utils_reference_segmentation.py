@@ -1511,7 +1511,9 @@ def segment_video_using_reference(preprocessing_cfg, segment_cfg, project_cfg, c
         anchor ['start'] ('middle': reference frame at the middle window, flow only),
         segment_volumes [None] (one reference per segment of that many volumes, linked; see
         utils_reference_segmentation_segments), segment_overlap [10], segment_min_iou [0.3],
-        segment_link_volumes [30] (overlap volumes used for the links, evenly spaced)
+        segment_link_volumes [30] (overlap volumes used for the links, evenly spaced),
+        segment_link_reid [None] (e.g. ['superglue', 'barlow']: re-ID check of the links, see
+        utils_reference_segmentation_reid)
     postprocessing_params.max_number_of_objects is not used here: its default (180) is meant for moving recordings.
     """
     from pathlib import Path
@@ -1578,7 +1580,10 @@ def segment_video_using_reference(preprocessing_cfg, segment_cfg, project_cfg, c
                                                segment_volumes=int(params['segment_volumes']),
                                                overlap=int(params.get('segment_overlap', 10)),
                                                min_iou=float(params.get('segment_min_iou', 0.3)),
-                                               link_volumes=params.get('segment_link_volumes', 30), **run_kw)
+                                               link_volumes=params.get('segment_link_volumes', 30),
+                                               link_reid=params.get('segment_link_reid', None),
+                                               reid_kwargs=dict(alpha=float(preprocessing_cfg.config.get(
+                                                   'alpha_red', None) or 0.0236)), **run_kw)
     else:
         run_reference_segmentation(video_fname, 0, num_frames, out_dir, n_total=num_frames, **run_kw)
     segment_cfg.update_self_on_disk()

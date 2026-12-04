@@ -155,10 +155,13 @@ def run_reference_segmentation_in_segments(video_fname: str, start: int, end: in
                                            segment_volumes: int = 300, overlap: int = 10, min_iou: float = 0.3,
                                            masks_out_fname: Optional[str] = None,
                                            tracks_out_fname: Optional[str] = None, n_workers: int = 12,
-                                           link_volumes: Optional[int] = 30, **kwargs):
+                                           link_volumes: Optional[int] = 30, link_reid: Optional[List[str]] = None,
+                                           reid_kwargs: Optional[dict] = None, **kwargs):
     """
     See the module docstring. kwargs go to run_reference_segmentation (e.g. max_objects, track_z, motion_model,
     anchor). link_volumes: at most this many (evenly spaced) overlap volumes are used for the IoU.
+    link_reid: re-ID methods ('superglue', 'barlow') that check / complete the IoU links
+    (utils_reference_segmentation_reid.reid_links_between_segments; reid_kwargs go there); None: IoU only.
     Returns (masks_out_fname, tracks DataFrame).
     """
     import zarr
@@ -191,6 +194,7 @@ def run_reference_segmentation_in_segments(video_fname: str, start: int, end: in
         n_global += 1
         global_of[0][lab] = n_global
     links_all = []
+    reid_info = {}
     for k in range(1, len(bounds)):
         # the overlap volumes: start of run k .. end of run k-1
         shared = link_volume_subset(range(bounds[k][2], bounds[k - 1][3]), link_volumes)
@@ -198,6 +202,15 @@ def run_reference_segmentation_in_segments(video_fname: str, start: int, end: in
         la, lb, iou = overlap_iou(ungated_masks(seg_dirs[k - 1], shared, vol_shape),
                                   ungated_masks(seg_dirs[k], shared, vol_shape), shared)
         links = link_masks(la, lb, iou, min_iou)
+        if link_reid:
+            from wbfm.utils.segmentation.util.utils_reference_segmentation_reid import reid_links_between_segments
+            links, source, flagged, _ = reid_links_between_segments(
+                seg_dirs[k - 1], seg_dirs[k], zarr_reader_folder_or_zipstore(video_fname), links,
+                methods=list(link_reid), **(reid_kwargs or {}))
+            codes = {'iou': 0, 'reid': 1, 'reid_override': 2}
+            reid_info[f'link_source_{k:02d}'] = np.array([(a, codes[source[a]]) for a, _, _ in links],
+                                                         dtype=np.int64).reshape(-1, 2)
+            reid_info[f'link_flagged_{k:02d}'] = np.array(sorted(flagged), dtype=np.int64)
         links_all.append(np.array(links, dtype=float).reshape(-1, 3))
         linked = {b: a for a, b, _ in links}
         for lab in labels_of[k]:
@@ -254,7 +267,7 @@ def run_reference_segmentation_in_segments(video_fname: str, start: int, end: in
     np.savez(out_dir / 'segments.npz', bounds=np.array(bounds), ranges=np.array(ranges), anchor=anchor,
              n_global=n_global, min_iou=min_iou,
              **{f'global_of_{k:02d}': g for k, g in enumerate(global_of)},
-             **{f'links_{k:02d}': l for k, l in enumerate(links_all, start=1)})
+             **{f'links_{k:02d}': l for k, l in enumerate(links_all, start=1)}, **reid_info)
     logging.info(f"{n_global} neurons over {len(bounds)} segments")
     return masks_out_fname, df_tracks
 
