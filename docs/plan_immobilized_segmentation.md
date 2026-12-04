@@ -688,3 +688,99 @@ placement_check, per quarter: median ratio / q25 ratio / masks per volume):
   3D ratio with a 5x5 ring at 16 volumes the two are equal: median 1.76 vs 1.75, 0.90 vs 0.88 well placed in Q4).
   Tiles with the per-mask search are already at the noise floor there; the chained flow accumulates a little drift.
 - Runtime of step 1 (shared machine): worm12 15 min, worm1 18 min single reference, 22 min in segments.
+
+## Why masks fail to link between segments, overlapping middle-anchored segments, re-ID links (2026-12-04)
+
+Scripts and outputs: `flow_tests/link_analysis.py` (per unlinked mask: IoU partner, chained vs direct position,
+placement, brightness, local rigidity, twitch / z jumps), `link_figures.py`, `reid_links.py` (SuperGlue),
+`barlow_links.py` (zero-shot Barlow), `spot_check.py`, `chain_consistency.py`. "Direct" = the mask's neuron found
+in the next segment's reference by matching a 32 px DoG patch of the previous reference (NCC >= 0.6).
+
+**Causes of the unlinked masks** (both sides, all boundaries; primary cause, a mask can have several flags):
+
+| cause | worm1 flow segs | worm1 tile segs | worm12 tile segs |
+|---|---|---|---|
+| neuron dim / absent in the other reference (activity, not segmented) | 51 | 102 | 33 |
+| propagated mask > 3 px (or 2 planes) from its neuron (motion error) | 27 | 91 | 2 |
+| neuron visible in the other reference but not segmented there | 8 | 33 | 8 |
+| neuron not found in the other reference (NCC < 0.6) | 9 | 25 | 0 |
+| partner within 3 px but IoU < 0.3; split / merge; Hungarian competition | 0 | 6 | 1 |
+| unlinked / masks at the boundaries | 95 / 905 | 257 / 883 | 44 / 686 |
+
+- The IoU linking itself is not the problem: almost no unlinked mask has a partner within 3 px (h, i, j: 0-6 masks);
+  the unlinked rate is higher for small masks (smallest quartile 25% vs 4-8%), but that is because small masks are
+  dim neurons that the other segment did not segment, not IoU fragility.
+- Drift at the end of the chain (f) is the second cause and the main one with tiles: unlinked rate 4% when the
+  propagated mask is < 1.5 px from its neuron, 22% at 3-6 px, 32% at > 6 px (flow); A's placement ratio in the
+  overlap < 1.0: 100% unlinked. The chained error grows with the chain length (flow, worm1: median 0.5 / 0.8 /
+  1.0 px and 0.4% / 7.5% / 21.6% of masks > 3 px after 50 / 150 / 300 volumes; worm12: 0.0 px, ~0.3%).
+- Activity (g): unlinked masks are dim in the other segment's reference (median brightness percentile 0.20 vs 0.44
+  for linked ones; next-segment masks without a link have a visible blob in the previous reference in only 11%).
+  Single-channel GCaMP: a neuron that is inactive in one 300-volume segment is not in that segment's reference.
+- Twitches / z jumps flag about half of all masks, linked or not: no association.
+- Non-rigidity of the true motion (worm1, reference to reference over 300 volumes): median displacement 17-40 px;
+  residual after one global translation 6-17 px, after a local translation of neighbours within 30 px 1.0-3.2 px
+  (fraction <= 2 px 0.29-0.77), after a local affine (50 px) 1.0-9.1 px (unstable where the head bends). The chained
+  flow predicts it better than any local rigid model (residual 0.9-1.3 px). worm12: 3-5 px displacement, residuals
+  ~1 px. So the motion is not locally rigid at the 30-50 px scale on worm1; point-set registration of the centroids
+  would not beat the flow.
+- Caveat: the direct patch match is unreliable in the dense head (median NCC 0.70 at worm1 boundary 1); visual checks
+  showed several "drifted" masks whose IoU link was right and the direct match wrong.
+
+**Re-ID linking** (frames near each segment's own reference frame: the reference and 5 volumes; SuperGlue = the
+pipeline's global matcher, link if >= 4 of 6 frame pairs; Barlow = zero-shot fused image + position networks of
+round_shared_v1 trial 59, the 7 Zimmer networks, mean embedding over the 6 frames, Hungarian + mutual nearest
+neighbour, link if >= 5 of 7 networks; keypoints normalised with the training volume's largest axis (900 px) so
+that the position branch sees the same physical scale; z / xy voxel ratio 4.615 as in training):
+
+| run, boundary | IoU | SuperGlue | Barlow ens. | IoU = SG (both link) | IoU = Barlow | Barlow image-only = IoU |
+|---|---|---|---|---|---|---|
+| worm12 tile segs 1 / 2 | 158 / 163 | 163 / 168 | 154 / 156 | 0.98 / 0.98 | 1.00 / 1.00 | 1.00 / 1.00 |
+| worm1 flow segs 1 / 2 / 3 | 135 / 137 / 133 | 133 / 133 / 120 | 56 / 100 / 109 | 0.86 / 0.94 / 0.95 | 0.98 / 0.99 / 0.99 | 0.65 / 0.93 / 0.98 |
+
+- Spot checks of 12 disputed worm1 links (crops of both references): IoU right in 8-9, ambiguous 2, wrong 1 (a mask
+  8 px off at the end of its chain, where SuperGlue and Barlow agreed on the right partner). SuperGlue alone was
+  wrong in most disputes (look-alike neighbours in the dense head). The Barlow ensemble rarely contradicts IoU
+  (1 per boundary) and links few masks where IoU found none; the fused networks beat image-only clearly.
+- Combined rule (implemented, `segment_link_reid: ['superglue', 'barlow']`): keep IoU links unless both re-ID
+  methods agree on another partner; add links where both agree and the partner is free; flag IoU links that one
+  method contradicts. worm1 flow segs: 2 overrides, 1 addition, ~30 flags of 405 links; worm12: 0 overrides,
+  4 additions.
+
+**Overlapping, middle-anchored segments** (`anchor: middle`, `segment_volumes: 150`, `segment_overlap: 150`: runs of
+300 volumes every 150, flows chained forward and backward from each run's middle window, z template there; links by
+IoU over 30 of the 150 shared volumes; stitched output from the run whose middle is nearest). Flow only (the tile
+model has no anchor option). `flow_tests/flow_overlap/`:
+
+| emccd worm1 | links per boundary (of ~150) | global neurons | in all segments | placement Q1 | Q2 | Q3 | Q4 |
+|---|---|---|---|---|---|---|---|
+| tiles, segments of 300 | 74 / 115 / 124 | 274 | 47 | 2.18/1.66/146 | 2.46/1.85/151 | 2.50/1.89/139 | 2.63/1.94/143 |
+| flow, segments of 300 | 135 / 137 / 133 | 196 | 108 | 2.49/1.86/150 | 2.45/1.84/156 | 2.51/1.86/146 | 2.58/1.87/145 |
+| flow, overlapping middle-anchored | 148 / 144 / 147 / 142 / 139 / 142 / 150 | 208 | 115 | 2.61/1.92/154 | 2.58/2.00/155 | 2.55/1.91/147 | 2.64/1.94/154 |
+
+- Links: 94-97% of the masks per boundary (median IoU 0.75-0.82) instead of 87-93%; more boundaries, so the number
+  of global neurons is not lower (208 vs 196), but more neurons span the whole recording (115 vs 108).
+- Chains are consistent: for segments k and k + 2 (adjacent runs), direct IoU links between k's last and k + 2's
+  first 5 volumes against the composed links k -> k + 1 -> k + 2: 798 consistent, 0 inconsistent, 28 only composed,
+  11 only direct.
+- Re-ID check of all 7 boundaries (SuperGlue + zero-shot Barlow): 0 overrides, 3 additions, 20 flags of 1012 links;
+  the Barlow ensemble links 119-145 masks per boundary (56-109 with the 300-volume segments), almost all as IoU.
+- Runtime of step 1: ~30 min (8 runs of 300 volumes) vs 22 min for 4 segments of 300 (shared machine).
+
+| emccd worm12 (control) | links per boundary | global neurons | in all segments | placement Q1 | Q2 | Q3 | Q4 |
+|---|---|---|---|---|---|---|---|
+| tiles, segments of 300 | 158 / 163 | 197 | 153 | 2.69/2.02/174 | 2.75/2.03/168 | 2.75/2.00/172 | 2.67/1.99/174 |
+| flow, single reference | - | - | - | 2.57/1.99/165 | 2.49/1.94/165 | 2.42/1.86/164 | 2.35/1.79/162 |
+| flow, overlapping middle-anchored | 165 / 163 / 168 / 167 / 170 | 206 | 151 | 2.75/2.05/173 | 2.76/2.07/168 | 2.74/2.02/175 | 2.70/1.99/179 |
+
+- worm12: links 94-98% per boundary, chains consistent (647 / 0 inconsistent), re-ID check 0 overrides, 2
+  additions, 4 flags of 833 links; placement as tiles segments (the drift of the single flow reference is gone).
+  Step 1: 22 min (6 runs) vs 15 min single reference.
+
+**Recommendation.** The links fail mostly because the neuron is not in the other segment's reference (activity /
+segmentation differences), which no linker can fix, and second because the previous segment's masks have drifted by
+the end of a 300-volume chain. Overlapping middle-anchored segments halve the chain and link over a long overlap:
+more links, consistent chains, better placement, at ~1.4x the step-1 time. Keep IoU as the linker (the linking
+mechanics are not the problem); use the SuperGlue + Barlow re-ID check as an option that mainly flags links for
+review (on overlapping runs it changes almost nothing). A locally rigid / affine model would not help on worm1 (the
+deformation is not rigid at 30-50 px).
