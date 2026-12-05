@@ -787,3 +787,702 @@ more links, consistent chains, better placement, at ~1.4-1.7x the step-1 time. K
 mechanics are not the problem); use the SuperGlue + Barlow re-ID check as an option that mainly flags links for
 review (on overlapping runs it changes almost nothing). A locally rigid / affine model would not help on worm1 (the
 deformation is not rigid at 30-50 px).
+
+## Trace artifacts of the segment-wise flow runs: shared mask shapes, contact gap (2026-12-04, branch flow-shared-masks)
+
+Scripts and outputs: `segmentation_for_immob/flow_tests/` (`compare_methods.py`, `boundary_steps.py`,
+`step_causes.py`, `z_steps.py`, `switch_diag.py`, `shared_variants.py`, `contact_gap_sim.py`, `agreement_fig.py`;
+results `compare_*.csv`). GT-free trace metrics on step 4's `red_traces.h5` (raw intensity; masks left out = NaN):
+large steps per neuron and 100 volumes (|log| of the 3-volume medians after / before > 5%: activity counts too, equally
+for two methods on one recording; the difference is mask artifacts), step events (> 5% of neurons stepping > 15% at
+once), crosstalk (median correlation of high-passed traces of neighbours < 8 px apart vs 15-30 px), coverage.
+
+**Steps where the stitched output switches segments.** Each segment segments its own reference, so a neuron's mask
+changes shape at every switch: on the flow overlapping runs the summed intensity stepped by median 3.7 / 5.2%
+(p90 14 / 19%) at the switches against 0.6 / 0.8% elsewhere (worm12 / worm1); 20-24% of neurons stepped > 15% at
+each switch, which made flow look worse than tiles on step events (8 / 10 vs 5 / 3).
+
+**Mask area churn.** Masks are moved by rounded per-mask shifts; touching neighbours whose shifts round differently
+overlap by a 1-px sliver in some volumes, and the overlap check takes those voxels from both. Large steps coincide
+3-5x more often with an area change or a 1-px move of the mask than chance (mask z changes are rare: ~0.05 per
+neuron and 100 volumes, 1% of the large steps). With flow, neighbours' shifts differ more than with tiles: voxel
+count changes in 32% of mask-volumes (worm1; tiles 14%). Rounding toggles are not the cause (3-15% of the 1-px moves
+reverse within 20 volumes; hysteresis changes nothing).
+
+**Fixes** (`utils_reference_segmentation_segments.py`, `utils_reference_segmentation.py`):
+- `segment_mask_shapes: shared` (default for segment-wise runs): after linking, every global neuron gets one shape
+  (the median-sized of its segments' masks), placed in each segment so that at the switch volume it lands on the same
+  voxels as in the previous segment (the previous placement + the two runs' rounded shifts there), unless that is more
+  than 1 px / 1 plane from the segment's own mask (then on its own mask, which bounds the chained placement). Voxels
+  claimed by two shapes go to neither. The stitched volumes are propagated again (`masks_shared.zarr`; the cached
+  segment runs are reused, so a rerun of step 1 costs ~6 min).
+- `contact_gap: true` (`remove_contact_voxels`): a 1-px gap between touching masks (voxels with another label among
+  their 8 in-plane neighbours removed; a mask that would lose > 50% keeps all). In segment-wise runs the gap is cut
+  once in each shape's source layout: cut per segment, it took different voxels at the switches (the two runs map
+  their references onto a volume with slightly different deformations), 25% of linked neurons > 5% different vs 8%.
+  Simulation on a worm1 segment: voxel-count changes from 16.6% to 0.6% of mask-volumes, 8% fewer voxels per mask.
+- Worker pools started with 'spawn' (`process_pool`): forked workers of a segment-wise run (TensorFlow already
+  running in the parent from the previous segment's StarDist) segfaulted in libc now and then (BrokenProcessPool in
+  propagate_masks_to_zarr, 2 of ~40 segments; kernel log 16:53 and 17:47).
+
+| | worm12 tiles | per-segment masks | shared | shared + continuous | + gap per segment | **+ gap at source** |
+|---|---|---|---|---|---|---|
+| large steps / neuron / 100 vol | 2.95 | 3.27 | 2.59 | 2.61 | 2.25 | **2.19** |
+| step events | 5 | 8 | 5 | 5 | 5 | **4** |
+| switch step median / p90 | - | 3.7 / 14% | 1.6 / 7.7% | 1.0 / 6.2% | 1.3 / 7.6% | **0.8 / 4.6%** |
+| crosstalk near / far | 0.20 / 0.08 | 0.18 / 0.08 | 0.18 / 0.06 | 0.22 / 0.07 | 0.14 / 0.07 | 0.18 / 0.07 |
+
+| | worm1 tiles | per-segment masks | + gap per segment | **+ gap at source** |
+|---|---|---|---|---|
+| large steps / neuron / 100 vol | 3.75 | 4.82 | 3.08 | **3.06** |
+| step events | 3 | 10 | 8 | 8 (5 small ones at switches, 5-8% of neurons) |
+| switch step median / p90 | - | 5.2 / 19% | 2.3 / 11% | **1.3 / 7.4%** |
+| crosstalk near / far | 0.21 / 0.08 | 0.08 / 0.06 | 0.11 / 0.05 | 0.13 / 0.04 |
+| neurons present >= 90% | 50 | 115 | 115 | 115 |
+
+Remaining at the worm1 switches: neurons re-anchored on their own mask (~20%: the two runs disagree on the position
+by > 1 px) and their neighbours. Agreement of matched neurons between tiles and flow is low on high-passed traces
+(median r 0.4-0.6; 0.96 without high pass): the methods' slow fluctuations differ (see `agreement_worm12.png`:
+rectangular steps in both), not their noise.
+
+### Tiles with the gap, and a fair comparison on matched neurons (2026-12-04)
+
+The contact gap also helps the single-reference tile runs (`flow_tests/tiles_gap/`), so flow vs tiles is compared
+with the gap on both, on neurons matched 1:1 by median position (< 4 px, <= 1 plane), in volumes where both have them:
+
+| | worm12 tiles | tiles + gap | flow (shared, gap) | worm1 tiles | tiles + gap | flow (shared, gap) |
+|---|---|---|---|---|---|---|
+| large steps / neuron / 100 vol (matched) | 2.83 | 2.58 | **2.12** | 3.55 | 2.99 | **2.29** |
+| crosstalk 8-12 px | 0.16 | 0.10 | **0.086** | 0.33 | **0.13** | **0.13** |
+
+Coverage: worm1 neurons present >= 90% tiles 50 vs flow 115 (presence p05 0.69 vs 0.88); worm12 tiles slightly
+ahead (165 vs 151).
+
+## Representative recordings with flow + overlapping segments + shared shapes (2026-12-04, flow_tests/rep_overlap)
+
+Nine recordings of the 561 batch (emccd L21/L24/E40, cmos dual E20/E40, beamsplit), each a copy of its batch-7 tiles
+project (`rep_summary.py` compares with that project; `rep_summary_v2.csv`). Red traces: the red channel is a
+structural marker, so its large steps are artifacts (mask moves / area changes, motion), not activity.
+
+| recording | valid >= 90% tiles / flow | large steps tiles / flow | matched | crosstalk tiles / flow | switch p90 / control p90 |
+|---|---|---|---|---|---|
+| L24 worm6 (36 px move at 675) | 115 / 87 | 6.8 / 2.9 | 5.3 / 2.7 (47) | 0.22 / 0.10 | 10.2 / 2.7% |
+| dual E20 worm9 (2 vol/s) | 153 / 141 | 0.49 / 0.16 | 0.34 / 0.15 (121) | 0.32 / 0.10 | 2.6 / 1.1% |
+| L21 worm13 | 126 / 144 | 5.8 / 2.0 | 3.9 / 1.4 (96) | 0.16 / 0.07 | 7.5 / 2.6% |
+| L27 worm3 | 188 / 182 | 1.26 / 0.58 | 0.98 / 0.42 (128) | 0.36 / 0.07 | 3.6 / 1.2% |
+| L27 worm4 | 127 / 170 | 2.2 / 0.66 | 1.19 / 0.35 (86) | 0.14 / 0.05 | 5.2 / 1.6% |
+| dual 4_9 worm6 | 165 / 148 | 2.2 / 0.82 | 2.15 / 0.77 (84) | 0.26 / 0.10 | 5.5 / 1.5% |
+| dual worm9 (degraded) | 59 / 75 | 1.5 / 0.98 | 0.34 / 0.58 (34) | 0.39 / 0.30 | 6.3 / 1.8% |
+| dual 4_9 worm5 (tail moving) | 10 / 41 | 1.6 / 1.4 | 0.95 / 1.26 (37) | 0.14 / -0.02 | 10.8 / 1.9% |
+| dual worm10 | 142 / 147 | 2.7 / 0.78 | 1.72 / 0.49 (93) | 0.37 / 0.27 | 4.0 / 1.1% |
+
+- Large steps and crosstalk: flow lower in 9/9 and 8/9 (matched large steps: 7/9; the two exceptions are the
+  degraded / moving-tail recordings with < 40 matched neurons).
+- Neurons present per volume: flow >= tiles nearly everywhere (L24 worm6 after the move 178 vs 130; dual 4_9 worm5
+  higher in 18 of 19 50-volume windows). Lower "valid >= 90%" counts come from identities split at segment
+  boundaries (L24 worm6: 443 global neurons; dual 4_9 worm5: 465), not from fewer masks.
+- L24 worm6: a 36-px move over ~10 volumes right at the switch 675 (segments 3/4). Only 99 of 185 masks link: some
+  masks match the other run before the move and nothing after (or vice versa), with both gates on, i.e. one of the
+  two runs followed the wrong neuron across the move (unknowable without ground truth). Linking with the IoU only over
+  volumes where both masks pass their gate (`gated_overlap_iou`, now default `segment_link_gated: true`): 99 -> 110,
+  and +0-5 links at other boundaries, no link changed partner.
+
+### What is left at the switches, and what did not fix it
+
+`switch_cause.py`: at every switch (volume c), each neuron's voxels at c-1 vs c and its summed red intensity in
+c-5..c+4 straight from the data (control: c+37). worm13: 44% of neurons change voxel count at the switches (5% at
+the controls) and those carry 111 of the 138 steps > 5%; neurons with identical voxels step no more than the control.
+The shared shapes themselves differ in voxel count between neighbouring segments for ~45% of linked neurons: the
+conflict rule and the 50% fallback act in each segment's reference layout, which differs (36% of neurons are
+re-anchored on their own mask, max_dev 1 px).
+
+Tried (options kept, not default):
+- `segment_shared_overlap: volume`: propagate the full shared shapes and resolve overlaps only in the moved volumes
+  (identical voxels for continuously placed neurons on both sides of a switch). Switch: same voxels 44 -> 56%, steps
+  > 5% 138 -> 123; but large steps 2.02 -> 2.34: shapes from different source segments touch, and the overlap check
+  flickers with the rounding of the shifts (area changes 5.1 -> 8.6% of mask-volumes).
+- `volume` + a gap in all segments (`gap_all_segments`: cut from each shape every voxel that touches a neighbour in
+  any segment's layout): area flicker gone (0.4%), switch area changes 374 -> 30, but masks 13% smaller and large
+  steps 2.02 -> 2.98 (worm13), 2.91 -> 3.94 (L24 worm6): the smaller masks sit on the neurons' flanks, so the 1-px
+  moves of normal tracking change the sums more (switch 'shift' steps: median 2.0 -> 3.6%).
+- So mask size matters more for red stability than identical voxels at the switches; the switches carry only a small
+  part of all steps. Default stays `reference` (shared shapes, gap at the source).
+- `segment_shared_max_dev` (worm13, reference mode): how far the continuous placement may be from a segment's own
+  mask before it is re-anchored. Larger values remove the 'shift' steps at the switches but let the chained
+  placement drift off the neurons (mask placement ratio in the last quarter 1.99 -> 1.74):
+
+  | max_dev (z, y, x) | 1,1,1 | 1,2,2 | 2,3,3 | 99 |
+  |---|---|---|---|---|
+  | re-anchored at the switches | 36% | | | 22% |
+  | large steps (all / matched) | **2.02 / 1.40** | 2.07 / 1.58 | 2.26 / 1.55 | 2.51 / 1.70 |
+  | switch steps > 5% (of 855) | 138 | 122 | 112 | 106 |
+  | placement ratio, quarter 4 | 1.99 | 1.95 | 1.86 | 1.74 |
+
+  Kept at 1 px. The voxel-count changes at the switches (~364 of 855) do not depend on it: they are conflicts,
+  ~45% of the linked neurons lose voxels to an overlapping shape in one of the two segments (`area_cause.py`; the
+  fallback to the own mask is rare).
+- Gated links on L24 worm6 (default now): boundary 4 99 -> 110 links, global neurons 443 -> 425, valid >= 90%
+  87 -> 94, matched large steps 2.71 -> 2.60; worm13 unchanged.
+
+### Overlaps cut in all segments, and the final defaults on the 9 recordings (2026-12-05)
+
+The voxel-count changes at the switches are overlap conflicts that differ between the segments' reference layouts. Fix
+(`segment_shared_cut_overlaps: true`, default): every voxel of a global shape that overlaps another shape in ANY
+segment's layout is cut from the shape once, for all segments (only if that removes <= 50% of the shape, else the full
+shape is kept and the per-segment rule applies). Unlike `gap_all_segments` it cuts only overlaps, not contacts, so the
+masks stay nearly as large. worm13: switch steps > 5% 138 -> 104, switch p90 0.075 -> 0.062, step events 2 -> 0,
+large steps 2.02 -> 2.05 (matched 1.40 -> 1.39); L24 worm6: switch steps > 5% 171 -> 131, p90 0.103 -> 0.091,
+large steps 2.85 -> 2.92.
+
+Final defaults (flow slabs, 150-volume segments with 150 overlap anchored in the middle, shared shapes in `reference`
+mode, overlaps cut in all segments, gated links, max_dev 1 px, contact gap), all 9 representative recordings
+(`flow_tests/rep_summary_versions.csv`, tags final1 / cutov; before = shared_ref, `rep_summary_v2.csv`):
+
+| recording | large steps tiles | flow before -> final | matched tiles / final (n) | switch p90 before -> final | ctrl p90 | xtalk tiles / final | valid90 tiles / final |
+|---|---|---|---|---|---|---|---|
+| dual E20 worm9 | 0.49 | 0.16 -> **0.12** | 0.34 / 0.12 (120) | 0.025 -> **0.016** | 0.011 | 0.32 / 0.10 | 153 / 141 |
+| E40 L27 worm4 | 2.23 | 0.66 -> **0.60** | 1.22 / 0.38 (87) | 0.052 -> **0.027** | 0.016 | 0.14 / 0.06 | 127 / 170 |
+| E40 L27 worm3 | 1.26 | 0.58 -> **0.52** | 0.96 / 0.39 (129) | 0.036 -> **0.022** | 0.012 | 0.36 / 0.05 | 188 / 182 |
+| dual E40 L27 worm9 | 1.51 | 0.98 -> **0.91** | 0.33 / 0.54 (35) | 0.063 -> **0.037** | 0.018 | 0.39 / 0.31 | 59 / 75 |
+| dual 4_9 worm6 | 2.20 | 0.82 -> **0.78** | 2.19 / 0.76 (82) | 0.055 -> **0.045** | 0.015 | 0.26 / 0.07 | 165 / 148 |
+| dual 4_9 worm5 | 1.60 | 1.44 -> **1.31** | 0.78 / 1.10 (33) | 0.108 -> **0.081** | 0.018 | 0.14 / 0.01 | 10 / 41 |
+| dual E40 L27 worm10 | 2.67 | 0.78 -> **0.74** | 2.12 / 0.58 (97) | 0.040 -> **0.023** | 0.011 | 0.37 / 0.25 | 142 / 147 |
+| L21 E40 worm13 | 5.81 | 2.02 -> **2.04** | 3.65 / 1.39 (95) | 0.075 -> **0.062** | 0.027 | 0.16 / 0.07 | 126 / 144 |
+| L24 E40 worm6 | 6.77 | 2.91 -> **2.92** | 5.05 / 2.98 (43) | 0.102 -> **0.091** | 0.028 | 0.21 / 0.10 | 115 / 94 |
+
+- The cut lowers the switch p90 in 9/9 (by 10-48%) and the overall large steps in 7/9 (the other two +0.5%).
+- Against tiles: large steps lower in 9/9 (2-4x on most), crosstalk lower in 9/9, matched large steps lower in 7/9
+  (the two exceptions are the degraded dual recordings with < 40 matched neurons).
+- The switches still step 1.5-3x more than the control volumes (p90). Neurons whose voxel count changes at a switch:
+  44 -> 13% (worm13), 46 -> 16% (L24 worm6), 6-12% on the good recordings, 26% on dual 4_9 worm5. The switch steps
+  > 5% that are left split about evenly between 'area' and 1-px 'shift' re-anchoring (e.g. worm13 40 / 48 of 104).
+  (switch_cause.csv had a stale header from an older column order; repaired 2026-12-05, backup .bak_header.)
+- Batch: the other 16 recordings with the 561 laser, `flow_tests/flow_all/`, run with a pinned copy of this code
+  (`dlc_for_wbfm_flow2_snap_final1`).
+
+## Crossfading the overlapping runs in the traces (2026-12-05)
+
+At the control volumes the masks are mostly identical ('same') and still step > 5% for ~2% of the neurons on worm13 /
+L24 worm6: those steps are in the red data, not the masks. So the mask artifact that is left is the switch: 11.8% of
+the neurons step > 5% at each switch on worm13 (control 2.5%), all in the same volume, which is the worst kind for
+population analyses.
+
+Idea: every volume between two run middles is covered by both runs, so take the trace from both and crossfade (weight
+1 at a run's middle, 0 at the neighbour's middle; `segment_blend_weights`) instead of switching at one volume. Offline
+first (`flow_tests/blend_masks.py`: each run's shared masks propagated over the whole run; `blend_test.py`: red sums
+per run and neuron, hard vs crossfaded, same metrics as compare_methods). worm13:
+
+| red sums | large steps | switch > 5% | switch p90 | control > 5% | xtalk near / far | neurons >= 50% |
+|---|---|---|---|---|---|---|
+| hard switch (= the pipeline, 2.045) | 2.04 | 11.8% | 0.058 | 2.5% | 0.074 / 0.025 | 178 |
+| crossfade | **1.46** | **0.9%** | 0.020 | 1.5% | 0.057 / 0.028 | 185 |
+| crossfade, gate per volume 3 px | 1.59 | 1.9% | 0.021 | 1.8% | 0.054 / 0.026 | 185 |
+| crossfade, gate per volume 5 px | 1.47 | 0.9% | 0.020 | 1.5% | 0.057 / 0.028 | 185 |
+| crossfade, gate per neuron and boundary (median) 3 px | 1.47 | 0.9% | 0.020 | 1.5% | 0.057 / 0.028 | 185 |
+
+- The switch steps are gone (below the control rate), and the large steps drop by 28% overall: averaging two
+  independently tracked masks also halves each run's own 1-px mask moves. Crosstalk does not grow (near pairs lower).
+- Gate: where the two runs place a neuron far apart they may follow different neurons (L24 worm6 volume 675); there
+  only the dominant run is used. A per-volume gate at 3 px flickers (in and out of the blend) and costs part of the
+  gain.
+
+Implementation (branch flow-shared-masks): step 1 (`segment_blend_traces`, default true) propagates each segment's
+shared masks over its whole run and marks segments.npz (`blend_traces`, `segment_masks`, `n_total`); step 4
+(`extract_traces_using_config` -> `_blend_reference_segment_traces` -> `blend_segment_traces`) recomputes area, red /
+green sums and weighted centroids per run in the overlap volumes (bincounts on the labelled voxels) and crossfades
+them. The label video (reindexed masks, GUI) stays the stitched one.
+
+L24 worm6 offline (red sums): hard 2.92 large steps, switch > 5% 11.9% (control 1.7%); crossfade 2.57 / 1.5%; gate
+per volume 3 px 2.67 / 2.5%; gate per neuron and boundary 3 px **2.50 / 1.5%** (5 px: 2.58); near crosstalk 0.196 ->
+0.184; neurons present >= 50% 129 -> 147. Default: gate per neuron and boundary, `segment_blend_max_dist` 3 px.
+Far-pair correlation rises slightly (0.059 -> 0.071): with each run's independent mask noise averaged out, the shared
+global component is a larger part of the high-passed traces; the near - far excess drops.
+
+End to end on worm13 (steps 1 + 4, `rep_summary_versions.csv` blend1 = gate per volume, blend2 = per neuron and
+boundary): large steps 2.045 (cutov) -> 1.596 -> **1.488**; matched 1.39 -> 1.19; switch p90 0.062 -> **0.0235**
+(control 0.025); near crosstalk 0.072 -> 0.050; 11 neuron x boundary pairs not blended. The stitched label video is
+unchanged (switch_cause identical). Step 1 propagates the shared shapes over ~2x the volumes (+~3 min).
+
+E40 L27 worm4 offline (a good recording): large steps 0.604 -> 0.50 (crossfade, both gates), switch > 5% 5.6% ->
+0.2% (control 1.3%). The near-pair crosstalk metric moved up here (0.042 -> 0.057-0.070), but it rests on ~30 pairs
+and its pair set changes with the neurons kept; on the SAME pairs (`xtalk_paired.py`), the median change of the
+high-passed correlation, crossfade vs hard: 8-12 px +0.014 / +0.008 / -0.002 (worm4 / worm13 / L24 worm6), 4-8 px
+-0.006 / -0.017 / -0.006 (3-7 pairs), 15-30 px +0.001 / +0.005 / +0.004. So at most ~+0.01 for neighbours (tiles ->
+flow was -0.1 to -0.3), possibly only because each trace's independent noise is smaller.
+
+### Crossfade end to end on all 9 representative recordings (blend2, 2026-12-05)
+
+Steps 1 + 4 with snapshot `dlc_for_wbfm_flow2_snap_blend2` (`flow_tests/rep_overlap/rerun_blend.sh`; cached segment
+runs). `rep_summary_versions.csv` (flow vs tiles), and on the SAME neurons (present >= 50% in both versions, same
+global label, < 2 px apart; `flow_tests/paired_versions.py` -> `paired_blend2.csv`):
+
+| recording | large steps final1 -> blend2 (same neurons) | n | near xtalk change (same pairs) | far | switch p90 (control) | blend2 vs tiles: large steps / matched / xtalk |
+|---|---|---|---|---|---|---|
+| L24 worm6 | 2.95 -> 2.23 | 120 | +0.001 | +0.004 | 0.091 -> 0.031 (0.029) | 2.59 vs 6.77 / 2.25 vs 5.18 / 0.148 vs 0.215 |
+| dual E20 worm9 | 0.113 -> 0.071 | 158 | -0.008 | +0.001 | 0.016 -> 0.009 (0.010) | 0.071 vs 0.49 / 0.078 vs 0.38 / 0.088 vs 0.324 |
+| L21 worm13 | 1.82 -> 1.27 | 161 | +0.009 | +0.003 | 0.062 -> 0.024 (0.025) | 1.49 vs 5.81 / 1.19 vs 4.11 / 0.050 vs 0.162 |
+| E40 L27 worm3 | 0.53 -> 0.45 | 213 | 0.000 | +0.002 | 0.022 -> 0.010 (0.011) | 0.45 vs 1.26 / 0.36 vs 1.11 / 0.073 vs 0.359 |
+| E40 L27 worm4 | 0.60 -> 0.50 | 176 | +0.003 | +0.001 | 0.027 -> 0.011 (0.015) | 0.51 vs 2.24 / 0.36 vs 1.24 / 0.058 vs 0.142 |
+| dual 4_9 worm5 | 1.20 -> 1.03 | 110 | -0.016 | +0.008 | 0.081 -> 0.032 (0.022) | 1.47 vs 1.60 / 0.73 vs 1.19 / -0.014 vs 0.142 |
+| dual 4_9 worm6 | 0.76 -> 0.69 | 189 | +0.002 | +0.003 | 0.045 -> 0.023 (0.014) | 0.71 vs 2.20 / 0.84 vs 2.33 / 0.066 vs 0.257 |
+| dual worm9 | 0.89 -> 0.84 | 121 | -0.009 | +0.006 | 0.037 -> 0.019 (0.018) | 0.91 vs 1.51 / 0.44 vs 0.50 / 0.309 vs 0.386 |
+| dual worm10 | 0.75 -> 0.67 | 176 | +0.006 | +0.004 | 0.023 -> 0.011 (0.011) | 0.66 vs 2.67 / 0.47 vs 1.96 / 0.254 vs 0.370 |
+
+(final1 = cutov for L24 worm6 and worm13.) On the same neurons the large steps drop in 9/9 (-5 to -37%), the
+crosstalk of the same pairs is unchanged (within +-0.016, median +0.002), and the switch steps are at the control level
+in 7/9 (dual 4_9 worm5 / worm6: 1.5x control, from 3-4x). Against tiles, flow now has fewer large steps, fewer large
+steps on the matched neurons (9/9; was 7/9) and lower near crosstalk in 9/9. The summary-table crosstalk of L24 worm6
+rose (0.099 -> 0.148) only because the neuron set changed (23 pairs; on the same pairs +0.001). Neurons present >= 90%
+are equal or higher (dual 4_9 worm5 41 -> 55): where one run lacks a neuron the other run's trace fills in.
+
+What is left: fragmented identities. Each run segments its own reference, and neurons dim (inactive) in a run's
+reference are not segmented there (see "Why masks fail to link"): unlinked masks have no unlinked partner within 4 px
+in the other run (0-4 per boundary). Neurons present >= 90%: 94 (L24 worm6, 425 global identities), 145 (worm13, 236),
+55 (dual 4_9 worm5, 490). L24 worm6 volumes 674-676: almost no masks in either run (gated twitch); links_04 = 110.
+
+## Carrying unlinked neurons into the runs that did not segment them (2026-12-05)
+
+Scripts: `flow_tests/frag_stats.py`, `unlinked_near.py`, `carry_test.py` / `carry_test3.py` (carry accuracy),
+`carry_dry.py` (counts, nothing written), `carry_validate.py` (leave-one-out traces).
+
+Fragments that look like one neuron segmented again later at the same place (an identity ending and another starting
+within 3 px, overlapping < 20%) are rare (0-5 pairs per recording), and an unlinked mask has an unlinked mask of the
+other run within 4 px at its switch in 0-4 cases per boundary. So the identities end because the other run did not
+segment the neuron (dim / inactive in that reference), not because a link was missed: the fix is to keep tracking the
+neuron there, not a better linker.
+
+Accuracy of carrying with the flow alone (`RunFlow`: each run's saved window / slab fields, every 4th px, float16;
+applied to a run's own masks they reproduce its saved shifts to 0.01-0.06 px median), on the neurons both runs
+segmented (carried place vs the segmented centroid; the segmented centroids themselves differ by ~0.3 px between runs):
+
+| hops | worm13 xy median / p90 / > 2 px | z > 1 plane | L24 worm6 > 2 px | dual 4_9 worm5 > 2 px |
+|---|---|---|---|---|
+| 1 | 0.31 / 0.91 / 2% | 6% | 9% | 21% |
+| 2 | 0.51 / 1.59 / 7% | 14% | 20% | 41% |
+| 3 | 0.69 / 2.28 / 13% | 21% | 33% | 54% |
+
+The errors are local and come in groups: Spearman 0.26-0.52 between a landmark's error and its 6 neighbours' median
+error; where the neighbours agree to < 1 px only 1.4-3.3% are > 2 px off (10% on dual 4_9 worm5), where they are off
+by >= 2 px 60-68%. L24 worm6 boundary 4 (the twitch at volume 675) has 42% > 2 px. Correcting by the neighbours'
+median residual helps little (L24 > 2 px 10.4 -> 7.1%), but their agreement is a good gate.
+
+`carry_unlinked_masks` (option `segment_carry_runs`, default 0 = off): forward and backward hops (median over 9
+volumes around the switch), corrected by the 6 nearest landmarks' median residual, gated on their median error < 1 px
+(`segment_carry_max_landmark_error`), up to `segment_carry_runs` hops from the nearest run that segmented the neuron;
+the neuron's shared shape goes into the run's shared reference masks on free voxels if >= half of it is free; it moves
+with the run's flow (`carried_mask_motion`: gate = twitch flags and the median quality of the 3 nearest own masks).
+
+Leave-one-out (`carry_validate.py`: neurons both runs segmented, carried from run k-1 into k as if k had not segmented
+them, the neuron itself left out of the landmarks; red sums over run k's stitched range vs the neuron's own shape in k):
+
+| | n | voxel IoU | trace corr median / p10 | high-passed corr median / p10 | level ratio median / p10 |
+|---|---|---|---|---|---|
+| worm13, gate passed | 222 | 0.77 | 0.973 / 0.83 | 0.86 / 0.57 | 1.00 / 0.95 |
+| worm13, gate failed | 123 | 0.79 | 0.980 / 0.89 | 0.89 / 0.60 | 1.00 / 0.97 |
+| L24 worm6, gate passed | 172 | 0.77 | 0.985 / 0.85 | 0.89 / 0.51 | 1.00 / 0.94 |
+| L24 worm6, gate failed | 135 | 0.76 | 0.973 / 0.65 | 0.85 / 0.37 | 1.00 / 0.77 |
+
+Dry runs (2 hops, gate 1 px; 1.5 px changes little): neurons covering >= 90% of the volumes worm13 144 -> 159 (of 236
+identities), L24 worm6 94 -> 97, dual 4_9 worm5 103 -> 113, dual worm10 147 -> 162; carried masks per run 5-19
+(worm13: 82 placed, 48 hops refused, 19 not placed for lack of room). Step 1: +15-30 s.
+
+End to end on worm13 (steps 1 + 4, `segment_carry_runs: 2`; carry2 = carried shapes on all free voxels, carry3 = with
+a 1-px in-plane gap to the other masks, now the default of `carry_unlinked_masks`):
+
+| worm13 | blend2 | carry2 | carry3 |
+|---|---|---|---|
+| neurons present >= 90% | 145 | 163 | 157 |
+| large steps, all neurons present >= 50% | 1.49 | 2.26 | 1.83 |
+| large steps, the same 169-171 neurons as blend2 | 1.28 / 1.30 | 1.34 | **1.30** |
+| large steps, neurons matched to tiles | 1.19 | 1.43 | 1.19 |
+| near / far crosstalk, same pairs | | +0.000 / +0.000 | +0.000 / +0.000 |
+| carried neurons: steps in carried / native parts | | 8.1% / 5.8% | 5.7% / 4.5% |
+| switch p90 (control) | 0.024 (0.025) | 0.026 (0.027) | 0.026 (0.026) |
+
+- Without the gap the carried masks overlapped the run's own masks after 1-px moves (both move by the same field but
+  rounded differently): the own masks' traces got 4% more steps. With the gap the own masks are unchanged.
+- The large steps over all neurons rise because the carried neurons are dim (relative noise is larger): they step
+  4.5% per 100 volumes where they are segmented, against ~1.3% for the others; the carried parts step a little more
+  (5.7%). The summary metric now includes 48 such neurons (presence >= 50%) instead of 21.
+
+carry3 (snapshot `dlc_for_wbfm_flow2_snap_carry3`) on four recordings, against blend2 (`flow_tests/carry_summary.py`,
+`paired_versions.py`):
+
+| recording | carried masks | neurons >= 90% | same neurons, large steps | carried neurons: steps carried / native parts | same-pair crosstalk | switch p90 (control) |
+|---|---|---|---|---|---|---|
+| L21 worm13 | 77 | 145 -> 157 | 1.298 -> 1.298 | 5.7% / 4.5% | +0.000 | 0.026 (0.026) |
+| L24 worm6 | 68 (422 hops refused) | 94 -> 96 | 2.475 -> 2.500 | 7.2% / 7.6% | +0.000 | 0.032 (0.030) |
+| dual 4_9 worm5 | 79 (479 refused) | 55 -> 56 | 1.390 -> 1.409 | 2.3% / 4.2% | +0.000 | 0.032 (0.021) |
+| E40 L27 worm4 | 39 | 170 -> 174 | 0.503 -> 0.508 | 1.3% / 1.5% | +0.000 | 0.011 (0.016) |
+
+- The own neurons' traces are unchanged (within 1.5%), the crosstalk of the same pairs too, and the carried parts of
+  the traces are as clean as the same neurons' segmented parts. The gain is small except on worm13: +1 to +12 neurons
+  that cover >= 90% of the recording.
+- On the degraded recordings most hops are refused: L24 worm6 (the 24 px jump at volume 674; landmark error 2.7 px at
+  that boundary) 255 for too few landmarks near the mask (< 3 within 30 px and 2 planes), 104 without a usable volume
+  at the switch (gated); dual 4_9 worm5 (the tail moving next to the head) similar. That is the intended behaviour.
+- The summary metric "large steps over all neurons present >= 50%" rises (worm13 1.49 -> 1.83) only because it then
+  includes dim neurons, whose traces step more wherever they are tracked.
+
+Decision for now: `segment_carry_runs` stays an option, default 0 (it changes which neurons enter population analyses;
+the user should decide). The 561 figures are made from blend2 (no carry); the four projects were put back to blend2
+(`rep_overlap/restore_blend2.sh`, steps 1 + 4 with snapshot blend2, traces checked identical to versions/blend2).
+
+## Sub-pixel mask sums (offline only, 2026-12-05)
+
+Large steps coincide 3-5x more often than chance with a 1-px move of the mask (the rounded shift changes). Test
+(`flow_tests/subpix_test.py`): each run's shared shapes moved by its saved shifts, red summed (a) at the rounded shift
+(as the pipeline, without its overlap check) or (b) bilinear in xy (the sums at the four integer shifts around the
+fractional one, weighted: the image sampled at the fractional position); z rounded; runs crossfaded.
+
+| recording | large steps rounded -> bilinear | same-pair crosstalk change 8-12 px / 15-30 px |
+|---|---|---|
+| E40 L27 worm3 | 0.300 -> 0.235 (-22%) | +0.015 / +0.014 |
+| dual worm10 | 0.600 -> 0.487 (-19%) | +0.043 / +0.032 |
+| dual E20 worm9 | 0.055 -> 0.053 | +0.018 / +0.004 |
+| dual 4_9 worm6 | 0.598 -> 0.571 (-5%) | +0.032 / +0.003 |
+
+The steps drop by up to a fifth (the 1-px moves become gradual; the total change over the move stays), but near pairs
+correlate 0.00-0.03 more than far pairs afterwards: the bilinear sum reaches up to a pixel beyond the rounded mask, into
+the contact gap and the neighbour's edge. Not implemented in the pipeline; an option to weigh (e.g. with the shapes
+eroded by a pixel for the sums) if the steps matter more than the crosstalk. Implementation sketch: in
+`blend_segment_traces`, over every volume of every run, the per-label fractional part of the saved shifts
+(mask_shifts.npz; carried masks' shifts would have to be saved by step 1) and 4 gathers per labelled voxel.
+
+## All 25 recordings with the 561 laser, blend2 (2026-12-05)
+
+The 16 not in the representative set (`flow_tests/flow_all`, snapshot blend2: 7 run fresh, 9 first run with final1 and
+then again with blend2 from their cached segment runs; `flow_all/summary_blend2.csv`, rep_summary.py against the tiles
+project each copy was made from):
+
+- Large steps lower than tiles in 16/16 (tiles 1.0-5.8, flow 0.03-2.6), on the matched neurons 16/16, near crosstalk
+  16/16 (tiles 0.14-0.43, flow 0.01-0.16). Dropout volumes: dual E20 L11 worm8 119 -> 3, L21 worm1 26 -> 1.
+- Switch steps at the control level in 15/16; L21 worm10 p90 0.054 vs control 0.026 is activity: at switches 1-3
+  the two runs' sums of the stepping neurons are identical (same voxels) and fall smoothly over ~15 volumes (calcium
+  decays of a population event; signed: mostly down at 225 and 375, up at 525), not a mask change.
+- Neurons present >= 90%: flow lower than tiles in 9/16 (by 4-26; dual E20 L11 worm8 52 -> 30, L24 worm5 150 -> 124,
+  L21 worm5 146 -> 125), higher in 7/16 (L21 worm1 50 -> 116). The identities that end where a run did not segment the
+  neuron (see the carry section) are the main cost of the flow runs; `segment_carry_runs` recovers part of it.
+
+## Where flow loses neurons, and carry v4 (2026-12-05)
+
+Flow has fewer neurons present >= 90% than tiles in 9/16 batch recordings (`flow_tests/loss_cause.py`,
+`frag_pairs.py`, `carry_bound.py`):
+- The missing volumes of the neurons present 50-90% are almost all whole runs whose identity set lacks the neuron
+  (typically 2 of 6-13 runs; L24 worm5 16879 volumes vs 418 gated inside runs that have it). Exception: dual E20 L11
+  worm8, 6152 vs 4789.
+- Hardly ever a missed link: complementary fragments within 3 px: 0-7 pairs per recording, none reaching 90% together.
+  Each run picks its own 220 objects and marginal (dim) neurons drop in and out.
+- Upper bound of carry (every unlinked neuron carried into all runs within 2 hops, no gate): L24 worm5 122 -> 164
+  (tiles 150), L21 worm5 121 -> 153 (tiles 146), L21 worm10 123 -> 166 (tiles 130); +5 to +43 over the 16.
+- carry3 reached a small part of that (dry run, L21 worm5: 52 carried of ~170 candidates; 41 refused for < 3
+  landmarks within 30 px, 16 by the landmark error, 18 crowded).
+
+Leave-one-out on the linked neurons, 1 hop (`gate_loo.py`, `gate_radius.py`, `template_loo.py`; L24 worm5, L21
+worm5, L21 worm10, dual E20 L11 worm8):
+- The landmark correction makes the place worse in every group: > 2 px from the segmented place where the gate
+  passes 4.7 -> 6.1%, 5.0 -> 6.5%, 4.6 -> 5.9%, 7.9 -> 9.9% (flow only -> corrected). The magnitude of the
+  neighbours' residuals is a useful gate; their median as a correction mostly adds their own centroid jitter.
+- Landmark radius 60 px / +-3 planes instead of 30 / +-2: 86-89% of the neurons pass (57-68%), > 2 px in 4.4-7.0%
+  (4.6-5.0%); the refused ones > 2 px in 22-27%. Few landmarks: 3-5% (dual E20 worm8 19%).
+- A spread gate (median |residual - their median|) is no better than the magnitude.
+- Template refinement (the neuron's patch in run a's reference mean matched in run b's, +-3 px, NCC, parabola
+  sub-pixel): > 2 px 8.5 -> 6.5% but > 1 px 22.7 -> 27.2%; as a hybrid (template only where it disagrees with the
+  flow by > T px) 7.2-7.9% / 22.5-23.5%. Not used.
+
+carry v4 = flow-only place, gate radius 60 px / +-3 planes (`landmark_correction` option, default off). Dry run
+(carried, neurons covering >= 90% of the volumes from the identity sets: native -> carry):
+
+| recording | carry3 | carry v4 |
+|---|---|---|
+| L21 worm13 | 145 -> 157 (e2e) | 101 carried, 144 -> 158 |
+| L21 worm5 | 52 carried, 121 -> 125 | 74 carried, 121 -> 127 |
+| L24 worm5 | 49 carried, 122 -> 128 | 88 carried, 122 -> 130 |
+| L21 worm10 | | 81 carried, 123 -> 130 |
+| dual E20 L11 worm8 | | 197 carried, 66 -> 69 |
+
+The remaining refusals are mostly crowded (31-63): a run's own masks hold >= 50% of the carried shape's voxels
+(with min_free 0.3 or without the contact gap only 8-14 more pass). End to end on four recordings: `run_carry4.sh`.
+
+### Linking across runs that lack the neuron (gap links, 2026-12-05)
+
+Of the carried masks not placed for lack of room, 7-13 per recording (L21 worm5, L24 worm5, worm13) were blocked by
+another carried mask whose identity never shares a run with theirs: one neuron, two identities on either side of a
+run that did not segment it (links are only made between neighbouring runs). `link_across_gaps` (run before the
+carry when segment_carry_runs > 0; carry_kwargs gap_links=False: off): a neuron of run a that a + 1 lacks is
+carried with the flow up to carry_runs runs on; where it lands within 2 px / 1 plane of exactly one neuron whose
+identity never shares a run with its own, and that one carried back lands on it the same way, the identities are
+joined (then renumbered 1..n; segments.npz gap_links: the joined identities). Dry runs (`gaplink_check.py`,
+`gaplink_dry.py`): 3-8 pairs (median 1.0-1.5 px, none ambiguous) in the four batch recordings; neurons covering
+>= 90% of the volumes with carry + joins vs carry alone: L21 worm5 129 / 127, L24 worm5 135 / 130, L21 worm10 136 /
+130, worm13 160 / 158. Dual E20 L11 worm8: 37 joins, >= 75% 74 -> 80 (joins alone). End to end (carry5 = carry v4 +
+gap links): `run_carry4.sh` (runs carry5).
+
+Neuron counts at the 561 analysis' threshold (present >= 75%, calc_default_traces), flow (blend2) vs tiles, all 25
+recordings: flow >= tiles in 12, median difference -2 (at 90%: -4). Largest losses: dual E20 L11 worm8 68 -> 39,
+L24 worm6 126 -> 96, dual 4_9 worm5 127 -> 102, L24 worm5 178 -> 164; largest gains L21 worm1 73 -> 131, E40 L26
+worm1 148 -> 178, L21 worm2 132 -> 159.
+
+L24 worm6 (126 -> 96) is one boundary (runs 3 -> 4: 110 of 185 masks linked, median IoU 0.62, elsewhere 151-168
+and 0.75-0.82): a posture change at volume ~680, in the middle of the overlap (each run's mask quality 0.99 -> 0.91
+on the far side of it). The field of view has a second cluster of neurons (x 280-380) besides the head (x 150-250),
+joined by cords; the head shifts ~25 px (the flow follows it: linked neurons' residual 0.1-0.3 px) but the second
+cluster moves and deforms on its own: of its neurons 5 are linked, 79 / 75 unlinked on either side, with no
+counterpart within 25 px of the carried places and no common translation (best of +-50 px: 5 matches). Neither
+carry nor gap links can recover it; re-ID (segment_link_reid: SuperGlue + Barlow) on such a boundary is untested.
+
+### Motion artifacts: traces vs the worm's movement, all 25 recordings (blend2, 2026-12-05)
+
+`flow_tests/motion_corr.py`: per neuron (present >= 75%), Spearman correlation of |diff log F| (red sum) with the
+speed (median over neurons of the centroid displacement per volume), and |diff log F| in the 5% fastest volumes
+relative to the rest. Each method's masks give a speed of their own, so both were used:
+
+| speed from | flow's correlation lower than tiles' | median difference | fast-volume ratio lower |
+|---|---|---|---|
+| tiles tracks | 25 / 25 | -0.074 (tiles 0.07-0.34, flow 0.03-0.29) | 24 / 25 |
+| flow tracks | 15 / 25 | ~0 | 14 / 25 |
+
+Tiles traces follow the tiles masks' jumps (worm13 0.21 vs flow 0.04; L24 worm6 0.22 vs 0.07); against the flow's
+motion both methods respond alike. No sign of motion artifacts added by flow; the largest correlations are in
+recordings where both methods show them (E40 L27 worm3 0.29-0.34, dual 4_9 worm5 / worm6, dual E40 L27 worm9 /
+worm10), consistent with activity that goes with movement. Exception: dual E40 L27 worm9 with the flow speed (flow
+0.28, tiles 0.19; with the tiles speed 0.17 vs 0.22).
+
+Dual E20 L11 4_9 worm8 (fewest neurons with both methods: present >= 75% tiles 68, flow 39): 41% of the neuron-volumes
+inside runs that have the neuron are left out by the twitch gate (nearest tile's single-volume match quality < 0.9 or
+residual > 1.5 px); mask quality is fine (< 0.5 in 1.5%). The share of tiles with quality < 0.8 changes from 0 to
+48% between consecutive volumes (not constant, as noise would be): a worm that twitches throughout (tiles: 119
+dropout volumes). Working as designed; a lower bar for the twitch gate would keep more of it, at the cost of
+placing masks from window shifts in volumes with local motion.
+Re-ID on that boundary (`flow_tests/reid_boundary.py`, segment_link_reid's rule: both methods agree): 11 links added
+to the 110 IoU links (SuperGlue alone >= 4 votes on 44 pairs of IoU-unlinked masks, Barlow >= 5 on 13), none
+replaced, 8 flagged; ~4 min. A candidate: re-ID only at boundaries where IoU links few of the masks (here 59%,
+elsewhere 80-95%). Unchecked by eye.
+
+### Carrying further (eats-worm comparison) and multi-hop accuracy (2026-12-05)
+
+eats-worm (focolab; `Threads.py` Spool.reel) keeps every track alive: a neuron not detected in a frame moves by
+the mean displacement of all neurons matched in that frame (one global "flocking" vector; greedy nearest-neighbour
+matching to predictions within blob_merge_dist_thresh = 6 px). The flow carry here is the local version (flow
+fields every 4 px), limited to max_runs hops with a landmark gate. More hops (carry v4 dry runs, neurons covering
+>= 90% from the identity sets): L21 worm5 127 / 131 / 137 with 2 / 3 / 6 hops; dual 4_9 worm5 115 / 116 (3 / 6).
+
+But the carried place drifts like a random walk (`multihop_loo.py`: neurons segmented in runs j and j + h carried
+from j through the runs between as if absent there; flow only, no gate). Median xy error / > 2 px after h hops:
+
+| recording | 1 | 2 | 3 | 4 | z > 1 plane, 4 hops |
+|---|---|---|---|---|---|
+| L24 worm5 | 0.59 / 8% | 0.89 / 15% | 1.11 / 20% | 1.28 / 25% | 21% |
+| L21 worm5 | 0.62 / 9% | 0.96 / 15% | 1.09 / 20% | 1.18 / 23% | 17% |
+| L21 worm9 | 0.50 / 4% | 0.74 / 9% | 0.92 / 14% | 1.01 / 14% | 7% |
+| dual 4_9 worm5 | 0.96 / 32% | 2.09 / 52% | 2.90 / 62% | 3.57 / 74% | 40% |
+
+Re-anchoring on the image at each hop (the neuron's patch in its own run's reference mean matched in the target
+run's, +-3 px, yx only) does not stop it in the good recordings (median 0.73-0.83 at 1 hop, similar > 2 px later)
+and helps partly in dual 4_9 worm5 (4 hops 3.6 -> 2.9 px). So max_runs stays 2; carrying further needs a detector
+that anchors on the image in z as well (the Barlow embedding detector being prototyped:
+`flow_tests/barlow_detector/`). The tail cluster of L24 worm6 (the boundary above) is blurred in the references
+(user, 2026-12-05): its neurons are not worth recovering.
+
+### Max-projection check of the motion correction (2026-12-05)
+
+`flow_tests/maxproj_diag.py` -> `flow_tests/maxproj/<project>.png`, `blur_summary.csv`. Per run: max projections of
+the raw mean over the run (every 5th volume), the corrected mean (ref_mean.npy: every volume of the run warped into
+the reference with the flow, averaged over volumes with good tile quality), and the raw mean of 20 volumes at the
+run middle. Blur map: per 16 px block with signal, the neuron-scale structure (DoG sigma 1-3) of the corrected
+mean relative to the middle mean (< 1: blurred; > 1 where the middle window itself moved).
+- L21 worm5, worm13: corrected / middle 0.98-1.08 (median per run), raw 0.40-0.77: motion fully corrected.
+- L24 worm6: head sharp in every run; the tail cluster is smeared / ghosted in the corrected mean of runs 3-5
+  (p10 of the map 0.81-0.84, vs 0.95-0.98 in runs 1 and 7): the tail moves on its own and the flow does not
+  follow it.
+- dual 4_9 worm5: runs 0-1 0.93 (p10 0.83-0.86).
+All 25 recordings (175 runs): corrected / middle median per recording 0.98-1.03 (dual E20 1.13-1.29: noisy middle
+windows); 10 runs have a 10th percentile < 0.85. Worst: E40 L27 worm3 run 0 (0.57: its middle window moves, the
+corrected mean is sharp: the metric fails when the middle window is not still), L21 worm10 runs 1 / 4 / 2 (0.67 /
+0.74 / 0.82: the tail cluster smeared, run 4 with a folded warp artifact; head sharp), dual 4_9 worm5 run 0 (0.69),
+dual E40 L27 worm10 run 4 (0.73), L24 worm6 runs 3-5 (tail). The recurring failure is a tail that moves on its
+own (fast, also within a volume: stripes in the raw middle mean of L21 worm10 run 0). Idea: a per-neuron QC flag
+from the local blur map of its run (neurons in blocks < ~0.8 flagged / left out), with the run's own reference
+window as the sharp reference instead of the raw middle.
+
+## 561 figures from the flow projects (blend2, all 25; 2026-12-05)
+
+`505_laser_wavelength/paper_figure_notebooks/fig_561_comparison-{const_hp100,const}-flow/` (LASER561_SEGMENTATION=flow;
+`batch_scripts/figures_flow.sh` + `figures_flow_pass2.sh`: the activity check needs pc1_drift_scores.csv first).
+Same 20 + 5 recordings in the statistics, same 3 inactive (dual E40 L27 worm9 / worm10, dual E20 L11 worm8).
+561 (full) vs 488, medians (Mann-Whitney p), tiles -> flow:
+
+| metric | const_hp100 tiles | flow | const tiles | flow | 488 |
+|---|---|---|---|---|---|
+| fraction of power in band | 0.284 (6e-4) | 0.282 (1e-4) | 0.229 (<1e-4) | 0.225 (<1e-4) | 0.41 |
+| f50 (Hz) | 0.0019 (2e-4) | 0.0040 (<1e-4) | 0.0016 | 0.0028 | 0.0082 |
+| PC1 variance explained | 0.376 (0.009) | 0.444 (0.22) | 0.379 (0.005) | 0.426 (0.13) | 0.54 |
+| PC1 participation ratio | 11.6 (0.04) | 13.1 (0.16) | 5.8 (0.036) | 14.7 (0.46) | 18.4 |
+| fraction of neurons PC1 r2 >= 0.2 | 0.285 (0.005) | 0.340 (0.063) | 0.290 (0.004) | 0.364 (0.081) | 0.45 |
+| fraction PC1+2 r2 >= 0.4 | 0.246 (<1e-4) | 0.297 (0.002) | 0.314 (0.003) | 0.371 (0.019) | 0.45 |
+| neurons | 158.5 | 160.5 | | | 124 |
+
+- The spectral result stands: 561 has less power in the band and a much lower f50 than 488 / 505 with both
+  segmentations. f50 roughly doubles with flow (tiles: f50 0.0000-0.0007 in 9 of 25 recordings, power piled at the
+  lowest frequencies by steps).
+- The population-structure results weaken: PC1 variance explained, its participation ratio and the fraction of
+  neurons on PC1 are no longer significantly lower than 488 (p 0.06-0.46); PC1+2 r2 >= 0.4 still is. 561+488 PC1
+  participation ratio tiles 6.0 -> flow 19.2 (488: 18.4): with tiles PC1 was carried by a few neurons (steps).
+
+### Shorter runs for the tails (2026-12-05, running)
+
+The tails move more than the head and on their own (L24 worm6, L21 worm10). The flow is estimated per 5-volume window
+and chained window to window from each run's middle out to +-150 volumes (runs of 300). Halving the runs
+(segment_volumes 75, overlap 75: runs of 150 every 75) halves the chain and keeps every volume closer to its
+reference. Config-only copies in `flow_tests/short_runs/` (L24 worm6, L21 worm10; otherwise the blend2 config),
+steps 1 + 4 with snapshot blend2. To compare with blend2: max-projection blur maps (tails), neuron counts, large
+steps, switch steps, crosstalk.
+
+## Chaining the flow along a similarity tree + a direct match to the reference (2026-12-05)
+
+The chained window flow is the dense counterpart of tracklets: consecutive windows are matched, and an error at one
+step (a twitch, a blurred window) is passed on to every later window. As in the original pipeline (tracklets from
+adjacent matches, cut where not confident, re-identified with the time-independent template match), two options
+(`flow_chain: tree`, `flow_refine: true`; utils_reference_segmentation_flow.window_tree / refine_to_anchor):
+- tree: chain along a minimum spanning tree of the windows (edge weight 1 - NCC of the downsampled flow inputs, all
+  pairs), rooted at the anchor. A twitch window becomes a leaf; the windows after it attach to the most similar one.
+  Same number of Farneback calls as the time chain.
+- refine: every window, warped with its chained field, matched directly to the anchor window (2 pyramid levels),
+  the residual composed with the chain. One more Farneback per window.
+
+Offline (`flow_tests/flow_variants.py`, MIPs only, one run each): NCC of every warped single volume with the reference
+per 64 px tile; 10th percentile over volume-tiles (fraction below 0.5):
+
+| run | w5 time chain (current) | w5 + refine | w5 tree | w5 tree + refine | w2 + refine | w1 + refine | w1 tree + refine |
+|---|---|---|---|---|---|---|---|
+| L21 worm10 run 1 | 0.78 (8.8%) | 0.83 | 0.94 | 0.95 (1.5%) | 0.95 | 0.95 | 0.97 (0%) |
+| L21 worm10 run 2 | 0.92 (4.4%) | 0.95 | 0.96 | 0.97 (1.4%) | 0.96 | 0.97 | 0.98 (0%) |
+| L21 worm10 run 4 | 0.81 (9.5%) | 0.81 | 0.98 | 0.98 (0.8%) | 0.87 | 0.96 | 0.98 (0%) |
+| L24 worm6 run 3 | 0.43 (10.4%) | 0.58 | 0.51 | 0.73 (4.0%) | 0.77 | 0.89 | 0.97 (0.9%) |
+| L24 worm6 run 4 | 0.63 (8.9%) | 0.83 | 0.75 | 0.83 (3.4%) | 0.85 | 0.96 | 0.97 (0.8%) |
+| L24 worm6 run 5 | 0.95 | 0.95 | 0.96 | 0.96 | 0.95 | 0.96 | 0.97 |
+| worm13 run 2 (calm) | 0.97 (0%) | 0.98 | 0.97 | 0.98 | 0.98 | 0.97 | 0.98 |
+
+Time per 300-volume run (MIP only, 4 threads): w5 9 s, w5 tree + refine 17 s, w2 42 s, w1 85 s. The corrected mean
+is sharper with shorter windows where the worm moves (L24 worm6 run 4: DoG / signal +11% with w1).
+- tree + refine fixes most of L21 worm10 at no real cost; calm runs are unchanged.
+- L24 worm6 runs 3-4 (independent tail motion, the posture change) also need time resolution: w1 tree + refine
+  0.97 vs 0.73 / 0.83. Next: windows adapted to the motion (single volumes only where a window's volumes disagree),
+  rather than w1 everywhere.
+- End to end (running): `flow_tests/tree_runs/` (L24 worm6, L21 worm10; blend2 config + tree + refine; snapshot
+  dlc_for_wbfm_flow2_snap_tree).
+
+## carry5 end to end (carry v4 + gap links; 2026-12-05)
+
+Four recordings, snapshot dlc_for_wbfm_flow2_snap_carry5 (segment_carry_runs 2), vs blend2 (versions/blend2, carry5):
+
+| recording | >= 75% blend2 -> carry5 | >= 90% | same neurons: big steps | near / far xtalk change |
+|---|---|---|---|---|
+| L21 worm5 | 142 -> 159 | 125 -> 135 | 2.28 -> 2.29 | 0 / 0 |
+| worm13 | 157 -> 179 | 145 -> 162 | 1.20 -> 1.19 | 0 / 0 |
+| L21 worm10 | 137 -> 142 | 123 -> 132 | 2.44 -> 2.44 | 0 / 0 |
+| L24 worm5 | 164 -> 175 | 124 -> 135 | 2.54 -> 2.59 | 0 / 0 |
+
+Switch steps unchanged (L21 worm10's p90 0.057 was 0.054 in blend2: activity). The neurons gained at 75%
+(`flow_tests/carry_gain.py`, carry_gain.csv) have about twice the big steps of the others (worm5 3.2 vs 2.2%, worm13
+4.3 vs 1.1%, L24 worm5 4.2 vs 2.5%; L21 worm10 2.0 vs 2.4%), mostly in the carried volumes (worm13 4.5% there vs
+1.7% in their own runs), with no more crosstalk (near 0.016 / 0.046 / 0.119 / 0.068 vs 0.009 / 0.055 / 0.113 /
+0.103 for the others). A carried mask is the shape of another run at the flow's place, not an object of its own run:
+the StarDist rescue (segment_carry_rescue_prob) is meant for that. The four projects are put back to blend2
+(`flow_tests/restore_blend2.sh`; the 561 figures were made from blend2).
+
+## Max-projection check in the pipeline (2026-12-05)
+
+Step 1 (flow model) now writes the motion-correction check itself
+(reference_segmentation_diagnostics.maxproj_check / save_maxproj_diagnostic):
+- per run, `maxproj.npz`: max projections of the corrected mean (= ref_mean), of the uncorrected mean of the run and of
+  the uncorrected mean of the 20 volumes around the run middle (both summed in the reference pass: no extra reading),
+  and the blur map (DoG structure per 16 px block, corrected / middle; ~1 corrected, < 1 blurred);
+- at the end of step 1, `reference_segmentation/diagnostics/maxproj.png` (a row per run: uncorrected, corrected,
+  middle, blur map) and `maxproj_summary.csv` (median / 10th percentile per run); the log gives the worst run.
+Projects from before this: `flow_tests/maxproj_diag.py` (reads the volumes again).
+
+### End to end: 150-volume runs vs tree + refine (300-volume runs), L21 worm10 and L24 worm6
+
+`flow_tests/compare_variants.py` (variants_compare.csv; matched = same neuron by position < 2 px, both present >= 50%)
+and `maxproj_diag2.py` (blur_variants.csv; 10th percentile of the blur map per run). Baseline: versions/blend2.
+
+| | L21 worm10 blend2 | 150-vol runs | tree + refine | L24 worm6 blend2 | 150-vol runs | tree + refine |
+|---|---|---|---|---|---|---|
+| runs | 6 | 12 | 6 | 8 | 17 | 8 |
+| blur p10, worst runs | 0.67, 0.74, 0.82 | 0.82, 0.85, 0.89 | 0.92, 0.94, 0.96 | 0.81, 0.82, 0.84 | 0.79*, 0.85, 0.92 | 0.81, 0.84, 0.91 |
+| neurons >= 75% / 90% | 137 / 123 | 131 / 117 | 156 / 122 | 96 / 94 | 98 / 95 | 112 / 103 |
+| big steps (all, %) | 2.43 | 2.15 | 2.46 | 2.59 | 2.39 | 3.40 |
+| big steps, matched (base -> variant) | | 2.27 -> 1.96 | 2.32 -> 2.26 | | 2.31 -> 2.26 | 2.47 -> 2.52 |
+| near xtalk, matched pairs (base -> variant) | | 0.106 -> 0.133 | 0.100 -> 0.107 | | 0.137 -> 0.202 | 0.092 -> 0.057 |
+| switch / control step p90 | 0.034 / 0.019 | 0.020 / 0.023 | 0.033 / 0.019 | 0.022 / 0.020 | 0.024 / 0.024 | 0.025 / 0.023 |
+
+(* the middle volumes of that run move: blur ratio median 1.21, unreliable.)
+- 150-volume runs remove most tail blur but raise near crosstalk on the same pairs (+0.03, +0.07): each reference
+  averages half the volumes, so the masks are less precise. Not adopted.
+- tree + refine: L21 worm10's tail fixed with 300-volume runs, +19 neurons at 75%, crosstalk unchanged. L24 worm6's
+  tail (runs 3-4) still blurred, as the offline test predicted (needs time resolution: adaptive, running).
+
+### End to end: adaptive time resolution (flow_adaptive_step 2.0, tree + refine, 300-volume runs)
+
+Snapshot dlc_for_wbfm_flow2_snap_adaptive, `flow_tests/adapt_runs/`. 23-41 of 60 blocks split per run (L24 worm6),
+7-41 (L21 worm10). Step 1 took 56 / 83 min (two in parallel; tree + refine 35 / 49 min).
+Built-in max-projection check (diagnostics/maxproj_summary.csv), 10th percentile per run:
+L21 worm10 0.94-0.97 (blend2 0.67-0.96), L24 worm6 0.95-0.98 (blend2 0.81-0.98; run 0 median 1.37: moving middle).
+
+| | L21 worm10 blend2 | adaptive | L24 worm6 blend2 | adaptive |
+|---|---|---|---|---|
+| neurons >= 75% / 90% | 137 / 123 | 159 / 149 | 96 / 94 | 142 / 134 |
+| matched: big steps | 2.35 | 2.29 | 2.38 | 2.54 |
+| matched pairs: near / far xtalk | 0.101 / 0.070 | 0.100 / 0.053 | 0.095 / 0.078 | 0.054 / 0.067 |
+| big steps, all neurons >= 50% | 2.43 | 3.07 | 2.59 | 3.52 |
+
+The higher overall step rate (`new_neuron_steps.py`, `sync_check.py`): the new neurons step more (6.7% / 5.0% vs 2.3% /
+2.8%); in L21 worm10 they are the tail (30 of 32 in the last x quintile, where blend2 had 5 neurons, also stepping
+4.6%). Steps shared by > 10% of neurons in one volume: L24 worm6 54 volumes (blend2 9), in motion bouts (speed
+0.59 vs 0.04 px / volume), mostly downward, where blend2 had gated 39% of the neurons. On the same neuron-volumes
+(both measured) the step rates are equal: motion-bout volumes 8.1% blend2 vs 7.7% adaptive (L21 worm10 11.9 vs 12.1%),
+elsewhere 2.25 vs 2.17% (1.70 vs 1.62%). The extra steps are in neuron-volumes blend2 left out (11.6% / 17.0%):
+adaptive registers the motion bouts well enough to pass the gate, and those volumes have intensity changes with
+either method (activity during movement, or blur within a volume). Not an artifact of the motion model; whether to
+keep motion bouts is a trace-level choice (a speed flag).
+
+## As sharp as one volume? (2026-12-05)
+
+Model recap: xy = dense Farneback flow per pixel (window 9 px), on the max projections of 6 overlapping slabs of ~7
+of the 24 planes, interpolated per plane (+ a whole-field jump offset per volume); z = one rigid shift per 128 px tile
+(stride 64) and window, interpolated between tile centres; tiles also give the quality gate.
+
+Measure (`flow_tests/sharp_single.py`; in step 1: reference_segmentation_diagnostics.single_volume_sharpness): per
+16 px block over all planes, std of the per-plane DoG (sigma 1 - 3) with the noise part removed (noise model var =
+a + b * intensity, from consecutive-volume differences), over the signal above background; reference / median of the
+anchor volume +- 2 (reference frame). Floor = held-out single volumes against the same median. The old blur map
+(vs the 20 middle volumes) was too lenient: that mean itself is blurred (10th percentile 0.43 - 0.98 vs one volume).
+
+| L24 worm6 run 4 (adaptive) | median | p10 |
+|---|---|---|
+| floor (single vs single) | 0.998 | 0.956 |
+| pipeline reference (linear z) | 0.963 | 0.886 |
+| rebuilt from saved fields (every 4th px, upsampled: -2%) with tile z, linear | 0.942 | 0.873 |
+| rebuilt, no z correction | 0.975 | 0.886 |
+| rebuilt, z to the nearest plane | 0.964 | 0.889 |
+| rebuilt, nearest plane, calm tile-volumes only (speed <= 0.5 px) | 0.968 | 0.896 |
+| rebuilt, MIP flow for every plane (no slabs) | 0.945 | 0.866 |
+
+L21 worm10 runs 1-5 (pipeline, linear z): median 0.965 - 0.980, p10 0.918 - 0.952; floor p10 0.963 - 0.975.
+- xy is not the limit: residual shift of the warped single volumes vs the reference per 32 px block <= 0.1 px for
+  90% (flow_variants.py resid_*), unchanged by a smaller Farneback window (5) in the refine or a per-volume refine.
+- z is: linear z interpolation mixes planes (most shifts are 0.1 - 0.5 planes) and costs 2 - 3%; nearest-plane
+  removes that (new option flow_z_interp: nearest). Blocks with a larger estimated z motion (0.3 - 0.6 planes) are
+  less sharp also without correction (0.958) and whole-plane shifts do not fix them (-0.02): real sub-plane z motion
+  the tile z model does not capture. Next: a finer z model (smaller tiles / per mask, sub-plane).
+- Motion within a volume (sequential planes) is a minor part: excluding the fastest 2% of tile-volumes +0.007.
+- Finer z model, offline (`flow_tests/z_fine.py`: per 32 px block, stride 16, per volume, sub-plane z from the block's
+  plane profiles vs the no-z reference, smoothed +-2 volumes and 3x3 blocks): median |dz| 0.2, p90 0.4 planes; the
+  rebuilt reference 0.962 / 0.878 (linear), 0.976 / 0.892 (nearest) vs no z 0.975 / 0.886: no gain. z estimation is
+  not what keeps the worst blocks at ~0.89.
+- The worst blocks themselves (`worst_blocks.py`, sharp_single/worst_*.png: reference, anchor and volumes early /
+  late in the run warped into the reference, MIP and xz): aligned in xy and z over the run; what differs is content
+  (a bright curved process passing through at t = 615 and gone later; sparse dim neurons changing intensity). The
+  measure counts changing content as blur, so ~0.89 at p10 is partly not motion.
+- End to end with flow_z_interp nearest (adaptive): `flow_tests/adaptz_runs/` (L24 worm6, L21 worm10), running.
