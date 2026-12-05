@@ -1543,3 +1543,42 @@ End to end (adaptive + nearest z + residual slabs): `flow_tests/adaptzr_runs/` (
   higher). Open; a lead: the reference shows a striped texture in the background (worst-block crops) that single
   volumes do not. On those recordings read the ratio only against its floor and with the images. EMCCD recordings:
   medians 0.96 - 1.0, p10 0.03 - 0.07 below the floor (unchanged by the fixes).
+
+## Independent placement check: StarDist on single volumes (2026-12-05)
+
+Prompted by a review of the evidence (crosstalk differences between variants were within noise: 6 - 60 matched near
+pairs per recording; the twitch gate does not fire with per-volume flow fields; green == red in these single-channel
+projects, so no ratio check). `flow_tests/placement_check.py`: model-free motion per volume (1 - NCC of the DoG MIPs
+of consecutive raw volumes), StarDist (students_and_lukas_3d_zarr, default thresholds) on the 15 fastest volumes
+(>= 5 apart) and 15 random below-median volumes of each of the 8 representative recordings; per variant the placed
+masks (traces x / y / z) with a detection within 3 px and 1.5 planes, the median xy distance to the nearest detection,
+and the detections (prob >= 0.6) covered by a placed mask (`placement/scores.csv`, `placement_score_all.sh`).
+
+| | adaptive / cand1 | blend2 | tiles |
+|---|---|---|---|
+| placed on a detection, calm | 0.78 - 0.89 | 0.64 - 0.88 | 0.60 - 0.80 |
+| placed on a detection, fastest | 0.79 - 0.88 | 0.51 - 0.88 | 0.60 - 0.80 |
+| masks placed in the fastest volumes | 176 - 221 | 73 - 180 | 49 - 177 |
+| detections covered, fastest | 0.92 - 0.94 | 0.39 - 0.96 | 0.33 - 0.75 |
+| median distance to the detection (px) | 1.03 - 1.38 | 1.03 - 1.77 | 1.18 - 2.05 |
+
+Adaptive places as accurately in the fastest volumes as in calm ones and keeps nearly all masks there (dual 4_9
+worm5, fastest: 0.79 / 220 masks vs blend2 0.51 / 73, tiles 0.65 / 49); tiles are 0.3 - 0.7 px further off
+throughout. This is the first check of the motion models against data they did not produce. Caveats: 15 + 15 volumes
+per recording; StarDist on single volumes misses / merges (no variant above ~0.89); the "dips" of red traces in motion
+volumes (previous section) are therefore not misplacement.
+
+## Second review (2026-12-05): further issues
+
+- Fixed: with adaptive, the z model ran on 1-volume windows (template = mean of 2 single volumes, jump penalty tuned
+  for 5-volume windows): z steps > 0.5 plane between consecutive volumes 10 - 25x more frequent (L24 worm6 0 -> 0.21
+  per tile per 100 volumes). The z model now always uses windows of `segment` window (5) volumes.
+- Open for the paper (user's decision): the 488/505 projects use per-volume StarDist + tracking, two channels, dR/R;
+  the 561 set reference propagation, one channel, dF/F; `rebuttal_trace_opt` interpolates NaNs (spectra depend on
+  how much a method gates). Decided: the 488/505 recordings are rerun with the final pipeline.
+- Neuron selection depends on activity (220 brightest objects per run's reference; episodic neurons fragment and fail
+  the presence filter): consider a fixed neuron set from a pooled reference.
+- Parameters are in volumes, not seconds (runs 144 s vs 72 s between 1.04 and 2.08 volumes/s recordings); the
+  150-volume run period lies inside the paper's band (no segmentation-made peak found, to be checked properly).
+- Planned: overlap consistency (two runs measure the same neuron in each 150-volume overlap; their per-volume
+  difference cancels activity) vs model-free speed; crossfade toggling where one run is gated; a model-free smear gate.
