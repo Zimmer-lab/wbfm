@@ -1486,3 +1486,24 @@ L21 worm10 runs 1-5 (pipeline, linear z): median 0.965 - 0.980, p10 0.918 - 0.95
   (a bright curved process passing through at t = 615 and gone later; sparse dim neurons changing intensity). The
   measure counts changing content as blur, so ~0.89 at p10 is partly not motion.
 - End to end with flow_z_interp nearest (adaptive): `flow_tests/adaptz_runs/` (L24 worm6, L21 worm10), running.
+
+## Shear between slabs: residual slab fields (2026-12-05)
+
+The xy field is per slab (6 overlapping slabs of ~7 planes, each with its own chained flow; planes interpolated
+between slab centres), with nothing tying the slabs together. Adjacent slab fields at signal pixels: median 0.15 -
+0.44 px, but in L24 worm6 run 4 (adaptive) 79 of 300 volumes have a slab pair > 1 px apart (17 > 3 px; p99 over
+pixels 30 - 45 px), all passing the quality gate (L21 worm10 run 1, worm13 run 2: none). Real depth-dependent motion
+or error? (`flow_tests/slab_check.py`: in those volumes, each slab MIP warped with a field, NCC of the DoG with the
+reference slab MIP, per 32 px block where the fields differ > 1 px; 40 volumes, 10717 blocks):
+
+| field | NCC median | p10 |
+|---|---|---|
+| the slab's own chain | 0.797 | 0.091 |
+| the neighbouring slab's | 0.727 | 0.067 |
+| the common MIP field | 0.837 | 0.119 |
+| MIP field + residual of the slab vs the reference slab (2 levels) | 0.891 | 0.140 |
+
+(The reference was built with the slab fields, which favours them; the MIP field still wins.) The slab differences
+are mostly error: shear. New option flow_slab_mode: residual (residual_slab_flows): every slab = the common field +
+a small residual of its own against the anchor's slab mean; one 2-level match per slab and node instead of 6 chains.
+End to end (adaptive + nearest z + residual slabs): `flow_tests/adaptzr_runs/` (queued after adaptz_runs).
