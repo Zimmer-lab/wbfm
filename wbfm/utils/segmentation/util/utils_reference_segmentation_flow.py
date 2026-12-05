@@ -490,6 +490,44 @@ def chained_slab_flows(slab_wm: np.ndarray, sigma: float = 1.0, params: Optional
     return out
 
 
+def residual_slab_flows(slab_wm: np.ndarray, base_flows: np.ndarray, anchor=0, nodes=None, sigma: float = 1.0,
+                        params: Optional[dict] = None, n_threads: int = 8) -> np.ndarray:
+    """
+    Slab fields anchored on the common (MIP) field: per window (or adaptive node) and slab, the slab's window mean
+    warped with the common field is matched to the anchor window's slab mean (REFINE_LEVELS pyramid levels, only a
+    small residual), and the residual is composed with the common field. Unlike independent chains per slab
+    (chained_slab_flows), the slabs cannot drift apart, so neurons spanning two slabs are not sheared.
+    slab_wm: (n_w, n_slabs, y, x) window means (per volume with nodes); base_flows: the common fields (n_w, 2, y, x),
+    same windows (per volume with nodes). Returns (n_w, n_slabs, 2, y, x) float16 (per volume with nodes).
+    Why (2026-12-05, flow_tests/slab_check.py, L24 worm6 run 4): in 79 of 300 volumes adjacent slab fields differed by
+    > 1 px; there, NCC with the reference slab per 32 px block: own slab field 0.80, the MIP field 0.84, MIP field +
+    slab residual 0.89.
+    """
+    n_w, n_s = slab_wm.shape[:2]
+    grid = _grid(slab_wm.shape[2:])
+    p = dict(params or {}, levels=REFINE_LEVELS)
+    if nodes is not None:
+        n_t = n_w
+        inputs_all = node_means(slab_wm, nodes)
+        centres = [int(round((a + b - 1) / 2)) for a, b in nodes]
+        base = np.stack([np.asarray(base_flows[c], dtype=np.float32) for c in centres])
+        a_idx = anchor_node(nodes, n_t, anchor)
+    else:
+        inputs_all, base = slab_wm, base_flows
+        a_idx = anchor_window(n_w, anchor)
+    out = np.zeros((n_w, n_s, 2) + slab_wm.shape[2:], dtype=np.float16)
+    with cv2_threads(n_threads):
+        for s in range(n_s):
+            tmpl = flow_input(inputs_all[a_idx, s], sigma)
+            f = np.zeros((len(inputs_all), 2) + slab_wm.shape[2:], np.float32)
+            for i in range(len(inputs_all)):
+                b0 = np.asarray(base[i], dtype=np.float32)
+                warped = warp2d(flow_input(inputs_all[i, s], sigma), b0, grid=grid).astype(np.uint8)
+                f[i] = compose_flows(farneback(tmpl, warped, p), b0, grid)
+            out[:, s] = expand_node_flows(f, nodes, n_t, dtype=np.float16) if nodes is not None else f
+    return out
+
+
 def plane_fields(slab_flow: np.ndarray, slabs, nz: int) -> np.ndarray:
     """Per-plane xy field (nz, 2, y, x) from the slab fields (n_slabs, 2, y, x): linear interpolation between the slab
     centres, constant beyond the first / last centre."""

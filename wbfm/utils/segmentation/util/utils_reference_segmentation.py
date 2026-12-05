@@ -1096,7 +1096,8 @@ def run_reference_segmentation(video_fname: str, start: int, end: int, out_dir, 
                                motion_model: str = 'tiles', flow_slabs: int = 6, flow_mask_patch: int = 32,
                                flow_mask_search: int = 0, anchor: str = 'start', contact_gap: bool = False,
                                flow_chain: str = 'time', flow_refine: bool = False,
-                               flow_adaptive_step: Optional[float] = None, flow_z_interp: str = 'linear'):
+                               flow_adaptive_step: Optional[float] = None, flow_z_interp: str = 'linear',
+                               flow_slab_mode: str = 'chain'):
     """
     Full segmentation-only pipeline (no tracking): motion map -> motion-corrected reference -> StarDist once ->
     per-mask refinement -> propagated label video (labels identical in all volumes, so it doubles as a tracking)
@@ -1132,6 +1133,10 @@ def run_reference_segmentation(video_fname: str, start: int, end: int, out_dir, 
     window directly to the anchor window (refine_to_anchor). Why (2026-12-05, flow_tests/flow_variants.py, MIPs of tail
     runs): worst 10% of volume-tiles, NCC of the warped volume with the reference, time chain -> tree + direct match:
     L24 worm6 run 3 0.43 -> 0.73, L21 worm10 run 1 0.78 -> 0.95, run 4 0.81 -> 0.98, at twice the flow time.
+    flow_slab_mode ('flow' only): 'chain' (default: every slab has its own chained flow) or 'residual' (every slab
+    follows the common MIP flow plus a small residual of its own against the reference slab,
+    utils_reference_segmentation_flow.residual_slab_flows): independent slab chains drift apart and shear neurons
+    that span two slabs (L24 worm6 run 4: adjacent slab fields > 1 px apart in 79 of 300 volumes, mostly error).
     flow_z_interp ('flow' only): 'linear' (default) or 'nearest': how the reference applies the z shifts. Most z
     shifts are fractions of a plane (median 0.1 - 0.2), and linear interpolation then mixes neighbouring planes, which
     are far apart compared with the pixels: the reference of L24 worm6 run 4 was 2 - 3% less sharp than without any
@@ -1178,7 +1183,12 @@ def run_reference_segmentation(video_fname: str, start: int, end: int, out_dir, 
         if flow_slabs and flow_slabs >= 2:
             slabs = F.slab_bounds(nz, int(flow_slabs))
             swm = F.slab_window_means(video_fname, start, end, window, slabs, offsets, n_workers=n_workers)
-            sflows = F.chained_slab_flows(swm, anchor=anchor, chain=flow_chain, refine=flow_refine, nodes=nodes)
+            if flow_slab_mode == 'residual':
+                sflows = F.residual_slab_flows(swm, wflows, anchor=anchor, nodes=nodes)
+            elif flow_slab_mode == 'chain':
+                sflows = F.chained_slab_flows(swm, anchor=anchor, chain=flow_chain, refine=flow_refine, nodes=nodes)
+            else:
+                raise ValueError(f"Unknown flow_slab_mode {flow_slab_mode!r}; expected 'chain' or 'residual'")
             del swm
             logging.info(f"Chained flows of {len(slabs)} slabs {slabs}")
     else:
@@ -1613,6 +1623,8 @@ def segment_video_using_reference(preprocessing_cfg, segment_cfg, project_cfg, c
         moves more than this many px between windows; tree + refine; see run_reference_segmentation),
         flow_z_interp ['linear'] ('nearest': the reference takes the nearest plane for the z shifts instead of mixing
         neighbouring planes; see run_reference_segmentation),
+        flow_slab_mode ['chain'] ('residual': slab fields = the common MIP field + a small per-slab residual against
+        the reference slab, instead of an independent chain per slab; see run_reference_segmentation),
         segment_volumes [None] (one reference per segment of that many volumes, linked; see
         utils_reference_segmentation_segments), segment_overlap [10], segment_min_iou [0.3],
         segment_link_volumes [30] (overlap volumes used for the links, evenly spaced),
@@ -1693,6 +1705,7 @@ def segment_video_using_reference(preprocessing_cfg, segment_cfg, project_cfg, c
                   flow_refine=bool(params.get('flow_refine', False)),
                   flow_adaptive_step=params.get('flow_adaptive_step', None),
                   flow_z_interp=params.get('flow_z_interp', 'linear') or 'linear',
+                  flow_slab_mode=params.get('flow_slab_mode', 'chain') or 'chain',
                   masks_out_fname=abs_mask_fname, tracks_out_fname=tracks_fname)
     if params.get('segment_volumes', None):
         # one reference per segment of the recording, linked by mask overlap (utils_reference_segmentation_segments)

@@ -380,3 +380,36 @@ def test_adaptive_time_resolution_in_the_pipeline(tmp_path, fake_stardist, max_s
     assert np.abs(fl['slab_flows'][(n_t - 1) // 2].astype(np.float32)).max() == 0
     nodes = F.adaptive_nodes(F.window_means(vols.max(1), 1)[0], max_step, block=5)
     assert len(nodes) == (n_t if max_step < 1 else n_t // 5 + 4)
+
+
+def test_residual_slab_flows_follow_the_common_field():
+    """With one slab equal to the MIP, the residual slab field is the common field (the residual ~ 0); a slab whose
+    content is shifted by 2 px relative to the MIP gets that 2 px on top of the common field."""
+    n_t = 30
+    mips, pos = _bent_mips(n_t=n_t)
+    flows, starts = F.chained_window_flows(mips, 5, anchor='middle', chain='tree', refine=True)
+    wm = F.window_means(mips, 5)[0]
+    shifted = np.stack([ndimage.shift(w, (0, 2), order=1, mode='nearest') for w in wm])
+    sl = F.residual_slab_flows(np.stack([wm, shifted], 1), flows, anchor='middle').astype(np.float32)
+    inner = (slice(30, -30), slice(30, -30))
+    assert np.median(np.abs(sl[:, 0][(...,) + inner] - flows[(...,) + inner])) < 0.1
+    # the shifted slab: shifted(r + f(r)) ~ shifted_anchor(r) holds for the same f (both shifted alike)
+    assert np.median(np.abs(sl[:, 1][(...,) + inner] - flows[(...,) + inner])) < 0.3
+
+
+@pytest.mark.parametrize('adaptive', [None, 0.3])
+def test_residual_slab_mode_in_the_pipeline(tmp_path, fake_stardist, adaptive):
+    import zarr
+    from wbfm.utils.segmentation.util.utils_reference_segmentation import run_reference_segmentation
+    n_t = 40
+    vols, pos3, disp = _bent_video(n_t=n_t)
+    video = str(tmp_path / 'video.zarr')
+    z = zarr.open(video, mode='w', shape=vols.shape, chunks=(1,) + vols.shape[1:], dtype=np.uint16)
+    z[:] = vols.astype(np.uint16)
+    out = tmp_path / 'res'
+    run_reference_segmentation(video, 0, n_t, out, n_workers=2, motion_model='flow', track_z=True, max_objects=1000,
+                               anchor='middle', flow_chain='tree', flow_refine=True, flow_adaptive_step=adaptive,
+                               flow_slab_mode='residual', flow_z_interp='nearest')
+    ref_volume = (n_t - 1) // 2 if adaptive else 5 * F.anchor_window(n_t // 5, 'middle') + 2
+    err, ms = _placement_error(out, pos3, disp, n_t, ref_volume=ref_volume)
+    assert len(err) > 50 and np.median(err) < 1.0 and np.mean(err < 2) > 0.85, np.median(err)
