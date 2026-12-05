@@ -379,7 +379,7 @@ def _dog_planes(v: np.ndarray) -> np.ndarray:
 
 def single_volume_sharpness(video_fname: str, ref: np.ndarray, t_anchor: int, start: int, end: int,
                             n_mean: int, block: int = 16, n_noise: int = 10, n_single: int = 2,
-                            min_signal: float = 0.06) -> dict:
+                            min_signal: float = 0.06, offsets: Optional[np.ndarray] = None) -> dict:
     """
     Is the reference as sharp as one volume? Per block of block x block px (all planes): neuron-scale structure =
     std of the per-plane difference of Gaussians (sigma 1 - 3) with the noise part removed, relative to the block's
@@ -390,11 +390,33 @@ def single_volume_sharpness(video_fname: str, ref: np.ndarray, t_anchor: int, st
     little motion), median per block. ratio = reference (a mean of n_mean volumes) / single volumes: 1 = as sharp as
     one volume. The floor: other single volumes (t_anchor +- (n_single + 1), + n_single + 2) against the same median,
     what an image exactly as sharp as one volume scores (noise of the measure; lower where the anchor volumes move).
+    offsets: the whole-field jump offsets (end - start, 2) of the run (global_offsets_per_volume); the volumes are moved
+    into the reference frame with them first (without, a jump near the anchor reads as blur: 2026-12-05, dual worm10
+    run 4, a stage jump one volume before the anchor gave p10 0.63 against a floor of 0.88).
     Returns dict(ratio_single (blocks), single_med, single_p10, floor_med, floor_p10, single_block).
     """
+    from wbfm.utils.segmentation.util.utils_reference_segmentation_flow import shift_volume_xy
     video = zarr_reader_folder_or_zipstore(video_fname)
     lo, hi = max(start, t_anchor - n_noise), min(end - 1, t_anchor + n_noise)
     vols = {t: np.asarray(video[t]).astype(np.float32) for t in range(lo, hi + 1)}
+    covered = None
+    if offsets is not None:
+        vols = {t: shift_volume_xy(v, offsets[t - start]) for t, v in vols.items()}
+        # blocks every shifted volume covers, one block away from where pixels moved in from outside the image (the
+        # frame edge moves with a jump; dual worm10 run 4 had a bright band at the shifted frame edge)
+        off = np.round(np.asarray(offsets[lo - start:hi + 1 - start], dtype=float))
+        ny, nx = next(iter(vols.values())).shape[1:]
+        cov = np.ones((ny, nx), bool)
+        for dy, dx in np.unique(off, axis=0):
+            if dy == 0 and dx == 0:
+                continue
+            my = (abs(int(dy)) + block) if dy else 0
+            mx = (abs(int(dx)) + block) if dx else 0
+            c = np.zeros((ny, nx), bool)
+            c[my if dy < 0 else 0:ny - (my if dy > 0 else 0), mx if dx < 0 else 0:nx - (mx if dx > 0 else 0)] = True
+            cov &= c
+        nby, nbx = ny // block, nx // block
+        covered = cov[:nby * block, :nbx * block].reshape(nby, block, nbx, block).all((1, 3))
     mean_i, var_n = [], []
     for t in range(lo, hi):
         m, _ = _block_stats((vols[t] + vols[t + 1]) / 2, block)
@@ -410,6 +432,8 @@ def single_volume_sharpness(video_fname: str, ref: np.ndarray, t_anchor: int, st
     m_mid, _ = _block_stats(np.mean([vols[t] for t in vols], 0), block)
     bg = float(np.percentile(m_mid, 20))
     has = m_mid > bg + min_signal * (np.percentile(m_mid, 99.5) - bg)
+    if covered is not None and covered.shape == has.shape:
+        has &= covered
 
     def sharp(img, n_avg):
         m, _ = _block_stats(img, block)

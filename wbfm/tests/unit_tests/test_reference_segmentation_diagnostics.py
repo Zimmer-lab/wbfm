@@ -71,6 +71,29 @@ def test_single_volume_sharpness(tmp_path):
     assert sb['single_med'] < 0.85, sb
 
 
+def test_single_volume_sharpness_with_a_jump_at_the_anchor(tmp_path):
+    """A stage jump (20 px) one volume before the anchor: the reference is in the frame of the volumes before it
+    (jump offsets removed). Without the offsets the volumes around the anchor do not line up with the reference
+    (low ratio); with them, ratio ~ 1 as without a jump."""
+    import zarr
+    from wbfm.utils.segmentation.util.reference_segmentation_diagnostics import single_volume_sharpness
+    rng = np.random.default_rng(1)
+    clean = _blobs(shape=(8, 128, 256), n=300) * 20
+    n_t, t_jump = 30, 14
+    offsets = np.zeros((n_t, 2))
+    offsets[t_jump:] = (0, 20)
+    video = str(tmp_path / 'v.zarr')
+    z = zarr.open(video, mode='w', shape=(n_t,) + clean.shape, chunks=(1,) + clean.shape, dtype=np.float32)
+    shifted = ndimage.shift(clean, (0, 0, 20), order=0, mode='nearest')     # vol(r) = clean(r - 20): offset +20
+    vols = np.stack([rng.poisson(shifted if t >= t_jump else clean).astype(np.float32) for t in range(n_t)])
+    z[:] = vols
+    ref = np.stack([rng.poisson(clean).astype(np.float32) for _ in range(n_t)]).mean(0)
+    s = single_volume_sharpness(video, ref, 15, 0, n_t, n_mean=n_t, offsets=offsets)
+    assert abs(s['single_med'] - 1) < 0.07 and abs(s['floor_med'] - 1) < 0.07, s
+    s0 = single_volume_sharpness(video, ref, 15, 0, n_t, n_mean=n_t)
+    assert s0['single_p10'] < s['single_p10'] - 0.1, (s0, s)
+
+
 def test_warp_volume_nearest_plane():
     from wbfm.utils.segmentation.util import utils_reference_segmentation_flow as F
     vol = np.arange(5, dtype=np.float32)[:, None, None] * np.ones((5, 8, 8), np.float32)

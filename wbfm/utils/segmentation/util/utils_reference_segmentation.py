@@ -1246,7 +1246,8 @@ def run_reference_segmentation(video_fname: str, start: int, end: int, out_dir, 
         chk = maxproj_check(ref_mean.max(0), unc['raw'].max(0), unc['middle'].max(0))
         from wbfm.utils.segmentation.util.reference_segmentation_diagnostics import single_volume_sharpness
         t_anchor = start + ((end - start - 1) // 2 if anchor == 'middle' else 0)
-        chk.update(single_volume_sharpness(video_fname, ref_mean, t_anchor, start, end, n_mean=end - start))
+        chk.update(single_volume_sharpness(video_fname, ref_mean, t_anchor, start, end, n_mean=end - start,
+                                           offsets=offsets))
         np.savez_compressed(out_dir / 'maxproj.npz', corrected=ref_mean.max(0).astype(np.float32),
                             raw=unc['raw'].max(0).astype(np.float32), middle=unc['middle'].max(0).astype(np.float32),
                             middle_range=unc['middle_range'] + 0, start=start, end=end, **chk)
