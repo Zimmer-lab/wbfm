@@ -381,6 +381,7 @@ def test_adaptive_time_resolution_in_the_pipeline(tmp_path, fake_stardist, max_s
     # the z model stays on 5-volume windows (its template and jump penalty are tuned for them)
     mo = np.load(out / 'motion.npz')
     assert mo['z_window_shifts'].shape[0] == -(-n_t // 5) and mo['z_shifts'].shape[0] == n_t
+    assert int(mo['z_window']) == 5 and len(mo['z_window_starts']) == mo['z_window_shifts'].shape[0]
     nodes = F.adaptive_nodes(F.window_means(vols.max(1), 1)[0], max_step, block=5)
     assert len(nodes) == (n_t if max_step < 1 else n_t // 5 + 4)
 

@@ -704,3 +704,19 @@ def test_carry_through_the_segment_runner(tmp_path, fake_stardist):
             labs = np.load(out / f'segment_{k:02d}' / 'masks_ref_shared.npy')
             assert set(c[:, 0]) <= set(np.unique(labs)) and np.array_equal(s[f'global_of_{k:02d}'][c[:, 0]], c[:, 1])
             assert set(c[:, 2]) <= {1, 2}
+
+
+def test_cached_runs_are_checked(tmp_path):
+    """A cached segment run is reused only with the same settings (run_params.json), not silently with others."""
+    from wbfm.utils.segmentation.util.utils_reference_segmentation_segments import (run_provenance, check_cached_run,
+                                                                                     write_run_provenance)
+    d = tmp_path / 'segment_00'
+    d.mkdir()
+    check_cached_run(d, run_provenance('v.zarr', 0, 300, dict(motion_model='flow')))    # legacy: warning only
+    p = run_provenance('v.zarr', 0, 300, dict(motion_model='flow', n_workers=4, flow_chain='tree'))
+    write_run_provenance(d, p)
+    check_cached_run(d, run_provenance('v.zarr', 0, 300, dict(motion_model='flow', n_workers=12, flow_chain='tree')))
+    with pytest.raises(ValueError, match='flow_chain'):
+        check_cached_run(d, run_provenance('v.zarr', 0, 300, dict(motion_model='flow', flow_chain='time')))
+    with pytest.raises(ValueError, match='end'):
+        check_cached_run(d, run_provenance('v.zarr', 0, 250, dict(motion_model='flow', flow_chain='tree')))

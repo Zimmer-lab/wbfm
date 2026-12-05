@@ -883,6 +883,65 @@ def _relabel_chunk(args):
     return t0
 
 
+def code_version() -> str:
+    """The git commit of the wbfm code (+ '-dirty' with uncommitted changes), else $WBFM_CODE_VERSION, else 'unknown'
+    (e.g. an exported snapshot without .git)."""
+    import os
+    import subprocess
+    here = Path(__file__).resolve().parent
+    try:
+        h = subprocess.run(['git', 'rev-parse', '--short', 'HEAD'], cwd=here, capture_output=True, text=True,
+                           timeout=10)
+        if h.returncode == 0 and h.stdout.strip():
+            dirty = subprocess.run(['git', 'status', '--porcelain', '--untracked-files=no'], cwd=here,
+                                   capture_output=True, text=True, timeout=10).stdout.strip()
+            return h.stdout.strip() + ('-dirty' if dirty else '')
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return os.environ.get('WBFM_CODE_VERSION', 'unknown')
+
+
+# run_reference_segmentation arguments that do not change a run's result
+_PROVENANCE_IGNORED = {'n_workers'}
+
+
+def run_provenance(video_fname: str, start: int, end: int, kwargs: dict) -> dict:
+    """What a segment run was made from: video, volume range, the run_reference_segmentation arguments (as text) and
+    the code version (informational; not compared)."""
+    params = {k: repr(v) for k, v in sorted(kwargs.items()) if k not in _PROVENANCE_IGNORED}
+    return dict(video=str(video_fname), start=int(start), end=int(end), params=params, code=code_version())
+
+
+def write_run_provenance(seg_dir, prov: dict):
+    import json
+    with open(Path(seg_dir) / 'run_params.json', 'w') as fh:
+        json.dump(prov, fh, indent=1, sort_keys=True)
+
+
+def check_cached_run(seg_dir, prov: dict):
+    """
+    A segment run is reused only if it was made with the same video, volume range and parameters (run_params.json);
+    otherwise a ValueError (delete the segment folder to recompute). Runs from before run_params.json existed are
+    reused with a warning. Why (2026-12-05 review): rerunning a project with another motion model in place silently
+    kept the old runs.
+    """
+    import json
+    f = Path(seg_dir) / 'run_params.json'
+    if not f.exists():
+        logging.warning(f"Reusing the cached run {seg_dir} without run_params.json: its parameters cannot be checked")
+        return
+    old = json.load(open(f))
+    diff = {k: (old.get(k), prov[k]) for k in ('video', 'start', 'end', 'params') if old.get(k) != prov[k]}
+    if diff:
+        if 'params' in diff:
+            o, n = diff['params']
+            keys = sorted(set(o or {}) | set(n))
+            diff['params'] = {k: ((o or {}).get(k), n.get(k)) for k in keys if (o or {}).get(k) != n.get(k)}
+        raise ValueError(f"The cached run {seg_dir} was made with other settings {diff}; delete it to recompute")
+    if old.get('code') != prov['code']:
+        logging.info(f"Reusing {seg_dir} (same settings; code {old.get('code')}, now {prov['code']})")
+
+
 def run_reference_segmentation_in_segments(video_fname: str, start: int, end: int, out_dir, n_total: Optional[int] = None,
                                            segment_volumes: int = 300, overlap: int = 10, min_iou: float = 0.3,
                                            masks_out_fname: Optional[str] = None,
@@ -941,10 +1000,14 @@ def run_reference_segmentation_in_segments(video_fname: str, start: int, end: in
     seg_dirs, seg_masks, seg_tracks = [], [], []
     for k, (ca, cb, ra, rb) in enumerate(bounds):
         d = out_dir / f'segment_{k:02d}'
-        if not (d / 'tracks.h5').exists():
+        prov = run_provenance(video_fname, ra, rb, kwargs)
+        if (d / 'tracks.h5').exists():
+            check_cached_run(d, prov)
+        else:
             run_reference_segmentation(video_fname, ra, rb, d, n_total=n_total, n_workers=n_workers,
                                        masks_out_fname=str(d / 'masks.zarr'), tracks_out_fname=str(d / 'tracks.h5'),
                                        **kwargs)
+            write_run_provenance(d, prov)
         seg_dirs.append(d)
         seg_masks.append(str(d / 'masks.zarr'))
         seg_tracks.append(pd.read_hdf(d / 'tracks.h5'))

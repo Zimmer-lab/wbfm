@@ -1210,11 +1210,13 @@ def run_reference_segmentation(video_fname: str, start: int, end: int, out_dir, 
                      f"max {np.nanmax(np.abs(z_full)):.2f}")
     else:
         zws = zwq = np.full(ws.shape[:2], np.nan, dtype=np.float32)
+        z_starts = starts
         zprof = ztmpl = np.zeros(0, dtype=np.float32)
         z_full = np.zeros(s_full.shape[:2], dtype=np.float32)
     np.savez(out_dir / 'motion.npz', window_shifts=ws, window_quality=wq, window_starts=starts, shifts=vs,
              quality=vq, residual=vr, active=active, tiles=np.array(grid.tiles), centers=grid.centers,
              start=start, end=end, z_window_shifts=zws, z_window_quality=zwq, z_shifts=z_full,
+             z_window_starts=z_starts, z_window=z_window if track_z else window,
              z_window_profiles=zprof, z_template=ztmpl, z_jump_penalty=z_jump_penalty, global_offsets=offsets,
              motion_model=motion_model, anchor=anchor)
     if wflows is not None:
