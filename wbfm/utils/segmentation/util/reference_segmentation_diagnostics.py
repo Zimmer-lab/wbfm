@@ -14,6 +14,9 @@ as:
 The masks are not moved with the tile shifts but with their own per-mask shifts (mask_shifts_per_window), so the
 placement check is the most direct test of what the traces see; the epoch references test the tile motion model.
 
+    maxproj_check / save_maxproj_diagnostic (flow model): max projections of the corrected mean, the uncorrected mean
+    and the middle volumes of every run, and a blur map (written by step 1 into <refseg_dir>/diagnostics/maxproj.png).
+
     save_reference_diagnostics(refseg_dir, video_fname, masks_fname)
 writes into <refseg_dir>/diagnostics: reference_epochs.png (xy), reference_residual_shifts.png,
 reference_z_views.png, mask_placement.png, summary.csv / per_tile.csv / mask_placement.csv, and the epoch
@@ -324,6 +327,175 @@ def save_reference_diagnostics(refseg_dir, video_fname: str, masks_fname: Option
         fig.savefig(out_dir / 'mask_placement.png', dpi=90)
         plt.close(fig)
     return summary
+
+
+def _dog(m):
+    return ndimage.gaussian_filter(m, 1) - ndimage.gaussian_filter(m, 3)
+
+
+def maxproj_check(corrected: np.ndarray, raw: np.ndarray, middle: np.ndarray, block: int = 16,
+                  min_signal: float = 0.06) -> dict:
+    """
+    Is the motion fully corrected? Compares max projections (y, x) of the corrected mean (every volume warped into
+    the reference), the uncorrected mean (the motion the model has to correct) and the uncorrected mean of a few
+    volumes around the middle (little motion: as sharp as the data allow). Per block of block x block px with signal:
+    neuron-scale structure (std of the difference of Gaussians, sigma 1 - 3) relative to the block's signal above
+    background. ratio = corrected / middle: ~1 where the motion is corrected, < 1 where the corrected mean is blurred
+    (e.g. 0.8: a moving tail). Caveat: where the middle volumes themselves move, the ratio can exceed 1.
+    Returns dict(ratio (blocks; NaN without signal), ratio_raw (uncorrected / middle), block, corrected_med,
+    corrected_p10, raw_med, raw_p10).
+    """
+    corrected, raw, middle = (np.asarray(x, dtype=np.float64) for x in (corrected, raw, middle))
+    bg = float(np.percentile(middle, 20))
+    sig = ndimage.uniform_filter(middle, block)[block // 2::block, block // 2::block]
+    has = sig > bg + min_signal * (np.percentile(middle, 99.5) - bg)
+
+    def score(m):
+        d = _dog(m)
+        out = np.full(has.shape, np.nan)
+        for i, j in zip(*np.nonzero(has)):
+            sl = (slice(i * block, (i + 1) * block), slice(j * block, (j + 1) * block))
+            out[i, j] = d[sl].std() / max(m[sl].mean() - bg, 1e-6)
+        return out
+
+    sm = score(middle)
+    ratio, ratio_raw = score(corrected) / sm, score(raw) / sm
+    stat = lambda r, q: float(np.nanpercentile(r, q)) if np.isfinite(r).any() else np.nan
+    return dict(ratio=ratio.astype(np.float32), ratio_raw=ratio_raw.astype(np.float32), block=block,
+                corrected_med=stat(ratio, 50), corrected_p10=stat(ratio, 10), raw_med=stat(ratio_raw, 50),
+                raw_p10=stat(ratio_raw, 10))
+
+
+def _block_stats(x: np.ndarray, block: int):
+    nz, ny, nx = x.shape
+    xb = x[:, :ny // block * block, :nx // block * block].reshape(nz, ny // block, block, nx // block, block)
+    return xb.mean(axis=(0, 2, 4)), xb.var(axis=(0, 2, 4))
+
+
+def _dog_planes(v: np.ndarray) -> np.ndarray:
+    v = v.astype(np.float32)
+    return np.stack([ndimage.gaussian_filter(p, 1) - ndimage.gaussian_filter(p, 3) for p in v])
+
+
+def single_volume_sharpness(video_fname: str, ref: np.ndarray, t_anchor: int, start: int, end: int,
+                            n_mean: int, block: int = 16, n_noise: int = 10, n_single: int = 2,
+                            min_signal: float = 0.06) -> dict:
+    """
+    Is the reference as sharp as one volume? Per block of block x block px (all planes): neuron-scale structure =
+    std of the per-plane difference of Gaussians (sigma 1 - 3) with the noise part removed, relative to the block's
+    signal above background:
+        sqrt(max(var_DoG - noise_var(mean) / n_averaged, 0)) / (mean - background),
+    where noise_var(mean) = a + b * mean is fitted (median per intensity bin) on half the DoG variance of differences
+    of consecutive volumes around t_anchor. Single volumes: t_anchor +- n_single (in the reference frame at the anchor,
+    little motion), median per block. ratio = reference (a mean of n_mean volumes) / single volumes: 1 = as sharp as
+    one volume. The floor: other single volumes (t_anchor +- (n_single + 1), + n_single + 2) against the same median,
+    what an image exactly as sharp as one volume scores (noise of the measure; lower where the anchor volumes move).
+    Returns dict(ratio_single (blocks), single_med, single_p10, floor_med, floor_p10, single_block).
+    """
+    video = zarr_reader_folder_or_zipstore(video_fname)
+    lo, hi = max(start, t_anchor - n_noise), min(end - 1, t_anchor + n_noise)
+    vols = {t: np.asarray(video[t]).astype(np.float32) for t in range(lo, hi + 1)}
+    mean_i, var_n = [], []
+    for t in range(lo, hi):
+        m, _ = _block_stats((vols[t] + vols[t + 1]) / 2, block)
+        _, v = _block_stats(_dog_planes(vols[t + 1] - vols[t]), block)
+        mean_i.append(m.ravel())
+        var_n.append(v.ravel() / 2)
+    mean_i, var_n = np.concatenate(mean_i), np.concatenate(var_n)
+    edges = np.quantile(mean_i, np.linspace(0, 1, 21))
+    ib = np.clip(np.digitize(mean_i, edges) - 1, 0, 19)
+    xs = np.array([np.median(mean_i[ib == j]) for j in range(20) if np.any(ib == j)])
+    ys = np.array([np.median(var_n[ib == j]) for j in range(20) if np.any(ib == j)])
+    coef = np.polyfit(xs, ys, 1)
+    m_mid, _ = _block_stats(np.mean([vols[t] for t in vols], 0), block)
+    bg = float(np.percentile(m_mid, 20))
+    has = m_mid > bg + min_signal * (np.percentile(m_mid, 99.5) - bg)
+
+    def sharp(img, n_avg):
+        m, _ = _block_stats(img, block)
+        _, v = _block_stats(_dog_planes(img), block)
+        return np.sqrt(np.maximum(v - np.maximum(np.polyval(coef, m), 0) / n_avg, 0)) / np.maximum(m - bg, 1e-6)
+
+    single_t = [t for t in range(t_anchor - n_single, t_anchor + n_single + 1) if t in vols]
+    s_single = np.median(np.stack([sharp(vols[t], 1) for t in single_t]), 0)
+    with np.errstate(invalid='ignore', divide='ignore'):
+        ratio = np.where(has, sharp(np.asarray(ref, dtype=np.float32), max(n_mean, 1)) / s_single, np.nan)
+        held = [np.where(has, sharp(vols[t], 1) / s_single, np.nan)
+                for t in (t_anchor + n_single + 1, t_anchor + n_single + 2, t_anchor - n_single - 1) if t in vols]
+    stat = lambda r, q: float(np.nanpercentile(r, q)) if np.isfinite(r).any() else np.nan
+    return dict(ratio_single=ratio.astype(np.float32), single_med=stat(ratio, 50), single_p10=stat(ratio, 10),
+                floor_med=float(np.median([stat(h, 50) for h in held])) if held else np.nan,
+                floor_p10=float(np.median([stat(h, 10) for h in held])) if held else np.nan, single_block=block)
+
+
+def save_maxproj_diagnostic(refseg_dir, title: str = '') -> Optional[pd.DataFrame]:
+    """
+    Figure and table of the max-projection check (maxproj_check) of a reference segmentation: one row per run
+    (segment_XX/maxproj.npz, or the single maxproj.npz of refseg_dir) with the uncorrected mean, the corrected mean,
+    the middle volumes and the blur map. Writes <refseg_dir>/diagnostics/maxproj.png and maxproj_summary.csv;
+    returns the table (None without maxproj.npz files, e.g. the tile model).
+    """
+    import matplotlib
+    matplotlib.use('Agg')
+    import matplotlib.pyplot as plt
+    refseg_dir = Path(refseg_dir)
+    files = sorted(refseg_dir.glob('segment_*/maxproj.npz')) or sorted(refseg_dir.glob('maxproj.npz'))
+    if not files:
+        return None
+    out = refseg_dir / 'diagnostics'
+    out.mkdir(exist_ok=True)
+    runs = [dict(np.load(f)) for f in files]
+    rows = [dict(run=k, start=int(r['start']), end=int(r['end']), n_blocks=int(np.isfinite(r['ratio']).sum()),
+                 corrected_med=float(r['corrected_med']), corrected_p10=float(r['corrected_p10']),
+                 raw_med=float(r['raw_med']), raw_p10=float(r['raw_p10']),
+                 **({key: float(r[key]) for key in ('single_med', 'single_p10', 'floor_med', 'floor_p10')}
+                    if 'single_med' in r else {})) for k, r in enumerate(runs)]
+    df = pd.DataFrame(rows)
+    df.to_csv(out / 'maxproj_summary.csv', index=False)
+    # crop to the worm
+    allm = np.max([r['middle'] for r in runs], 0)
+    lo = np.percentile(allm, 20)
+    ys, xs = np.nonzero(ndimage.uniform_filter(allm, 9) > lo + 0.08 * (np.percentile(allm, 99.5) - lo))
+    if len(ys) == 0:
+        ys, xs = np.array([0, allm.shape[0] - 1]), np.array([0, allm.shape[1] - 1])
+    y0, y1 = max(0, ys.min() - 15), min(allm.shape[0], ys.max() + 15)
+    x0, x1 = max(0, xs.min() - 15), min(allm.shape[1], xs.max() + 15)
+    h = 5.0
+    fig, axes = plt.subplots(len(runs), 4, figsize=(4 * h * (x1 - x0) / max(y1 - y0, 1) + 2, len(runs) * (h + 0.4)),
+                             squeeze=False)
+    im = None
+    for k, r in enumerate(runs):
+        for c, (key, name) in enumerate((('raw', 'uncorrected mean'), ('corrected', 'corrected mean'),
+                                         ('middle', 'middle volumes'))):
+            img = r[key]
+            axes[k, c].imshow(img[y0:y1, x0:x1], cmap='gray', vmin=np.percentile(img, 1),
+                              vmax=np.percentile(img, 99.7))
+            axes[k, c].set_title(f"run {k} ({int(r['start'])}-{int(r['end'])}) {name}", fontsize=10)
+        if 'ratio_single' in r:
+            b = int(r['single_block'])
+            ratio = np.kron(r['ratio_single'], np.ones((b, b)))
+            im = axes[k, 3].imshow(ratio[y0:y1, x0:x1], cmap='RdYlGn', vmin=0.7, vmax=1.05)
+            axes[k, 3].set_title(f"sharpness vs one volume: median {float(r['single_med']):.3f}, p10 "
+                                 f"{float(r['single_p10']):.3f} (floor {float(r['floor_p10']):.3f})", fontsize=10)
+        else:
+            b = int(r['block'])
+            ratio = np.kron(r['ratio'], np.ones((b, b)))
+            im = axes[k, 3].imshow(ratio[y0:y1, x0:x1], cmap='RdYlGn', vmin=0.4, vmax=1.1)
+            axes[k, 3].set_title(f"blur map (corrected / middle): median {float(r['corrected_med']):.2f}, "
+                                 f"p10 {float(r['corrected_p10']):.2f}", fontsize=10)
+        for ax in axes[k]:
+            ax.set_xticks([])
+            ax.set_yticks([])
+    fig.colorbar(im, ax=axes[:, 3], shrink=0.3)
+    if title:
+        fig.suptitle(title, fontsize=10)
+    fig.savefig(out / 'maxproj.png', dpi=55, bbox_inches='tight')
+    plt.close(fig)
+    key = 'single_p10' if 'single_p10' in df else 'corrected_p10'
+    worst = df.sort_values(key).iloc[0]
+    logging.info(f"Max projection check ({out / 'maxproj.png'}): worst run {int(worst.run)}, {key} "
+                 f"{worst[key]:.3f}" + (f" (floor {worst.floor_p10:.3f})" if key == 'single_p10' else ''))
+    return df
 
 
 def save_reference_diagnostics_of_project(project_dir, **kwargs) -> pd.DataFrame:

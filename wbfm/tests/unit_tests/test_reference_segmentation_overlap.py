@@ -109,3 +109,41 @@ def test_mask_moved_mostly_out_of_the_volume_is_left_out():
     _, dropped, n_vox = place_masks_without_overlap(coords, labels, np.array([[0.0, 0.0], [0.0, 13.0]]),
                                                     np.ones(2, bool), SHAPE, min_kept_fraction=0.0)
     assert not dropped[1] and n_vox[1] == 24
+
+
+def test_contact_gap_removes_touching_voxels_only():
+    from wbfm.utils.segmentation.util.utils_reference_segmentation import remove_contact_voxels
+    m = np.zeros((3, 12, 12), np.uint16)
+    m[1, 2:6, 2:6] = 1
+    m[1, 2:6, 6:10] = 2          # touches mask 1 along x = 5 | 6
+    m[1, 9:11, 9:11] = 3         # alone
+    m[2, 2:6, 2:6] = 4           # same xy as mask 1 but in the next plane: no contact in the plane
+    out = remove_contact_voxels(m)
+    assert (out == 1).sum() == 12 and (out == 2).sum() == 12    # one column (4 voxels) each
+    assert not np.any(out[1, 2:6, 5]) and not np.any(out[1, 2:6, 6])
+    assert (out == 3).sum() == 4 and (out == 4).sum() == 16
+    # a thin mask that would lose more than half of its voxels keeps them all
+    t = np.zeros((1, 6, 6), np.uint16)
+    t[0, 1:5, 1:3] = 1
+    t[0, 1:5, 3] = 2             # one column, all of it touching mask 1
+    out = remove_contact_voxels(t)
+    assert (out == 2).sum() == 4 and (out == 1).sum() == 4
+
+
+def test_contact_gap_stops_area_changes_of_neighbours_with_different_rounding(tmp_path):
+    """Two touching masks whose shifts round differently in alternate volumes: the gap keeps their voxel counts."""
+    from wbfm.utils.segmentation.util.utils_reference_segmentation import (propagate_masks_to_zarr,
+                                                                          remove_contact_voxels)
+    m = np.zeros((2, 20, 20), np.uint16)
+    m[:, 5:10, 4:9] = 1
+    m[:, 5:10, 9:14] = 2
+    n_t = 6
+    shifts = np.zeros((n_t, 2, 2))
+    shifts[1::2, 0, 1] = 0.6     # mask 1 moves 1 px towards mask 2 in every other volume
+    ok = np.ones((n_t, 2), bool)
+    res = {}
+    for name, mm in (('original', m), ('gap', remove_contact_voxels(m))):
+        _, n_vox = propagate_masks_to_zarr(mm, shifts, ok, str(tmp_path / f'{name}.zarr'), 0, n_t, n_workers=1)
+        res[name] = n_vox
+    assert len(np.unique(res['original'][:, 1])) > 1      # mask 2 loses its contact column when mask 1 moves in
+    assert len(np.unique(res['gap'][:, 1])) == 1 and len(np.unique(res['gap'][:, 0])) == 1

@@ -26,7 +26,6 @@ across), a rigid tile cannot follow and the tracker drifts. Here the xy motion i
 Shift convention as in utils_reference_segmentation: a field F (2, y, x) with volume(r + F(r)) ~ reference(r).
 """
 import logging
-from concurrent.futures import ProcessPoolExecutor
 from typing import Optional, Tuple
 
 import numpy as np
@@ -133,20 +132,150 @@ def _chain(inputs, params, grid, anchor: int, out=None, steps=None):
     return out
 
 
+def window_tree(inputs, anchor: int, scale: float = 0.25):
+    """
+    Order in which to chain the windows when not along time: a minimum spanning tree of the windows, edge weight
+    1 - NCC of the (downsampled) flow inputs, all pairs, rooted at the anchor. Returns (order, parent): the windows in
+    breadth-first order from the anchor and each window's parent (-9999 for the anchor). Like tracklets cut where the
+    match to the neighbour in time is poor and re-attached by a time-independent match: a twitch window hangs off the
+    tree instead of passing its error on to every later window, and a window after it links to the most similar
+    window, wherever that is in the run.
+    """
+    import cv2
+    from scipy.sparse.csgraph import minimum_spanning_tree, breadth_first_order
+    small = np.stack([cv2.resize(x, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA).astype(np.float32).ravel()
+                      for x in inputs])
+    small -= small.mean(1, keepdims=True)
+    small /= np.linalg.norm(small, axis=1, keepdims=True) + 1e-9
+    w = 1.0001 - small @ small.T     # > 0, so that every pair is an edge
+    np.fill_diagonal(w, 0)
+    tree = minimum_spanning_tree(w)
+    order, parent = breadth_first_order(tree + tree.T, int(anchor), directed=False)
+    return order, parent
+
+
+def _tree_chain(inputs, params, grid, anchor: int, out=None, tree=None):
+    """Chained flows relative to inputs[anchor] along window_tree (instead of along time):
+    F_a->k(r) = F_a->p(r) + step_p->k(r + F_a->p(r)) for the parent p of k."""
+    n = len(inputs)
+    if out is None:
+        out = np.zeros((n, 2) + inputs[0].shape, dtype=np.float32)
+    order, parent = window_tree(inputs, anchor) if tree is None else tree
+    out[anchor] = 0
+    for k in order[1:]:
+        p = parent[k]
+        out[k] = compose_flows(np.asarray(out[p], dtype=np.float32), farneback(inputs[p], inputs[k], params), grid)
+    return out
+
+
+# pyramid levels of the direct match to the reference (refine_to_anchor): only the small residual of the chain
+REFINE_LEVELS = 2
+
+
+def refine_to_anchor(inputs, flows, anchor: int, grid, params: Optional[dict] = None):
+    """
+    Direct (time-independent) match of every window to the anchor window, after the chain: the window warped with its
+    chained field is matched to the anchor with a coarse-limited Farneback (REFINE_LEVELS pyramid levels), and the
+    residual is composed with the chained field. Removes what the chain accumulated (2026-12-05, flow_variants.py).
+    """
+    p = dict(params or {}, levels=REFINE_LEVELS)
+    ref = inputs[anchor]
+    for k in range(len(inputs)):
+        if k == anchor:
+            continue
+        f = np.asarray(flows[k], dtype=np.float32)
+        warped = warp2d(inputs[k], f, grid=grid).astype(np.uint8)
+        flows[k] = compose_flows(farneback(ref, warped, p), f, grid)
+    return flows
+
+
+def adaptive_nodes(mips: np.ndarray, max_step: float = 2.0, block: int = 5, sigma: float = 1.0,
+                   params: Optional[dict] = None, anchor='middle', signal_percentile: float = 70) -> list:
+    """
+    Time resolution adapted to the motion: the flow nodes (volume ranges [a, b) whose mean is one flow input). A first
+    pass chains block-volume window means along window_tree; a block whose field differs from a neighbouring block's
+    by more than max_step px (95th percentile over the pixels with signal) is split into single volumes, the others
+    stay one node. The block holding the anchor volume (the middle volume with anchor 'middle', else volume 0) is
+    always split, so that the anchor is a single volume (the reference frame of the per-volume fields).
+    Why (2026-12-05, flow_tests/flow_variants.py): with max_step 2 px, L24 worm6 tail runs and L21 worm10 run 1 were
+    as well registered as with single volumes everywhere (10th percentile of volume-tile NCC 0.97) with 50-60% of
+    the nodes, and a calm worm13 run was not split at all.
+    """
+    wm, starts = window_means(mips, block)
+    n_t = mips.shape[0]
+    a = anchor_window(len(starts), anchor)
+    inputs = [flow_input(w, sigma) for w in wm]
+    fl = _tree_chain(inputs, params, _grid(wm.shape[1:]), a)
+    ref = wm[a]
+    sig = ref > np.percentile(ref, signal_percentile)
+    step = np.array([np.percentile(np.linalg.norm(fl[k + 1] - fl[k], axis=0)[sig], 95) for k in range(len(fl) - 1)])
+    split = np.zeros(len(starts), bool)
+    split[:-1] |= step > max_step
+    split[1:] |= step > max_step
+    t_anchor = (n_t - 1) // 2 if anchor == 'middle' else 0
+    split[int(np.searchsorted(starts, t_anchor, side='right')) - 1] = True
+    nodes = []
+    for k, s in enumerate(starts):
+        e = min(s + block, n_t)
+        nodes += [(t, t + 1) for t in range(s, e)] if split[k] else [(int(s), int(e))]
+    logging.info(f"Adaptive flow nodes: {int(split.sum())} of {len(starts)} blocks of {block} volumes split "
+                 f"(field step > {max_step} px), {len(nodes)} nodes for {n_t} volumes")
+    return nodes
+
+
+def anchor_node(nodes, n_t: int, anchor='middle') -> int:
+    t = (n_t - 1) // 2 if anchor == 'middle' else 0
+    return [i for i, (a, b) in enumerate(nodes) if a <= t < b][0]
+
+
+def expand_node_flows(node_flows: np.ndarray, nodes, n_t: int, dtype=np.float32) -> np.ndarray:
+    """Per-volume fields (n_t, ...) from fields at the node centres: linear interpolation in time between the
+    centres (constant before the first / after the last)."""
+    cen = np.array([(a + b - 1) / 2 for a, b in nodes])
+    out = np.empty((n_t,) + node_flows.shape[1:], dtype=dtype)
+    for t in range(n_t):
+        j = int(np.searchsorted(cen, t))
+        if j == 0:
+            out[t] = node_flows[0]
+        elif j >= len(cen):
+            out[t] = node_flows[-1]
+        else:
+            w = (t - cen[j - 1]) / (cen[j] - cen[j - 1])
+            out[t] = (1 - w) * node_flows[j - 1].astype(np.float32) + w * node_flows[j].astype(np.float32)
+    return out
+
+
+def node_means(x: np.ndarray, nodes) -> np.ndarray:
+    """Means of x (n_t, ...) over every node's volumes."""
+    return np.stack([x[a:b].astype(np.float32).mean(0) for a, b in nodes])
+
+
 def chained_window_flows(mips: np.ndarray, window: int = 5, sigma: float = 1.0, params: Optional[dict] = None,
-                         return_steps: bool = False, anchor=0):
+                         return_steps: bool = False, anchor=0, chain: str = 'time', refine: bool = False):
     """
     Motion of every window relative to the anchor window (default the first one; see anchor_window), by chaining the
     flow between consecutive window means. mips: (n_t, y, x), already without whole-field jumps. Returns window_flows
     (n_w, 2, y, x) (y, x components), window_starts; with return_steps also the forward step flows (n_w, 2, y, x)
-    (step k: window k-1 -> k, for windows after the anchor; 0 elsewhere).
+    (step k: window k-1 -> k, for windows after the anchor; 0 elsewhere; chain 'time' only).
+    chain: 'time' (consecutive windows) or 'tree' (window_tree); refine: then match every window directly to the
+    anchor (refine_to_anchor).
     """
     wm, starts = window_means(mips, window)
     grid = _grid(wm.shape[1:])
     a = anchor_window(len(starts), anchor)
     flows = np.zeros((len(starts), 2) + wm.shape[1:], dtype=np.float32)
     steps = np.zeros_like(flows) if return_steps else None
-    _chain([flow_input(w, sigma) for w in wm], params, grid, a, out=flows, steps=steps)
+    inputs = [flow_input(w, sigma) for w in wm]
+    if chain == 'tree':
+        if return_steps:
+            raise ValueError("return_steps needs chain='time'")
+        _tree_chain(inputs, params, grid, a, out=flows)
+    elif chain == 'time':
+        _chain(inputs, params, grid, a, out=flows, steps=steps)
+    else:
+        raise ValueError(f"Unknown chain {chain!r}; expected 'time' or 'tree'")
+    if refine:
+        refine_to_anchor(inputs, flows, a, grid, params)
     if return_steps:
         return flows, starts, steps
     return flows, starts
@@ -217,7 +346,8 @@ def flow_volume_quality(mips: np.ndarray, window_flows: np.ndarray, window_start
 
 
 def estimate_flow_motion(mips: np.ndarray, grid, active: np.ndarray, window: int = 5, sigma: float = 1.0,
-                         params: Optional[dict] = None, n_threads: int = 8, anchor=0):
+                         params: Optional[dict] = None, n_threads: int = 8, anchor=0, chain: str = 'time',
+                         refine: bool = False, adaptive_step: Optional[float] = None):
     """
     The flow counterpart of estimate_tile_motion: whole-field jumps removed per volume (global_offsets_per_volume),
     chained window flows on the jump-corrected MIPs, and per tile (at the tile centres) the window and per-volume
@@ -227,15 +357,30 @@ def estimate_flow_motion(mips: np.ndarray, grid, active: np.ndarray, window: int
     Returns window_shifts (n_w, n_tiles, 2), window_quality (n_w, n_tiles; mean per-volume quality of the window),
     window_starts, per-volume shifts (n_t, n_tiles, 2; global offset included), per-volume quality, residual, the global
     offsets (n_t, 2), the jump-corrected MIPs and the window flows (n_w, 2, y, x). n_threads: OpenCV threads.
-    anchor: the window whose frame is the reference frame (anchor_window).
+    anchor: the window whose frame is the reference frame (anchor_window). chain, refine: see chained_window_flows.
+    adaptive_step: time resolution adapted to the motion (adaptive_nodes with this max_step, blocks of `window`
+    volumes; chain along the tree, refine); the fields are then per volume: window_starts = every volume, and the
+    caller must use window 1 from here on. Returns, after the flows, the nodes (None without adaptive_step).
     """
     from wbfm.utils.segmentation.util.utils_reference_segmentation import global_offsets_per_volume, \
         apply_global_offsets
     offsets = global_offsets_per_volume(mips)
     mips_c = apply_global_offsets(mips, offsets) if np.any(offsets != 0) else mips
     with cv2_threads(n_threads):
-        flows, starts = chained_window_flows(mips_c, window, sigma=sigma, params=params, anchor=anchor)
         n_t = mips.shape[0]
+        nodes = None
+        if adaptive_step:
+            nodes = adaptive_nodes(mips_c, adaptive_step, block=window, sigma=sigma, params=params, anchor=anchor)
+            inputs = [flow_input(m, sigma) for m in node_means(mips_c, nodes)]
+            g = _grid(mips_c.shape[1:])
+            a_n = anchor_node(nodes, n_t, anchor)
+            nf = _tree_chain(inputs, params, g, a_n)
+            refine_to_anchor(inputs, nf, a_n, g, params)
+            flows, starts, window = expand_node_flows(nf, nodes, n_t), np.arange(n_t), 1
+            del nf
+        else:
+            flows, starts = chained_window_flows(mips_c, window, sigma=sigma, params=params, anchor=anchor,
+                                                 chain=chain, refine=refine)
         ws, vs = tile_shifts_from_flow(flows, starts, window, n_t, grid.centers, offsets)
         vq, vr = flow_volume_quality(mips_c, flows, starts, window, grid, active)
     ws = np.where(active[None, :, None], ws, np.nan).astype(np.float32)
@@ -248,7 +393,7 @@ def estimate_flow_motion(mips: np.ndarray, grid, active: np.ndarray, window: int
     logging.info(f"Chained flow over {len(starts)} windows (anchor {anchor_window(len(starts), anchor)}): first / "
                  f"last window median |F| {np.median(mag):.1f} px, "
                  f"max {mag.max():.1f} px; per-volume tile quality median {np.nanmedian(vq):.2f}")
-    return ws, wq, starts, vs, vq, vr, offsets, mips_c, flows
+    return ws, wq, starts, vs, vq, vr, offsets, mips_c, flows, nodes
 
 
 def _window_slice(window_starts, window: int, a: int, b: int) -> slice:
@@ -299,22 +444,49 @@ def slab_window_means(video_fname: str, start: int, end: int, window: int, slabs
     offsets = np.zeros((n_t, 2), np.float32) if offsets is None else offsets
     args = [(video_fname, a, min(a + chunk, end), window, slabs, offsets[a - start:min(a + chunk, end) - start])
             for a in range(start, end, chunk)]
-    with ProcessPoolExecutor(n_workers) as ex:
+    from wbfm.utils.segmentation.util.utils_reference_segmentation import process_pool
+    with process_pool(n_workers, cv2_n_threads=1) as ex:
         res = sorted(ex.map(_slab_chunk, args), key=lambda r: r[0])
     return np.concatenate([r[1] for r in res])
 
 
 def chained_slab_flows(slab_wm: np.ndarray, sigma: float = 1.0, params: Optional[dict] = None,
-                       n_threads: int = 8, anchor=0) -> np.ndarray:
+                       n_threads: int = 8, anchor=0, chain: str = 'time', refine: bool = False,
+                       nodes=None) -> np.ndarray:
     """Chained window flows (as chained_window_flows, relative to the same anchor window) of every slab:
-    (n_w, n_slabs, 2, y, x), stored as float16 (the chain itself is accumulated in float32)."""
+    (n_w, n_slabs, 2, y, x), stored as float16 (the chain itself is accumulated in float32). With chain 'tree' all
+    slabs follow one tree, from the max projection over the slabs. nodes (adaptive_nodes; slab_wm then per volume):
+    flows of the node means (tree + refine), expanded to every volume."""
     n_w, n_s = slab_wm.shape[:2]
     a = anchor_window(n_w, anchor)
     out = np.zeros((n_w, n_s, 2) + slab_wm.shape[2:], dtype=np.float16)
     grid = _grid(slab_wm.shape[2:])
+    if nodes is not None:
+        # adaptive: slab_wm per volume; chain the node means along the tree, refine, expand to every volume
+        n_t = n_w
+        nm = node_means(slab_wm, nodes)
+        a_n = anchor_node(nodes, n_t, anchor)
+        with cv2_threads(n_threads):
+            tree = window_tree([flow_input(nm[k].max(0), sigma) for k in range(len(nodes))], a_n)
+            for i in range(n_s):
+                inputs = [flow_input(nm[k, i], sigma) for k in range(len(nodes))]
+                f = _tree_chain(inputs, params, grid, a_n, tree=tree)
+                refine_to_anchor(inputs, f, a_n, grid, params)
+                out[:, i] = expand_node_flows(f, nodes, n_t, dtype=np.float16)
+        return out
     with cv2_threads(n_threads):
+        tree = window_tree([flow_input(slab_wm[k].max(0), sigma) for k in range(n_w)], a) if chain == 'tree' else None
         for i in range(n_s):
-            out[:, i] = _chain([flow_input(slab_wm[k, i], sigma) for k in range(n_w)], params, grid, a)
+            inputs = [flow_input(slab_wm[k, i], sigma) for k in range(n_w)]
+            if chain == 'tree':
+                f = _tree_chain(inputs, params, grid, a, tree=tree)
+            elif chain == 'time':
+                f = _chain(inputs, params, grid, a)
+            else:
+                raise ValueError(f"Unknown chain {chain!r}; expected 'time' or 'tree'")
+            if refine:
+                refine_to_anchor(inputs, f, a, grid, params)
+            out[:, i] = f
     return out
 
 
@@ -347,10 +519,13 @@ def dense_z_field(z_tile_shifts_t: np.ndarray, centers: np.ndarray, shape_yx, st
     return ndimage.zoom(v, step, order=1)[:ny, :nx].astype(np.float32)
 
 
-def warp_volume(vol: np.ndarray, flow_yx: np.ndarray, z_field: Optional[np.ndarray] = None, grid=None):
-    """vol(z + dz(r), r + F_z(r)) (linear in z and xy) and the in-bounds mask of the xy sampling. flow_yx: one field
-    (2, y, x) for all planes (mask (y, x)) or one per plane (nz, 2, y, x) (mask (nz, y, x)); the xy warp is applied per
-    plane before the z shift. Planes sampled outside the volume in z take the nearest plane."""
+def warp_volume(vol: np.ndarray, flow_yx: np.ndarray, z_field: Optional[np.ndarray] = None, grid=None,
+                z_interp: str = 'linear'):
+    """vol(z + dz(r), r + F_z(r)) (linear in xy; in z linear or, with z_interp 'nearest', the nearest plane) and the
+    in-bounds mask of the xy sampling. flow_yx: one field (2, y, x) for all planes (mask (y, x)) or one per plane
+    (nz, 2, y, x) (mask (nz, y, x)); the xy warp is applied per plane before the z shift. Planes sampled outside the
+    volume in z take the nearest plane. 'nearest': a fractional z shift (most are 0.1 - 0.5 planes) does not mix
+    neighbouring planes, which are far apart compared with the pixels (2026-12-05, flow_tests/rebuild_ref.py)."""
     nz, ny, nx = vol.shape
     gy, gx = _grid((ny, nx)) if grid is None else grid
     per_plane = flow_yx.ndim == 4
@@ -362,6 +537,8 @@ def warp_volume(vol: np.ndarray, flow_yx: np.ndarray, z_field: Optional[np.ndarr
         return xy, valid
     zz = np.arange(nz, dtype=np.float32)[:, None, None] + z_field[None]
     zz = np.clip(zz, 0, nz - 1)
+    if z_interp == 'nearest':
+        return np.take_along_axis(xy, np.rint(zz).astype(np.int64), axis=0), valid
     z0 = np.minimum(np.floor(zz).astype(np.int64), nz - 2)
     f = zz - z0
     lo = np.take_along_axis(xy, z0, axis=0)
@@ -381,14 +558,17 @@ def _use_weight(use_t: np.ndarray, tiles, hann_sum: np.ndarray, w_tile: np.ndarr
 def _reference_chunk_flow(args):
     from wbfm.utils.segmentation.util.utils_reference_segmentation import _read_volume, _tile_weight
     (video_fname, t0, t1, start, window_flows, window_starts, window, offsets, z_tiles, centers, tiles, use,
-     ref_window, slabs) = args
+     ref_window, slabs, mid, z_interp) = args
     video = zarr_reader_folder_or_zipstore(video_fname)
     acc = wacc = win_acc = win_w = win_max = None
     n_in_win = 0
+    raw_acc = mid_acc = None
+    n_mid = 0
     for i, t in enumerate(range(t0, t1)):
         vol, video = _read_volume(video_fname, video, t)
         vol = vol.astype(np.float32)
         if acc is None:
+            raw_acc, mid_acc = np.zeros_like(vol), np.zeros_like(vol)
             acc, wacc = np.zeros_like(vol), np.zeros_like(vol)
             win_acc, win_w, win_max = np.zeros_like(vol), np.zeros_like(vol), np.zeros_like(vol)
             grid = _grid(vol.shape[1:])
@@ -396,12 +576,16 @@ def _reference_chunk_flow(args):
             hann_sum = np.zeros(vol.shape[1:], np.float32)
             for y0, y1, x0, x1 in tiles:
                 hann_sum[y0:y1, x0:x1] += w_tile
+        raw_acc += vol
+        if mid[0] <= t < mid[1]:
+            mid_acc += vol
+            n_mid += 1
         f = volume_flow(window_flows, window_starts, window, t - start).astype(np.float32)
         if slabs is not None:
             f = plane_fields(f, slabs, vol.shape[0])
         f = f + offsets[i][:, None, None]
         zf = dense_z_field(z_tiles[i], centers, vol.shape[1:]) if z_tiles is not None else None
-        warped, valid = warp_volume(vol, f, zf, grid)
+        warped, valid = warp_volume(vol, f, zf, grid, z_interp=z_interp)
         w = _use_weight(use[i], tiles, hann_sum, w_tile) * valid
         w = np.broadcast_to(w, vol.shape)
         acc += warped * w
@@ -416,45 +600,56 @@ def _reference_chunk_flow(args):
             win_acc[:] = 0
             win_w[:] = 0
             n_in_win = 0
-    return acc, wacc, win_max
+    return acc, wacc, win_max, raw_acc, t1 - t0, mid_acc, n_mid
 
 
 def build_registered_reference_flow(video_fname: str, start: int, end: int, window_flows: np.ndarray,
                                     window_starts: np.ndarray, window: int, offsets: np.ndarray, grid,
                                     use: np.ndarray, z_tile_shifts: Optional[np.ndarray] = None,
-                                    n_workers: int = 12, chunk: int = 50, ref_window: int = 10, slabs=None):
+                                    n_workers: int = 12, chunk: int = 50, ref_window: int = 10, slabs=None,
+                                    n_middle: int = 20, z_interp: str = 'linear'):
     """
     Motion-corrected mean and max-of-window-means images in the reference frame (as build_registered_reference), with
     every volume warped by its flow field (+ jump offset) in xy and the dense tile z field; pixels are weighted by the
     Hann-blended use flags of the tiles (use: (n_t, n_tiles) bool, e.g. per-volume quality >= min_tile_quality).
     With slabs, window_flows are the slab flows (n_w, n_slabs, 2, y, x) and every plane gets its own field
-    (plane_fields).
-    Returns mean (NaN where no volume contributed), max of window means, weight sum.
+    (plane_fields). z_interp: see warp_volume.
+    Returns mean (NaN where no volume contributed), max of window means, weight sum, and a dict with the means of the
+    uncorrected volumes: 'raw' (all volumes) and 'middle' (the n_middle volumes around the middle of start..end, with
+    little motion), read in the same pass, for the motion-correction check (maxproj_check).
     """
     assert chunk % ref_window == 0
     tiles = grid.tiles
     centers = grid.centers
     sl = lambda a: slice(a - start, min(a + chunk, end) - start)
+    m0 = max(start, (start + end) // 2 - n_middle // 2)
+    mid = (m0, min(end, m0 + n_middle))
     args = []
     for a in range(start, end, chunk):
         b = min(a + chunk, end)
         ws = _window_slice(window_starts, window, a - start, b - start)   # only the windows this chunk needs
         args.append((video_fname, a, b, start, window_flows[ws], np.asarray(window_starts)[ws], window,
                      offsets[sl(a)], None if z_tile_shifts is None else z_tile_shifts[sl(a)], centers, tiles,
-                     use[sl(a)], ref_window, slabs))
-    acc = wacc = wmax = None
-    # one OpenCV thread per worker: set before forking (calling cv2.setNumThreads inside a forked worker can hang)
-    with cv2_threads(1), ProcessPoolExecutor(n_workers) as ex:
-        for a, w, m in ex.map(_reference_chunk_flow, args):
+                     use[sl(a)], ref_window, slabs, mid, z_interp))
+    acc = wacc = wmax = raw = midm = None
+    n_raw = n_mid = 0
+    # one OpenCV thread per worker (set in each spawned worker by process_pool)
+    from wbfm.utils.segmentation.util.utils_reference_segmentation import process_pool
+    with process_pool(n_workers, cv2_n_threads=1) as ex:
+        for a, w, m, r, nr, md, nm in ex.map(_reference_chunk_flow, args):
             if acc is None:
-                acc, wacc, wmax = a, w, m
+                acc, wacc, wmax, raw, midm = a, w, m, r, md
             else:
                 acc += a
                 wacc += w
                 np.maximum(wmax, m, out=wmax)
+                raw += r
+                midm += md
+            n_raw += nr
+            n_mid += nm
     with np.errstate(invalid='ignore', divide='ignore'):
         mean = np.where(wacc > 0, acc / np.maximum(wacc, 1e-6), np.nan)
-    return mean, wmax, wacc
+    return mean, wmax, wacc, dict(raw=raw / max(n_raw, 1), middle=midm / max(n_mid, 1), middle_range=np.array(mid))
 
 
 def mask_footprints(masks_ref: np.ndarray):

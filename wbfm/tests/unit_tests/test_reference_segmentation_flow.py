@@ -83,7 +83,7 @@ def test_flow_follows_a_bend_that_tiles_cannot():
     assert active.sum() >= 8
     inner = np.all((pos > 20) & (pos < np.array([NY, NX]) - 20), axis=1)
     pts = pos[inner]
-    ws, wq, starts, vs, vq, vr, offsets, mips_c, flows = F.estimate_flow_motion(mips, grid, active, window=5)
+    ws, wq, starts, vs, vq, vr, offsets, mips_c, flows, _ = F.estimate_flow_motion(mips, grid, active, window=5)
     k = len(starts) - 1
     t_mid = starts[k] + 2
     truth = _bend(pts, 14.0 * t_mid / (len(mips) - 1))
@@ -106,7 +106,7 @@ def test_flow_quality_flags_a_twitch():
     mips[23] = np.roll(mips[23], 6, axis=1)            # one volume jumps on its own (not a global move)
     grid = TileGrid((1, NY, NX), size=128, stride=64)
     active = active_tiles_2d(mips[:10].mean(0), grid, border=0)
-    _, _, _, _, vq, vr, offsets, _, _ = F.estimate_flow_motion(mips, grid, active, window=5)
+    _, _, _, _, vq, vr, offsets, _, _, _ = F.estimate_flow_motion(mips, grid, active, window=5)
     assert np.all(offsets == 0)
     bad = (vq < 0.9) | (np.linalg.norm(vr, axis=2) > 1.5)
     assert bad[23, active].mean() > 0.8
@@ -294,6 +294,39 @@ def test_middle_anchored_flows_are_relative_to_the_middle_window():
     np.testing.assert_allclose(sl[:, 0].astype(np.float32), flows, atol=0.05)
 
 
+def test_tree_chain_skips_a_twitch_window():
+    """A window after the anchor is a twitch (blurred beyond recognition, with a few bright spots of its own): chained
+    along time, every later window
+    inherits its error; along the similarity tree (window_tree) and with the direct match to the anchor
+    (refine_to_anchor), the windows after it are as accurate as without the twitch."""
+    n_t = 60
+    mips, pos = _bent_mips(n_t=n_t)
+    inner = np.all((pos > 30) & (pos < np.array([NY, NX]) - 30), axis=1)
+    pts = pos[inner]
+    starts = np.arange(0, n_t, 5)
+    a = F.anchor_window(len(starts), 'middle')
+    bad = a + 2
+    tw = mips.copy()
+    rng = np.random.default_rng(3)
+    spots = np.zeros_like(mips[0])
+    spots[rng.integers(0, NY, 40), rng.integers(0, NX, 40)] = 3000
+    for t in range(starts[bad], starts[bad] + 5):
+        tw[t] = ndimage.gaussian_filter(mips[t], 8) + ndimage.gaussian_filter(spots, 2)
+    amp = lambda k: 14.0 * (starts[k] + 2) / (n_t - 1)
+    pts_a = pts + _bend(pts, amp(a))
+    k = len(starts) - 1
+    truth = _bend(pts, amp(k)) - _bend(pts, amp(a))
+    err = lambda fl: np.median(np.linalg.norm(F.sample_flow(fl[k], pts_a) - truth, axis=1))
+    order, parent = F.window_tree([F.flow_input(w) for w in F.window_means(tw, 5)[0]], a)
+    assert order[0] == a and bad not in parent[order[1:]], "the twitch window must be a leaf"
+    e_time = err(F.chained_window_flows(tw, 5, anchor='middle')[0])
+    e_tree = err(F.chained_window_flows(tw, 5, anchor='middle', chain='tree', refine=True)[0])
+    assert e_time > 1.0 and e_tree < 0.7, (e_time, e_tree)
+    # slab flows follow the same tree
+    sl = F.chained_slab_flows(F.window_means(tw, 5)[0][:, None], anchor='middle', chain='tree', refine=True)
+    assert err(sl[:, 0].astype(np.float32)) < 0.7
+
+
 def test_middle_anchor_in_the_pipeline(tmp_path, fake_stardist):
     import zarr
     from wbfm.utils.segmentation.util.utils_reference_segmentation import run_reference_segmentation
@@ -310,6 +343,12 @@ def test_middle_anchor_in_the_pipeline(tmp_path, fake_stardist):
     assert len(err) > 50 and np.median(err) < 1.0 and np.mean(err < 2) > 0.85
     assert ms['ok'].mean() > 0.9
     assert str(np.load(out / 'motion.npz')['anchor']) == 'middle'
+    # max projection check written by the flow model: the corrected mean as sharp as the middle volumes, the
+    # uncorrected one blurred by the bend
+    mp = np.load(out / 'maxproj.npz')
+    assert mp['corrected_med'] > 0.85 and mp['raw_med'] < mp['corrected_med']
+    assert mp['corrected'].shape == vols.shape[2:] and list(mp['middle_range']) == [10, 30]
+    assert mp['single_med'] > 0.85 and mp['floor_med'] > 0.9 and mp['ratio_single'].ndim == 2
     # the reference is in the frame of the middle: the masks barely move there, and move both ways from it
     sh = np.linalg.norm(ms['shifts'], axis=2)
     assert np.median(sh[n_t // 2]) < 1.0 and np.median(sh[0]) > 2.0 and np.median(sh[-1]) > 2.0
@@ -317,3 +356,27 @@ def test_middle_anchor_in_the_pipeline(tmp_path, fake_stardist):
         run_reference_segmentation(video, 0, n_t, tmp_path / 'x', motion_model='tiles', anchor='middle')
     with pytest.raises(ValueError):
         run_reference_segmentation(video, 0, n_t, tmp_path / 'x', motion_model='flow', anchor='end')
+
+
+@pytest.mark.parametrize('max_step', [0.3, 100.0])
+def test_adaptive_time_resolution_in_the_pipeline(tmp_path, fake_stardist, max_step):
+    """flow_adaptive_step: nodes of single volumes where the field moves (low threshold: all of them), windows elsewhere
+    (high threshold: all but the anchor block); per-volume fields afterwards (window 1), masks placed as accurately,
+    and the reference frame is the middle volume."""
+    import zarr
+    from wbfm.utils.segmentation.util.utils_reference_segmentation import run_reference_segmentation
+    n_t = 40
+    vols, pos3, disp = _bent_video(n_t=n_t)
+    video = str(tmp_path / 'video.zarr')
+    z = zarr.open(video, mode='w', shape=vols.shape, chunks=(1,) + vols.shape[1:], dtype=np.uint16)
+    z[:] = vols.astype(np.uint16)
+    out = tmp_path / 'adaptive'
+    run_reference_segmentation(video, 0, n_t, out, n_workers=2, motion_model='flow', track_z=True, max_objects=1000,
+                               anchor='middle', flow_adaptive_step=max_step)
+    err, ms = _placement_error(out, pos3, disp, n_t, ref_volume=(n_t - 1) // 2)
+    assert len(err) > 50 and np.median(err) < 1.0 and np.mean(err < 2) > 0.85, np.median(err)
+    fl = np.load(out / 'flow.npz')
+    assert int(fl['window']) == 1 and len(fl['window_starts']) == n_t
+    assert np.abs(fl['slab_flows'][(n_t - 1) // 2].astype(np.float32)).max() == 0
+    nodes = F.adaptive_nodes(F.window_means(vols.max(1), 1)[0], max_step, block=5)
+    assert len(nodes) == (n_t if max_step < 1 else n_t // 5 + 4)

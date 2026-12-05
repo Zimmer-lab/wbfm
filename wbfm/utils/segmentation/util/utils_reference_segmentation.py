@@ -60,6 +60,28 @@ class TileGrid:
         return np.array([((y0 + y1) / 2, (x0 + x1) / 2) for y0, y1, x0, x1 in self.tiles])
 
 
+def _worker_init(cv2_n_threads):
+    if cv2_n_threads is not None:
+        try:
+            import cv2
+            cv2.setNumThreads(int(cv2_n_threads))
+        except ImportError:
+            pass
+
+
+def process_pool(n_workers: int, cv2_n_threads: Optional[int] = None) -> ProcessPoolExecutor:
+    """
+    Worker pool for the reference segmentation, with freshly started ('spawn') workers instead of forked ones: in a
+    segment-wise run the parent has run StarDist (TensorFlow, with its threads) before the next segment's pools are
+    made, and forked workers then crashed now and then with a segfault in libc (BrokenProcessPool in
+    propagate_masks_to_zarr, 2 of ~40 segments, 2026-12-04). cv2_n_threads: OpenCV threads per worker (set in the
+    worker; spawned workers do not inherit the parent's setting).
+    """
+    import multiprocessing
+    return ProcessPoolExecutor(n_workers, mp_context=multiprocessing.get_context('spawn'), initializer=_worker_init,
+                               initargs=(cv2_n_threads,))
+
+
 def dog_filter(vol: np.ndarray, sigma_low=(0.5, 1.5, 1.5), sigma_high=(1.5, 5.0, 5.0)) -> np.ndarray:
     v = vol.astype(np.float32)
     return ndimage.gaussian_filter(v, sigma_low) - ndimage.gaussian_filter(v, sigma_high)
@@ -136,7 +158,7 @@ def compute_mips(video_fname: str, start: int, end: int, n_workers: int = 12, ch
     what the z motion is estimated from (see track_tiles_z), so that the video is read only once.
     """
     args = [(video_fname, a, min(a + chunk, end), block) for a in range(start, end, chunk)]
-    with ProcessPoolExecutor(n_workers) as ex:
+    with process_pool(n_workers) as ex:
         res = sorted(ex.map(_mip_chunk, args), key=lambda r: r[0])
     mips = np.concatenate([r[1] for r in res])
     if not block:
@@ -646,7 +668,7 @@ def build_registered_reference(video_fname: str, start: int, end: int, grid: Til
              use[a - start:min(a + chunk, end) - start], window) for a in range(start, end, chunk)]
     acc, wacc, wmax = None, None, None
     chunks = []
-    with ProcessPoolExecutor(n_workers) as ex:
+    with process_pool(n_workers) as ex:
         for arg, (a, w, m) in zip(args, ex.map(_reference_chunk, args)):
             if return_chunks:
                 chunks.append((arg[1], arg[2], a.copy(), w.copy()))
@@ -985,6 +1007,31 @@ def place_masks_without_overlap(coords_list, labels, shifts_t, ok_t, shape, shif
     return vol.reshape(shape), dropped, n_vox
 
 
+def remove_contact_voxels(masks: np.ndarray, max_loss: float = 0.5) -> np.ndarray:
+    """
+    The label volume with a 1-px gap between touching masks: every voxel that has a voxel of another label among its
+    8 neighbours in the same plane is removed (from both masks). Propagated masks are moved by rounded per-mask shifts,
+    so two touching neighbours whose shifts round differently overlap by a 1-px sliver in some volumes and not in
+    others; the overlap check then takes those voxels from both, and the traces step (worm1 flow segment, 2026-12-04:
+    voxel count changes in 16.6% of mask-volumes with the StarDist masks, 0.6% with the gap, at 8% fewer voxels per
+    mask). The contact voxels are also the ones that mix two neurons. A mask that would lose more than max_loss of its
+    voxels keeps all of them.
+    """
+    from scipy import ndimage
+    fp = np.zeros((3, 3, 3), dtype=bool)
+    fp[1] = True
+    big = np.iinfo(masks.dtype).max
+    hi = ndimage.maximum_filter(masks, footprint=fp)
+    lo = ndimage.minimum_filter(np.where(masks == 0, big, masks), footprint=fp)
+    touch = (masks > 0) & ((hi > masks) | (lo < masks))   # a larger / a smaller (non-zero) label next to it
+    labels, n_all = np.unique(masks[masks > 0], return_counts=True)
+    n_touch = np.bincount(masks[touch].ravel(), minlength=int(masks.max()) + 1)[labels]
+    keep_all = labels[n_touch > max_loss * n_all]
+    out = masks.copy()
+    out[touch & ~np.isin(masks, keep_all)] = 0
+    return out
+
+
 def _propagate_chunk(args):
     out_fname, t0, t1, coords_list, labels, shifts, ok, shape, shifts_z, max_overlap_fraction, min_kept_fraction = args
     import zarr
@@ -1002,7 +1049,8 @@ def _propagate_chunk(args):
 def propagate_masks_to_zarr(masks_ref: np.ndarray, shifts: np.ndarray, ok: np.ndarray, out_fname: str,
                             start: int, n_total: int, n_workers: int = 12, chunk: int = 25,
                             shifts_z: Optional[np.ndarray] = None, max_overlap_fraction: float = 0.5,
-                            min_kept_fraction: float = 0.5):
+                            min_kept_fraction: float = 0.5, coords_list: Optional[list] = None,
+                            labels: Optional[list] = None):
     """
     Write a label video (n_total, z, y, x) where volume t contains every reference mask moved rigidly by
     shifts[t - start, m] (y, x) and, if given, shifts_z[t - start, m] planes (rounded); masks with ok == False are
@@ -1013,12 +1061,15 @@ def propagate_masks_to_zarr(masks_ref: np.ndarray, shifts: np.ndarray, ok: np.nd
 
     Returns (overlap_dropped, n_voxels), both (n_t, n_masks): masks left out by these checks (use them to update
     ok, e.g. for the tracks), and the number of voxels of each mask in each volume.
+    coords_list, labels: the masks as voxel coords (may overlap each other) and their labels, instead of masks_ref's
+    masks (masks_ref then only gives the volume shape).
     """
     import zarr
     from skimage.measure import regionprops
-    props = regionprops(masks_ref)
-    labels = [p.label for p in props]
-    coords_list = [p.coords for p in props]
+    if coords_list is None:
+        props = regionprops(masks_ref)
+        labels = [p.label for p in props]
+        coords_list = [p.coords for p in props]
     zarr.open(out_fname, mode='w', shape=(n_total,) + masks_ref.shape, chunks=(1,) + masks_ref.shape, dtype=np.uint16)
     end = start + shifts.shape[0]
     sl = lambda a: slice(a - start, min(a + chunk, end) - start)
@@ -1027,7 +1078,7 @@ def propagate_masks_to_zarr(masks_ref: np.ndarray, shifts: np.ndarray, ok: np.nd
             for a in range(start, end, chunk)]
     dropped = np.zeros(ok.shape, dtype=bool)
     n_vox = np.zeros(ok.shape, dtype=np.int64)
-    with ProcessPoolExecutor(n_workers) as ex:
+    with process_pool(n_workers) as ex:
         for t0, d, n in ex.map(_propagate_chunk, args):
             dropped[t0 - start:t0 - start + len(d)] = d
             n_vox[t0 - start:t0 - start + len(n)] = n
@@ -1043,7 +1094,9 @@ def run_reference_segmentation(video_fname: str, start: int, end: int, out_dir, 
                                max_overlap_fraction: float = 0.5, min_kept_fraction: float = 0.5,
                                epoch_volumes: Optional[int] = None, epoch_step: int = 100,
                                motion_model: str = 'tiles', flow_slabs: int = 6, flow_mask_patch: int = 32,
-                               flow_mask_search: int = 0, anchor: str = 'start'):
+                               flow_mask_search: int = 0, anchor: str = 'start', contact_gap: bool = False,
+                               flow_chain: str = 'time', flow_refine: bool = False,
+                               flow_adaptive_step: Optional[float] = None, flow_z_interp: str = 'linear'):
     """
     Full segmentation-only pipeline (no tracking): motion map -> motion-corrected reference -> StarDist once ->
     per-mask refinement -> propagated label video (labels identical in all volumes, so it doubles as a tracking)
@@ -1072,6 +1125,22 @@ def run_reference_segmentation(video_fname: str, start: int, end: int, out_dir, 
     anchor ('flow' only): 'start' (default) or 'middle': the window whose frame is the reference frame; the flows are
     chained forward and backward from it and the z template is taken there, so with 'middle' no volume is more than
     half the run away from the reference (half the accumulated drift at the ends).
+    contact_gap: propagate the masks with a 1-px gap between touching masks (remove_contact_voxels; saved as
+    masks_ref_propagated.npy), so that rounding differences between neighbours do not change their voxels.
+    flow_chain ('flow' only): 'time' (default: chain consecutive windows) or 'tree' (chain along a minimum spanning
+    tree of the windows by similarity, utils_reference_segmentation_flow.window_tree); flow_refine: then match every
+    window directly to the anchor window (refine_to_anchor). Why (2026-12-05, flow_tests/flow_variants.py, MIPs of tail
+    runs): worst 10% of volume-tiles, NCC of the warped volume with the reference, time chain -> tree + direct match:
+    L24 worm6 run 3 0.43 -> 0.73, L21 worm10 run 1 0.78 -> 0.95, run 4 0.81 -> 0.98, at twice the flow time.
+    flow_z_interp ('flow' only): 'linear' (default) or 'nearest': how the reference applies the z shifts. Most z
+    shifts are fractions of a plane (median 0.1 - 0.2), and linear interpolation then mixes neighbouring planes, which
+    are far apart compared with the pixels: the reference of L24 worm6 run 4 was 2 - 3% less sharp than without any
+    z correction, and as sharp with 'nearest' (2026-12-05, flow_tests/rebuild_ref.py, sharp_single.py).
+    flow_adaptive_step ('flow' only; e.g. 2.0): windows of `window` volumes where the field moves less than this many
+    px between neighbouring windows, single volumes elsewhere (utils_reference_segmentation_flow.adaptive_nodes),
+    chained along the tree and refined; everything after the flow then works per volume (window 1). Same runs: 10th
+    percentile 0.97 in all of them (as single volumes everywhere), with half the flow nodes on the tail runs and none
+    split in a calm run.
     """
     from pathlib import Path
     from skimage.measure import regionprops
@@ -1100,13 +1169,16 @@ def run_reference_segmentation(video_fname: str, start: int, end: int, out_dir, 
     # window shifts below are in that jump-corrected frame, the per-volume shifts include the offsets again
     if motion_model == 'flow':
         from wbfm.utils.segmentation.util import utils_reference_segmentation_flow as F
-        ws, wq, starts, vs, vq, vr, offsets, mips_c, wflows = F.estimate_flow_motion(mips, grid, active, window=window,
-                                                                                  anchor=anchor)
+        ws, wq, starts, vs, vq, vr, offsets, mips_c, wflows, nodes = F.estimate_flow_motion(
+            mips, grid, active, window=window, anchor=anchor, chain=flow_chain, refine=flow_refine,
+            adaptive_step=flow_adaptive_step)
+        if nodes is not None:
+            window = 1   # adaptive time resolution: per-volume fields from here on
         slabs, sflows = None, None
         if flow_slabs and flow_slabs >= 2:
             slabs = F.slab_bounds(nz, int(flow_slabs))
             swm = F.slab_window_means(video_fname, start, end, window, slabs, offsets, n_workers=n_workers)
-            sflows = F.chained_slab_flows(swm, anchor=anchor)
+            sflows = F.chained_slab_flows(swm, anchor=anchor, chain=flow_chain, refine=flow_refine, nodes=nodes)
             del swm
             logging.info(f"Chained flows of {len(slabs)} slabs {slabs}")
     else:
@@ -1143,7 +1215,7 @@ def run_reference_segmentation(video_fname: str, start: int, end: int, out_dir, 
     if motion_model == 'flow':
         res = F.build_registered_reference_flow(video_fname, start, end, wflows if slabs is None else sflows, starts,
                                                 window, offsets, grid, use, z_tile_shifts=z_full if track_z else None,
-                                                n_workers=n_workers, chunk=chunk, slabs=slabs)
+                                                n_workers=n_workers, chunk=chunk, slabs=slabs, z_interp=flow_z_interp)
     else:
         res = build_registered_reference(video_fname, start, end, grid, s3, use, n_workers=n_workers, chunk=chunk,
                                          return_chunks=bool(epoch_volumes))
@@ -1157,6 +1229,23 @@ def run_reference_segmentation(video_fname: str, start: int, end: int, out_dir, 
     del chunks
     np.save(out_dir / 'ref_mean.npy', ref_mean.astype(np.float32))
     np.save(out_dir / 'ref_wmax.npy', ref_wmax.astype(np.float32))
+    if motion_model == 'flow':
+        # is the motion fully corrected? max projections of the corrected / uncorrected / middle means + blur map
+        from wbfm.utils.segmentation.util.reference_segmentation_diagnostics import maxproj_check
+        unc = res[3]
+        chk = maxproj_check(ref_mean.max(0), unc['raw'].max(0), unc['middle'].max(0))
+        from wbfm.utils.segmentation.util.reference_segmentation_diagnostics import single_volume_sharpness
+        t_anchor = start + ((end - start - 1) // 2 if anchor == 'middle' else 0)
+        chk.update(single_volume_sharpness(video_fname, ref_mean, t_anchor, start, end, n_mean=end - start))
+        np.savez_compressed(out_dir / 'maxproj.npz', corrected=ref_mean.max(0).astype(np.float32),
+                            raw=unc['raw'].max(0).astype(np.float32), middle=unc['middle'].max(0).astype(np.float32),
+                            middle_range=unc['middle_range'] + 0, start=start, end=end, **chk)
+        logging.info(f"Max projection check: neuron-scale structure of the corrected mean / of the middle volumes "
+                     f"median {float(chk['corrected_med']):.2f}, 10th percentile {float(chk['corrected_p10']):.2f} "
+                     f"(uncorrected mean: {float(chk['raw_med']):.2f}, {float(chk['raw_p10']):.2f}); sharpness of "
+                     f"the reference / of single volumes median {float(chk['single_med']):.3f}, 10th percentile "
+                     f"{float(chk['single_p10']):.3f} (single volumes among themselves: "
+                     f"{float(chk['floor_med']):.3f}, {float(chk['floor_p10']):.3f})")
 
     from wbfm.utils.segmentation.util.utils_pipeline import initialize_stardist_model, perform_post_processing_3d
     from wbfm.utils.segmentation.util.utils_model import segment_with_stardist_3d
@@ -1203,12 +1292,18 @@ def run_reference_segmentation(video_fname: str, start: int, end: int, out_dir, 
     # z: from the tiles at the mask's xy position in the reference (the local z motion of that part of the worm)
     shifts_z = z_shifts_at(cents, z_full, grid.centers)
     masks_out_fname = str(out_dir / 'propagated_masks.zarr') if masks_out_fname is None else str(masks_out_fname)
-    overlap, n_voxels = propagate_masks_to_zarr(masks, shifts, ok, masks_out_fname, start, n_total,
+    masks_prop = masks
+    if contact_gap:
+        masks_prop = remove_contact_voxels(masks)
+        np.save(out_dir / 'masks_ref_propagated.npy', masks_prop)
+        logging.info(f"Contact gap: {int(((masks > 0) & (masks_prop == 0)).sum())} of {int((masks > 0).sum())} mask "
+                     f"voxels removed")
+    overlap, n_voxels = propagate_masks_to_zarr(masks_prop, shifts, ok, masks_out_fname, start, n_total,
                                                 n_workers=n_workers, shifts_z=shifts_z,
                                                 max_overlap_fraction=max_overlap_fraction,
                                                 min_kept_fraction=min_kept_fraction)
     ok &= ~overlap
-    sizes = np.array([p.area for p in props])
+    sizes = np.array([p.area for p in regionprops(masks_prop)])
     lost = 1 - n_voxels[ok] / np.broadcast_to(sizes, ok.shape)[ok] if ok.any() else np.zeros(0)
     logging.info(f"Overlap / edge check: {overlap.mean():.4f} of mask-volumes left out, median voxel loss of the others "
                  f"{np.median(lost) if len(lost) else 0:.3f} (95th percentile {np.percentile(lost, 95) if len(lost) else 0:.3f})")
@@ -1217,7 +1312,7 @@ def run_reference_segmentation(video_fname: str, start: int, end: int, out_dir, 
              window=window, shifts_z=shifts_z, epoch_offsets=ep_off, epoch_quality=ep_q, epoch_link=ep_link,
              epoch_starts=ep_starts, epoch_ends=ep_ends)
     logging.info(f"Propagated {len(labels)} masks; present in {ok.mean():.3f} of mask-volumes")
-    df_tracks = tracks_from_propagation(masks, labels, shifts, ok, mwq[nearest_w], start, n_total,
+    df_tracks = tracks_from_propagation(masks_prop, labels, shifts, ok, mwq[nearest_w], start, n_total,
                                         shifts_z=shifts_z, n_voxels=n_voxels)
     tracks_out_fname = out_dir / 'tracks_propagated.h5' if tracks_out_fname is None else Path(tracks_out_fname)
     tracks_out_fname.parent.mkdir(parents=True, exist_ok=True)
@@ -1227,7 +1322,7 @@ def run_reference_segmentation(video_fname: str, start: int, end: int, out_dir, 
 
 def tracks_from_propagation(masks_ref: np.ndarray, labels: np.ndarray, shifts: np.ndarray, ok: np.ndarray,
                             quality: np.ndarray, start: int, n_total: int, shifts_z: Optional[np.ndarray] = None,
-                            n_voxels: Optional[np.ndarray] = None):
+                            n_voxels: Optional[np.ndarray] = None, centroids: Optional[dict] = None):
     """
     Final-tracks DataFrame (same layout as 3-tracking/postprocessing/combined_3d_tracks.h5) from propagated masks.
 
@@ -1239,16 +1334,17 @@ def tracks_from_propagation(masks_ref: np.ndarray, labels: np.ndarray, shifts: n
     Use together with the propagated label video as raw segmentation; the traces step then matches by index.
 
     shifts: (n_t, n_masks, 2) as (axis1, axis2); ok, quality: (n_t, n_masks).
+    centroids: label -> reference centroid (z, axis1, axis2), instead of masks_ref's (then n_voxels is required).
     """
     import pandas as pd
     from skimage.measure import regionprops
-    props = {p.label: p for p in regionprops(masks_ref)}
+    props = {} if centroids is not None else {p.label: p for p in regionprops(masks_ref)}
     n_t = shifts.shape[0]
     index = np.arange(n_total)
     cols, data = [], []
     for m, lab in enumerate(labels):
-        p = props[int(lab)]
-        cz, c1, c2 = p.centroid
+        p = props.get(int(lab))
+        cz, c1, c2 = p.centroid if centroids is None else centroids[int(lab)]
         valid = np.zeros(n_total, bool)
         valid[start:start + n_t] = ok[:, m]
         full = lambda v: np.concatenate([np.full(start, np.nan), v, np.full(n_total - start - n_t, np.nan)])
@@ -1284,7 +1380,8 @@ def identity_tracks_from_saved_outputs(refseg_dir, n_total: Optional[int] = None
     if (refseg_dir / 'segments.npz').exists():   # segment-wise run: the stitched tracks are saved as such
         return pd.read_hdf(refseg_dir / 'tracks_stitched.h5')
     ms = np.load(refseg_dir / 'mask_shifts.npz')
-    masks_ref = np.load(refseg_dir / 'masks_ref.npy')
+    masks_ref = np.load(refseg_dir / ('masks_ref_propagated.npy' if (refseg_dir / 'masks_ref_propagated.npy').exists()
+                                      else 'masks_ref.npy'))
     motion = np.load(refseg_dir / 'motion.npz')
     shifts, ok, labels = ms['shifts'], ms['ok'], ms['labels']
     n_t = shifts.shape[0]
@@ -1483,7 +1580,7 @@ def write_motion_corrected_video(video_fname: str, start: int, end: int, shifts:
               dtype=video.dtype)
     args = [(video_fname, out_fname, a, min(a + chunk, end), shifts[a - start:min(a + chunk, end) - start],
              centers, active, start) for a in range(start, end, chunk)]
-    with ProcessPoolExecutor(n_workers) as ex:
+    with process_pool(n_workers) as ex:
         list(ex.map(_correct_chunk, args))
     return out_fname
 
@@ -1509,11 +1606,31 @@ def segment_video_using_reference(preprocessing_cfg, segment_cfg, project_cfg, c
         motion_model ['tiles'] ('flow': dense optical flow instead of rigid tiles, for deforming worms; see
         run_reference_segmentation), flow_slabs [6], flow_mask_patch [32], flow_mask_search [0],
         anchor ['start'] ('middle': reference frame at the middle window, flow only),
+        contact_gap [False] (1-px gap between touching masks, see remove_contact_voxels),
+        flow_chain ['time'] ('tree': chain the window flows along a similarity tree), flow_refine [False] (match
+        every window directly to the reference window after the chain; see run_reference_segmentation),
+        flow_adaptive_step [None] (e.g. 2.0: time resolution adapted to the motion, single volumes where the field
+        moves more than this many px between windows; tree + refine; see run_reference_segmentation),
+        flow_z_interp ['linear'] ('nearest': the reference takes the nearest plane for the z shifts instead of mixing
+        neighbouring planes; see run_reference_segmentation),
         segment_volumes [None] (one reference per segment of that many volumes, linked; see
         utils_reference_segmentation_segments), segment_overlap [10], segment_min_iou [0.3],
         segment_link_volumes [30] (overlap volumes used for the links, evenly spaced),
         segment_link_reid [None] (e.g. ['superglue', 'barlow']: re-ID check of the links, see
-        utils_reference_segmentation_reid)
+        utils_reference_segmentation_reid), segment_mask_shapes ['shared'] (one mask shape per neuron in all
+        segments; 'per_segment': each segment's own masks, the traces step at the segment switches),
+        segment_shared_overlap ['reference'] (conflicts of the shared shapes resolved in each segment's reference;
+        'volume': in each moved volume), segment_shared_max_dev [[1, 1, 1]] ((z, y, x) px: how far the continuous
+        placement of a shared shape may be from the segment's own mask before the mask is re-anchored on it),
+        segment_link_gated [True] (link IoU only over the volumes where both masks pass their run's gate),
+        segment_shared_cut_overlaps [True] (cut the overlaps of the shared shapes in any segment from all segments),
+        segment_blend_traces [True] (shared masks over each whole run; the traces step crossfades the runs,
+        utils_reference_segmentation_segments.blend_segment_traces),
+        segment_carry_runs [0] (carry every neuron with the flow into up to this many runs on each side of the runs
+        that segmented it, where the flow agrees with the neighbouring landmarks; carry_unlinked_masks),
+        segment_carry_max_landmark_error [1.0] (px),
+        segment_carry_rescue_prob [None] (e.g. 0.3: place a carried neuron on a StarDist object of the run's reference
+        down to this probability where one lies at the carried place; stardist_candidates)
     postprocessing_params.max_number_of_objects is not used here: its default (180) is meant for moving recordings.
     """
     from pathlib import Path
@@ -1571,6 +1688,11 @@ def segment_video_using_reference(preprocessing_cfg, segment_cfg, project_cfg, c
                   flow_mask_patch=params.get('flow_mask_patch', 32),
                   flow_mask_search=params.get('flow_mask_search', 0),
                   anchor=params.get('anchor', 'start') or 'start',
+                  contact_gap=bool(params.get('contact_gap', False)),
+                  flow_chain=params.get('flow_chain', 'time') or 'time',
+                  flow_refine=bool(params.get('flow_refine', False)),
+                  flow_adaptive_step=params.get('flow_adaptive_step', None),
+                  flow_z_interp=params.get('flow_z_interp', 'linear') or 'linear',
                   masks_out_fname=abs_mask_fname, tracks_out_fname=tracks_fname)
     if params.get('segment_volumes', None):
         # one reference per segment of the recording, linked by mask overlap (utils_reference_segmentation_segments)
@@ -1582,11 +1704,26 @@ def segment_video_using_reference(preprocessing_cfg, segment_cfg, project_cfg, c
                                                min_iou=float(params.get('segment_min_iou', 0.3)),
                                                link_volumes=params.get('segment_link_volumes', 30),
                                                link_reid=params.get('segment_link_reid', None),
+                                               mask_shapes=params.get('segment_mask_shapes', 'shared') or 'shared',
+                                               shared_overlap=params.get('segment_shared_overlap', 'reference') or 'reference',
+                                               shared_max_dev=params.get('segment_shared_max_dev', None) or (1, 1, 1),
+                                               link_gated=bool(params.get('segment_link_gated', True)),
+                                               shared_cut_overlaps=bool(params.get('segment_shared_cut_overlaps', True)),
+                                               blend_traces=bool(params.get('segment_blend_traces', True)),
+                                               carry_runs=int(params.get('segment_carry_runs', 0) or 0),
+                                               carry_kwargs=dict(max_landmark_error=float(params.get(
+                                                   'segment_carry_max_landmark_error', 1.0)),
+                                                   rescue_prob=params.get('segment_carry_rescue_prob', None)),
                                                reid_kwargs=dict(alpha=float(preprocessing_cfg.config.get(
                                                    'alpha_red', None) or 0.0236)), **run_kw)
     else:
         run_reference_segmentation(video_fname, 0, num_frames, out_dir, n_total=num_frames, **run_kw)
     segment_cfg.update_self_on_disk()
+    try:
+        from wbfm.utils.segmentation.util.reference_segmentation_diagnostics import save_maxproj_diagnostic
+        save_maxproj_diagnostic(out_dir, title=Path(project_cfg.project_dir).name)
+    except Exception as e:   # a diagnostic only: never fail the segmentation for it
+        project_cfg.logger.warning(f"Max projection check failed: {e!r}")
 
     # Metadata exactly as for the 3d segmentation (on the red channel)
     project_dat = ProjectData.load_final_project_data_from_config(project_cfg)

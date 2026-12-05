@@ -179,3 +179,528 @@ def test_middle_anchored_overlapping_segments(tmp_path, fake_stardist):
     # every volume of the stitched label video holds masks (from the run whose middle is nearest)
     m = zarr.open(masks_fname, mode='r')
     assert all(len(np.unique(np.asarray(m[t]))) > 0.8 * n0 for t in (0, 14, 15, 24, 25, 31, 32, 39))
+    # shared masks of every run over its whole run (for the crossfade of the traces), not only its stitched range
+    assert bool(s['blend_traces']) and int(s['n_total']) == 40
+    m1 = zarr.open(str(out / str(s['segment_masks'][1])), mode='r')
+    assert all(np.asarray(m1[t]).max() > 0 for t in (10, 14, 25, 29))
+
+
+def test_shared_mask_shapes():
+    """One shape per global neuron (median size), centred on each segment's own mask; conflicts go to the owner."""
+    from wbfm.utils.segmentation.util.utils_reference_segmentation_segments import shared_mask_shapes
+    shape = (5, 30, 30)
+    a, b, c = (np.zeros(shape, np.uint16) for _ in range(3))
+    a[1:4, 2:6, 2:6] = 1        # neuron 1: 3x4x4 in segment 0
+    b[1:4, 3:9, 4:10] = 4       # neuron 1 in segment 1: 3x6x6, moved
+    c[2:4, 12:14, 12:14] = 2    # neuron 1 in segment 2: 2x2x2 (median of 48, 108, 8 is 48: segment 0's shape)
+    a[1:3, 20:24, 20:24] = 2    # neuron 2: only in segment 0, keeps its own mask
+    b[2:4, 20:22, 20:22] = 5    # neuron 3: only in segment 1, next to a larger shape of a linked neuron
+    b[1:4, 10:14, 20:26] = 6    # neuron 4 in segment 1 (3x4x6 = 72) ...
+    c[2:4, 20:22, 21:23] = 3    # ... and in segment 2 (2x2x2 = 8)
+    labels_of = [np.array([1, 2]), np.array([4, 5, 6]), np.array([2, 3])]
+    g = lambda d: np.array([d.get(i, 0) for i in range(max(d) + 1)])
+    global_of = [g({1: 1, 2: 2}), g({4: 1, 5: 3, 6: 4}), g({2: 1, 3: 4})]
+    out, _ = shared_mask_shapes([a, b, c], labels_of, global_of)
+    sizes = [[int((o == lab).sum()) for lab in labs] for o, labs in zip(out, labels_of)]
+    assert sizes[0][0] == sizes[1][0] == sizes[2][0] == 48       # neuron 1: segment 0's shape everywhere
+    assert sizes[0][1] == 32 and sizes[1][1] == 8                # unlinked neurons keep their own masks
+    # neuron 4 (72 and 8 voxels: median of two = the smaller one, 8) in segment 1, centred on its own mask
+    assert sizes[1][2] == 8 and sizes[2][1] == 8
+    zz, yy, xx = np.nonzero(out[1] == 6)
+    assert abs(yy.mean() - 11.5) <= 1 and abs(xx.mean() - 22.5) <= 1
+    # where a shape overlaps another neuron's shape, the shared voxels go to neither
+    d = np.zeros(shape, np.uint16)
+    d[1:4, 2:8, 2:8] = 1
+    e = np.zeros(shape, np.uint16)
+    e[1:4, 2:5, 2:5] = 1
+    e[1:4, 5:8, 2:5] = 2        # neighbour inside the area segment 0's large shape would cover
+    f = np.zeros(shape, np.uint16)
+    f[1:4, 2:8, 2:8] = 1
+    out, _ = shared_mask_shapes([d, e, f], [np.array([1]), np.array([1, 2]), np.array([1])],
+                             [g({1: 1}), g({1: 1, 2: 2}), g({1: 1})])
+    assert (out[1] == 2).sum() == 27 and (out[1] == 1).sum() == 108 - 18 and set(np.unique(out[1])) == {0, 1, 2}
+    # the full placed shapes (return_shapes), before any conflict rule: the overlap is resolved in each moved volume
+    out2, shapes, _ = shared_mask_shapes([d, e, f], [np.array([1]), np.array([1, 2]), np.array([1])],
+                                         [g({1: 1}), g({1: 1, 2: 2}), g({1: 1})], return_shapes=True)
+    assert all(np.array_equal(o, o2) for o, o2 in zip(out, out2))
+    assert len(shapes[1][1]) == 108 and len(shapes[1][2]) == 27 and len(shapes[0][1]) == 108
+    assert len(set(map(tuple, shapes[1][2])) & set(map(tuple, shapes[1][1]))) == 18
+
+
+def test_shared_shapes_placed_continuously_at_the_switch():
+    """With the shifts at the switch, a linked neuron lands on the same voxels in both segments there, unless that is
+    more than max_dev from the segment's own mask."""
+    from wbfm.utils.segmentation.util.utils_reference_segmentation_segments import shared_mask_shapes
+    shape = (6, 30, 30)
+    a, b = np.zeros(shape, np.uint16), np.zeros(shape, np.uint16)
+    a[1:4, 9:12, 9:12] = 1      # neuron 1, centre (2, 10, 10)
+    b[2:5, 9:12, 10:13] = 1     # neuron 1 in segment 1: own centre (3, 10, 11)
+    a[1:4, 20:23, 20:23] = 2    # neuron 2, centre (2, 21, 21)
+    b[1:4, 23:26, 20:23] = 2    # own centre (2, 24, 21): 3 px away from the continuous placement
+    g = np.array([0, 1, 2])
+    # segment 0 at the switch is moved by (0, 1, 0), segment 1 by (0, 1, 0) as well: same position in both frames
+    sw = [None, ({1: (0, 1, 0), 2: (0, 1, 0)}, {1: (0, 1, 0), 2: (0, 1, 0)})]
+    out, (n_chained, n_own) = shared_mask_shapes([a, b], [np.array([1, 2]), np.array([1, 2])], [g, g],
+                                                 switch_shifts=sw)
+    assert np.array_equal(np.argwhere(out[1] == 1), np.argwhere(a == 1))      # continuous: segment 0's voxels
+    assert np.array_equal(np.argwhere(out[1] == 2), np.argwhere(b == 2))      # too far: its own mask
+    assert (n_chained, n_own) == (1, 3)
+    # without shifts at the switch: own masks
+    out, (n_chained, _) = shared_mask_shapes([a, b], [np.array([1, 2]), np.array([1, 2])], [g, g],
+                                             switch_shifts=[None, ({}, {})])
+    assert n_chained == 0 and np.array_equal(np.argwhere(out[1] == 1), np.argwhere(b == 1))
+
+
+def test_shared_shapes_keep_mask_sizes_across_switches(tmp_path, fake_stardist):
+    """With shared shapes, a linked neuron has the same number of voxels on both sides of every segment switch."""
+    from wbfm.tests.unit_tests.test_reference_segmentation_z import _volumes
+    import zarr
+    vols = _volumes(n_t=40, jump_at=1000, activity=0.6)
+    video = str(tmp_path / 'video.zarr')
+    z = zarr.open(video, mode='w', shape=vols.shape, chunks=(1,) + vols.shape[1:], dtype=np.uint16)
+    z[:] = vols.astype(np.uint16)
+    res = {}
+    for mode in ('per_segment', 'shared'):
+        out = tmp_path / mode
+        masks_fname, tracks = run_reference_segmentation_in_segments(
+            video, 0, 40, out, segment_volumes=10, overlap=10, n_workers=2, motion_model='flow', anchor='middle',
+            link_volumes=4, flow_slabs=0, mask_shapes=mode)
+        cuts = [int(r[0]) for r in np.load(out / 'segments.npz')['ranges'][1:]]
+        vol = tracks.xs('volume', axis=1, level=1)
+        d = [np.abs(vol.iloc[t] - vol.iloc[t - 1]).dropna() for t in cuts]
+        res[mode] = np.concatenate(d)
+        # voxels of each neuron present on both sides (the tracks' x / y are continuous and can differ by the
+        # rounding of the two runs' shifts even where the voxels are identical)
+        m = zarr.open(masks_fname, mode='r')
+        moved = []
+        for t in cuts:
+            a, b = np.asarray(m[t - 1]), np.asarray(m[t])
+            for lab in set(np.unique(a)) & set(np.unique(b)) - {0}:
+                moved.append(not np.array_equal(np.flatnonzero(a == lab), np.flatnonzero(b == lab)))
+        res[mode + '_moved'] = np.array(moved)
+    # (a few still change, as within a segment: the overlap check with neighbours differs from volume to volume)
+    assert len(res['shared']) > 100 and np.mean(res['shared'] > 0) < 0.03
+    assert np.mean(res['per_segment'] > 0) > 0.5    # the fake segmentation's masks differ between segments
+    # and they stay on the same voxels at the switches (a static synthetic worm), not so with per-segment masks
+    # (the few that move: re-anchored on their own mask, more than max_dev from the continuous placement)
+    assert np.mean(res['shared_moved']) < 0.06 and np.mean(res['per_segment_moved']) > 0.5
+
+
+def test_shared_shapes_overlap_resolved_per_volume(tmp_path):
+    """Full shared shapes, propagated with their overlaps: the overlap check of the moved volume decides, so a neuron's
+    voxels depend only on where it and its neighbours are in that volume, not on the segment's reference layout."""
+    from wbfm.utils.segmentation.util.utils_reference_segmentation_segments import propagate_shared_masks
+    import zarr
+    shape = (3, 20, 20)
+    n_t = 4
+    seg = tmp_path / 'segment_00'
+    seg.mkdir()
+    # neuron 1 (16 voxels) and neuron 2 (16), overlapping by 4 in the reference; neuron 2 moves away by 2 px at t >= 2
+    s1 = np.argwhere(np.pad(np.ones((1, 4, 4), bool), ((1, 1), (4, 12), (4, 12))))
+    s2 = s1 + np.array([0, 0, 3])
+    shifts = np.zeros((n_t, 2, 2))
+    shifts[2:, 1, 1] = 2
+    np.savez(seg / 'mask_shifts.npz', labels=np.array([1, 2]), shifts=shifts, ok=np.ones((n_t, 2), bool),
+             overlap=np.zeros((n_t, 2), bool), quality=np.ones((n_t, 2)))
+    np.savez(seg / 'motion.npz', start=0)
+    ref = np.zeros(shape, np.uint16)
+    out = str(tmp_path / 'm.zarr')
+    df = propagate_shared_masks(seg, ref, 0, n_t, n_t, out, n_workers=1, shapes={1: s1, 2: s2})
+    m = zarr.open(out, mode='r')
+    assert [(np.asarray(m[t]) == 1).sum() for t in range(n_t)] == [12, 12, 16, 16]
+    assert [(np.asarray(m[t]) == 2).sum() for t in range(n_t)] == [12, 12, 16, 16]
+    assert df[('neuron_001', 'volume')].tolist() == [12, 12, 16, 16]
+    assert abs(df[('neuron_002', 'x')].iloc[0] - 5.5) < 1e-9 and abs(df[('neuron_002', 'y')].iloc[3] - 10.5) < 1e-9
+
+
+def test_shared_shapes_with_a_gap_in_all_segments():
+    """gap_all_segments: a shape loses the voxels that touch or overlap a neighbour in any segment's layout, the same
+    voxels in every segment, so no two shapes touch in any segment."""
+    from scipy import ndimage
+    from wbfm.utils.segmentation.util.utils_reference_segmentation_segments import shared_mask_shapes
+    shape = (3, 20, 30)
+    a, b = np.zeros(shape, np.uint16), np.zeros(shape, np.uint16)
+    a[1, 4:8, 4:8] = 1
+    a[1, 4:8, 10:14] = 2         # 2 px apart in segment 0
+    a[1, 12:16, 20:24] = 3       # alone
+    b[1, 4:8, 4:8] = 1
+    b[1, 4:8, 8:12] = 2          # touching in segment 1
+    b[1, 12:16, 20:24] = 3
+    g = np.array([0, 1, 2, 3])
+    labs = [np.array([1, 2, 3]), np.array([1, 2, 3])]
+    out, shapes, _ = shared_mask_shapes([a, b], labs, [g, g], return_shapes=True, gap_all_segments=True)
+    # the touching column of each (in segment 1's layout) is cut, in both segments
+    assert [len(shapes[k][1]) for k in (0, 1)] == [12, 12] and [len(shapes[k][2]) for k in (0, 1)] == [12, 12]
+    assert [len(shapes[k][3]) for k in (0, 1)] == [16, 16]
+    for k in (0, 1):
+        img = np.zeros(shape, np.uint16)
+        for lab, c in shapes[k].items():
+            img[tuple(c.T)] = lab
+        grown = ndimage.grey_dilation(np.where(img == 1, 1, 0), footprint=np.ones((1, 3, 3)))
+        assert not np.any(grown.astype(bool) & (img == 2))
+
+
+def test_shared_shapes_overlaps_cut_in_all_segments():
+    """cut_overlaps_all_segments: the voxels two shapes share in one segment's layout are cut from both in every
+    segment, so each keeps one voxel count everywhere (touching is allowed)."""
+    from wbfm.utils.segmentation.util.utils_reference_segmentation_segments import shared_mask_shapes
+    shape = (3, 20, 30)
+    a, b = np.zeros(shape, np.uint16), np.zeros(shape, np.uint16)
+    a[1, 4:8, 2:8] = 1           # wide masks in segments 0 and 2 (the median shapes) ...
+    a[1, 4:8, 12:18] = 2
+    b[1, 4:8, 4:8] = 1           # ... narrow and closer in segment 1, where the wide shapes overlap by 2 columns
+    b[1, 4:8, 9:13] = 2
+    g = np.array([0, 1, 2])
+    labs = [np.array([1, 2])] * 3
+    out0, _ = shared_mask_shapes([a, b, a.copy()], labs, [g, g, g])
+    out1, _ = shared_mask_shapes([a, b, a.copy()], labs, [g, g, g], cut_overlaps_all_segments=True)
+    n = lambda out, lab: [int((o == lab).sum()) for o in out]
+    assert n(out0, 1) == [24, 16, 24] and n(out0, 2) == [24, 16, 24]     # per segment: the count changes
+    assert n(out1, 1) == [16, 16, 16] and n(out1, 2) == [16, 16, 16]
+
+
+def test_shared_shapes_with_the_gap_at_the_source():
+    """With contact_gap, every shared shape is its source mask minus the voxels touching another mask there, and the
+    same voxel count in every segment, whatever the neighbours' layout in that segment."""
+    from wbfm.utils.segmentation.util.utils_reference_segmentation_segments import shared_mask_shapes
+    shape = (3, 20, 20)
+    a, b = np.zeros(shape, np.uint16), np.zeros(shape, np.uint16)
+    a[1, 4:8, 4:8] = 1
+    a[1, 4:8, 8:12] = 2          # touching in segment 0
+    b[1, 4:8, 4:8] = 1
+    b[1, 4:8, 9:13] = 2          # 1 px apart in segment 1
+    g = np.array([0, 1, 2])
+    out, _ = shared_mask_shapes([a, b], [np.array([1, 2]), np.array([1, 2])], [g, g], contact_gap=True)
+    # median of two equal sizes: segment 0's (gapped) shapes in both segments
+    assert [(o == 1).sum() for o in out] == [12, 12] and [(o == 2).sum() for o in out] == [12, 12]
+    assert not np.any(out[0][1, 4:8, 7]) and not np.any(out[0][1, 4:8, 8])
+
+
+def test_gated_link_iou_ignores_volumes_a_run_has_lost(tmp_path):
+    """Link IoU only over volumes where both masks pass their gate: where run b has lost the neuron (gate off), its
+    misplaced mask does not dilute the IoU."""
+    from wbfm.utils.segmentation.util.utils_reference_segmentation_segments import (gated_overlap_iou, overlap_iou,
+                                                                                    ungated_masks)
+    shape = (3, 20, 20)
+    ref = np.zeros(shape, np.uint16)
+    ref[1, 5:9, 5:9] = 1
+    n_t = 10
+    for name, lost in (('a', False), ('b', True)):
+        d = tmp_path / name
+        d.mkdir()
+        np.save(d / 'masks_ref.npy', ref)
+        shifts = np.zeros((n_t, 1, 2))
+        ok = np.ones((n_t, 1), bool)
+        if lost:
+            shifts[5:, 0] = 8       # misplaced in the second half ...
+            ok[5:] = False          # ... where its gate is off
+        np.savez(d / 'mask_shifts.npz', labels=np.array([1]), shifts=shifts, ok=ok)
+        np.savez(d / 'motion.npz', start=0)
+    vols = list(range(n_t))
+    _, _, iou = overlap_iou(ungated_masks(tmp_path / 'a', vols, shape), ungated_masks(tmp_path / 'b', vols, shape), vols)
+    la, lb, giou = gated_overlap_iou(tmp_path / 'a', tmp_path / 'b', vols, shape)
+    assert iou[0, 0] < 0.4 and giou[0, 0] == 1.0 and list(la) == [1] and list(lb) == [1]
+    _, _, g2 = gated_overlap_iou(tmp_path / 'a', tmp_path / 'b', vols, shape, min_volumes=6)
+    assert g2[0, 0] == 0
+
+
+def test_segment_blend_weights():
+    from wbfm.utils.segmentation.util.utils_reference_segmentation_segments import segment_blend_weights, stitch_ranges
+    for args, anchor in (((0, 40, 10, 10), 'middle'), ((0, 30, 15, 3), 'start'), ((0, 937, 150, 150), 'middle')):
+        b = segment_bounds(*args)
+        r = stitch_ranges(b, anchor)
+        w = segment_blend_weights(b, r, args[1])
+        assert np.allclose(w.sum(0), 1)
+        for k, bb in enumerate(b):   # 0 outside the run, so no step at a run's end
+            assert (w[k, :bb[2]] == 0).all() and (w[k, bb[3]:] == 0).all()
+        if anchor == 'middle':   # where one run clearly dominates, it is the run of the stitched output
+            hard = np.concatenate([[k] * (cb - ca) for k, (ca, cb) in enumerate(r)])
+            clear = np.abs(np.sort(w, 0)[-1] - np.sort(w, 0)[-2]) > 0.25
+            assert (w.argmax(0)[clear] == hard[clear]).all()
+    w = segment_blend_weights(segment_bounds(0, 40, 10, 10), stitch_ranges(segment_bounds(0, 40, 10, 10), 'middle'), 40)
+    # crossfade from the middle of run 0 (10) to the last volume run 0 covers (19)
+    assert np.allclose(w[:2, 12], [7 / 9, 2 / 9]) and w[0, 9] == 1 and w[0, 19] == 0 and w[1, 20] == 1
+
+
+def _blend_fixture(tmp_path, gap=1):
+    """Two middle-anchored runs over 20 volumes; neuron 1 sits 1 px apart in the two runs, neuron 2 `gap` px apart
+    (neuron 3 only in run 0)."""
+    import zarr
+    from wbfm.utils.segmentation.util.utils_reference_segmentation_segments import stitch_ranges
+    T, shape = 20, (2, 20, 20)
+    rng = np.random.default_rng(0)
+    red = rng.uniform(100, 200, (T,) + shape)
+    b = segment_bounds(0, T, 10, 10)    # runs 0-20 and 10-20
+    r = stitch_ranges(b, 'middle')
+    d = tmp_path / 'refseg'
+    names = []
+    for k, (_, _, ra, rb) in enumerate(b):
+        m = zarr.open(str(d / f'segment_{k:02d}' / 'masks_shared.zarr'), mode='w', shape=(T,) + shape,
+                      chunks=(1,) + shape, dtype=np.uint16)
+        v = np.zeros(shape, np.uint16)
+        v[:, 2:5, 2 + k:5 + k] = 1          # neuron 1
+        v[:, 10:13, 10 + k * gap:13 + k * gap] = 2   # neuron 2
+        if k == 0:
+            v[:, 16:18, 16:18] = 3
+        for t in range(ra, rb):
+            m[t] = v
+        names.append(f'segment_{k:02d}/masks_shared.zarr')
+    np.savez(d / 'segments.npz', bounds=np.array(b), ranges=np.array(r), n_total=T, n_global=3,
+             global_of_00=np.array([0, 1, 2, 3]), global_of_01=np.array([0, 1, 2]), segment_masks=np.array(names),
+             blend_traces=True)
+    import pandas as pd
+    cols = pd.MultiIndex.from_product([[f'neuron_{g:03d}' for g in (1, 2, 3)],
+                                       ['area', 'z', 'x', 'y', 'intensity_image', 'label']])
+    df = pd.DataFrame(0.0, index=np.arange(T), columns=cols)
+    for g in (1, 2, 3):
+        df[(f'neuron_{g:03d}', 'label')] = float(g)
+    return d, red, df, b, r
+
+
+def test_blend_segment_traces(tmp_path):
+    from wbfm.utils.segmentation.util.utils_reference_segmentation_segments import (blend_segment_traces,
+                                                                                   segment_blend_weights)
+    d, red, df, b, r = _blend_fixture(tmp_path, gap=1)
+    w = segment_blend_weights(b, r, 20)
+    df_red, df_green = blend_segment_traces(d, df.copy(), None, red, None, max_dist=3.0, n_workers=2)
+    s0 = red[:, :, 2:5, 2:5].sum((1, 2, 3))
+    s1 = red[:, :, 2:5, 3:6].sum((1, 2, 3))
+    blended = (w[0] >= 0) & ((w > 0).sum(0) >= 2)
+    exp = w[0] * s0 + w[1] * s1
+    got = df_red[('neuron_001', 'intensity_image')].to_numpy()
+    assert np.allclose(got[blended], exp[blended])
+    assert (got[~blended] == 0).all()     # volumes with one run: the step-4 values stay
+    assert np.allclose(df_red[('neuron_001', 'area')].to_numpy()[blended], 18)
+    # x centroid (array axis 2 -> coords[2] = 'y' in the traces step naming) moves smoothly from run 0 to run 1
+    yc = df_red[('neuron_001', 'y')].to_numpy()[blended]
+    assert (np.diff(yc) >= -0.05).all() and yc[0] < yc[-1]
+    # neuron 3 only in run 0: kept from run 0 alone (weights renormalised) until run 0 ends
+    s3 = red[:, :, 16:18, 16:18].sum((1, 2, 3))
+    assert np.allclose(df_red[('neuron_003', 'intensity_image')].to_numpy()[blended], s3[blended])
+    assert df_green.equals(df_red)        # single channel
+
+
+def test_blend_segment_traces_gate(tmp_path):
+    """Runs that place a neuron far apart are not mixed: the run of the stitched output is kept."""
+    from wbfm.utils.segmentation.util.utils_reference_segmentation_segments import blend_segment_traces
+    d, red, df, b, r = _blend_fixture(tmp_path, gap=5)
+    green = red[:, :, ::-1, :].copy()
+    df_red, df_green = blend_segment_traces(d, df.copy(), df.copy(), red, green, max_dist=3.0, n_workers=2)
+    s0 = red[:, :, 10:13, 10:13].sum((1, 2, 3))
+    s1 = red[:, :, 10:13, 15:18].sum((1, 2, 3))
+    got = df_red[('neuron_002', 'intensity_image')].to_numpy()
+    from wbfm.utils.segmentation.util.utils_reference_segmentation_segments import segment_blend_weights
+    w = segment_blend_weights(b, r, 20)
+    vol = np.flatnonzero((w > 0).sum(0) >= 2)    # the blended volumes (others: the step-4 values stay)
+    assert len(vol) == 4 and np.allclose(got[vol], np.where(w[0, vol] > w[1, vol], s0[vol], s1[vol]))
+    assert (df_red[('neuron_002', 'area')].to_numpy()[vol] == 18).all()   # never dropped (3 x 3 x 2 planes)
+    g0, g1 = green[:, :, 2:5, 2:5].sum((1, 2, 3)), green[:, :, 2:5, 3:6].sum((1, 2, 3))
+    assert not df_green.equals(df_red)
+    assert np.allclose(df_green[('neuron_001', 'intensity_image')].to_numpy()[vol], (w[0] * g0 + w[1] * g1)[vol])
+    # without the flag (older outputs) nothing changes
+    s = dict(np.load(d / 'segments.npz'))
+    s['blend_traces'] = False
+    np.savez(d / 'segments.npz', **s)
+    out, _ = blend_segment_traces(d, df.copy(), None, red, None)
+    assert out.equals(df)
+
+
+def test_blend_gate_is_per_neuron_and_boundary(tmp_path):
+    """One volume where the runs disagree does not switch the blend off (no flicker in and out of the blend)."""
+    import zarr
+    from wbfm.utils.segmentation.util.utils_reference_segmentation_segments import (blend_segment_traces,
+                                                                                   segment_blend_weights)
+    d, red, df, b, r = _blend_fixture(tmp_path, gap=1)
+    w = segment_blend_weights(b, r, 20)
+    vol = np.flatnonzero((w > 0).sum(0) >= 2)
+    m = zarr.open(str(d / 'segment_01' / 'masks_shared.zarr'), mode='r+')
+    v = np.asarray(m[vol[1]]).copy()
+    v[v == 1] = 0
+    v[:, 2:5, 9:12] = 1                     # neuron 1 of run 1 is 7 px off in this one volume
+    m[vol[1]] = v
+    df_red, _ = blend_segment_traces(d, df.copy(), None, red, None, max_dist=3.0, n_workers=2)
+    s0 = red[:, :, 2:5, 2:5].sum((1, 2, 3))
+    s1 = red[:, :, 2:5, 3:6].sum((1, 2, 3))
+    s1[vol[1]] = red[vol[1], :, 2:5, 9:12].sum()
+    got = df_red[('neuron_001', 'intensity_image')].to_numpy()
+    assert np.allclose(got[vol], (w[0] * s0 + w[1] * s1)[vol])
+
+
+def _flow_run(d, start, end, field, nz=4, ny=32, nx=32, window=5, offsets=None, labels=(), centroids=None,
+              saved=None):
+    """A run's saved motion with a field constant in space: field(w) -> (dy, dx) of window w."""
+    d.mkdir(parents=True, exist_ok=True)
+    n_t = end - start
+    starts = np.arange(0, n_t, window)
+    wf = np.stack([np.broadcast_to(np.asarray(field(w), np.float32)[:, None, None], (2, ny // 4, nx // 4))
+                   for w in range(len(starts))]).astype(np.float16)
+    np.savez(d / 'flow.npz', window_flows=wf, step=4, window_starts=starts, window=window, slabs=np.zeros((0, 2), int),
+             slab_flows=np.zeros(0, np.float16))
+    centers = np.array([[8.0, 8.0], [8.0, 24.0], [24.0, 8.0], [24.0, 24.0]])
+    np.savez(d / 'motion.npz', start=start, end=end, global_offsets=np.zeros((n_t, 2), np.float32) if offsets is None
+             else offsets, z_shifts=np.zeros((n_t, 4), np.float32), centers=centers, active=np.ones(4, bool),
+             quality=np.ones((n_t, 4), np.float32), residual=np.zeros((n_t, 4, 2), np.float32))
+    np.save(d / 'masks_ref.npy', np.zeros((nz, ny, nx), np.uint16))
+    n = len(labels)
+    wc = starts + (window - 1) / 2
+    sh = np.stack([np.stack([np.interp(np.arange(n_t), wc, [field(w)[c] for w in range(len(starts))])
+                             for c in range(2)], -1)] * n, 1) if n else np.zeros((n_t, 0, 2))
+    np.savez(d / 'mask_shifts.npz', labels=np.asarray(labels, int), shifts=sh if saved is None else saved,
+             shifts_z=np.zeros((n_t, n), np.float32), ok=np.ones((n_t, n), bool), overlap=np.zeros((n_t, n), bool),
+             quality=np.ones((n_t, n), np.float32), centroids=np.zeros((n, 2)) if centroids is None else centroids)
+    return d
+
+
+def test_run_flow_shifts_and_carry_hop(tmp_path):
+    """Carried masks move with the run's saved flow (linear between window middles, plus the jump offsets); a hop from
+    run a to run b displaces a mask by a's shift minus b's at the same place."""
+    from wbfm.utils.segmentation.util.utils_reference_segmentation_segments import RunFlow, carry_hop
+    off = np.zeros((20, 2), np.float32)
+    off[12:] = (3, 0)
+    a = RunFlow(_flow_run(tmp_path / 'a', 0, 20, lambda w: (w, -1.0), offsets=off))
+    c = np.array([[1, 10, 10], [1, 11, 10], [2, 10, 11]])
+    sxy, sz = a.shifts([c, c + 5], [2, 4, 14, 19])
+    # window middles 2, 7, 12, 17: dy = w at the middles, linear between, constant beyond; dx = -1; offsets from 12
+    np.testing.assert_allclose(sxy[:, 0, 0], [0, 0.4, 2.4 + 3, 3 + 3], atol=1e-3)
+    np.testing.assert_allclose(sxy[:, :, 1], -1, atol=1e-3)
+    np.testing.assert_allclose(sxy[:, 0], sxy[:, 1])
+    assert np.all(sz == 0)
+    b = RunFlow(_flow_run(tmp_path / 'b', 10, 30, lambda w: (0.5, 0.5)))
+    d = carry_hop(a, b, [c], [12, 13])
+    np.testing.assert_allclose(d[0], [0, np.median([2 + 3 - 0.5, 2.2 + 3 - 0.5]), -1.5], atol=1e-3)
+
+
+def test_carry_unlinked_masks(tmp_path):
+    """A neuron only the first run segmented is carried into the next runs (up to max_runs hops), where the landmarks
+    (neurons both runs segmented) agree with the flow; not where a segmented mask already sits."""
+    from wbfm.utils.segmentation.util.utils_reference_segmentation_segments import carry_unlinked_masks
+    bounds = [(0, 10, 0, 20), (10, 20, 10, 30), (20, 30, 20, 40)]
+    ranges = [(0, 15), (15, 25), (25, 40)]
+    shape = (4, 32, 32)
+    # landmarks: 4 neurons (globals 1-4) at the four corners in every run, 2x2x2 boxes; neuron 5 only in run 0
+    corners = [(5, 5), (5, 25), (25, 5), (25, 25)]
+    box = lambda z, y, x: np.array([(z + i, y + j, x + k) for i in range(2) for j in range(2) for k in range(2)])
+    lm = [box(1, y, x) for y, x in corners]
+    lone = box(1, 14, 14)
+
+    def setup(with_blocker=False, saved_off=0.0):
+        seg_dirs, labels_of, global_of, placed, refs = [], [], [], [], []
+        for k, (_, _, ra, rb) in enumerate(bounds):
+            labs = [1, 2, 3, 4] + ([5] if k == 0 or (with_blocker and k == 1) else [])
+            n_t = rb - ra
+            saved = np.zeros((n_t, len(labs), 2))
+            if k == 0:
+                saved[:, :4] = saved_off   # run 0's own shifts of the landmarks disagree with run 1's flow
+            seg_dirs.append(_flow_run(tmp_path / f'{with_blocker}{saved_off}' / f's{k}', ra, rb, lambda w: (0.0, 0.0),
+                                      labels=labs, centroids=np.array([[y, x] for y, x in corners] + [[14, 14]] *
+                                                                      (len(labs) - 4), float), saved=saved))
+            pl = {i + 1: lm[i] for i in range(4)}
+            if 5 in labs:
+                pl[5] = lone if k == 0 else box(1, 14, 14) + [0, 0, 0]   # run 1 segmented another neuron there
+            ref = np.zeros(shape, np.uint16)
+            for lab, cc in pl.items():
+                ref[tuple(cc.T)] = lab
+            g = np.zeros(6, np.int64)
+            g[1:5] = [1, 2, 3, 4]
+            if 5 in labs:
+                g[5] = 5 if k == 0 else 6
+            labels_of.append(np.array(labs))
+            global_of.append(g)
+            placed.append(pl)
+            refs.append(ref)
+        return seg_dirs, labels_of, global_of, placed, refs
+
+    args = setup()
+    out, stats = carry_unlinked_masks(args[0], bounds, ranges, *args[1:], max_runs=2)
+    assert [c['globals'] for c in out] == [[], [5], [5]] and [c['hops'] for c in out] == [[], [1], [2]]
+    assert out[1]['labels'] == [5] and np.array_equal(np.sort(out[1]['coords'][0], 0), np.sort(lone, 0))
+    assert (args[4][1][tuple(lone.T)] == 5).all() and stats['carried'] == 2
+    out, _ = carry_unlinked_masks(args[0], bounds, ranges, *setup()[1:], max_runs=1)
+    assert [c['globals'] for c in out] == [[], [5], []]
+    # a segmented mask (unlinked, its own neuron) on the spot: not placed there (nor carried on from there)
+    args = setup(with_blocker=True)
+    out, stats = carry_unlinked_masks(args[0], bounds, ranges, *args[1:], max_runs=2)
+    assert out[1]['globals'] == [] and stats['crowded'] >= 1
+    # the landmarks disagree with the flow by 2 px: no hop from run 0
+    args = setup(saved_off=2.0)
+    out, stats = carry_unlinked_masks(args[0], bounds, ranges, *args[1:], max_runs=2)
+    assert out[1]['globals'] == [] and stats['refused'] >= 1
+    # rescue: a candidate object (StarDist below its threshold) 1 px from the carried place in run 1 is placed
+    # instead of the carried shape; one 4 px away is not used
+    args = setup()
+    obj = box(1, 15, 14)
+    far = box(1, 14, 18)
+    cands = [None, dict(prob=np.array([0.4]), cent=obj.mean(0)[None], coords=[obj]),
+             dict(prob=np.array([0.4]), cent=far.mean(0)[None], coords=[far])]
+    out, stats = carry_unlinked_masks(args[0], bounds, ranges, *args[1:], max_runs=2, candidates=cands)
+    assert out[1]['rescued'] == [True] and np.array_equal(np.sort(out[1]['coords'][0], 0), np.sort(obj, 0))
+    assert out[2]['rescued'] == [False] and stats['rescued'] == 1
+
+
+def test_link_across_gaps(tmp_path):
+    """A neuron with one identity in run 0 and another in run 2, missing from run 1, is joined into one identity when
+    each, carried with the flow, lands on the other (and only on it); not when it lands > 2 px away, nor when two
+    candidates are that close."""
+    from wbfm.utils.segmentation.util.utils_reference_segmentation_segments import link_across_gaps
+    bounds = [(0, 10, 0, 20), (10, 20, 10, 30), (20, 30, 20, 40)]
+    ranges = [(0, 15), (15, 25), (25, 40)]
+    box = lambda z, y, x: np.array([(z + i, y + j, x + k) for i in range(2) for j in range(2) for k in range(2)])
+    corners = [(5, 5), (5, 25), (25, 5), (25, 25)]
+
+    def setup(name, late_at=(14, 14), extra=None):
+        seg_dirs, labels_of, global_of, placed = [], [], [], []
+        for k, (_, _, ra, rb) in enumerate(bounds):
+            pl = {i + 1: box(1, y, x) for i, (y, x) in enumerate(corners)}
+            g = [0, 1, 2, 3, 4]
+            if k == 0:
+                pl[5] = box(1, 14, 14); g.append(5)
+            if k == 2:
+                pl[5] = box(1, *late_at); g.append(6)
+                if extra is not None:
+                    pl[6] = box(1, *extra); g.append(7)
+            labs = sorted(pl)
+            seg_dirs.append(_flow_run(tmp_path / name / f's{k}', ra, rb, lambda w: (0.0, 0.0), labels=labs,
+                                      centroids=np.array([pl[l][:, 1:].mean(0) for l in labs])))
+            labels_of.append(np.array(labs))
+            global_of.append(np.array(g, np.int64))
+            placed.append(pl)
+        return seg_dirs, labels_of, global_of, placed
+
+    args = setup('same')
+    joined = link_across_gaps(args[0], bounds, ranges, *args[1:], max_runs=2)
+    assert joined == [(5, 6)] and args[2][2][5] == 5 and list(args[2][0]) == [0, 1, 2, 3, 4, 5]
+    # carried over one run only: run 2 is out of reach
+    args = setup('reach')
+    assert link_across_gaps(args[0], bounds, ranges, *args[1:], max_runs=1) == []
+    args = setup('far', late_at=(14, 17))
+    assert link_across_gaps(args[0], bounds, ranges, *args[1:], max_runs=2) == [] and args[2][2][5] == 6
+    args = setup('two', extra=(14, 16))
+    assert link_across_gaps(args[0], bounds, ranges, *args[1:], max_runs=2) == []
+
+
+def test_carry_through_the_segment_runner(tmp_path, fake_stardist):
+    """With carry_runs, carried masks (if any) get their own labels in their run, with the neuron's global label in the
+    stitched label video and tracks; the run's other outputs are as without."""
+    import zarr
+    from wbfm.tests.unit_tests.test_reference_segmentation_z import _volumes
+    vols = _volumes(n_t=40, jump_at=1000, activity=0.6)
+    video = str(tmp_path / 'video.zarr')
+    z = zarr.open(video, mode='w', shape=vols.shape, chunks=(1,) + vols.shape[1:], dtype=np.uint16)
+    z[:] = vols.astype(np.uint16)
+    out = tmp_path / 'refseg'
+    masks_fname, tracks = run_reference_segmentation_in_segments(
+        video, 0, 40, out, segment_volumes=10, overlap=10, n_workers=2, motion_model='flow', anchor='middle',
+        link_volumes=4, flow_slabs=0, carry_runs=2)
+    s = np.load(out / 'segments.npz')
+    n_global = int(s['n_global'])
+    names = sorted({c[0] for c in tracks.columns})
+    assert len(names) == n_global
+    m = zarr.open(masks_fname, mode='r')
+    for t in (0, 14, 15, 25, 39):
+        assert set(np.unique(np.asarray(m[t]))) - {0} <= set(range(1, n_global + 1))
+    for k in range(len(s['bounds'])):
+        if f'carried_{k:02d}' in s.files:
+            c = s[f'carried_{k:02d}']
+            labs = np.load(out / f'segment_{k:02d}' / 'masks_ref_shared.npy')
+            assert set(c[:, 0]) <= set(np.unique(labs)) and np.array_equal(s[f'global_of_{k:02d}'][c[:, 0]], c[:, 1])
+            assert set(c[:, 2]) <= {1, 2}

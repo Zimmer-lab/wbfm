@@ -129,9 +129,40 @@ def extract_traces_using_config(project_data: ProjectData,
     else:
         df_green = _convert_nested_dict_to_dataframe(coords, frame_list, green_all_neurons)
 
+    df_red, df_green = _blend_reference_segment_traces(project_data, df_red, df_green, coords, params_start_volume)
+
     final_neuron_names = get_names_from_df(df_red)
 
     _save_traces_as_hdf_and_update_configs(final_neuron_names, df_green, df_red, traces_cfg)
+
+
+def _blend_reference_segment_traces(project_data: ProjectData, df_red, df_green, coords, params_start_volume):
+    """
+    Reference segmentation in overlapping segments (segment_blend_traces, the default): crossfade the traces of the
+    overlapping runs instead of switching at one volume (utils_reference_segmentation_segments.blend_segment_traces).
+    Anything else (other segmentation types, older outputs without full-run masks) is returned unchanged.
+    """
+    project_cfg = project_data.project_config
+    segment_cfg = project_cfg.get_segmentation_config()
+    if segment_cfg.config.get('segmentation_type', None) != 'reference_propagation':
+        return df_red, df_green
+    params = segment_cfg.config.get('reference_segmentation_params', None) or {}
+    if not params.get('segment_volumes', None) or not params.get('segment_blend_traces', True):
+        return df_red, df_green
+    from wbfm.utils.segmentation.util.utils_reference_segmentation import reference_segmentation_dir
+    from wbfm.utils.segmentation.util.utils_reference_segmentation_segments import blend_segment_traces
+    refseg_dir = reference_segmentation_dir(segment_cfg)
+    if not (refseg_dir / 'segments.npz').exists():
+        return df_red, df_green
+    if params_start_volume != 0:
+        project_cfg.logger.warning("Not blending the segment traces: start_volume is not 0")
+        return df_red, df_green
+    project_cfg.logger.info(f"Crossfading the traces of the overlapping segment runs ({refseg_dir})")
+    single_channel = project_data.is_single_channel
+    return blend_segment_traces(refseg_dir, df_red, None if single_channel else df_green, project_data.red_data,
+                                None if single_channel else project_data.green_data, coords=coords,
+                                max_dist=float(params.get('segment_blend_max_dist', 3.0)),
+                                n_workers=int(params.get('n_workers', 4) or 4))
 
 
 def calc_paper_traces_using_config(project_data: ProjectData,
