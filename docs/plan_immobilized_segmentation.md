@@ -1536,3 +1536,10 @@ End to end (adaptive + nearest z + residual slabs): `flow_tests/adaptzr_runs/` (
   volumes around it, each with its own field). On dual 4_9 worm5 run 2 the fixed quality is 0.999 at the dip volumes
   too (the baseline window model: 0.997 at 404-431; it flags 395-401 where its window field lags the motion): with
   per-volume fields neighbouring volumes do line up, and the gate flags failed fields, not real dimming.
+- Single-volume sharpness on the CMOS recordings (dual worm10, dual 4_9 worm5): median ratios 1.1 - 1.27 in most runs
+  (the reference "sharper than one volume"), which the measure should not give. Not the noise estimate (per block the
+  median over the volume pairs instead of pooling: 1.245 -> 1.19), not smeared baseline volumes (the calmest 5-volume
+  stretch of the run, warped into the reference frame with its fields, `flow_tests/sharp_calm.py`: the same or
+  higher). Open; a lead: the reference shows a striped texture in the background (worst-block crops) that single
+  volumes do not. On those recordings read the ratio only against its floor and with the images. EMCCD recordings:
+  medians 0.96 - 1.0, p10 0.03 - 0.07 below the floor (unchanged by the fixes).

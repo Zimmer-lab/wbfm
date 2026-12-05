@@ -379,26 +379,30 @@ def _dog_planes(v: np.ndarray) -> np.ndarray:
 
 def single_volume_sharpness(video_fname: str, ref: np.ndarray, t_anchor: int, start: int, end: int,
                             n_mean: int, block: int = 16, n_noise: int = 10, n_single: int = 2,
-                            min_signal: float = 0.06, offsets: Optional[np.ndarray] = None) -> dict:
+                            min_signal: float = 0.06, offsets: Optional[np.ndarray] = None, load=None) -> dict:
     """
     Is the reference as sharp as one volume? Per block of block x block px (all planes): neuron-scale structure =
     std of the per-plane difference of Gaussians (sigma 1 - 3) with the noise part removed, relative to the block's
     signal above background:
         sqrt(max(var_DoG - noise_var(mean) / n_averaged, 0)) / (mean - background),
     where noise_var(mean) = a + b * mean is fitted (median per intensity bin) on half the DoG variance of differences
-    of consecutive volumes around t_anchor. Single volumes: t_anchor +- n_single (in the reference frame at the anchor,
+    of consecutive volumes around t_anchor (per block its median over the pairs, so that motion in some pairs
+    does not count as noise). Single volumes: t_anchor +- n_single (in the reference frame at the anchor,
     little motion), median per block. ratio = reference (a mean of n_mean volumes) / single volumes: 1 = as sharp as
     one volume. The floor: other single volumes (t_anchor +- (n_single + 1), + n_single + 2) against the same median,
     what an image exactly as sharp as one volume scores (noise of the measure; lower where the anchor volumes move).
-    offsets: the whole-field jump offsets (end - start, 2) of the run (global_offsets_per_volume); the volumes are moved
+    load: optional callable t -> volume (e.g. volumes already warped into the reference frame) instead of reading
+    video_fname. offsets: the whole-field jump offsets (end - start, 2) of the run (global_offsets_per_volume); the volumes are moved
     into the reference frame with them first (without, a jump near the anchor reads as blur: 2026-12-05, dual worm10
     run 4, a stage jump one volume before the anchor gave p10 0.63 against a floor of 0.88).
     Returns dict(ratio_single (blocks), single_med, single_p10, floor_med, floor_p10, single_block).
     """
     from wbfm.utils.segmentation.util.utils_reference_segmentation_flow import shift_volume_xy
-    video = zarr_reader_folder_or_zipstore(video_fname)
     lo, hi = max(start, t_anchor - n_noise), min(end - 1, t_anchor + n_noise)
-    vols = {t: np.asarray(video[t]).astype(np.float32) for t in range(lo, hi + 1)}
+    if load is None:
+        video = zarr_reader_folder_or_zipstore(video_fname)
+        load = lambda t: np.asarray(video[t])
+    vols = {t: np.asarray(load(t)).astype(np.float32) for t in range(lo, hi + 1)}
     covered = None
     if offsets is not None:
         vols = {t: shift_volume_xy(v, offsets[t - start]) for t, v in vols.items()}
@@ -423,7 +427,12 @@ def single_volume_sharpness(video_fname: str, ref: np.ndarray, t_anchor: int, st
         _, v = _block_stats(_dog_planes(vols[t + 1] - vols[t]), block)
         mean_i.append(m.ravel())
         var_n.append(v.ravel() / 2)
-    mean_i, var_n = np.concatenate(mean_i), np.concatenate(var_n)
+    # per block, the median over the volume pairs: motion between two volumes adds structure to their difference in
+    # some pairs only, noise is in all (pooling all pairs overestimated the noise in moving recordings, and single
+    # volumes were corrected too much: ratios of 1.1 - 1.25 in dual 4_9 worm5, 2026-12-05; the lower quartile is
+    # biased low for pure noise)
+    mean_i = np.median(np.stack(mean_i), axis=0)
+    var_n = np.median(np.stack(var_n), axis=0)
     edges = np.quantile(mean_i, np.linspace(0, 1, 21))
     ib = np.clip(np.digitize(mean_i, edges) - 1, 0, 19)
     xs = np.array([np.median(mean_i[ib == j]) for j in range(20) if np.any(ib == j)])
