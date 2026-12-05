@@ -1582,7 +1582,7 @@ volumes (previous section) are therefore not misplacement.
   150-volume run period lies inside the paper's band (no segmentation-made peak found, to be checked properly).
 - Planned: overlap consistency (two runs measure the same neuron in each 150-volume overlap; their per-volume
   difference cancels activity) vs model-free speed; crossfade toggling where one run is gated; a model-free smear gate.
-- Smear gate, not worth it (dual 4_9 worm5, adaptive, the hardest recording): dips > 15% below the 31-volume running
+- Smear gate, first look (superseded below: the 31-volume running median follows bout-long dimming, so it misses it): dips > 15% below the 31-volume running
   median are 66 of 162,786 neuron-volumes (0.04%). A tile-wide sharpness index (DoG std / mean, 128 px around the
   neuron) catches 0 of the 15 dips of neuron 082; model-free global speed > 0.03 catches 9 / 15 but flags 33% of the
   volumes; local mask speed > 2 px / volume catches 53% of all dips and flags 11% of the neuron-volumes. The red-trace
@@ -1607,3 +1607,36 @@ Two independent placements agree to 0.1 - 0.7% per volume, far below activity ev
 slightly with speed (L21 worm10 0.22 -> 0.38%; blend2 drops many neurons in fast volumes, so it is scored on easier
 ones), still < 1%. Crossfade toggling is rare. Errors common to both runs are invisible here (the placement check
 covers them).
+
+## Third review (2026-12-05): readiness for all recordings
+
+- Dimming against a calm baseline (`flow_tests/dips_calm.py`: per neuron F / median over calm volumes within +-150;
+  calm = model-free speed below median, fast = top 10%): neuron-volumes < 0.85 of baseline, calm -> fast: adaptive
+  L21 worm10 0.19 -> 0.82%, L24 worm6 0.84 -> 2.63% (< 0.7: 1.30%), dual 4_9 worm5 0.27 -> 0.43%, others <= 0.6 ->
+  <= 0.9%; blend2 (fewer neurons present in fast volumes: 0.35 - 0.93) similar, but L24 worm5 0.25 -> 9.22%. Motion
+  volumes dim 1.5 - 4x more often; at most 2.6% of neuron-volumes with adaptive. A gate on the fastest volumes stays an
+  option for the analyses, not the segmentation.
+- Placement check v2 (`placement_check2.py`, `placement/scores2.csv`): 1:1 matching (Hungarian, <= 3 px, <= 1.5
+  planes; detections prob >= 0.6), precision / recall, distances of matched pairs; a floor (StarDist on t vs t+1, calm
+  volumes) and a null (the same variant's placements of volume t+20). 8 recordings:
+
+  | | flow (adaptive / cand1) | blend2 | tiles | null (t+20) | floor |
+  |---|---|---|---|---|---|
+  | precision, fastest | 0.79 - 0.89 | 0.65 - 0.88 | 0.60 - 0.80 | 0.16 - 0.74 | - |
+  | precision, calm | 0.78 - 0.89 | 0.67 - 0.88 | 0.60 - 0.80 | 0.26 - 0.86 | 0.95 - 0.97 |
+  | recall, fastest | 0.92 - 0.96 | 0.38 - 0.96 | 0.34 - 0.75 | | |
+  | matched pairs > 2 px | 4 - 14% | 4 - 17% | 11 - 26% | 17 - 49% | 1 - 4% |
+
+  In fast volumes the flow is far above chance (dual 4_9 worm5 adaptive 0.79 vs null 0.16) and as precise as in calm
+  volumes; in calm stretches the null is high (little motion in 20 volumes). No variant reaches the floor (~10% of
+  placed masks have no detection 1:1, plausibly dim neurons a single-volume StarDist misses); matched masks are ~1 px
+  from StarDist's (integer) centres, partly the centre definition. A uniform sub-pixel offset can not be excluded.
+- Cached segment runs: now reused only with the same video, range and parameters (run_params.json, with the code
+  version; segments.py check_cached_run); before, any existing tracks.h5 was reused silently.
+- motion.npz saves z_window and z_window_starts (the z model's windows differ from the per-volume xy windows).
+- Batch needs: fresh copies, retry on I/O errors (CIFS EIO seen in a worker before), a summary CSV and a contact sheet
+  of the maxproj figures (worst run first). At risk: dual E20 L11 worm8 (twitches throughout; blend2 gated 41%; one of
+  the three recordings flagged inactive), worm3 run 0 (48 px jump at 31 - 36), dual worm10 run 4 (brightness step at
+  747), L24 worm5 (11 px move at 960 - 966), dual 4_9 worm5 / worm6 (tail).
+- 488/505 rerun: config-only copies (projects in another user's folder), 240 objects, 2.08 volumes/s, two-channel
+  blending untested end to end, start_volume != 0 disables blending (traces.py).
