@@ -1507,3 +1507,32 @@ reference slab MIP, per 32 px block where the fields differ > 1 px; 40 volumes, 
 are mostly error: shear. New option flow_slab_mode: residual (residual_slab_flows): every slab = the common field +
 a small residual of its own against the anchor's slab mean; one 2-level match per slab and node instead of 6 chains.
 End to end (adaptive + nearest z + residual slabs): `flow_tests/adaptzr_runs/` (queued after adaptz_runs).
+- End to end, nearest-plane z (adaptive + flow_z_interp nearest, `flow_tests/adaptz_runs/`) vs adaptive: no gain;
+  matched near crosstalk 0.100 -> 0.110 (L21 worm10), 0.054 -> 0.063 (L24 worm6), steps alike. Linear stays.
+
+## Adaptive on more recordings: two diagnostics fixed, the twitch gate was off (2026-12-05)
+
+`flow_tests/run_adapt_more.sh` (adaptive, snapshot before the fixes below):
+
+- dual worm10: step-1 blur p10 0.73 in run 4 (600-900; single-volume sharpness 0.63 vs a floor of 0.88). The
+  recording's known artifact (ARTIFACTS.md: 25 px y jump and x1.55 brightness step at volume 747, usable 0-742): the
+  flow corrects the jump (warped volumes before / after agree with the reference), but the reference is in the frame
+  without the jump offsets and the diagnostics compared it with unshifted volumes around the anchor (749, after the
+  jump). Fixed: the middle volumes and the single volumes are moved by their jump offsets
+  (shift_volume_xy; single_volume_sharpness(offsets=...)), and blocks within the shift + one block of the image edge
+  are left out (the frame edge moves with the jump). Run 4: p10 0.63 -> 0.78 (floor 0.89); the rest of the gap is in
+  the ventral cord and the brightness step at 747. All traces step +13% at 747 in both blend2 and adaptive (90% of
+  neurons): the artifact, not the segmentation. Matched near crosstalk 0.203 -> 0.256 is 14 pairs (range 600-750
+  0.61 / 0.72 in both, the step).
+- dual 4_9 worm5 (tail beside the head, moving 20-110 px; ARTIFACTS.md): n75 102 -> 177, n90 55 -> 164; corrected
+  means sharp in every run including the tail (uncorrected: a smear). Near crosstalk (red) up: all neurons -0.01 ->
+  0.15, in still volumes near 0.128 vs far 0.062 (blend2 0.050 / 0.043). The top pairs (r 0.94 - 0.98) share dips
+  in the motion bouts (70-100, 330-420, 550-600) that blend2 had as NaN. The dips are real: at the placed mask the
+  signal falls by ~half and the best 5x5x3 box within 4 px / 1 plane recovers little (082: 9.7 -> 13.5 vs 22 calm),
+  i.e. smear within the volume or z motion, not misplacement. Red-channel crosstalk counts retained motion volumes
+  as crosstalk; the ratio should take out most of a shared dimming.
+- Bug: with per-volume fields (adaptive) the per-volume tile quality was exactly 1 everywhere (each volume was
+  compared with its own "window mean"), so twitch flags never fired. Fixed (flow_volume_quality: the mean of the 5
+  volumes around it, each with its own field). On dual 4_9 worm5 run 2 the fixed quality is 0.999 at the dip volumes
+  too (the baseline window model: 0.997 at 404-431; it flags 395-401 where its window field lags the motion): with
+  per-volume fields neighbouring volumes do line up, and the gate flags failed fields, not real dimming.
