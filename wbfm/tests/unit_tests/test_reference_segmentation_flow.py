@@ -413,3 +413,24 @@ def test_residual_slab_mode_in_the_pipeline(tmp_path, fake_stardist, adaptive):
     ref_volume = (n_t - 1) // 2 if adaptive else 5 * F.anchor_window(n_t // 5, 'middle') + 2
     err, ms = _placement_error(out, pos3, disp, n_t, ref_volume=ref_volume)
     assert len(err) > 50 and np.median(err) < 1.0 and np.mean(err < 2) > 0.85, np.median(err)
+
+
+@pytest.mark.parametrize('adaptive', [None, 0.3])
+def test_volume_quality_flags_a_smeared_volume(adaptive):
+    """A volume smeared by motion during its acquisition (blurred along x) in a bending worm: lower per-volume
+    quality there, high elsewhere; also with per-volume fields (adaptive), where quality was exactly 1 everywhere
+    before (the volume was compared with itself). With its own field the smeared volume is partly fitted (0.91 vs
+    0.998; the window model: < 0.8)."""
+    mips, _ = _bent_mips(n_t=40, max_amp=6.0)
+    t_bad = 23
+    mips[t_bad] = ndimage.uniform_filter1d(mips[t_bad], 15, axis=1)
+    grid = TileGrid((1, NY, NX), size=128, stride=64)
+    active = active_tiles_2d(mips[:10].mean(0), grid, border=0)
+    _, _, _, _, vq, _, _, _, _, nodes = F.estimate_flow_motion(mips, grid, active, window=5, anchor='middle',
+                                                               chain='tree', refine=True, adaptive_step=adaptive)
+    assert (nodes is not None) == (adaptive is not None)
+    q = np.nanmedian(vq[:, active], axis=1)
+    others = np.delete(q, [t_bad])
+    assert np.median(others) > 0.95 and np.percentile(others, 5) > q[t_bad] + 0.05, (q[t_bad], others)
+    if adaptive is None:
+        assert q[t_bad] < 0.8, q[t_bad]

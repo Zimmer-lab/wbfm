@@ -317,12 +317,15 @@ def tile_shifts_from_flow(window_flows: np.ndarray, window_starts: np.ndarray, w
 
 
 def flow_volume_quality(mips: np.ndarray, window_flows: np.ndarray, window_starts: np.ndarray, window: int, grid,
-                        active: np.ndarray, max_residual: float = 12.0, upsample: int = 2):
+                        active: np.ndarray, max_residual: float = 12.0, upsample: int = 2, neighbourhood: int = 5):
     """
     Per volume and tile: NCC between the volume's DoG MIP and its window mean's, both warped into the reference frame
     (the volume with its interpolated field, the window mean with the window field), and the residual shift between
     the two (phase correlation): a twitch (fast motion in a single volume) shows up as low quality or a large
     residual. mips: jump-corrected (as for chained_window_flows).
+    With per-volume fields (window 1, e.g. flow_adaptive_step) the window mean would be the volume itself (quality 1
+    everywhere: the twitch gate was off, 2026-12-05); the volume is compared with the mean of the `neighbourhood`
+    volumes around it instead (each warped with its own field, the volume included, as in a window of that size).
     Returns quality (n_t, n_tiles), residual (n_t, n_tiles, 2), NaN for inactive tiles.
     """
     from wbfm.utils.segmentation.util.utils_reference_segmentation import dog2d, _ncc, _residual_shift
@@ -332,16 +335,33 @@ def flow_volume_quality(mips: np.ndarray, window_flows: np.ndarray, window_start
     resid = np.full((n_t, len(tiles), 2), np.nan, dtype=np.float32)
     g = _grid(mips.shape[1:])
     act = np.flatnonzero(active)
+
+    def compare(t, wm, d):
+        for j in act:
+            y0, y1, x0, x1 = tiles[j]
+            ref, cur = wm[y0:y1, x0:x1], d[y0:y1, x0:x1]
+            r = _residual_shift(ref, cur, upsample)
+            resid[t, j] = r if np.max(np.abs(r)) <= max_residual else 0
+            quality[t, j] = _ncc(ref, cur, np.ones(ref.shape, dtype=bool))
+
+    if window == 1 and neighbourhood > 1:
+        h = neighbourhood // 2
+        cache = {}
+        for t in range(n_t):
+            lo, hi = max(0, t - h), min(n_t, t + h + 1)
+            if hi - lo < neighbourhood:   # at the run edges: a full neighbourhood on one side
+                lo, hi = (0, min(n_t, neighbourhood)) if lo == 0 else (max(0, n_t - neighbourhood), n_t)
+            for s in [s for s in cache if s < lo]:
+                del cache[s]
+            for s in range(lo, hi):
+                if s not in cache:
+                    cache[s] = dog2d(warp2d(mips[s], volume_flow(window_flows, window_starts, 1, s), grid=g))
+            compare(t, np.mean([cache[s] for s in range(lo, hi)], axis=0), cache[t])
+        return quality, resid
     for k, a in enumerate(window_starts):
         wm = dog2d(warp2d(mips[a:a + window].astype(np.float32).mean(0), window_flows[k], grid=g))
         for t in range(a, min(a + window, n_t)):
-            d = dog2d(warp2d(mips[t], volume_flow(window_flows, window_starts, window, t), grid=g))
-            for j in act:
-                y0, y1, x0, x1 = tiles[j]
-                ref, cur = wm[y0:y1, x0:x1], d[y0:y1, x0:x1]
-                r = _residual_shift(ref, cur, upsample)
-                resid[t, j] = r if np.max(np.abs(r)) <= max_residual else 0
-                quality[t, j] = _ncc(ref, cur, np.ones(ref.shape, dtype=bool))
+            compare(t, wm, dog2d(warp2d(mips[t], volume_flow(window_flows, window_starts, window, t), grid=g)))
     return quality, resid
 
 
@@ -593,6 +613,15 @@ def _use_weight(use_t: np.ndarray, tiles, hann_sum: np.ndarray, w_tile: np.ndarr
     return np.where(hann_sum > 0, acc / np.maximum(hann_sum, 1e-6), 0)
 
 
+def shift_volume_xy(vol: np.ndarray, offset) -> np.ndarray:
+    """vol(z, r + offset) for an integer xy offset (as apply_global_offsets per plane: the whole-field jump of
+    global_offsets_per_volume removed); pixels moved in from outside are filled with the volume's median."""
+    off = np.round(np.asarray(offset, dtype=float))
+    if not np.any(off):
+        return vol
+    return ndimage.shift(vol, (0, -off[0], -off[1]), order=0, mode='constant', cval=float(np.median(vol)))
+
+
 def _reference_chunk_flow(args):
     from wbfm.utils.segmentation.util.utils_reference_segmentation import _read_volume, _tile_weight
     (video_fname, t0, t1, start, window_flows, window_starts, window, offsets, z_tiles, centers, tiles, use,
@@ -616,7 +645,9 @@ def _reference_chunk_flow(args):
                 hann_sum[y0:y1, x0:x1] += w_tile
         raw_acc += vol
         if mid[0] <= t < mid[1]:
-            mid_acc += vol
+            # in the reference frame as far as the whole-field jumps go (a jump inside the middle volumes, or at the
+            # anchor, would otherwise show as blur of the middle volumes that the reference does not have)
+            mid_acc += shift_volume_xy(vol, offsets[i])
             n_mid += 1
         f = volume_flow(window_flows, window_starts, window, t - start).astype(np.float32)
         if slabs is not None:
