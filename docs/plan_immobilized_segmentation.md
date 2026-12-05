@@ -1582,3 +1582,28 @@ volumes (previous section) are therefore not misplacement.
   150-volume run period lies inside the paper's band (no segmentation-made peak found, to be checked properly).
 - Planned: overlap consistency (two runs measure the same neuron in each 150-volume overlap; their per-volume
   difference cancels activity) vs model-free speed; crossfade toggling where one run is gated; a model-free smear gate.
+- Smear gate, not worth it (dual 4_9 worm5, adaptive, the hardest recording): dips > 15% below the 31-volume running
+  median are 66 of 162,786 neuron-volumes (0.04%). A tile-wide sharpness index (DoG std / mean, 128 px around the
+  neuron) catches 0 of the 15 dips of neuron 082; model-free global speed > 0.03 catches 9 / 15 but flags 33% of the
+  volumes; local mask speed > 2 px / volume catches 53% of all dips and flags 11% of the neuron-volumes. The red-trace
+  crosstalk increase there came from a handful of shared events, not a systematic effect.
+
+## Overlap consistency: two motion models on the same voxels (2026-12-05)
+
+`flow_tests/overlap_consistency.py`: in every 150-volume overlap two independently anchored runs measure the same
+neuron (shared mask shape, each run's own placement); d = log(red_A / red_B) per volume cancels activity; after the
+per-neuron median the rest is motion / mask artifact. Median over neurons per volume, stratified by the model-free
+speed (calm: below median; fast: top 5%); toggles = volumes where only one run has the neuron while both have it at
+t - 1 and t + 1 (the crossfade flips between the average and one run). 8 recordings:
+
+| | adaptive / cand1 | blend2 |
+|---|---|---|
+| median |d|, calm | 0.09 - 0.44% | 0.11 - 0.47% |
+| median |d|, fastest 5% | 0.11 - 0.69% | 0.10 - 0.80% |
+| correlation with speed | 0.10 - 0.26 | -0.05 - 0.14 |
+| toggles per 1000 neuron-volumes | 0.01 - 0.75 | 0.02 - 2.85 |
+
+Two independent placements agree to 0.1 - 0.7% per volume, far below activity events; adaptive's disagreement grows
+slightly with speed (L21 worm10 0.22 -> 0.38%; blend2 drops many neurons in fast volumes, so it is scored on easier
+ones), still < 1%. Crossfade toggling is rare. Errors common to both runs are invisible here (the placement check
+covers them).
