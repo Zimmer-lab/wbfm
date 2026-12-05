@@ -1172,13 +1172,14 @@ def run_reference_segmentation(video_fname: str, start: int, end: int, out_dir, 
     logging.info(f"{len(grid.tiles)} tiles, {active.sum()} active")
     # Global jumps (stage / sample moves) are removed per volume before the window-based tracking; ws and the mask
     # window shifts below are in that jump-corrected frame, the per-volume shifts include the offsets again
+    z_window = window
     if motion_model == 'flow':
         from wbfm.utils.segmentation.util import utils_reference_segmentation_flow as F
         ws, wq, starts, vs, vq, vr, offsets, mips_c, wflows, nodes = F.estimate_flow_motion(
             mips, grid, active, window=window, anchor=anchor, chain=flow_chain, refine=flow_refine,
             adaptive_step=flow_adaptive_step)
         if nodes is not None:
-            window = 1   # adaptive time resolution: per-volume fields from here on
+            window = 1   # adaptive time resolution: per-volume fields from here on (the z model keeps z_window)
         slabs, sflows = None, None
         if flow_slabs and flow_slabs >= 2:
             slabs = F.slab_bounds(nz, int(flow_slabs))
@@ -1196,11 +1197,15 @@ def run_reference_segmentation(video_fname: str, start: int, end: int, out_dir, 
         wflows = None
     s_full, q_full = fill_tile_shifts(vs, vq, grid.centers, active)
     if track_z:
-        zws, zwq, zprof, ztmpl = track_tiles_z(blocks, grid, active, s_full, starts, window, z_block,
+        # the z model stays on windows of z_window volumes even with per-volume xy fields (adaptive): its template
+        # (n_template_windows windows) and jump penalty are tuned for them; with window 1 the template was 2 single
+        # volumes and z steps > 0.5 plane between volumes became 10 - 25x more frequent (2026-12-05)
+        z_starts = starts if window == z_window else np.arange(0, n_t, z_window)
+        zws, zwq, zprof, ztmpl = track_tiles_z(blocks, grid, active, s_full, z_starts, z_window, z_block,
                                                jump_penalty=z_jump_penalty, return_profiles=True,
-                                               template_start=F.anchor_window(len(starts), anchor)
+                                               template_start=F.anchor_window(len(z_starts), anchor)
                                                if motion_model == 'flow' else 0)
-        z_full = z_shifts_per_volume(zws, zwq, starts, window, n_t, grid.centers, active)
+        z_full = z_shifts_per_volume(zws, zwq, z_starts, z_window, n_t, grid.centers, active)
         logging.info(f"z motion per tile: median |dz| {np.nanmedian(np.abs(z_full)):.2f} planes, "
                      f"max {np.nanmax(np.abs(z_full)):.2f}")
     else:
