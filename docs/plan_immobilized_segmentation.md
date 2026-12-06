@@ -1784,3 +1784,26 @@ One TITAN V (12 GB). torch 2.1 (cu121) in the wbfm env sees it; TensorFlow does 
   in the workers, speed up expand_node_flows (52 s per run). A GPU warp (grid_sample) is ~10x per volume but saves
   < 30 s per run and changes results slightly (cv2.remap uses 1/32 px sample positions); Farneback on the GPU would
   need an OpenCV CUDA build and full revalidation. Not done yet.
+
+## Leifer 488/505 recordings with the final pipeline (2026-12-06)
+Batch leifer_final1 (cand2, snapshot snap_final1; config-only copies of ItamarLev's 15 agar-immobilized projects, his
+data read only): all 15 exit 0, no I/O errors. Step 4 with the new default (sub-pixel + fixed voxels) recomputed next to
+the copies (jumps/run_step4_leifer.sh); three-way comparison per recording with compare_variants.py (now accepts a
+baseline without reference segments): orig = the original per-volume StarDist + tracking project, final1 = the batch's
+step 4 (rounded), sub_fixed. Table: flow_tests/jumps/step4_leifer_summary.csv. Medians over the 15:
+
+| | orig | final1 | sub_fixed |
+|---|---|---|---|
+| n90 | 129 | 142 | 142 |
+| big_steps % | 6.94 | 1.32 | 0.27 |
+| big_steps %, matched neurons (n 128) | 6.34 | | 0.21 |
+| xnear / xfar, matched pairs | -0.076 / 0.019 | | 0.224 / 0.183 |
+
+- 488 worm6 fails: the worm moves fast in runs 0, 2, 4 (even the middle volumes are smeared; the max-projection check
+  cannot compute the single-volume comparison there), n90 44 vs 82 in the original, big_steps 23%. 505 worm3 keeps fewer
+  neurons than the original (n90 96 vs 125). The other 13 keep as many or more.
+- Correlations: in our traces near and far pairs correlate about equally (0.22 / 0.18): a shared signal across the
+  field, not neighbour crosstalk; in the original traces it is buried under the per-volume noise, and near pairs there
+  are anti-correlated (-0.08: neighbours competing for boundary pixels in per-volume segmentation). What the shared
+  signal is (laser / bleaching dynamics, motion, or a response to the 488/505 light) matters for the 561 vs 488/505
+  comparison and is not yet examined.
