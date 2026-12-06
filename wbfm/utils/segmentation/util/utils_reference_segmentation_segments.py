@@ -1328,7 +1328,8 @@ class RunPlacement:
         claims belong to neither; flickers where neighbours' rounded shifts differ); 'fixed': all of the mask's voxels
         in every volume (overlaps were resolved once, in the run's reference), so the count only changes where the
         mask leaves the volume. Voxels whose place lies outside the volume are left out (not edge-replicated),
-        except with subpixel_z: a continuous z beyond the first / last plane is clipped to that plane.
+        except with subpixel_z: a continuous z less than half a plane beyond the first / last plane is clipped to
+        that plane (where the rounded z would still keep it); farther out the voxel is left out.
         Masks the gate leaves out (not ok, or lost to overlaps / the edge as place_masks_without_overlap) get area 0.
         """
         from scipy import ndimage
@@ -1349,11 +1350,17 @@ class RunPlacement:
                 dz = dz if subpixel_z else np.round(dz)
             pos = self.coords + np.stack([dz, sh[:, 0], sh[:, 1]], 1)[self.ids]
             if subpixel_z:
-                # a continuous z just outside the first / last plane reads that plane (otherwise the whole plane of
-                # the mask would drop out: a 33 - 50% area step for 2 - 3 plane masks)
+                # a continuous z less than half a plane outside the first / last plane reads that plane (otherwise
+                # the whole plane of the mask would drop out: a 33 - 50% area step for 2 - 3 plane masks); farther out
+                # the voxel is outside, as with the rounded z
+                z_in = (pos[:, 0] >= -0.5) & (pos[:, 0] < self.shape[0] - 0.5)
                 pos[:, 0] = np.clip(pos[:, 0], 0, self.shape[0] - 1)
+            else:
+                z_in = np.ones(len(pos), bool)
             if voxels == 'fixed':
-                sel = kept[self.ids] & np.all((pos >= 0) & (pos <= np.array(self.shape) - 1), axis=1)
+                sel = kept[self.ids] & z_in & np.all((pos >= 0) & (pos <= np.array(self.shape) - 1), axis=1)
+            else:
+                sel = sel & z_in
             pos = pos[sel]
             values = [ndimage.map_coordinates(v if v.dtype == np.float32 else np.asarray(v, dtype=np.float32),
                                               pos.T, order=1, mode='constant',
@@ -1417,7 +1424,9 @@ def blend_segment_traces(refseg_dir, df_red: pd.DataFrame, df_green: Optional[pd
     between 0 and 1), and a 1-px move changes the sum by a median 2% (p90 5 - 6%): sub-pixel sums of the same masks
     halve the steps > 5% of the runs (12 EMCCD runs: median -51%); and on CMOS recordings, where the camera offset is
     ~70% of the summed intensity, voxels flickering in and out of a mask with its neighbours' rounding (per-volume
-    overlaps) made half of the steps. The gate (which neurons are measured where) is the pipeline's in every mode.
+    overlaps) made half of the steps. The gate (which neurons are measured where) uses the pipeline's rules and the
+    same crossfade window in every mode; its distances come from each mode's own centroids, so with sub-pixel / fixed
+    voxels a few neuron x boundaries are gated differently (worm1: 8 vs 9, worm10: 4 vs 9 with the old window).
     offset: None (default: raw sums, as before), a number, or 'auto' (camera_offset of each video): subtracted per
     voxel from the sums (intensity_image = sum(raw - offset)), so that ratios / dF/F are not diluted by the offset.
     Note that relative steps and noise of such traces are larger (the offset no longer pads the denominator). With
@@ -1437,6 +1446,9 @@ def blend_segment_traces(refseg_dir, df_red: pd.DataFrame, df_green: Optional[pd
         raise ValueError(f"placement must be in {TRACE_PLACEMENTS}, voxels in {TRACE_VOXELS}")
     if from_shifts and any(f.startswith('carried_') for f in s.files):
         raise NotImplementedError("Traces from the saved shifts: carried masks have no saved motion")
+    if from_shifts and 'shared_overlap' in s.files and str(s['shared_overlap']) == 'none':
+        raise NotImplementedError("Traces from the saved shifts need shared mask shapes (mask_shapes 'shared'); "
+                                  "these runs have per-segment shapes")
     if from_shifts and 'shared_overlap' in s.files and str(s['shared_overlap']) != 'reference':
         # 'volume': the full shapes were propagated and their overlaps resolved per moved volume, not masks_ref_shared
         raise NotImplementedError(f"Traces from the saved shifts need shared_overlap 'reference', not "

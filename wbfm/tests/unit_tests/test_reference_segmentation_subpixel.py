@@ -304,6 +304,9 @@ def test_shared_overlap_volume_runs_raise_not_implemented(tmp_path):
     with pytest.raises(NotImplementedError):
         blend_segment_traces(d, df.copy(), None, red, None, placement='subpixel', voxels='fixed')
     blend_segment_traces(d, df.copy(), None, red, None)       # the label-video blend is still possible
+    np.savez(d / 'segments.npz', **dict(s, shared_overlap='none'))                             # per-segment shapes
+    with pytest.raises(NotImplementedError, match='shared mask shapes'):
+        blend_segment_traces(d, df.copy(), None, red, None, placement='subpixel', voxels='fixed')
 
 
 @pytest.mark.parametrize('z0, dz', [(0, -0.3), (2, 0.3)])
@@ -318,6 +321,20 @@ def test_subpixel_z_keeps_masks_in_the_first_and_last_plane(tmp_path, z0, dz):
     p = pl.volume_props(0, [vol], placement='subpixel', voxels='fixed', subpixel_z=True)
     assert p['area'][1] == 24
     assert p['red'][1] == pytest.approx(2400)
+
+
+@pytest.mark.parametrize('z0, dz', [(0, -1.4), (2, 1.4)])
+def test_subpixel_z_far_outside_drops_the_plane(tmp_path, z0, dz):
+    """subpixel_z: a continuous z more than half a plane outside the volume is not clipped (no edge replication):
+    the plane drops out, as with the rounded z."""
+    ref = np.zeros(SHAPE, np.uint16)
+    ref[z0:z0 + 2, 8:12, 8:11] = 1
+    _write_run(tmp_path / 's', ref, np.zeros((1, 1, 2)), shifts_z=np.full((1, 1), dz, np.float32))
+    pl = RunPlacement(tmp_path / 's', 'masks_ref_shared.npy')
+    vol = np.full(SHAPE, 100.0)
+    p = pl.volume_props(0, [vol], placement='subpixel', voxels='fixed', subpixel_z=True)
+    assert p['area'][1] == 12
+    assert p['red'][1] == pytest.approx(1200)
 
 
 def _fake_project(tmp_path, reference_traces):
