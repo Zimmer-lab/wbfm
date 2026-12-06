@@ -1640,3 +1640,37 @@ covers them).
   747), L24 worm5 (11 px move at 960 - 966), dual 4_9 worm5 / worm6 (tail).
 - 488/505 rerun: config-only copies (projects in another user's folder), 240 objects, 2.08 volumes/s, two-channel
   blending untested end to end, start_volume != 0 disables blending (traces.py).
+
+## Next, after the full results without extra preprocessing (user, 2026-12-05)
+
+1. Seeded demixing: per volume in the reference frame, non-negative least squares of fixed footprints (the reference
+   image inside each mask) + a local background; tests whether demixing removes near-pair crosstalk; cheap.
+2. Seeded CNMF (CaImAn, 3D) on one or two registered runs, footprints initialised from our masks; compare with the
+   summed traces (placement, overlap consistency, near / far crosstalk). Open: z is still coarse (residual z motion
+   would read as activity in red-only 561 data), no global frame across runs (per run + our identities, or run
+   references registered to one), interpolation correlates noise, ~15 - 30 GB float32 registered movie per recording.
+3. Denoising of the volumes (user: "maybe a job for tomorrow"), evaluated the same way.
+
+## One reference for the whole recording, with the current flow (2026-12-06)
+
+Question (user): with tree + refine + adaptive flow, does one middle-anchored reference per recording work (one
+neuron set, no linking or blending)? `flow_tests/single2_runs/` (cand2 flow settings, no segment_volumes), 8
+recordings. Placement per detection volume by distance from the middle volume (`placement_by_anchor.py`, 1:1
+matching as placement v2; 30 volumes per recording):
+
+| zone | precision cand2 / single | recall cand2 / single | matched > 2 px cand2 / single |
+|---|---|---|---|
+| near (inner third) | 0.839 / 0.871 | 0.956 / 0.927 | 8.2% / 3.3% |
+| mid | 0.836 / 0.840 | 0.944 / 0.876 | 6.9% / 5.3% |
+| far (outer third) | 0.857 / 0.791 | 0.918 / 0.804 | 7.8% / 8.9% |
+
+- The single reference is better near its anchor and degrades with distance (recall 0.80 at the ends, every
+  recording); traces: big steps 2.8 - 8.9 vs 0.5 - 3.3 (cand2), near crosstalk 0.16 - 0.35. More neurons span the
+  whole recording (n90 146 - 211 vs 119 - 187), but partly on the wrong place late. Runs stay.
+- cand2's > 2 px fraction is 7 - 8% at any distance from its own run anchors (0 - 15 volumes: 8.4%), so it is not drift
+  within a run but systematic, while the single reference has 3% near its anchor: suspect the shared mask shapes
+  across runs (one shape per global neuron) or the linking. Lead for later.
+- cand2 by eye (contact sheet, at-risk runs at full resolution): dual 4_9 worm5 run 4 (single p10 0.62 vs floor 0.90)
+  is as crisp as its middle volumes in the head ganglion; worm3 run 0 (48 px jump) and dual worm10 run 4 (brightness
+  step) too. The low single-volume scores in dense ganglia are the metric, not visible blur.
+- cand2 is the batch candidate for all 25 recordings (`flow_tests/final1/`, `run_final_batch.sh`).
