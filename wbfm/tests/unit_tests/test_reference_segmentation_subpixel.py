@@ -277,3 +277,110 @@ def test_unsupported_runs_raise_not_implemented(tmp_path):
     np.savez(d / 'segments.npz', **dict(s, segment_masks=np.array([m.replace('masks_shared', 'masks') for m in s['segment_masks']])))
     with pytest.raises(NotImplementedError):
         blend_segment_traces(d, df.copy(), None, red, None, placement='subpixel', voxels='fixed')
+
+
+def test_offset_with_the_label_video_mode_has_no_step_at_the_overlap_edges(tmp_path):
+    """An offset with rounded / per-volume voxels: every volume is measured (from the saved shifts), so the offset is
+    subtracted everywhere, not only in the blended volumes (that stepped the trace at each overlap edge)."""
+    d, red, df, b, r, n = _two_runs(tmp_path)
+    ref, _ = blend_segment_traces(d, df.copy(), None, red, None, n_workers=2, all_volumes=True)
+    o, _ = blend_segment_traces(d, df.copy(), None, red, None, n_workers=2, offset=90.0)
+    both = (segment_blend_weights(b, r, 20) > 0).sum(0) >= 2
+    assert both.any() and (~both).any()
+    for g in range(1, n + 1):
+        f, A = ref[(f'neuron_{g:03d}', 'intensity_image')], ref[(f'neuron_{g:03d}', 'area')]
+        np.testing.assert_allclose(o[(f'neuron_{g:03d}', 'intensity_image')], f - 90.0 * A)
+
+
+def test_shared_overlap_volume_runs_raise_not_implemented(tmp_path):
+    """Runs with shared_overlap 'volume' (overlaps resolved per moved volume): their voxels are not the reference
+    masks', so traces from the shifts raise; 'reference' and old segments.npz without the key work."""
+    d, red, df, b, r, n = _two_runs(tmp_path)
+    s = dict(np.load(d / 'segments.npz'))
+    blend_segment_traces(d, df.copy(), None, red, None, placement='subpixel', voxels='fixed')     # no key
+    np.savez(d / 'segments.npz', **dict(s, shared_overlap='reference'))
+    blend_segment_traces(d, df.copy(), None, red, None, placement='subpixel', voxels='fixed')
+    np.savez(d / 'segments.npz', **dict(s, shared_overlap='volume'))
+    with pytest.raises(NotImplementedError):
+        blend_segment_traces(d, df.copy(), None, red, None, placement='subpixel', voxels='fixed')
+    blend_segment_traces(d, df.copy(), None, red, None)       # the label-video blend is still possible
+
+
+@pytest.mark.parametrize('z0, dz', [(0, -0.3), (2, 0.3)])
+def test_subpixel_z_keeps_masks_in_the_first_and_last_plane(tmp_path, z0, dz):
+    """subpixel_z with fixed voxels: a continuous z just outside the volume reads the edge plane instead of losing
+    the mask's whole plane."""
+    ref = np.zeros(SHAPE, np.uint16)
+    ref[z0:z0 + 2, 8:12, 8:11] = 1
+    _write_run(tmp_path / 's', ref, np.zeros((1, 1, 2)), shifts_z=np.full((1, 1), dz, np.float32))
+    pl = RunPlacement(tmp_path / 's', 'masks_ref_shared.npy')
+    vol = np.full(SHAPE, 100.0)
+    p = pl.volume_props(0, [vol], placement='subpixel', voxels='fixed', subpixel_z=True)
+    assert p['area'][1] == 24
+    assert p['red'][1] == pytest.approx(2400)
+
+
+def _fake_project(tmp_path, reference_traces):
+    """Just enough of a ProjectData for traces._blend_reference_segment_traces."""
+    from types import SimpleNamespace
+    import logging
+    (tmp_path / 'segments.npz').touch()
+    seg = SimpleNamespace(config=dict(segmentation_type='reference_propagation',
+                                      reference_segmentation_params=dict(segment_volumes=10)))
+    traces = SimpleNamespace(config={} if reference_traces == 'unset' else dict(reference_traces=reference_traces))
+    cfg = SimpleNamespace(get_segmentation_config=lambda: seg, get_traces_config=lambda: traces,
+                          logger=logging.getLogger('test'))
+    return SimpleNamespace(project_config=cfg, is_single_channel=True, red_data=None, green_data=None)
+
+
+@pytest.fixture
+def blend_calls(tmp_path, monkeypatch):
+    """traces._blend_reference_segment_traces with blend_segment_traces recorded (and raising NotImplementedError
+    for anything but the label-video mode when `fail` is set)."""
+    from wbfm.utils.segmentation.util import utils_reference_segmentation as refseg
+    from wbfm.utils.segmentation.util import utils_reference_segmentation_segments as segs
+    calls, state = [], dict(fail=False)
+
+    def fake(*args, **kw):
+        calls.append(kw)
+        if state['fail'] and (kw.get('placement', 'rounded') != 'rounded' or kw.get('voxels', 'per_volume') != 'per_volume'):
+            raise NotImplementedError('carried masks')
+        return 'red', 'green'
+    monkeypatch.setattr(segs, 'blend_segment_traces', fake)
+    monkeypatch.setattr(refseg, 'reference_segmentation_dir', lambda cfg: tmp_path)
+    return calls, state
+
+
+@pytest.mark.parametrize('given, expected', [
+    ('unset', dict(placement='subpixel', voxels='fixed')),
+    (None, dict(placement='subpixel', voxels='fixed')),
+    ({}, dict(placement='subpixel', voxels='fixed')),
+    (dict(offset='auto'), dict(placement='subpixel', voxels='fixed', offset='auto')),
+    (dict(placement='subpixel'), dict(placement='subpixel', voxels='fixed')),
+    (dict(placement='rounded', voxels='per_volume'), dict(placement='rounded', voxels='per_volume')),
+])
+def test_reference_traces_options_override_the_defaults_one_by_one(tmp_path, blend_calls, given, expected):
+    from wbfm.pipeline.traces import _blend_reference_segment_traces
+    calls, _ = blend_calls
+    assert _blend_reference_segment_traces(_fake_project(tmp_path, given), 'r', 'g', None, 0) == ('red', 'green')
+    assert len(calls) == 1
+    assert {k: calls[0][k] for k in ('placement', 'voxels', 'subpixel_z', 'offset') if k in calls[0]} == expected
+
+
+def test_reference_traces_fallback_only_when_nothing_was_set(tmp_path, blend_calls):
+    from wbfm.pipeline.traces import _blend_reference_segment_traces
+    calls, state = blend_calls
+    state['fail'] = True
+    assert _blend_reference_segment_traces(_fake_project(tmp_path, 'unset'), 'r', 'g', None, 0) == ('red', 'green')
+    assert len(calls) == 2 and 'placement' not in calls[1]          # second call: the label-video defaults
+    calls.clear()
+    with pytest.raises(NotImplementedError):
+        _blend_reference_segment_traces(_fake_project(tmp_path, dict(placement='subpixel')), 'r', 'g', None, 0)
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize('given', ['subpixel', ['placement'], True])
+def test_reference_traces_not_a_mapping_is_a_clear_error(tmp_path, blend_calls, given):
+    from wbfm.pipeline.traces import _blend_reference_segment_traces
+    with pytest.raises(ValueError, match='mapping'):
+        _blend_reference_segment_traces(_fake_project(tmp_path, given), 'r', 'g', None, 0)

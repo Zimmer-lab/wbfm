@@ -1179,7 +1179,8 @@ def run_reference_segmentation_in_segments(video_fname: str, start: int, end: in
              **{f'global_of_{k:02d}': g for k, g in enumerate(global_of)},
              **{f'links_{k:02d}': l for k, l in enumerate(links_all, start=1)}, **reid_info, **carry_info,
              n_total=n_total, segment_masks=np.array([str(Path(m).relative_to(out_dir)) for m in seg_masks]),
-             blend_traces=bool(blend_traces or mask_shapes == 'per_segment'))
+             blend_traces=bool(blend_traces or mask_shapes == 'per_segment'),
+             shared_overlap=shared_overlap if mask_shapes == 'shared' else 'none')
     logging.info(f"{n_global} neurons over {len(bounds)} segments")
     return masks_out_fname, df_tracks
 
@@ -1326,7 +1327,8 @@ class RunPlacement:
         voxels 'per_volume': the voxels the label video gives the mask in this volume (voxels another moved mask also
         claims belong to neither; flickers where neighbours' rounded shifts differ); 'fixed': all of the mask's voxels
         in every volume (overlaps were resolved once, in the run's reference), so the count only changes where the
-        mask leaves the volume. Voxels whose place lies outside the volume are left out (not edge-replicated).
+        mask leaves the volume. Voxels whose place lies outside the volume are left out (not edge-replicated),
+        except with subpixel_z: a continuous z beyond the first / last plane is clipped to that plane.
         Masks the gate leaves out (not ok, or lost to overlaps / the edge as place_masks_without_overlap) get area 0.
         """
         from scipy import ndimage
@@ -1346,10 +1348,15 @@ class RunPlacement:
                 dz = np.nan_to_num(self.shifts_z[i])
                 dz = dz if subpixel_z else np.round(dz)
             pos = self.coords + np.stack([dz, sh[:, 0], sh[:, 1]], 1)[self.ids]
+            if subpixel_z:
+                # a continuous z just outside the first / last plane reads that plane (otherwise the whole plane of
+                # the mask would drop out: a 33 - 50% area step for 2 - 3 plane masks)
+                pos[:, 0] = np.clip(pos[:, 0], 0, self.shape[0] - 1)
             if voxels == 'fixed':
                 sel = kept[self.ids] & np.all((pos >= 0) & (pos <= np.array(self.shape) - 1), axis=1)
             pos = pos[sel]
-            values = [ndimage.map_coordinates(np.asarray(v, dtype=np.float32), pos.T, order=1, mode='constant',
+            values = [ndimage.map_coordinates(v if v.dtype == np.float32 else np.asarray(v, dtype=np.float32),
+                                              pos.T, order=1, mode='constant',
                                               cval=0.0).astype(np.float64) for v in vols]
         else:
             pos = np.stack(np.unravel_index(flat[sel], self.shape), 1).astype(np.float64)
@@ -1413,18 +1420,27 @@ def blend_segment_traces(refseg_dir, df_red: pd.DataFrame, df_green: Optional[pd
     overlaps) made half of the steps. The gate (which neurons are measured where) is the pipeline's in every mode.
     offset: None (default: raw sums, as before), a number, or 'auto' (camera_offset of each video): subtracted per
     voxel from the sums (intensity_image = sum(raw - offset)), so that ratios / dF/F are not diluted by the offset.
-    Note that relative steps and noise of such traces are larger (the offset no longer pads the denominator).
+    Note that relative steps and noise of such traces are larger (the offset no longer pads the denominator). With
+    an offset every volume is measured from the saved shifts (as all_volumes), so that it is subtracted everywhere.
+    Runs propagated with shared_overlap 'volume' or with carried masks: NotImplementedError when measuring from the
+    shifts (segments.npz without shared_overlap: 'reference', the default).
     """
     import concurrent.futures
     refseg_dir = Path(refseg_dir)
     s = np.load(refseg_dir / 'segments.npz')
     if not ('blend_traces' in s.files and bool(s['blend_traces'])):
         return df_red, df_green
-    from_shifts = placement != 'rounded' or voxels != 'per_volume' or bool(all_volumes)
+    # an offset is subtracted in every volume, so all volumes must be measured here (the label-video path only
+    # measures the blended ones; the others would keep their raw sums and the trace would step at each overlap edge)
+    from_shifts = placement != 'rounded' or voxels != 'per_volume' or bool(all_volumes) or offset is not None
     if placement not in TRACE_PLACEMENTS or voxels not in TRACE_VOXELS:
         raise ValueError(f"placement must be in {TRACE_PLACEMENTS}, voxels in {TRACE_VOXELS}")
     if from_shifts and any(f.startswith('carried_') for f in s.files):
         raise NotImplementedError("Traces from the saved shifts: carried masks have no saved motion")
+    if from_shifts and 'shared_overlap' in s.files and str(s['shared_overlap']) != 'reference':
+        # 'volume': the full shapes were propagated and their overlaps resolved per moved volume, not masks_ref_shared
+        raise NotImplementedError(f"Traces from the saved shifts need shared_overlap 'reference', not "
+                                  f"{str(s['shared_overlap'])!r}")
     bounds, ranges = s['bounds'], s['ranges']
     n_total = int(s['n_total'])
     w = segment_blend_weights(bounds, ranges, n_total)
@@ -1548,6 +1564,8 @@ def _run_props_from_shifts(refseg_dir, s, bounds, vols, keys, n_g, red_video, gr
 
     def one(t):
         vv = [np.asarray(red_video[t])] + ([] if single else [np.asarray(green_video[t])])
+        if kwargs.get('placement') == 'subpixel':   # one float copy per volume, shared by the runs covering it
+            vv = [v.astype(np.float32) for v in vv]
         for k, b in enumerate(bounds):
             if not (b[2] <= t < b[3]):
                 continue

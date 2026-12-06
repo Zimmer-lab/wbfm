@@ -163,9 +163,14 @@ def _blend_reference_segment_traces(project_data: ProjectData, df_red, df_green,
     # How the masks are measured (traces config, reference_traces; see blend_segment_traces): placement 'rounded' /
     # 'subpixel', voxels 'per_volume' / 'fixed', subpixel_z, offset (None, a number or 'auto'). Not set: sub-pixel
     # placement with fixed voxels (DEFAULT_REFERENCE_TRACES; 2026-12-06, 5 recordings: steps > 5% -28 to -49%), or the
-    # label videos where that is not possible (carried masks, per-segment shapes)
+    # label videos where that is not possible (carried masks, per-segment shapes, shared_overlap 'volume'); with
+    # options set explicitly, such runs raise
+    # Given options override the defaults one by one ({offset: auto} keeps sub-pixel / fixed)
     given = project_cfg.get_traces_config().config.get('reference_traces', None)
-    opts = dict(DEFAULT_REFERENCE_TRACES if not given else given)
+    if given is not None and not isinstance(given, dict):
+        raise ValueError(f"reference_traces in the traces config must be a mapping (e.g. {{placement: subpixel}}), "
+                         f"not {given!r}")
+    opts = {**DEFAULT_REFERENCE_TRACES, **(given or {})}
     unknown = set(opts) - {'placement', 'voxels', 'subpixel_z', 'offset'}
     if unknown:
         raise ValueError(f"Unknown reference_traces options: {sorted(unknown)}")

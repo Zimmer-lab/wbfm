@@ -25,10 +25,10 @@ traces:
 
 # Reference segmentation in overlapping runs only (segmentation_type reference_propagation, segment_volumes): how each
 # run's masks are measured (utils_reference_segmentation_segments.blend_segment_traces). Missing / empty: subpixel,
-# fixed (wbfm.pipeline.traces.DEFAULT_REFERENCE_TRACES). placement: rounded (the label videos' voxels) | subpixel (mask
+# fixed (wbfm.pipeline.traces.DEFAULT_REFERENCE_TRACES); given keys override these one by one. placement: rounded (the label videos' voxels) | subpixel (mask
 # voxels sampled at the continuous shift); voxels: per_volume (voxels a neighbour's moved mask also claims are dropped
 # in that volume) | fixed (every mask voxel in every volume); subpixel_z: false (z shift rounded); offset: null | auto |
-# a number (subtracted per voxel). The traces before 2026-12-06: {placement: rounded, voxels: per_volume}
+# a number (subtracted per voxel; measures every volume from the saved shifts). The traces before 2026-12-06: {placement: rounded, voxels: per_volume}
 reference_traces: {}
 
 #########################
