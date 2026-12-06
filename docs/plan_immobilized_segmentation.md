@@ -1733,3 +1733,54 @@ reference_traces options override the defaults key by key ({offset: auto} stays 
 shared_overlap 'volume' (now saved in segments.npz; missing = 'reference') or carried masks raise NotImplementedError
 when measured from the shifts (step 4 falls back to the label videos only when reference_traces is not set).
 subpixel_z (off) clips a continuous z beyond the first / last plane to that plane instead of losing the mask's plane.
+
+### All 25 final1 recordings with the new step-4 default (2026-12-06)
+Sub-pixel placement + fixed voxels (`dfd6b5fc`), recomputed from the saved shifts into
+flow_tests/jumps/step4_variants/<recording>/sub_fixed (final1 untouched; jumps/run_step4_all.sh), compared with
+compare_variants.py (old = final1 step 4): table jumps/step4_all_summary.csv.
+
+| camera | n | big_steps median old -> new | cut median (range) | worse | n90 changed | switch_p90 median | xnear median |
+|---|---|---|---|---|---|---|---|
+| EMCCD | 18 | 1.82 -> 0.70 | 43% (25 - 68%) | 0 | 0 | 0.022 -> 0.015 | 0.077 -> 0.090 |
+| CMOS (dual) | 7 | 0.81 -> 0.43 | 55% (27 - 92%) | 0 | 0 | 0.011 -> 0.009 | 0.214 -> 0.179 |
+
+Every recording improves; the same neurons are present (n90 identical in all 25). The plain near-pair correlation
+rises slightly on EMCCD (less independent noise, see the covariance check above; worm12 is the one recording with a
+real small rise) and falls on CMOS. Not yet done: the step-4 rerun inside the projects (these are recomputations next to
+them), and the Leifer 488/505 recordings.
+
+## CNMF on the motion-corrected movie (2026-12-06)
+flow_tests/cnmf_run.py (per run: the registered movie on the dilated masks + neuropil rings, dark subtracted; three
+trace sets: mask sums, 'demix' = HALS traces with fixed footprints, 'cnmf' = HALS with footprints refined within 2 px
+rims and a fixed-shape neuropil background with its own time course) and flow_tests/cnmf_pool.py (pooled per
+recording; neighbour excess = median correlation of near pairs 8 - 12 px minus far pairs 15 - 30 px, <= 1 plane, of
+high-passed traces with the field-wide common signal removed; 90% intervals by a cluster bootstrap over global neuron
+identities; method differences paired on the same draws). Both went through review rounds until one was clean
+(rounds found: misplaced dense z field, pair weights, the global-identity clustering, median definition). All runs of
+four recordings (final1 step-4 traces, i.e. the old rounded placement):
+
+| recording | runs / near pairs | sum excess | cnmf - sum | demix - sum |
+|---|---|---|---|---|
+| L24 worm6 | 8 / 321 | 0.108 [0.064, 0.153] | -0.010 [-0.035, 0.024] | -0.022 [-0.045, 0.007] |
+| dual 4_9 worm5 | 6 / 141 | 0.102 [0.044, 0.184] | -0.019 [-0.067, 0.032] | -0.013 [-0.058, 0.037] |
+| worm3 | 6 / 242 | 0.038 [0.010, 0.108] | +0.036 [-0.014, 0.069] | +0.007 [-0.030, 0.039] |
+| worm12 | 6 / 249 | 0.038 [-0.002, 0.069] | +0.003 [-0.024, 0.037] | -0.011 [-0.033, 0.019] |
+
+The sums carry neighbour crosstalk in the busy recordings, but neither demixing nor CNMF reduces it (all differences
+within +-0.04, every interval includes 0): it is not optical spill-over between masks. Consistent with shared placement
+error (neighbours moved by the same local flow and flipping their rounding together); the sub-pixel step 4 cuts the
+CMOS covariance excess (dual worm5 0.081 -> 0.012). CNMF is not worth adding to the pipeline for these recordings.
+dNMF (deformable NMF, Nejatbakhsh et al. 2020) was not tried: its code is not available.
+
+## GPU (2026-12-06)
+One TITAN V (12 GB). torch 2.1 (cu121) in the wbfm env sees it; TensorFlow does not without LD_LIBRARY_PATH, and
+1-segment_video.py hides the GPU on purpose (CUDA_VISIBLE_DEVICES=-1); OpenCV has no CUDA.
+- CNMF: HALS + the initial least squares in torch (cnmf_run.py hals_gpu / init_traces; CNMF_DEVICE=cpu forces numpy),
+  ~30x faster, outputs equal to the CPU run to ~1e-6 (worm3 run 3). The real bottleneck was elsewhere: per-neuron
+  full-volume dilations in the setup (> 10 min per run); now in bounding boxes, identical voxel sets, runs 18 -> ~2 min.
+- Pipeline step 1: motion ~60% of a run, reference build ~20%, StarDist ~3%. Reading the volumes from the CIFS share
+  dominates under parallel load (each volume read 6 - 8 times per recording). Cheaper than any GPU work, and without
+  changing results: read each volume once per run (or stage the video in RAM), run the refine / slab Farneback calls
+  in the workers, speed up expand_node_flows (52 s per run). A GPU warp (grid_sample) is ~10x per volume but saves
+  < 30 s per run and changes results slightly (cv2.remap uses 1/32 px sample positions); Farneback on the GPU would
+  need an OpenCV CUDA build and full revalidation. Not done yet.
