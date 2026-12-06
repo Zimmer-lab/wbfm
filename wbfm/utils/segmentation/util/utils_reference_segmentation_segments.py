@@ -1271,7 +1271,7 @@ class RunPlacement:
         props = regionprops(masks_ref)
         self.labels = np.array([int(l) for l in ms['labels']])
         if [p.label for p in props] != list(self.labels):
-            raise ValueError(f"{seg_dir / shapes_fname}: its masks are not the run's labels (carried masks, or "
+            raise NotImplementedError(f"{seg_dir / shapes_fname}: its masks are not the run's labels (carried masks, or "
                              f"shared_overlap 'volume'?); sub-pixel traces need the propagated reference masks")
         self.shape = masks_ref.shape
         self.coords = np.concatenate([p.coords for p in props]).astype(np.int64) if props else np.zeros((0, 3), int)

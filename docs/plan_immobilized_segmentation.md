@@ -1688,3 +1688,33 @@ flow). `summary.csv`, `compare.csv`, `contact_sheet.pdf` (worst run first).
   165, dual worm9 79 -> 113, L24 worm6 94 -> 129). dual E20 L11 worm8 (twitches) stays poor: n90 40.
 - Contact sheet worst runs: dual E40 L27 worm9 run 4 (single p10 0.61 vs floor 0.93): the uncorrected mean is
   smeared by a slide, the corrected mean as crisp as the middle volumes; again the metric in dense ganglia.
+
+## Trace jumps: rounding of the mask shifts and per-volume voxel flicker; step 4 from the saved shifts (2026-12-06)
+
+Diagnosis (`flow_tests/jumps/`, final1 red traces, where steps are artifacts): masks move by the ROUNDED per-mask
+shift, so a mask whose shift hovers at x.5 jumps by a pixel back and forth; a 1-px move changes the sum by a median 2%
+(p90 5 - 6%). Sub-pixel sums of the same masks (frac_test.py) halve the steps > 5% of 12 EMCCD runs (median -51%); a
+blur control (+0.5 px, random or lagged fraction) does not. On CMOS (offset ~70% of the summed intensity in dual 4_9
+worm5) voxels flickering in and out of a mask with its neighbours' rounding (per-volume overlap check) make about half
+the steps. The rest: fast-motion misplacement and real brightness changes of a few neurons.
+
+Step 4 (blend_segment_traces; traces config `reference_traces`, default now placement 'subpixel', voxels 'fixed'):
+every volume a run covers is measured from its saved continuous shifts and propagated shapes (RunPlacement), the mask
+voxels sampled at the continuous place (linear in y, x; z rounded), all of a mask's voxels in every volume; the gate
+is the pipeline's. Validation (`jumps/step4_variants.py`, final1 traces as skeleton, read-only), big_steps (compare_variants):
+
+| recording | old | sub-pixel, per-volume voxels | rounded, fixed voxels | sub-pixel, fixed | blur control (rounded, fixed, sigma 0.41) |
+|---|---|---|---|---|---|
+| L21 worm10 | 3.25 | 2.02 | 3.12 | 1.87 | 3.10 |
+| L21 worm1 | 2.84 | 1.92 | 2.54 | 1.44 | 2.53 |
+| L24 worm6 | 3.35 | 2.06 | 3.12 | 1.79 | 3.10 |
+| L21 worm12 | 2.04 | 1.54 | 2.03 | 1.47 | 2.02 |
+| dual 4_9 worm5 (CMOS) | 1.56 | 1.54 | 0.87 | 0.82 | 0.87 |
+
+The rounded / per-volume mode recomputed from the shifts equals the step-4 traces (4 recordings exactly, worm10 but one
+neuron at one boundary where the 3-px blend gate sits at 2.83 px). n90 unchanged; voxel-count changes > 2% per
+neuron-volume 0.1 - 2.3% -> 0.01 - 0.03%. Near-pair correlation rises with sub-pixel placement (e.g. worm12 xnear 0.078
+-> 0.122) but the near-pair covariance in units of the old variances does not (0.079 -> 0.081; worm1 0.163 -> 0.089,
+worm6 0.101 -> 0.074) while the variance drops 16 - 41%: less independent (rounding) noise, not more mixing; the blur
+control does not raise it. Offset subtraction (option `offset: auto`) stays off: it is right for dF/F, but it removes
+the offset that pads the denominator, so relative steps / noise grow (big_steps not comparable).

@@ -234,15 +234,21 @@ def test_step_4_with_subpixel_traces(tmp_path):
         full_step_4_make_traces_from_config(ModularProjectConfig(str(sp.project_config_fname)))
     finally:
         mp.undo()
-    p = ProjectData.load_final_project_data(str(sp.project_config_fname), verbose=0)
-    old = p.red_traces.copy()
-    traces_cfg = p.project_config.get_traces_config()
-    traces_cfg.config['reference_traces'] = dict(placement='subpixel', voxels='fixed')
-    traces_cfg.update_self_on_disk()
-    p = ProjectData.load_final_project_data(str(sp.project_config_fname), verbose=0)
-    with safe_cd(p.project_dir):
-        extract_traces_using_config(p)
-    new = ProjectData.load_final_project_data(str(sp.project_config_fname), verbose=0).red_traces
+    default = ProjectData.load_final_project_data(str(sp.project_config_fname), verbose=0).red_traces.copy()
+
+    def traces_with(opts):
+        p = ProjectData.load_final_project_data(str(sp.project_config_fname), verbose=0)
+        traces_cfg = p.project_config.get_traces_config()
+        traces_cfg.config['reference_traces'] = opts
+        traces_cfg.update_self_on_disk()
+        p = ProjectData.load_final_project_data(str(sp.project_config_fname), verbose=0)
+        with safe_cd(p.project_dir):
+            extract_traces_using_config(p)
+        return ProjectData.load_final_project_data(str(sp.project_config_fname), verbose=0).red_traces.copy()
+
+    old = traces_with(dict(placement='rounded', voxels='per_volume'))
+    new = traces_with(dict(placement='subpixel', voxels='fixed'))
+    pd.testing.assert_frame_equal(new, default)       # the default (no reference_traces) is sub-pixel / fixed
     F0, F1 = old.xs('intensity_image', axis=1, level=1), new.xs('intensity_image', axis=1, level=1)
     A1 = new.xs('area', axis=1, level=1)
     both = (F0 > 0) & (F1 > 0)
@@ -256,8 +262,18 @@ def test_step_4_with_subpixel_traces(tmp_path):
     assert ch(A1) <= ch(A0)
     cnt = A1.where(A1 > 0).nunique()
     assert (cnt[cnt > 0] == 1).mean() > 0.6
-    traces_cfg.config['reference_traces'] = dict(placement='subpixel', bad_option=1)
-    traces_cfg.update_self_on_disk()
-    p = ProjectData.load_final_project_data(str(sp.project_config_fname), verbose=0)
-    with safe_cd(p.project_dir), pytest.raises(ValueError):
-        extract_traces_using_config(p)
+    with pytest.raises(ValueError):
+        traces_with(dict(placement='subpixel', bad_option=1))
+
+
+def test_unsupported_runs_raise_not_implemented(tmp_path):
+    """Per-segment shapes or carried masks: NotImplementedError (step 4 then falls back to the label videos unless
+    reference_traces was set explicitly)."""
+    d, red, df, b, r, n = _two_runs(tmp_path)
+    s = dict(np.load(d / 'segments.npz'))
+    np.savez(d / 'segments.npz', **dict(s, carried_01=np.zeros((0, 4), np.int64)))
+    with pytest.raises(NotImplementedError):
+        blend_segment_traces(d, df.copy(), None, red, None, placement='subpixel', voxels='fixed')
+    np.savez(d / 'segments.npz', **dict(s, segment_masks=np.array([m.replace('masks_shared', 'masks') for m in s['segment_masks']])))
+    with pytest.raises(NotImplementedError):
+        blend_segment_traces(d, df.copy(), None, red, None, placement='subpixel', voxels='fixed')

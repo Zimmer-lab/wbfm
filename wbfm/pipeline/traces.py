@@ -136,6 +136,9 @@ def extract_traces_using_config(project_data: ProjectData,
     _save_traces_as_hdf_and_update_configs(final_neuron_names, df_green, df_red, traces_cfg)
 
 
+DEFAULT_REFERENCE_TRACES = dict(placement='subpixel', voxels='fixed')
+
+
 def _blend_reference_segment_traces(project_data: ProjectData, df_red, df_green, coords, params_start_volume):
     """
     Reference segmentation in overlapping segments (segment_blend_traces, the default): crossfade the traces of the
@@ -158,19 +161,29 @@ def _blend_reference_segment_traces(project_data: ProjectData, df_red, df_green,
         project_cfg.logger.warning("Not blending the segment traces: start_volume is not 0")
         return df_red, df_green
     # How the masks are measured (traces config, reference_traces; see blend_segment_traces): placement 'rounded' /
-    # 'subpixel', voxels 'per_volume' / 'fixed', subpixel_z, offset (None, a number or 'auto')
-    opts = dict(project_cfg.get_traces_config().config.get('reference_traces', None) or {})
+    # 'subpixel', voxels 'per_volume' / 'fixed', subpixel_z, offset (None, a number or 'auto'). Not set: sub-pixel
+    # placement with fixed voxels (DEFAULT_REFERENCE_TRACES; 2026-12-06, 5 recordings: steps > 5% -28 to -49%), or the
+    # label videos where that is not possible (carried masks, per-segment shapes)
+    given = project_cfg.get_traces_config().config.get('reference_traces', None)
+    opts = dict(DEFAULT_REFERENCE_TRACES if not given else given)
     unknown = set(opts) - {'placement', 'voxels', 'subpixel_z', 'offset'}
     if unknown:
         raise ValueError(f"Unknown reference_traces options: {sorted(unknown)}")
     project_cfg.logger.info(f"Crossfading the traces of the overlapping segment runs ({refseg_dir}); {opts}")
     single_channel = project_data.is_single_channel
-    return blend_segment_traces(refseg_dir, df_red, None if single_channel else df_green, project_data.red_data,
-                                None if single_channel else project_data.green_data, coords=coords,
-                                max_dist=float(params.get('segment_blend_max_dist', 3.0)),
-                                n_workers=int(params.get('n_workers', 4) or 4),
-                                max_overlap_fraction=float(params.get('max_overlap_fraction', 0.5)),
-                                min_kept_fraction=float(params.get('min_kept_fraction', 0.5)), **opts)
+    kw = dict(coords=coords, max_dist=float(params.get('segment_blend_max_dist', 3.0)),
+              n_workers=int(params.get('n_workers', 4) or 4),
+              max_overlap_fraction=float(params.get('max_overlap_fraction', 0.5)),
+              min_kept_fraction=float(params.get('min_kept_fraction', 0.5)))
+    args = (refseg_dir, df_red, None if single_channel else df_green, project_data.red_data,
+            None if single_channel else project_data.green_data)
+    try:
+        return blend_segment_traces(*args, **kw, **opts)
+    except NotImplementedError as e:
+        if given:
+            raise
+        project_cfg.logger.warning(f"Traces from the label videos (rounded placement): {e}")
+        return blend_segment_traces(*args, **kw)
 
 
 def calc_paper_traces_using_config(project_data: ProjectData,
