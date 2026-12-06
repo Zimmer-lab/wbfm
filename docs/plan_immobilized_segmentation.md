@@ -1674,3 +1674,17 @@ matching as placement v2; 30 volumes per recording):
   is as crisp as its middle volumes in the head ganglion; worm3 run 0 (48 px jump) and dual worm10 run 4 (brightness
   step) too. The low single-volume scores in dense ganglia are the metric, not visible blur.
 - cand2 is the batch candidate for all 25 recordings (`flow_tests/final1/`, `run_final_batch.sh`).
+
+## Batch final1: cand2 on all 25 561 recordings (2026-12-06)
+
+`flow_tests/final1/` (snapshot of 3c263da0, `run_final_batch.sh`, 6 at a time): 25 / 25 steps 1 and 4 exit 0 on the
+first attempt, no I/O errors; 1 - 4 h per recording (dual E20 L11 worm8: 4.1 h, 40 of 60 windows split by the adaptive
+flow). `summary.csv`, `compare.csv`, `contact_sheet.pdf` (worst run first).
+
+- vs blend2 (medians over 25): n_ids 230 vs 231, n90 147 vs 145, big steps 1.51 vs 1.49; on matched neurons (median
+  157) big steps 1.30 vs 1.36, near crosstalk 0.081 vs 0.093, far 0.048 vs 0.054. Mixed per recording: near crosstalk
+  higher in worm3 (0.110 vs 0.055), dual 4_9 worm6 (0.135 vs 0.066), dual worm10 (0.346 vs 0.250); lower in dual E20
+  worm9, L24 worm6, L27 worm2 / worm4. Recordings where blend2 lost neurons gain the most (n90: dual 4_9 worm5 55 ->
+  165, dual worm9 79 -> 113, L24 worm6 94 -> 129). dual E20 L11 worm8 (twitches) stays poor: n90 40.
+- Contact sheet worst runs: dual E40 L27 worm9 run 4 (single p10 0.61 vs floor 0.93): the uncorrected mean is
+  smeared by a slide, the corrected mean as crisp as the middle volumes; again the metric in dense ganglia.
