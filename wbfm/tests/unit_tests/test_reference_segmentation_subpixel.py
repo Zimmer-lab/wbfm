@@ -384,3 +384,43 @@ def test_reference_traces_not_a_mapping_is_a_clear_error(tmp_path, blend_calls, 
     from wbfm.pipeline.traces import _blend_reference_segment_traces
     with pytest.raises(ValueError, match='mapping'):
         _blend_reference_segment_traces(_fake_project(tmp_path, given), 'r', 'g', None, 0)
+
+
+def test_gate_median_over_the_crossfade_only(tmp_path):
+    """The distance gate of a boundary is the median over its crossfade (both weights > 0) in both modes: measured
+    from the shifts, the runs also share volumes where one has weight 0 (worm10 neuron_192: 2.83 px over all shared
+    volumes, > 3 px over the crossfade). Here: run 1 places the neuron 0 px from run 0 in the shared volumes 10 and 19
+    (weight 0 in one run), 2 px in 3 and 4 px in 5 crossfade volumes: median 3 over all shared volumes, 4 over the
+    crossfade, so the neuron is gated (one run's value) in both modes."""
+    T = 30
+    b = segment_bounds(0, T, 10, 10)
+    r = stitch_ranges(b, 'middle')
+    w = segment_blend_weights(b, r, T)
+    xfade = np.flatnonzero((w[0] > 0) & (w[1] > 0))
+    assert list(xfade) == list(range(11, 19))
+    d = tmp_path / 'refseg'
+    ref = np.zeros(SHAPE, np.uint16)
+    ref[1:3, 9:13, 6:10] = 1
+    names = []
+    for k, (_, _, ra, rb) in enumerate(b):
+        sd = d / f'segment_{k:02d}'
+        shifts = np.zeros((rb - ra, 1, 2))
+        if k == 1:
+            shifts[1:4, 0, 1] = 2           # volumes 11 - 13
+            shifts[4:9, 0, 1] = 4           # volumes 14 - 18
+        _write_run(sd, ref, shifts, start=ra)
+        propagate_shared_masks(sd, ref, ra, rb, T, str(sd / 'masks_shared.zarr'), n_workers=1)
+        names.append(f'segment_{k:02d}/masks_shared.zarr')
+    np.savez(d / 'segments.npz', bounds=np.array(b), ranges=np.array(r), n_total=T, n_global=1,
+             **{f'global_of_{k:02d}': np.arange(2) for k in range(len(b))}, segment_masks=np.array(names),
+             blend_traces=True)
+    red = np.random.default_rng(0).uniform(100, 200, (T,) + SHAPE)
+    cols = pd.MultiIndex.from_product([['neuron_001'], ['area', 'z', 'x', 'y', 'intensity_image', 'label']])
+    df = pd.DataFrame(0.0, index=np.arange(T), columns=cols)
+    old, _ = blend_segment_traces(d, df.copy(), None, red, None, n_workers=1)
+    new, _ = blend_segment_traces(d, df.copy(), None, red, None, n_workers=1, all_volumes=True)
+    F_old, F_new = old[('neuron_001', 'intensity_image')], new[('neuron_001', 'intensity_image')]
+    np.testing.assert_allclose(F_new[xfade], F_old[xfade], rtol=1e-10)
+    # gated: run 0 (the larger weight) alone in the first half of the crossfade
+    run0 = np.array([red[t][ref > 0].sum() for t in range(T)])
+    np.testing.assert_allclose(F_new[11:15], run0[11:15], rtol=1e-10)

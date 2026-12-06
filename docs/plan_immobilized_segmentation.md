@@ -1711,10 +1711,25 @@ is the pipeline's. Validation (`jumps/step4_variants.py`, final1 traces as skele
 | L21 worm12 | 2.04 | 1.54 | 2.03 | 1.47 | 2.02 |
 | dual 4_9 worm5 (CMOS) | 1.56 | 1.54 | 0.87 | 0.82 | 0.87 |
 
-The rounded / per-volume mode recomputed from the shifts equals the step-4 traces (4 recordings exactly, worm10 but one
-neuron at one boundary where the 3-px blend gate sits at 2.83 px). n90 unchanged; voxel-count changes > 2% per
+The rounded / per-volume mode recomputed from the shifts equals the step-4 traces in all 5 recordings, after one fix
+(review, 2026-12-06): the 3-px distance gate of a boundary now takes its median over the crossfade (both weights > 0)
+in both modes; measured from the shifts the runs also share volumes where one has weight 0, and worm10 neuron_192 sat
+at 2.83 px over 750 - 899 but > 3 px over the crossfade 751 - 843 (worm10 recomputed: 164395 neuron-volumes, 0
+differ; `jumps/step4_worm10_regate.log`; the variants in the table used the old gate, worm10 5 instead of 9 gated
+neuron x boundaries: negligible). Presence is not exactly as before: the last volume (936 in final1), where the old
+step 4 left every neuron absent, is now measured. n90 unchanged; voxel-count changes > 2% per
 neuron-volume 0.1 - 2.3% -> 0.01 - 0.03%. Near-pair correlation rises with sub-pixel placement (e.g. worm12 xnear 0.078
 -> 0.122) but the near-pair covariance in units of the old variances does not (0.079 -> 0.081; worm1 0.163 -> 0.089,
 worm6 0.101 -> 0.074) while the variance drops 16 - 41%: less independent (rounding) noise, not more mixing; the blur
-control does not raise it. Offset subtraction (option `offset: auto`) stays off: it is right for dF/F, but it removes
-the offset that pads the denominator, so relative steps / noise grow (big_steps not comparable).
+control does not raise it. Stricter check (review; `jumps/step4_xtalk_strict.py`, cnmf_pool style: no_common(hp(F)),
+near 8 - 12 px minus far 15 - 30 px, <= 1 plane), the covariance excess in old residual-variance units, old ->
+sub-pixel / fixed: worm6 0.032 -> 0.033, worm1 0.050 -> 0.032, worm12 0.025 -> 0.039, worm10 0.010 -> -0.004, dual
+worm5 0.081 -> 0.012. So "less noise, not more mixing" holds in 4 of 5; worm12 has a real +0.014 (+0.006 from the
+fixed voxels, +0.008 from the sub-pixel placement). Voxels sampled by two neighbouring fixed masks (their moved places
+coincide): 0.06 - 0.42% of the voxels (`jumps/step4_double_sampling.py`), too few to explain it. Offset subtraction (option `offset: auto`) stays off: it is right for dF/F, but it removes
+the offset that pads the denominator, so relative steps / noise grow (big_steps not comparable). With an offset all
+volumes are measured from the shifts (else only the blended ones got it subtracted: steps at every overlap edge).
+reference_traces options override the defaults key by key ({offset: auto} stays sub-pixel / fixed). Runs with
+shared_overlap 'volume' (now saved in segments.npz; missing = 'reference') or carried masks raise NotImplementedError
+when measured from the shifts (step 4 falls back to the label videos only when reference_traces is not set).
+subpixel_z (off) clips a continuous z beyond the first / last plane to that plane instead of losing the mask's plane.

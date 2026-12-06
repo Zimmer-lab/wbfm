@@ -1491,7 +1491,10 @@ def blend_segment_traces(refseg_dir, df_red: pd.DataFrame, df_green: Optional[pd
         (ta, A), (tb, B) = runs[k - 1], runs[k]
         common, ia, ib = np.intersect1d(ta, tb, return_indices=True)
         d = np.hypot(B['c'][ib, :, 1] - A['c'][ia, :, 1], B['c'][ib, :, 2] - A['c'][ia, :, 2])
-        both = np.isfinite(d)
+        # the median over the crossfade only (both weights > 0): measured from the shifts, the runs also share
+        # volumes where one of them has weight 0, and the gate must not depend on the mode (worm10 neuron_192, 2.83
+        # px over 750 - 899 but > 3 px over the crossfade 751 - 843)
+        both = np.isfinite(d) & ((w[k - 1][common] > 0) & (w[k][common] > 0))[:, None]
         med = np.array([np.median(d[both[:, g], g]) if both[:, g].any() else 0.0 for g in range(d.shape[1])])
         bad = both & (med > max_dist)[None, :]
         n_gated += int((med > max_dist).sum())
