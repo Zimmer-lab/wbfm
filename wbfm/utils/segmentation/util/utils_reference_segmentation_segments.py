@@ -1536,8 +1536,10 @@ def _run_props_from_shifts(refseg_dir, s, bounds, vols, keys, n_g, red_video, gr
     places, luts, accs, local = [], [], [], []
     for k, b in enumerate(bounds):
         name = str(s['segment_masks'][k])
-        shapes = 'masks_ref_shared.npy' if Path(name).name.startswith('masks_shared') else 'masks_ref.npy'
-        places.append(RunPlacement(refseg_dir / Path(name).parent, shapes))
+        if not Path(name).name.startswith('masks_shared'):
+            # per-segment shapes: the run's own propagation may have cut a contact gap after masks_ref.npy was saved
+            raise NotImplementedError(f"Traces from the saved shifts need shared mask shapes, not {name}")
+        places.append(RunPlacement(refseg_dir / Path(name).parent, 'masks_ref_shared.npy'))
         luts.append(s[f'global_of_{k:02d}'].astype(np.int64))
         ts = vols[(vols >= b[2]) & (vols < b[3])]
         local.append({t: i for i, t in enumerate(ts)})
