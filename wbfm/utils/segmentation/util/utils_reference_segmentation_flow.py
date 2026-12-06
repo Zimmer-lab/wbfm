@@ -574,7 +574,16 @@ def dense_z_field(z_tile_shifts_t: np.ndarray, centers: np.ndarray, shape_yx, st
     gy, gx = np.arange(0, ny + step, step), np.arange(0, nx + step, step)
     pts = np.stack(np.meshgrid(gy, gx, indexing='ij'), -1).reshape(-1, 2).astype(np.float64)
     v = z_shifts_at(pts, np.asarray(z_tile_shifts_t)[None], centers)[0].reshape(len(gy), len(gx))
-    return ndimage.zoom(v, step, order=1)[:ny, :nx].astype(np.float32)
+    return upsample_grid(v, step, (ny, nx))
+
+
+def upsample_grid(v: np.ndarray, step: int, shape_yx) -> np.ndarray:
+    """Bilinear values (y, x) at every pixel of a field sampled at pixels 0, step, 2 * step, ... (v[i, j] at pixel
+    (i * step, j * step)). (ndimage.zoom by step maps the samples' ends onto the output's ends instead, which moved
+    the field by up to ~1 grid cell, 15 px, at the far edge; fixed 2026-12-06.)"""
+    ny, nx = shape_yx
+    yy, xx = np.meshgrid(np.arange(ny, dtype=np.float32) / step, np.arange(nx, dtype=np.float32) / step, indexing='ij')
+    return ndimage.map_coordinates(np.asarray(v, dtype=np.float32), [yy, xx], order=1, mode='nearest').astype(np.float32)
 
 
 def warp_volume(vol: np.ndarray, flow_yx: np.ndarray, z_field: Optional[np.ndarray] = None, grid=None,

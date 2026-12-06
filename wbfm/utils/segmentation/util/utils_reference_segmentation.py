@@ -1561,8 +1561,9 @@ def dense_shift_field(shifts_t: np.ndarray, centers: np.ndarray, active: np.ndar
     coarse, _ = interpolate_shift_at(pts, centers, s, q, power=power)
     coarse = np.nan_to_num(coarse).reshape(len(gy), len(gx), 2)
     out = np.empty((2, ny, nx), dtype=np.float32)
+    from wbfm.utils.segmentation.util.utils_reference_segmentation_flow import upsample_grid
     for c in range(2):
-        out[c] = ndimage.zoom(coarse[..., c], (len(gy) * step / len(gy), len(gx) * step / len(gx)), order=1)[:ny, :nx]
+        out[c] = upsample_grid(coarse[..., c], step, (ny, nx))
     return out
 
 
