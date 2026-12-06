@@ -1755,8 +1755,8 @@ trace sets: mask sums, 'demix' = HALS traces with fixed footprints, 'cnmf' = HAL
 rims and a fixed-shape neuropil background with its own time course) and flow_tests/cnmf_pool.py (pooled per
 recording; neighbour excess = median correlation of near pairs 8 - 12 px minus far pairs 15 - 30 px, <= 1 plane, of
 high-passed traces with the field-wide common signal removed; 90% intervals by a cluster bootstrap over global neuron
-identities; method differences paired on the same draws). Both went through review rounds until one was clean
-(rounds found: misplaced dense z field, pair weights, the global-identity clustering, median definition). All runs of
+identities; method differences paired on the same draws). Both went through review rounds until one was clean (the
+last real mistake: the pooled bootstrap treated runs as independent, though a neuron appears in ~5 runs). All runs of
 four recordings (final1 step-4 traces, i.e. the old rounded placement):
 
 | recording | runs / near pairs | sum excess | cnmf - sum | demix - sum |
