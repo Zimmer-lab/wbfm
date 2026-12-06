@@ -157,12 +157,20 @@ def _blend_reference_segment_traces(project_data: ProjectData, df_red, df_green,
     if params_start_volume != 0:
         project_cfg.logger.warning("Not blending the segment traces: start_volume is not 0")
         return df_red, df_green
-    project_cfg.logger.info(f"Crossfading the traces of the overlapping segment runs ({refseg_dir})")
+    # How the masks are measured (traces config, reference_traces; see blend_segment_traces): placement 'rounded' /
+    # 'subpixel', voxels 'per_volume' / 'fixed', subpixel_z, offset (None, a number or 'auto')
+    opts = dict(project_cfg.get_traces_config().config.get('reference_traces', None) or {})
+    unknown = set(opts) - {'placement', 'voxels', 'subpixel_z', 'offset'}
+    if unknown:
+        raise ValueError(f"Unknown reference_traces options: {sorted(unknown)}")
+    project_cfg.logger.info(f"Crossfading the traces of the overlapping segment runs ({refseg_dir}); {opts}")
     single_channel = project_data.is_single_channel
     return blend_segment_traces(refseg_dir, df_red, None if single_channel else df_green, project_data.red_data,
                                 None if single_channel else project_data.green_data, coords=coords,
                                 max_dist=float(params.get('segment_blend_max_dist', 3.0)),
-                                n_workers=int(params.get('n_workers', 4) or 4))
+                                n_workers=int(params.get('n_workers', 4) or 4),
+                                max_overlap_fraction=float(params.get('max_overlap_fraction', 0.5)),
+                                min_kept_fraction=float(params.get('min_kept_fraction', 0.5)), **opts)
 
 
 def calc_paper_traces_using_config(project_data: ProjectData,
