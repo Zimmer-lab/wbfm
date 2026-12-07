@@ -237,8 +237,8 @@ def estimate_camera_alignment_tiles(templates, movings, tile: int = 128, step: i
     warp_mat: 2x3 matrix in the convention of apply_alignment_matrix_to_stack (cv2.warpAffine with WARP_INVERSE_MAP:
         it maps template coordinates to moving coordinates)
     qc: dict with the number of tiles used, the inlier fraction (tiles within ransac_threshold px after the alignment),
-        whether the iterations converged, rotation (deg), scale, translation, and the median / p90 of the tile shifts left after the alignment (inliers,
-        px)
+        whether the iterations converged, rotation (deg), scale, translation, and the median / p90 of the tile shifts
+        left after the alignment (px; over all tiles used, and the p90 over the inliers only)
     """
     if np.ndim(templates) == 2:
         templates, movings = [templates], [movings]
@@ -286,8 +286,7 @@ def estimate_camera_alignment_tiles(templates, movings, tile: int = 128, step: i
         if len(src) < 6:
             raise ValueError(f"Camera alignment: only {len(src)} of {n_total} tiles have common structure in both "
                              f"channels (correlation >= {min_corr}); cannot fit")
-        cv2.setRNGSeed(0)                   # RANSAC: the same data gives the same matrix
-        R, inliers = fit(src, dst, **opt)
+        R, inliers = fit(src, dst, **opt)      # OpenCV's RANSAC uses a fixed seed: same data, same matrix
         if R is None:
             raise ValueError("Camera alignment: the fit of the tile shifts failed")
         R3 = np.eye(3)
@@ -310,13 +309,14 @@ def estimate_camera_alignment_tiles(templates, movings, tile: int = 128, step: i
               rotation_deg=float(np.degrees(np.arctan2(A[0, 1] - A[1, 0], A[0, 0] + A[1, 1]))),
               scale=float(np.sqrt(abs(np.linalg.det(A)))),
               translation_x=float(warp_mat[0, 2]), translation_y=float(warp_mat[1, 2]),
-              residual_median_px=float(np.median(resid[inliers])) if inliers.any() else float('nan'),
-              residual_p90_px=float(np.percentile(resid[inliers], 90)) if inliers.any() else float('nan'))
+              # over ALL tiles used (inliers only would be bounded by ransac_threshold, hiding a partly wrong fit)
+              residual_median_px=float(np.median(resid)), residual_p90_px=float(np.percentile(resid, 90)),
+              residual_inlier_p90_px=float(np.percentile(resid[inliers], 90)) if inliers.any() else float('nan'))
     return warp_mat, qc
 
 
 def check_camera_alignment(qc: dict, max_rotation_deg: float = 1.0, max_scale_change: float = 0.02,
-                           max_residual_p90_px: float = 1.5, min_inlier_fraction: float = 0.5) -> list:
+                           max_residual_p90_px: float = 1.5, min_inlier_fraction: float = 0.75) -> list:
     """Problems with a camera alignment (estimate_camera_alignment_tiles qc), as a list of strings (empty: fine)"""
     problems = []
     if abs(qc['rotation_deg']) > max_rotation_deg:

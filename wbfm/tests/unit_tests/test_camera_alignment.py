@@ -152,3 +152,55 @@ def test_camera_alignment_is_applied_before_the_rigid_per_plane_alignment():
     out = perform_preprocessing(vol.copy(), s, which_frame=0, which_channel='green')
     expected = cumulative_alignment_of_stack(apply_alignment_matrix_to_stack(vol.copy(), cam), plane)
     np.testing.assert_allclose(out, expected)
+
+
+def test_partly_wrong_fit_is_flagged():
+    """Left half of green related to red by one shift, right half by another (5 px apart): the check must say so"""
+    red, _ = _blobs(seed=4)
+    M_a = _similarity(0, 1.0, 1.0, 0.0, (280, 200))
+    M_b = _similarity(0, 1.0, 6.0, 0.0, (280, 200))
+    green = _moving_from_template(red, M_a)
+    green[:, 280:] = _moving_from_template(red, M_b)[:, 280:]
+    M, qc = estimate_camera_alignment_tiles(red, green)
+    assert check_camera_alignment(qc) != []
+    assert qc['residual_p90_px'] > 1.5                  # over all tiles, not bounded by the RANSAC threshold
+
+
+def test_camera_fit_skipped_when_alignment_is_off():
+    s = _settings_with_raw(None, None)                   # no data: would fail if it tried to fit
+    s.align_green_red_cameras = False
+    s.calculate_warp_mat(None)
+    assert s.camera_alignment_matrix is None and s.camera_alignment_qc == {}
+
+
+def test_structureless_green_falls_back_to_ecc_with_a_warning(caplog):
+    red2d, _ = _blobs(seed=5)
+    rng = np.random.default_rng(1)
+    T, Z = 12, 2
+    red = np.repeat(np.repeat(red2d[None, None], Z, 1), T, 0).astype(np.uint16)
+    green = rng.normal(100, 3, red.shape).astype(np.uint16)
+    s = _settings_with_raw(red, green)
+    import logging
+    with caplog.at_level(logging.WARNING):
+        s.calculate_warp_mat(None)
+    assert s.camera_alignment_matrix is not None
+    assert s.camera_alignment_qc['problems'] and 'CHECK THE CAMERA ALIGNMENT' in caplog.text
+
+
+def test_ecc_method_mirrors_green_too():
+    """'data_ecc' on a mirrored dataset: the matrix is for the mirrored green, as preprocessing applies it"""
+    from types import SimpleNamespace
+    from wbfm.utils.general.preprocessing.utils_preprocessing import perform_preprocessing
+    red2d, _ = _blobs(seed=6)
+    M_true = _similarity(0, 1.0, -3.0, 2.0, (red2d.shape[1] / 2, red2d.shape[0] / 2))
+    green2d = np.flip(_moving_from_template(red2d, M_true), axis=-1).copy()
+    T, Z = 12, 2
+    red = np.repeat(np.repeat(red2d[None, None], Z, 1), T, 0).astype(np.uint16)
+    green = np.repeat(np.repeat(green2d[None, None], Z, 1), T, 0).astype(np.uint16)
+    s = _settings_with_raw(red, green)
+    s.camera_alignment_method = 'data_ecc'
+    s.calculate_warp_mat(SimpleNamespace(config=dict(dataset_params=dict(red_and_green_mirrored=True))))
+    s.do_mirroring = True
+    out = perform_preprocessing(green[0].astype(np.float32), s, which_frame=0, which_channel='green')
+    inner = (slice(None), slice(80, -80), slice(80, -80))
+    assert np.corrcoef(out[inner].ravel(), red[0][inner].ravel().astype(float))[0, 1] > 0.95

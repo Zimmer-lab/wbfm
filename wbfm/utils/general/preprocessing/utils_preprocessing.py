@@ -3,6 +3,7 @@ import concurrent.futures
 import dataclasses
 import logging
 import pickle
+from pathlib import Path
 import threading
 from dataclasses import dataclass, field
 from typing import List, Optional
@@ -328,14 +329,25 @@ class PreprocessingSettings(RawFluorescenceData):
         assert self.camera_alignment_method in valid_methods, \
             f"Invalid method found {self.camera_alignment_method}, must be one of {valid_methods}"
         self.camera_alignment_qc = {}           # only the 'data' method fills it; never keep one from an earlier fit
+        if not self.align_green_red_cameras:
+            logging.info("align_green_red_cameras is False; not calculating a camera alignment")
+            return
 
+        mirrored = False
+        if project_config is not None:
+            mirrored = bool(project_config.config.get('dataset_params', {}).get('red_and_green_mirrored', False))
         if self.camera_alignment_method == 'data':
-            mirrored = False
-            if project_config is not None:
-                mirrored = bool(project_config.config.get('dataset_params', {}).get('red_and_green_mirrored', False))
-            self.calculate_warp_mat_from_tiles(green_is_mirrored=mirrored)
+            try:
+                self.calculate_warp_mat_from_tiles(green_is_mirrored=mirrored)
+            except ValueError as e:
+                # Too little common structure in the two channels (e.g. a very dim green): keep the pipeline running
+                # with the previous method, but loudly
+                logging.warning(f"CHECK THE CAMERA ALIGNMENT: the tile-based fit failed ({e}); falling back to the "
+                                f"single ECC fit ('data_ecc'), which is not validated")
+                self.calculate_warp_mat_from_btf_files(green_is_mirrored=mirrored)
+                self.camera_alignment_qc = dict(problems=[f"tile-based fit failed ({e}); used 'data_ecc'"])
         elif self.camera_alignment_method == 'data_ecc':
-            self.calculate_warp_mat_from_btf_files()
+            self.calculate_warp_mat_from_btf_files(green_is_mirrored=mirrored)
         elif self.camera_alignment_method == 'dots':
             self.calculate_warp_mat_from_dot_overlay(project_config)
         if self.camera_alignment_method == 'grid':
@@ -449,9 +461,10 @@ class PreprocessingSettings(RawFluorescenceData):
         else:
             logging.info(msg)
 
-    def calculate_warp_mat_from_btf_files(self):
+    def calculate_warp_mat_from_btf_files(self, green_is_mirrored: bool = False):
         """The previous camera alignment from the data (camera_alignment_method 'data_ecc'): one ECC fit of a full
-        affine model to max projections; unvalidated, and pulled by content that differs between the channels"""
+        affine model to max projections; unvalidated, and pulled by content that differs between the channels.
+        Green is mirrored first if it will be in preprocessing (the matrix is applied to the mirrored volume)"""
         # Directly read and subsample
         red_dat = self.open_raw_data_as_4d_dask(red_not_green=True)
         green_dat = self.open_raw_data_as_4d_dask(red_not_green=False)
@@ -462,6 +475,8 @@ class PreprocessingSettings(RawFluorescenceData):
         # Max project across z
         red_vol_subset = np.array(np.max(red_dat[tspan], axis=1))
         green_vol_subset = np.array(np.max(green_dat[tspan], axis=1))
+        if green_is_mirrored:
+            green_vol_subset = np.flip(green_vol_subset, axis=-1)
 
         if self.max_project_across_time:
             # Alignment is more stable for large misalignments if we max project across time as well as z
@@ -485,7 +500,8 @@ class PreprocessingSettings(RawFluorescenceData):
         with open(self.path_to_camera_alignment_matrix, 'wb') as f:
             pickle.dump(self.camera_alignment_matrix, f)
         if self.camera_alignment_qc:
-            qc_fname = str(self.path_to_camera_alignment_matrix).replace('.pickle', '') + '_qc.yaml'
+            p = Path(self.path_to_camera_alignment_matrix)
+            qc_fname = p.with_name(p.stem + '_qc.yaml')
             with open(qc_fname, 'w') as f:
                 YAML().dump(dict(self.camera_alignment_qc), f)
 
