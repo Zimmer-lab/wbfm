@@ -152,11 +152,25 @@ def tracks_from_tracklets_and_matches(df_tracklets: pd.DataFrame, global2trackle
                         columns=pd.MultiIndex.from_tuples(cols, names=[None, 'coords']))
 
 
-def select_automatic_output_if_unset(cfg, key, automatic_path):
-    """Keep the saved project selection, including versioned files produced by manual correction."""
+def select_automatic_output_if_unset(cfg, key, automatic_path, labels_source=None):
+    """
+    Keep the saved project selection, including versioned files produced by manual correction; otherwise select the
+    automatic output. A kept selection is never switched or deleted, but it refers to the global neuron labels of the
+    step-1 output it was made from, and a rerun of step 1 numbers the neurons anew. So a WARNING names the kept file
+    if it is older than labels_source (the step-1 output whose labels the automatic file has; default: the automatic
+    file itself, just written), and INFO otherwise.
+    """
     active = cfg.resolve_relative_path_from_config(key)
-    if active and active != cfg.resolve_relative_path(automatic_path) and Path(active).exists():
-        cfg.logger.info(f"Keeping selected {key} at {active}; automatic output is {automatic_path}")
+    automatic = cfg.resolve_relative_path(automatic_path)
+    if active and active != automatic and Path(active).exists():
+        source = Path(labels_source) if labels_source is not None else Path(automatic)
+        if source.exists() and Path(active).stat().st_mtime < source.stat().st_mtime:
+            cfg.logger.warning(f"Keeping the selected {key} {active}, which predates the current step-1 output "
+                               f"{source}: step 1 renumbers the global neuron labels on every run, so the labels in "
+                               f"{active} probably no longer match the segmentation and traces. Redo the curation on "
+                               f"the new output, or select the automatic output by setting {key}: {automatic_path}")
+        else:
+            cfg.logger.info(f"Keeping selected {key} at {active}; automatic output is {automatic_path}")
         return
     if cfg.config.get(key) != automatic_path:
         cfg.config[key] = automatic_path
@@ -177,9 +191,12 @@ def save_tracklets_and_matches_using_config(project_cfg, df_tracklets: pd.DataFr
 
     tracklets_fname = train_cfg.pickle_data_in_local_project(df_tracklets, DEFAULT_TRACKLETS_FNAME,
                                                            custom_writer=pd.to_pickle)
-    select_automatic_output_if_unset(train_cfg, 'df_3d_tracklets', DEFAULT_TRACKLETS_FNAME)
+    # the tracklets carry the labels of the step-1 identity tracks
+    labels_source = track_cfg.resolve_relative_path(DEFAULT_IDENTITY_TRACKS_FNAME)
+    select_automatic_output_if_unset(train_cfg, 'df_3d_tracklets', DEFAULT_TRACKLETS_FNAME, labels_source)
     matches_fname = track_cfg.pickle_data_in_local_project(global2tracklet, DEFAULT_GLOBAL2TRACKLET_FNAME)
-    select_automatic_output_if_unset(track_cfg, 'global2tracklet_matches_fname', DEFAULT_GLOBAL2TRACKLET_FNAME)
+    select_automatic_output_if_unset(track_cfg, 'global2tracklet_matches_fname', DEFAULT_GLOBAL2TRACKLET_FNAME,
+                                     labels_source)
 
     for key in ['manual_correction_tracklets_df_fname', 'manual_correction_global2tracklet_fname',
                 'wiggle_split_tracklets_df_fname']:

@@ -236,3 +236,46 @@ def test_motion_records_the_z_options(tmp_path, monkeypatch):
         assert (np.isnan(q) and 'z_support_min_quality' not in opts) or q == opts['z_support_min_quality']
         if not opts:
             assert m['z_support'].all()
+
+
+def _selection_cfg(tmp_path, selected):
+    (tmp_path / 'auto.h5').write_text('new')
+    cfg = SimpleNamespace(config=dict(final_3d_tracks_df=selected), logger=logging.getLogger('selection_test'),
+                          update_self_on_disk=lambda: None)
+    cfg.resolve_relative_path = lambda p: str(tmp_path / p)
+    cfg.resolve_relative_path_from_config = lambda key: (str(tmp_path / cfg.config[key]) if cfg.config.get(key)
+                                                          else None)
+    return cfg
+
+
+def test_kept_selection_older_than_step1_output_is_a_warning(tmp_path, caplog):
+    from wbfm.utils.tracklets.utils_identity_tracklets import select_automatic_output_if_unset
+    curated = tmp_path / 'curated.h5'
+    curated.write_text('curated')
+    cfg = _selection_cfg(tmp_path, 'curated.h5')
+    os.utime(curated, (1e9, 1e9))                       # made before the step-1 output just written
+    with caplog.at_level(logging.INFO, logger='selection_test'):
+        select_automatic_output_if_unset(cfg, 'final_3d_tracks_df', 'auto.h5')
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1 and str(curated) in warnings[0].getMessage()
+    assert 'labels' in warnings[0].getMessage()
+    assert cfg.config['final_3d_tracks_df'] == 'curated.h5'        # nothing switched
+    assert curated.read_text() == 'curated'
+
+
+def test_kept_selection_newer_than_step1_output_is_info(tmp_path, caplog):
+    """E.g. tracklets rewritten from unchanged step-1 tracks after the curation: no warning."""
+    from wbfm.utils.tracklets.utils_identity_tracklets import select_automatic_output_if_unset
+    cfg = _selection_cfg(tmp_path, 'curated.h5')
+    source = tmp_path / 'step1_tracks.h5'
+    source.write_text('tracks')
+    os.utime(source, (1e9, 1e9))
+    (tmp_path / 'curated.h5').write_text('curated')
+    with caplog.at_level(logging.INFO, logger='selection_test'):
+        select_automatic_output_if_unset(cfg, 'final_3d_tracks_df', 'auto.h5', labels_source=source)
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+    assert any('Keeping selected' in r.getMessage() for r in caplog.records)
+    # nothing selected (or the selection is gone): the automatic output is selected
+    cfg = _selection_cfg(tmp_path, None)
+    select_automatic_output_if_unset(cfg, 'final_3d_tracks_df', 'auto.h5')
+    assert cfg.config['final_3d_tracks_df'] == 'auto.h5'
