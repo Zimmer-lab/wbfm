@@ -86,3 +86,7 @@ docs/computational_methods_section.drawio
 .claude/agents
 .claude/commands
 CLAUDE.md
+
+# Generated tables of the paper revision notebooks (outputs, not source)
+wbfm/notebooks/paper/revisions/fig_supp_baseline/*.csv
+wbfm/notebooks/paper/revisions/fig_supp_baseline/stats_summary.md
