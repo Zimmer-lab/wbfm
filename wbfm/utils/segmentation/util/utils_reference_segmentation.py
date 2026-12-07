@@ -1,29 +1,49 @@
 """
-Reference-image segmentation with local (per-tile) motion correction and mask propagation, for (nearly)
-immobilized recordings without a static reference channel. See docs/plan_immobilized_segmentation.md.
+Reference segmentation of (nearly) immobilized recordings without a static reference channel: the volumes are
+registered to a motion-corrected reference image, StarDist segments that reference once, and the masks are moved into
+every volume. Labels are identical in all volumes, so the result is also a tracking (no tracklets / matching needed).
 
-No tracking is used. The idea (run_reference_segmentation; details in docs/plan_immobilized_segmentation.md,
-"State of the algorithm"):
-    1. Motion map on z max projections: whole-field jumps are removed per volume (global_offsets_per_volume), then
-       overlapping xy tiles are followed through 5-volume window means (track_tiles) on band-pass (DoG) filtered
-       images, which is mostly insensitive to activity-driven brightness changes, with a match quality (normalized
-       cross-correlation after the shift); per-volume residuals give twitch flags (refine_per_volume). Local z motion
-       is followed per tile as one continuous path over the windows (track_tiles_z).
-    2. Build a motion-corrected reference: each tile of each volume is read at its shifted (z, y, x) location and
-       blended into the reference frame (piecewise rigid); poorly matched tiles (twitches, leaving the field of view)
-       are skipped. There is no second pass against the corrected reference.
-    3. Segment the reference once (StarDist; the brightest max_objects masks are kept).
-    4. Per-mask shifts per window: a small search around the tile prediction against the reference patch.
-    5. Propagate: every mask is moved rigidly into each volume by its window shifts interpolated in time (plus the
-       whole-field jump offset, and the tile z shift at its centroid); masks whose local match quality is too low, or
-       whose tile twitches, are left out of that volume, and moved masks that land on each other are resolved by an
-       overlap check (place_masks_without_overlap). Labels are identical in all volumes, so the result is also a
-       tracking.
-    6. In the pipeline (segment_video_using_reference): the identity tracks become the final tracks, and tracklets
-       (split where a mask is left out) plus their matches are written for the GUI and manual correction
-       (write_reference_tracklets_using_config; utils/tracklets/utils_identity_tracklets.py).
+The pipeline step (segment_video_using_reference; its defaults are what all final 561 and 488 / 505 projects ran with):
+    1. The recording is cut into overlapping runs (segment_volumes 150, overlap 150: runs of 300 volumes every 150),
+       each processed by run_reference_segmentation with its reference frame in its middle (anchor 'middle'), so no
+       volume is more than ~half a run from its reference (utils_reference_segmentation_segments).
+    2. Per run, the motion (utils_reference_segmentation_flow, motion_model 'flow'): whole-field jumps are removed per
+       volume (global_offsets_per_volume); dense optical flow (Farneback) on z max projections, with a time resolution
+       adapted to the motion (flow_adaptive_step 2.0: blocks of `window` volumes where the field moves little, single
+       volumes elsewhere), chained along a similarity tree from the anchor and refined by a direct match to it; per
+       slab of planes a small residual field on top of the common one (flow_slab_mode 'residual', flow_slabs 6). A
+       grid of overlapping xy tiles gives the per-volume match quality (twitch flags, reference weights) and the local
+       z motion (track_tiles_z, track_z).
+    3. Reference: every volume warped into the anchor frame with its fields, averaged with the tile quality weights;
+       StarDist once on it (the brightest max_objects masks).
+    4. Each mask is moved by the field averaged over its voxels (and the z shift at its centroid); it is left out of a
+       volume where the patch around it matches the reference poorly (min_mask_quality), its tile twitches, or it
+       overlaps other moved masks too much (place_masks_without_overlap). Touching masks get a 1-px gap first
+       (contact_gap).
+    5. The runs are linked by the IoU of their masks in the shared volumes (only where both pass their gate);
+       every neuron gets one mask shape in all runs (shared shapes, placed continuously at the switches) and the runs
+       are propagated again with them. The stitched label video and identity tracks switch run half-way between the
+       run middles; tracklets are split at every switch for checking in the GUI.
+    6. Step 4 (traces) crossfades the two runs that cover a volume and measures each run's masks at their continuous
+       (sub-pixel) place with all their voxels (blend_segment_traces; traces config reference_traces).
 
-Shift convention: s[t, tile] (z, y, x) such that volume_t(r + s) ~ reference(r) for r in the tile.
+Alternatives kept as options (reference_segmentation_params; see segment_video_using_reference):
+    - motion_model 'tiles': rigid 128 px tiles followed through window means (track_tiles, refine_per_volume,
+      mask_shifts_per_window, build_registered_reference). Cheaper than the flow; enough for near-rigid motion, but a
+      tile cannot follow a head that bends or compresses within it. Only with anchor 'start'.
+    - segment_volumes null: one reference for the whole recording (short recordings; in 15 - 20 min recordings masks
+      drift off their neurons late in the recording because the worm slowly deforms).
+    - flow_adaptive_step null: fixed windows of `window` volumes, chained in time (flow_chain 'time', half the flow
+      time) or along the tree (flow_chain 'tree', flow_refine); flow_slab_mode 'chain' (an independent chain per slab,
+      for layers that move very differently; otherwise they shear neurons that span two slabs); flow_z_interp
+      'nearest'; flow_mask_search (a local search per mask after the flow; no gain here); contact_gap false.
+    - Segment runs: carrying neurons into runs that did not segment them (segment_carry_runs) and a re-ID check of the
+      links (segment_link_reid); see utils_reference_segmentation_segments / _reid.
+
+Shift convention: s[t, tile] (z, y, x) such that volume_t(r + s) ~ reference(r) for r in the tile (fields likewise).
+
+The "Why" notes cite experiment scripts as flow_tests/...: these are in the git history under
+experiments/immobilized_segmentation/ (commit ea3edca3, removed again in the next commit).
 """
 import logging
 import time
@@ -1461,7 +1481,9 @@ def segment_video_using_reference(preprocessing_cfg, segment_cfg, project_cfg, c
                                                    'segment_carry_max_landmark_error', 1.0)),
                                                    rescue_prob=params.get('segment_carry_rescue_prob', None)),
                                                reid_kwargs=dict(alpha=float(preprocessing_cfg.config.get(
-                                                   'alpha_red', None) or 0.0236)), **run_kw)
+                                                   'alpha_red', None) or 0.0236),
+                                                   networks=params.get('segment_link_reid_barlow_networks', None)),
+                                               **run_kw)
     else:
         run_reference_segmentation(video_fname, 0, num_frames, out_dir, n_total=num_frames, **run_kw)
     segment_cfg.update_self_on_disk()

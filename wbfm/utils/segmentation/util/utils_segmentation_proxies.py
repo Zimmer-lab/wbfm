@@ -1,7 +1,8 @@
 """
 Ground-truth-free quality proxies for segmentations of (nearly) immobilized recordings.
 
-See docs/plan_immobilized_segmentation.md (Phase 0). The input is a label video whose label ids are consistent
+Used to compare segmentation variants on recordings without ground truth
+(segmentation/scripts/score_segmentation_proxies.py). The input is a label video whose label ids are consistent
 identities across time (e.g. 4-traces/reindexed_masks.zarr.zip, or a single static label volume used for every
 volume). The raw per-volume segmentation (1-segmentation/masks.zarr) has no identities and is not a valid input.
 

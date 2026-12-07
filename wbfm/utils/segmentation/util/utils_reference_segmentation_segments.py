@@ -1,11 +1,11 @@
 """
-Reference segmentation in segments: the recording is cut into segments of fixed length (in volumes; neighbouring
-segments overlap by a few volumes), each segment gets its own motion model, reference, StarDist masks and propagation
+Reference segmentation in segments: the recording is cut into segments of fixed length (in volumes; each run is its
+segment plus `overlap` volumes of the next), each segment gets its own motion model, reference, StarDist masks and propagation
 (run_reference_segmentation), and the masks of neighbouring segments are linked by their voxel overlap in the shared
 volumes. The result has the same form as a single run (one label video, final tracks) plus tracklets that are split at
 every segment boundary, so a human checks and corrects the links in the tracklet GUI.
 
-Why (2026-12-03, docs/plan_immobilized_segmentation.md): with one reference for a 15-20 min recording, many masks
+Why (2026-12-03): with one reference for a 15-20 min recording, many masks
 drift off their neurons late in the recording (the worm slowly deforms, and the bleaching-weighted mean has the early
 shape). On the last quarter of two such recordings, a reference of that quarter alone placed 149 / 217 masks per volume
 well and 1 / 3 badly, against 59 / 143 well and 41 / 40 badly with the full-recording reference.
@@ -23,13 +23,18 @@ segments half-way through their chains over the whole shared half (instead of th
 chain against the next one at its reference). The stitched output takes every volume from the run whose middle is
 nearest (switch half-way between the middles), not from the core.
 
-Shared mask shapes (mask_shapes='shared', default): after linking, every global neuron gets one mask shape (the
-median-sized of its segments' masks) in all segments, centred on each segment's own mask, and the stitched volumes are
-propagated again with these shapes (shared_mask_shapes). Each segment's StarDist masks differ in size and shape (the
-references differ in activity and deformation), and the traces stepped where the output switched segments.
+Shared mask shapes: after linking, every global neuron gets one mask shape (the median-sized of its segments' masks)
+in all segments, centred on each segment's own mask, and every run is propagated again with these shapes over its
+whole run (shared_mask_shapes, propagate_shared_masks). Each segment's StarDist masks differ in size and shape (the
+references differ in activity and deformation), and the traces stepped where the output switched segments. The traces
+step crossfades the two runs that cover a volume (blend_segment_traces).
 
-Saved in out_dir: segment_XX/ (the outputs of run_reference_segmentation for each segment), segments.npz (bounds,
-links, global neuron of every mask), tracks_stitched.h5 (the final tracks).
+Saved in out_dir: segment_XX/ (the outputs of run_reference_segmentation for each segment, without its own label
+video; masks_shared.zarr: the run's label video with the shared shapes), segments.npz (bounds, links, global neuron
+of every mask), tracks_stitched.h5 (the final tracks).
+
+The "Why" notes cite experiment scripts as flow_tests/...: these are in the git history under
+experiments/immobilized_segmentation/ (commit ea3edca3, removed again in the next commit).
 """
 import logging
 from pathlib import Path
@@ -571,7 +576,7 @@ def stardist_candidates(seg_dir, stardist_model_name: str = 'students_and_lukas_
     StarDist objects of a run's reference (ref_mean.npy) down to a low probability threshold (no object cap): the
     candidate detections for carried masks (carry_unlinked_masks candidates). Cached in seg_dir/candidates.npz
     (labels (z, y, x), per object label, prob, centroid). Returns dict(prob, cent, coords: per object voxel coords).
-    Why (2026-12-05, flow_tests/barlow_detector): of 378 neurons missing from a run (present in a neighbour), 67% had a
+    Why (2026-12-05, 561 recordings): of 378 neurons missing from a run (present in a neighbour), 67% had a
     StarDist object within 3 px of the flow-carried place, below the default probability threshold (0.659): 194 of
     254 at 0.4-0.66, 48 below 0.4, 12 at or above it (dropped by the 220 cap); 21% had none within 15 px.
     """

@@ -1,8 +1,8 @@
 """
 (Re)generate tracklets and tracklet matches for a project segmented with `segmentation_type: reference_propagation`,
 from its saved step-1 outputs (1-segmentation/reference_segmentation/ and the segmentation metadata). Step 1 is not
-rerun. Afterwards the project can be opened in the trace explorer with tracklets and corrected like a tracked project;
-see docs/plan_immobilized_segmentation.md.
+rerun. Afterwards the project can be opened in the trace explorer with tracklets and corrected like a tracked project
+(see utils_reference_segmentation.write_reference_tracklets_using_config).
 
 Usage:
     python 1+tracklets_from_reference_segmentation.py with project_path=/path/to/project_config.yaml

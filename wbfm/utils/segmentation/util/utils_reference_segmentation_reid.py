@@ -16,7 +16,7 @@ Combination (combine_links): the IoU links are kept, except where all re-ID meth
 (override); masks without an IoU link are linked where all re-ID methods agree and the partner is free; IoU links that
 one re-ID method contradicts are kept but flagged for review. With a single method, links are only flagged.
 
-Why this rule (2026-12-04, emccd worm1 / worm12, docs/plan_immobilized_segmentation.md): where they disagree with the
+Why this rule (2026-12-04, emccd worm1 / worm12, visual checks of the disagreements): where they disagree with the
 IoU links, SuperGlue alone was mostly wrong on visual checks (it matches look-alike neighbours in the dense head),
 and the zero-shot Barlow ensemble is precise (98-100 % agreement with IoU where it links) but links only part of the
 masks; agreement of both against IoU was right in the checked cases.

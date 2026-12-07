@@ -24,6 +24,9 @@ across), a rigid tile cannot follow and the tracker drifts. Here the xy motion i
        small search in the warped frame.
 
 Shift convention as in utils_reference_segmentation: a field F (2, y, x) with volume(r + F(r)) ~ reference(r).
+
+The "Why" notes cite experiment scripts as flow_tests/...: these are in the git history under
+experiments/immobilized_segmentation/ (commit ea3edca3, removed again in the next commit).
 """
 import logging
 from typing import Optional, Tuple
