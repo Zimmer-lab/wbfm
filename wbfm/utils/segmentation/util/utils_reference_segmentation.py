@@ -1622,20 +1622,24 @@ def segment_video_using_reference(preprocessing_cfg, segment_cfg, project_cfg, c
         z_jump_penalty [0.15] (cost per plane of a z change; see continuous_shift_path),
         max_number_of_objects [220] (masks kept in the reference; immobilized recordings including the tail),
         max_overlap_fraction [0.5] (overlap check; see place_masks_without_overlap),
-        motion_model ['tiles'] ('flow': dense optical flow instead of rigid tiles, for deforming worms; see
+        Defaults = the final pipeline (2026-12-06, all 561 and 488 / 505 recordings): flow motion model, middle-anchored
+        runs of 150 volumes overlapping by 150, adaptive time resolution, residual slab fields, contact gap.
+        motion_model ['flow'] (dense optical flow; 'tiles': rigid tiles, the first model; see
         run_reference_segmentation), flow_slabs [6], flow_mask_patch [32], flow_mask_search [0],
-        anchor ['start'] ('middle': reference frame at the middle window, flow only),
-        contact_gap [False] (1-px gap between touching masks, see remove_contact_voxels),
-        flow_chain ['time'] ('tree': chain the window flows along a similarity tree), flow_refine [False] (match
-        every window directly to the reference window after the chain; see run_reference_segmentation),
-        flow_adaptive_step [None] (e.g. 2.0: time resolution adapted to the motion, single volumes where the field
-        moves more than this many px between windows; tree + refine; see run_reference_segmentation),
+        anchor ['middle'] ('start': reference frame at the first window),
+        contact_gap [True] (1-px gap between touching masks, see remove_contact_voxels),
+        flow_chain ['tree'] ('time': chain the window flows in time), flow_refine [True] (match every window
+        directly to the reference window after the chain; both only used when flow_adaptive_step is null, which always
+        uses tree + refine; see run_reference_segmentation),
+        flow_adaptive_step [2.0] (time resolution adapted to the motion, single volumes where the field moves more
+        than this many px between windows; null: fixed windows; see run_reference_segmentation),
         flow_z_interp ['linear'] ('nearest': the reference takes the nearest plane for the z shifts instead of mixing
         neighbouring planes; see run_reference_segmentation),
-        flow_slab_mode ['chain'] ('residual': slab fields = the common MIP field + a small per-slab residual against
-        the reference slab, instead of an independent chain per slab; see run_reference_segmentation),
-        segment_volumes [None] (one reference per segment of that many volumes, linked; see
-        utils_reference_segmentation_segments), segment_overlap [10], segment_min_iou [0.3],
+        flow_slab_mode ['residual'] (slab fields = the common MIP field + a small per-slab residual against the
+        reference slab; 'chain': an independent chain per slab; see run_reference_segmentation),
+        segment_volumes [150] (one reference per run of that many volumes, linked; null: one reference for the whole
+        recording; see utils_reference_segmentation_segments), segment_overlap [150] (= segment_volumes: every volume
+        is in two runs, which the traces step crossfades), segment_min_iou [0.3],
         segment_link_volumes [30] (overlap volumes used for the links, evenly spaced),
         segment_link_reid [None] (e.g. ['superglue', 'barlow']: re-ID check of the links, see
         utils_reference_segmentation_reid), segment_mask_shapes ['shared'] (one mask shape per neuron in all
@@ -1704,25 +1708,25 @@ def segment_video_using_reference(preprocessing_cfg, segment_cfg, project_cfg, c
                   min_kept_fraction=params.get('min_kept_fraction', 0.5),
                   epoch_volumes=params.get('epoch_volumes', None),
                   epoch_step=params.get('epoch_step', 100),
-                  motion_model=params.get('motion_model', 'tiles') or 'tiles',
+                  motion_model=params.get('motion_model', 'flow') or 'flow',
                   flow_slabs=params.get('flow_slabs', 6),
                   flow_mask_patch=params.get('flow_mask_patch', 32),
                   flow_mask_search=params.get('flow_mask_search', 0),
-                  anchor=params.get('anchor', 'start') or 'start',
-                  contact_gap=bool(params.get('contact_gap', False)),
-                  flow_chain=params.get('flow_chain', 'time') or 'time',
-                  flow_refine=bool(params.get('flow_refine', False)),
-                  flow_adaptive_step=params.get('flow_adaptive_step', None),
+                  anchor=params.get('anchor', 'middle') or 'middle',
+                  contact_gap=bool(params.get('contact_gap', True)),
+                  flow_chain=params.get('flow_chain', 'tree') or 'tree',
+                  flow_refine=bool(params.get('flow_refine', True)),
+                  flow_adaptive_step=params.get('flow_adaptive_step', 2.0),
                   flow_z_interp=params.get('flow_z_interp', 'linear') or 'linear',
-                  flow_slab_mode=params.get('flow_slab_mode', 'chain') or 'chain',
+                  flow_slab_mode=params.get('flow_slab_mode', 'residual') or 'residual',
                   masks_out_fname=abs_mask_fname, tracks_out_fname=tracks_fname)
-    if params.get('segment_volumes', None):
+    if params.get('segment_volumes', 150):
         # one reference per segment of the recording, linked by mask overlap (utils_reference_segmentation_segments)
         from wbfm.utils.segmentation.util.utils_reference_segmentation_segments import \
             run_reference_segmentation_in_segments
         run_reference_segmentation_in_segments(video_fname, 0, num_frames, out_dir, n_total=num_frames,
-                                               segment_volumes=int(params['segment_volumes']),
-                                               overlap=int(params.get('segment_overlap', 10)),
+                                               segment_volumes=int(params.get('segment_volumes', 150)),
+                                               overlap=int(params.get('segment_overlap', 150)),
                                                min_iou=float(params.get('segment_min_iou', 0.3)),
                                                link_volumes=params.get('segment_link_volumes', 30),
                                                link_reid=params.get('segment_link_reid', None),

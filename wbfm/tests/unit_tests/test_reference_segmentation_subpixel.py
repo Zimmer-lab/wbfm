@@ -250,14 +250,14 @@ def test_step_4_with_subpixel_traces(tmp_path):
     new = traces_with(dict(placement='subpixel', voxels='fixed'))
     pd.testing.assert_frame_equal(new, default)       # the default (no reference_traces) is sub-pixel / fixed
     F0, F1 = old.xs('intensity_image', axis=1, level=1), new.xs('intensity_image', axis=1, level=1)
-    A1 = new.xs('area', axis=1, level=1)
+    A1 = new.xs('area', axis=1, level=1).round(6)     # crossfaded counts: w a + (1 - w) a = a up to ~1e-15
     both = (F0 > 0) & (F1 > 0)
     assert both.values.mean() > 0.5
     r = (F1[both] / F0[both]).stack()
     assert 0.8 < r.median() < 1.25
     # fixed voxels: the count of a neuron only changes where two runs' shapes (conflicts resolved in each run's
     # reference) are crossfaded, smoothly; never more often than with the per-volume voxels
-    A0 = old.xs('area', axis=1, level=1)
+    A0 = old.xs('area', axis=1, level=1).round(6)
     ch = lambda A: int((A.where(A > 0).diff().abs() > 0).sum().sum())
     assert ch(A1) <= ch(A0)
     cnt = A1.where(A1 > 0).nunique()
