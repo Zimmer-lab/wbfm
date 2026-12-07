@@ -1680,7 +1680,7 @@ def blend_segment_traces(refseg_dir, df_red: pd.DataFrame, df_green: Optional[pd
     if single:
         df_green = df_red.copy()
     logging.info(f"Blended the traces of {len(runs)} segment runs in {len(vols)} volumes; {n_gated} neurons x "
-                 f"boundaries not blended (runs > {max_dist} px apart)")
+                 f"boundaries not blended (runs > {max_dist} px apart; blend_gate {blend_gate!r})")
     return df_red, df_green
 
 
