@@ -39,6 +39,10 @@ Alternatives kept as options (reference_segmentation_params; see segment_video_u
       'nearest'; flow_mask_search (a local search per mask after the flow; no gain here); contact_gap false.
     - Segment runs: carrying neurons into runs that did not segment them (segment_carry_runs) and a re-ID check of the
       links (segment_link_reid); see utils_reference_segmentation_segments / _reid.
+    - Gates added 2026-12-07, off by default until tested on noisy recordings: z_support_min_quality (unreliable z
+      matches leave tiles out of the reference and masks out of volumes) and mask_depth_min_corr (each mask's patch
+      in its own plane vs the moved volume); flow_z_edge 'drop' (no weight for z samples outside the volume); see
+      run_reference_segmentation. Step 4: traces config reference_traces blend_gate (blend_segment_traces).
 
 Shift convention: s[t, tile] (z, y, x) such that volume_t(r + s) ~ reference(r) for r in the tile (fields likewise).
 
@@ -626,16 +630,25 @@ def z_shifts_from_profiles(wprof: np.ndarray, template: np.ndarray, active: np.n
 
 def z_shifts_per_volume(z_window_shifts: np.ndarray, z_window_quality: np.ndarray, window_starts: np.ndarray,
                         window: int, n_t: int, centers: np.ndarray, active: np.ndarray, return_support: bool = False,
-                        min_quality: float = 0.8, max_shift: float = 4.0):
+                        min_quality: Optional[float] = None, max_shift: float = 4.0):
     """Per-volume z shift of every tile (n_t, n_tiles): interpolated in time between window centres, and filled for
-    inactive tiles from their active neighbours. With return_support, also return a boolean array giving whether
-    the nearest measured window has a reliable z match inside the search range at each active tile."""
+    inactive tiles from their active neighbours.
+    min_quality (the z-support gate; reference_segmentation_params z_support_min_quality): None (default, the
+    behaviour before 2026-12-07): every window with a z shift is used. A number (e.g. 0.8): only windows whose z match
+    quality is at least this and whose shift is inside the search range (|dz| < max_shift) are interpolated.
+    With return_support, also return a boolean array (n_t, n_tiles): whether the nearest measured window of each
+    active tile passes that test (all True with min_quality None)."""
     wc = (window_starts + np.minimum(window_starts + window, n_t) - 1) / 2
     tt = np.arange(n_t)
+    if min_quality is None:
+        passes = np.isfinite(z_window_shifts)
+    else:
+        passes = (np.isfinite(z_window_shifts) & (z_window_quality >= min_quality)
+                  & (np.abs(z_window_shifts) < max_shift - 1e-4))
     out = np.full((n_t, len(centers)), np.nan, dtype=np.float32)
     for j in np.flatnonzero(active):
         v = z_window_shifts[:, j]
-        g = np.isfinite(v) & (z_window_quality[:, j] >= min_quality) & (np.abs(v) < max_shift - 1e-4)
+        g = passes[:, j]
         if g.any():
             out[:, j] = np.interp(tt, wc[g], v[g])
     for t in range(n_t):
@@ -645,10 +658,10 @@ def z_shifts_per_volume(z_window_shifts: np.ndarray, z_window_quality: np.ndarra
                                                     np.ones(len(centers)))[0][:, 0]
     shifts = np.nan_to_num(out)
     if return_support:
+        if min_quality is None:
+            return shifts, np.ones((n_t, len(centers)), dtype=bool)
         nearest = np.abs(tt[:, None] - wc).argmin(axis=1)
-        support = (np.isfinite(z_window_shifts) & (z_window_quality >= min_quality)
-                   & (np.abs(z_window_shifts) < max_shift - 1e-4))
-        return shifts, support[nearest] & active
+        return shifts, passes[nearest] & active
     return shifts
 
 
@@ -855,28 +868,51 @@ def twitch_flags(centroids_yx: np.ndarray, centers: np.ndarray, active: np.ndarr
     return out
 
 
-def mask_depth_quality(video_fname, start, reference, centroids, shifts, shifts_z, ok):
-    """Local intensity correlation in the plane of each mask at its actual propagated position.
+def mask_depth_quality(video_fname, start, reference, centroids, shifts, shifts_z, ok, half_patch: int = 7):
+    """Local intensity correlation in the plane of each mask at its actual propagated position (the depth gate;
+    reference_segmentation_params mask_depth_min_corr).
 
-    The full z maximum projection can be dominated by a different, brighter neuron. Sample the
-    neighbourhood of the mask centroid in its own plane in the reference and the moved volume.
-    Compare only voxels inside both images, treating a flat or missing patch as unmeasurable.
+    The full z maximum projection can be dominated by a different, brighter neuron. Sample the neighbourhood of the
+    mask centroid in its own plane in the reference and the moved volume (a (2 * half_patch + 1)^2 px patch), and
+    return the Pearson correlation (n_t, n_masks) where ok, NaN elsewhere and where a patch is flat.
+    Near the xy border the patch is moved inwards (the same amount in the reference and the volume), so that it lies
+    inside both images whenever the image is large enough; the z coordinate is clamped to the volume. Without this a
+    mask within ~1 px of the border, or in the top / bottom plane with a z shift outwards, lacked a full patch and
+    always failed (2026-12-07).
     """
     quality = np.full(ok.shape, np.nan, np.float32)
     if not ok.any():
         return quality
+    nz, ny, nx = reference.shape
     image = zarr_reader_folder_or_zipstore(video_fname)
-    yy, xx = np.mgrid[-7:8, -7:8]
-    patch = np.stack([np.zeros(yy.size), yy.ravel(), xx.ravel()]).astype(np.float32)
-    points = np.asarray(centroids, np.float32).T[:, :, None] + patch[:, None, :]
-    ref = ndimage.map_coordinates(reference, points, order=1, mode='constant', cval=np.nan, output=np.float32)
+    hy, hx = min(half_patch, (ny - 1) // 2), min(half_patch, (nx - 1) // 2)
+    yy, xx = np.mgrid[-hy:hy + 1, -hx:hx + 1]
+    offsets_yx = np.stack([yy.ravel(), xx.ravel()]).astype(np.float32)          # (2, n_px)
+    centroids = np.asarray(centroids, np.float64).reshape(-1, 3)
+    lim = np.array([[hy, ny - 1 - hy], [hx, nx - 1 - hx]], dtype=np.float64)    # allowed patch centres per axis
+
+    def patch_centres(c_yx, d_yx):
+        # centre p of the reference patch: inside [h, n - 1 - h] and so that p + d is, too; if no such p exists
+        # (a displacement larger than the image allows), only the reference patch is kept inside
+        a, b = lim[:, :1], lim[:, 1:]
+        lo, hi = np.maximum(a, a - d_yx), np.minimum(b, b - d_yx)
+        return np.where(lo <= hi, np.clip(c_yx, lo, hi), np.clip(c_yx, a, b))
+
+    n_px = offsets_yx.shape[1]
     for i in np.flatnonzero(ok.any(1)):
         masks = np.flatnonzero(ok[i])
         vol, image = _read_volume(video_fname, image, start + i)
-        displacement = np.column_stack([shifts_z[i, masks], shifts[i, masks]]).T
-        coords = points[:, masks] + displacement[..., None]
-        sampled = ndimage.map_coordinates(vol, coords, order=1, mode='constant', cval=np.nan, output=np.float32)
-        template = ref[masks]
+        d_yx = np.asarray(shifts[i, masks], np.float64).T                      # (2, n)
+        p_yx = patch_centres(centroids[masks, 1:].T, d_yx)
+        ref_pts = np.empty((3, len(masks), n_px), np.float32)
+        ref_pts[0] = centroids[masks, 0][:, None]
+        ref_pts[1:] = p_yx[:, :, None] + offsets_yx[:, None, :]
+        vol_pts = ref_pts.copy()
+        vol_pts[0] = np.clip(ref_pts[0] + np.asarray(shifts_z[i, masks], np.float32)[:, None], 0, nz - 1)
+        vol_pts[1:] += d_yx[:, :, None].astype(np.float32)
+        template = ndimage.map_coordinates(reference, ref_pts, order=1, mode='constant', cval=np.nan,
+                                           output=np.float32)
+        sampled = ndimage.map_coordinates(vol, vol_pts, order=1, mode='constant', cval=np.nan, output=np.float32)
         valid = np.isfinite(template) & np.isfinite(sampled)
         count = valid.sum(1)
         a = np.where(valid, template, 0)
@@ -884,7 +920,7 @@ def mask_depth_quality(video_fname, start, reference, centroids, shifts, shifts_
         a = np.where(valid, a - (a.sum(1) / np.maximum(count, 1))[:, None], 0)
         b = np.where(valid, b - (b.sum(1) / np.maximum(count, 1))[:, None], 0)
         den = np.sqrt((a * a).sum(1) * (b * b).sum(1))
-        usable = (count >= min(100, reference.shape[1] * reference.shape[2])) & (den > 0)
+        usable = (count >= min(100, n_px)) & (den > 0)
         quality[i, masks[usable]] = (a[usable] * b[usable]).sum(1) / den[usable]
     return quality
 
@@ -1036,7 +1072,9 @@ def run_reference_segmentation(video_fname: str, start: int, end: int, out_dir, 
                                flow_mask_search: int = 0, anchor: str = 'start', contact_gap: bool = False,
                                flow_chain: str = 'time', flow_refine: bool = False,
                                flow_adaptive_step: Optional[float] = None, flow_z_interp: str = 'linear',
-                               flow_slab_mode: str = 'chain'):
+                               flow_slab_mode: str = 'chain', flow_z_edge: str = 'clamp',
+                               z_support_min_quality: Optional[float] = None,
+                               mask_depth_min_corr: Optional[float] = None):
     """
     Full segmentation-only pipeline (no tracking): motion map -> motion-corrected reference -> StarDist once ->
     per-mask refinement -> propagated label video (labels identical in all volumes, so it doubles as a tracking)
@@ -1056,9 +1094,17 @@ def run_reference_segmentation(video_fname: str, start: int, end: int, out_dir, 
     built by warping every volume with its fields, and the mask shifts are the field averaged over each mask's voxels,
     with quality = NCC of a flow_mask_patch px patch around the mask between the warped window-mean MIP and the
     reference MIP (gate: min_mask_quality), optionally refined by a search of +-flow_mask_search px (0: no search).
-    Both motion models also compare each mask's centroid-depth patch to the corresponding raw volume at its
-    predicted position. A mask needs the configured minimum correlation in both measurements. Trustworthy local
-    axial registration is required when tracking z. One- and two-plane acquisitions use XY motion alone.
+    One- and two-plane acquisitions use XY motion alone (track_z is switched off).
+    Two optional gates (both off by default, as before 2026-12-07; whether they help is to be tested on noisy
+    recordings, e.g. dual_E40_L27 worm5, where up to 18% of the tile-windows would fail the z-support gate):
+    z_support_min_quality (e.g. 0.8; track_z only): z shifts are interpolated only from windows whose z match quality
+    is at least this and whose shift is inside the search range (z_shifts_per_volume), and tile-volumes whose nearest
+    window fails are left out of the reference and their masks out of those volumes (motion.npz z_support).
+    mask_depth_min_corr (e.g. 0.5; more than one plane): a mask is also left out of a volume where the patch around its
+    centroid, in its own plane, correlates less than this with the moved volume (mask_depth_quality; the window-mean
+    MIP patch can be dominated by a brighter neuron at another depth); saved as mask_shifts.npz depth_quality, the
+    tracks' likelihood stays the flow / tile quality.
+    flow_z_edge ('flow' only): 'clamp' (default) or 'drop': z samples outside the volume (see warp_volume).
     Epoch templates are not supported with 'flow'.
     anchor ('flow' only): 'start' (default) or 'middle': the window whose frame is the reference frame; the flows are
     chained forward and backward from it and the z template is taken there, so with 'middle' no volume is more than
@@ -1088,6 +1134,9 @@ def run_reference_segmentation(video_fname: str, start: int, end: int, out_dir, 
     from skimage.measure import regionprops
     if motion_model not in ('tiles', 'flow'):
         raise ValueError(f"motion_model must be 'tiles' or 'flow', not {motion_model}")
+    from wbfm.utils.segmentation.util.utils_reference_segmentation_flow import FLOW_Z_EDGES
+    if flow_z_edge not in FLOW_Z_EDGES:
+        raise ValueError(f"flow_z_edge must be one of {FLOW_Z_EDGES}, not {flow_z_edge!r}")
     if anchor not in ('start', 'middle'):
         raise ValueError(f"anchor must be 'start' or 'middle', not {anchor}")
     if anchor != 'start' and motion_model != 'flow':
@@ -1149,7 +1198,7 @@ def run_reference_segmentation(video_fname: str, start: int, end: int, out_dir, 
                                                template_start=F.anchor_window(len(z_starts), anchor)
                                                if motion_model == 'flow' else 0)
         z_full, z_support = z_shifts_per_volume(zws, zwq, z_starts, z_window, n_t, grid.centers, active,
-                                                return_support=True)
+                                                return_support=True, min_quality=z_support_min_quality)
         logging.info(f"z motion per tile: median |dz| {np.nanmedian(np.abs(z_full)):.2f} planes, "
                      f"max {np.nanmax(np.abs(z_full)):.2f}")
     else:
@@ -1166,8 +1215,9 @@ def run_reference_segmentation(video_fname: str, start: int, end: int, out_dir, 
              start=start, end=end, z_window_shifts=zws, z_window_quality=zwq, z_shifts=z_full,
              z_window_starts=z_starts, z_window=z_window if track_z else window,
              z_window_profiles=zprof, z_template=ztmpl, z_jump_penalty=z_jump_penalty, global_offsets=offsets,
-             motion_model=motion_model, anchor=anchor, flow_z_interp=flow_z_interp,
-             z_support=z_support, min_tile_quality=min_tile_quality)
+             motion_model=motion_model, anchor=anchor, flow_z_interp=flow_z_interp, flow_z_edge=flow_z_edge,
+             z_support=z_support, min_tile_quality=min_tile_quality,
+             z_support_min_quality=np.nan if z_support_min_quality is None else float(z_support_min_quality))
     if wflows is not None:
         # the window flows, every 4th pixel (for diagnostics; the full fields are recomputed if needed)
         np.savez_compressed(out_dir / 'flow.npz', window_flows=wflows[:, :, ::4, ::4].astype(np.float16), step=4,
@@ -1180,7 +1230,8 @@ def run_reference_segmentation(video_fname: str, start: int, end: int, out_dir, 
     if motion_model == 'flow':
         res = F.build_registered_reference_flow(video_fname, start, end, wflows if slabs is None else sflows, starts,
                                                 window, offsets, grid, use, z_tile_shifts=z_full if track_z else None,
-                                                n_workers=n_workers, chunk=chunk, slabs=slabs, z_interp=flow_z_interp)
+                                                n_workers=n_workers, chunk=chunk, slabs=slabs, z_interp=flow_z_interp,
+                                                z_edge=flow_z_edge)
     else:
         res = build_registered_reference(video_fname, start, end, grid, s3, use, n_workers=n_workers, chunk=chunk)
     ref_mean, ref_wmax = res[0], res[1]
@@ -1249,13 +1300,18 @@ def run_reference_segmentation(video_fname: str, start: int, end: int, out_dir, 
     # the per-volume quality that becomes the tracks' likelihood
     # z: from the tiles at the mask's xy position in the reference (the local z motion of that part of the worm)
     shifts_z = z_shifts_at(cents, z_full, grid.centers)
-    if track_z and len(labels) and active.any():
+    if track_z and z_support_min_quality is not None and len(labels) and active.any():
         nearest_tile = np.argmin(np.linalg.norm(cents[:, None] - grid.centers[active], axis=2), axis=1)
         ok &= z_support[:, active][:, nearest_tile]
-    if nz > 1:
+        logging.info(f"z-support gate (z match quality >= {z_support_min_quality}): {(~z_support[:, active]).mean():.4f} "
+                     f"of the active tile-volumes unsupported")
+    depth_quality = np.full(ok.shape, np.nan, np.float32)
+    if mask_depth_min_corr is not None and nz > 1:
         depth_quality = mask_depth_quality(video_fname, start, ref_mean, cents_zyx, shifts, shifts_z, ok)
-        quality = np.minimum(quality, depth_quality)
-        ok &= quality >= min_mask_quality
+        depth_ok = depth_quality >= float(mask_depth_min_corr)
+        logging.info(f"Depth gate (patch correlation >= {mask_depth_min_corr}): {(ok & ~depth_ok).mean():.4f} of "
+                     f"mask-volumes left out")
+        ok &= depth_ok
     if masks_out_fname is None:
         masks_out_fname = str(out_dir / 'propagated_masks.zarr')
     masks_out_fname = None if masks_out_fname is False else str(masks_out_fname)
@@ -1276,7 +1332,7 @@ def run_reference_segmentation(video_fname: str, start: int, end: int, out_dir, 
                  f"{np.median(lost) if len(lost) else 0:.3f} (95th percentile {np.percentile(lost, 95) if len(lost) else 0:.3f})")
     np.savez(out_dir / 'mask_shifts.npz', labels=labels, centroids=cents, window_shifts=mws, window_quality=mwq,
              shifts=shifts, ok=ok, twitch=twitch, overlap=overlap, n_voxels=n_voxels, quality=quality,
-             window=window, shifts_z=shifts_z)
+             window=window, shifts_z=shifts_z, depth_quality=depth_quality)
     logging.info(f"Propagated {len(labels)} masks; present in {ok.mean():.3f} of mask-volumes")
     df_tracks = tracks_from_propagation(masks_prop, labels, shifts, ok, quality, start, n_total,
                                         shifts_z=shifts_z, n_voxels=n_voxels)
@@ -1457,6 +1513,10 @@ def check_removed_params(params: dict):
             raise ValueError(f"reference_segmentation_params {key}: {v!r} is no longer supported (only {kept!r})")
 
 
+def _optional_float(value) -> Optional[float]:
+    return None if value is None else float(value)
+
+
 def segment_video_using_reference(preprocessing_cfg, segment_cfg, project_cfg, continue_from_frame=None,
                                   DEBUG: bool = False) -> None:
     """
@@ -1491,6 +1551,10 @@ def segment_video_using_reference(preprocessing_cfg, segment_cfg, project_cfg, c
         neighbouring planes),
         flow_slab_mode ['residual'] (slab fields = the common MIP field + a small per-slab residual against the
         reference slab; 'chain': an independent chain per slab),
+        flow_z_edge ['clamp'] (z samples outside the volume take the edge plane when building the reference; 'drop':
+        they get no weight, which can leave parts of the top / bottom planes without any volume; see warp_volume),
+        z_support_min_quality [null] (off; e.g. 0.8: the z-support gate, see run_reference_segmentation),
+        mask_depth_min_corr [null] (off; e.g. 0.5: the depth gate per mask and volume, see mask_depth_quality),
         segment_volumes [150] (one reference per run of that many volumes, linked; null: one reference for the whole
         recording; see utils_reference_segmentation_segments), segment_overlap [150] (= segment_volumes: every volume
         is in two runs, which the traces step crossfades), segment_min_iou [0.3],
@@ -1566,6 +1630,9 @@ def segment_video_using_reference(preprocessing_cfg, segment_cfg, project_cfg, c
                   flow_adaptive_step=params.get('flow_adaptive_step', 2.0),
                   flow_z_interp=params.get('flow_z_interp', 'linear') or 'linear',
                   flow_slab_mode=params.get('flow_slab_mode', 'residual') or 'residual',
+                  flow_z_edge=params.get('flow_z_edge', 'clamp') or 'clamp',
+                  z_support_min_quality=_optional_float(params.get('z_support_min_quality', None)),
+                  mask_depth_min_corr=_optional_float(params.get('mask_depth_min_corr', None)),
                   masks_out_fname=abs_mask_fname, tracks_out_fname=tracks_fname)
     segment_volumes = params.get('segment_volumes', DEFAULT_SEGMENT_VOLUMES)
     if segment_volumes:

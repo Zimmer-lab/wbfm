@@ -11,15 +11,18 @@ from wbfm.utils.segmentation.util import utils_reference_segmentation as R
 from wbfm.utils.segmentation.util import utils_reference_segmentation_flow as F
 
 
+@pytest.mark.parametrize('z_edge', ['clamp', 'drop'])
 @pytest.mark.parametrize('z_interp, dz', [('linear', .75), ('nearest', 1.)])
-def test_z_motion_uses_reference_plane_flow_and_validity(z_interp, dz):
+def test_z_motion_uses_reference_plane_flow_and_validity(z_interp, dz, z_edge):
     zz, yy, xx = np.indices((4, 8, 12))
     vol = (100 * zz + xx).astype(np.float32)
     f = np.zeros((4, 2, 8, 12), np.float32)
     f[:, 1] = zz
-    v, valid = F.warp_volume(vol, f, np.full((8, 12), dz), z_interp=z_interp)
+    v, valid = F.warp_volume(vol, f, np.full((8, 12), dz), z_interp=z_interp, z_edge=z_edge)
     assert v[1, 3, 5] == pytest.approx((1 + dz) * 100 + 6)
-    assert valid[1, 3, 4] and not valid[-1, 3, 4]
+    # the last plane samples beyond the volume: the edge plane, valid with 'clamp' (the default), invalid with 'drop'
+    assert v[-1, 3, 4] == pytest.approx(300 + 4 + 3)
+    assert valid[1, 3, 4] and valid[-1, 3, 4] == (z_edge == 'clamp')
     assert not valid[1, 3, -1]
 
 
@@ -58,8 +61,11 @@ def test_unobserved_z_windows_close_the_gate():
     shifts = np.array([[0.], [1.], [2.], [4.], [0.]])
     quality = np.array([[1.], [.1], [np.nan], [.99], [1.]])
     _, supported = R.z_shifts_per_volume(shifts, quality, np.arange(5), 1, 5, centers, active,
-                                          return_support=True)
+                                          return_support=True, min_quality=.8)
     np.testing.assert_equal(supported[:, 0], [True, False, False, False, True])
+    # the gate is off by default: everything is supported
+    _, supported = R.z_shifts_per_volume(shifts, quality, np.arange(5), 1, 5, centers, active, return_support=True)
+    assert supported.all()
 
 
 def test_deep_mask_rejected_while_bright_mip_is_still(tmp_path):
@@ -96,9 +102,14 @@ def test_tile_motion_checks_placement_at_the_depth_of_each_mask(tmp_path, monkey
     movie[-1, 5:] = np.roll(movie[-1, 5:], 9, axis=-1)
     video, out = str(tmp_path / 'movie.zarr'), tmp_path / 'run'
     zarr.save(video, movie)
-    R.run_reference_segmentation(video, 0, 6, out, motion_model='tiles', track_z=False, n_workers=1)
+    R.run_reference_segmentation(video, 0, 6, out, motion_model='tiles', track_z=False, n_workers=1,
+                                 mask_depth_min_corr=0.5)
     ok = np.load(out / 'mask_shifts.npz')['ok']
     assert ok[0].all() and ok[-1, 0] and not ok[-1, 1]
+    # the depth gate is off by default
+    R.run_reference_segmentation(video, 0, 6, tmp_path / 'default', motion_model='tiles', track_z=False, n_workers=1)
+    ms = np.load(tmp_path / 'default' / 'mask_shifts.npz')
+    assert ms['ok'][-1, 1] and np.isnan(ms['depth_quality']).all()
 
 
 @pytest.mark.parametrize('blank', [True, False])
@@ -247,13 +258,21 @@ def test_unsupported_axial_window_does_not_blur_reference(tmp_path, monkeypatch)
     monkeypatch.setattr(R, 'track_tiles_z', uncertain_z)
     class Checked(Exception):
         pass
+    gate = {}
     def check(video, start, end, flow, starts, window, offsets, grid, use, **kw):
-        assert use[:5].any() and not use[5:].any()
+        if gate:
+            assert use[:5].any() and not use[5:].any()
+        else:      # the z-support gate is off by default
+            assert use.all()
         raise Checked()
     monkeypatch.setattr(F, 'build_registered_reference_flow', check)
     with pytest.raises(Checked):
         R.run_reference_segmentation(video, 0, 10, tmp_path / 'run', motion_model='flow', flow_slabs=0,
                                      n_workers=1, min_tile_quality=0.)
+    gate['z_support_min_quality'] = .8
+    with pytest.raises(Checked):
+        R.run_reference_segmentation(video, 0, 10, tmp_path / 'run', motion_model='flow', flow_slabs=0,
+                                     n_workers=1, min_tile_quality=0., **gate)
 
 
 @pytest.mark.parametrize('nz', [1, 2])

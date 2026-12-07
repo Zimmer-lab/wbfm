@@ -429,7 +429,8 @@ def registered_run_volumes(run_dir: Union[str, Path], video, z_interp: Optional[
     The volumes of one reference-segmentation run (run_reference_segmentation output folder, e.g.
     1-segmentation/reference_segmentation/segment_03), warped into the run's reference frame with its saved motion
     (flow model: flow.npz fields, every 4th px, read at pixel / 4; per-plane slab fields; the whole-field jump offset;
-    the tile z field), as the reference was built. NaN where a pixel was sampled outside the volume. One volume at a
+    the tile z field), as the reference was built. NaN where a pixel was sampled outside the volume (in z only with
+    the run's flow_z_edge 'drop'). One volume at a
     time (serial). video: the preprocessed video (T, Z, Y, X) the run was made from. z_interp: as the run (default:
     its run_params.json, else 'linear'). With the masks of the run (masks_ref_shared.npy) this is the input of
     cnmf_demix. start and end restrict the absolute volume indices to read.
@@ -445,6 +446,7 @@ def registered_run_volumes(run_dir: Union[str, Path], video, z_interp: Optional[
         offsets, z_shifts, centers = mo['global_offsets'], mo['z_shifts'], mo['centers']
         if z_interp is None and 'flow_z_interp' in mo:
             z_interp = str(mo['flow_z_interp'])
+        z_edge = str(mo['flow_z_edge']) if 'flow_z_edge' in mo else 'clamp'   # runs before 2026-12-07: clamp
     if z_interp is None:
         z_interp = 'linear'
         if (run_dir / 'run_params.json').exists():
@@ -463,5 +465,5 @@ def registered_run_volumes(run_dir: Union[str, Path], video, z_interp: Optional[
         f = F.plane_fields(f, slabs, nz) if slabs else f[0]
         f = f + offsets[i].astype(np.float32)[..., None, None]
         zf = F.dense_z_field(z_shifts[i], centers, (ny, nx))
-        w, valid = F.warp_volume(vol, f, zf, grid, z_interp=z_interp)
+        w, valid = F.warp_volume(vol, f, zf, grid, z_interp=z_interp, z_edge=z_edge)
         yield np.where(valid, w, np.nan)

@@ -581,11 +581,23 @@ def upsample_grid(v: np.ndarray, step: int, shape_yx) -> np.ndarray:
     return ndimage.map_coordinates(np.asarray(v, dtype=np.float32), [yy, xx], order=1, mode='nearest').astype(np.float32)
 
 
+# How warp_volume treats z samples outside the volume (reference_segmentation_params flow_z_edge)
+FLOW_Z_EDGES = ('clamp', 'drop')
+
+
 def warp_volume(vol: np.ndarray, flow_yx: np.ndarray, z_field: Optional[np.ndarray] = None, grid=None,
-                z_interp: str = 'linear'):
-    """Sample vol(z + dz(r), r + F_z(r)), with F indexed by the reference plane, as in mask placement.
-    Returns the warped image and the in-bounds mask of its source coordinates. Axially out-of-bounds
-    values have a clamped display value but zero weight in a reference and are missing in a registered movie."""
+                z_interp: str = 'linear', z_edge: str = 'clamp'):
+    """Sample vol(z + dz(r), r + F_z(r)) (linear in xy; in z linear or, with z_interp 'nearest', the nearest plane),
+    with the xy field F indexed by the reference (output) plane z, as in mask placement; flow_yx: one field (2, y, x)
+    for all planes or one per plane (nz, 2, y, x). Returns the warped image and the in-bounds mask of its source
+    coordinates. Until 2026-12-07 a per-plane field was indexed by the source plane z + dz instead (every plane was
+    warped with its own field before the z shift), which mixed the field of a neighbouring plane into the reference.
+    'nearest': a fractional z shift (most are 0.1 - 0.5 planes) does not mix neighbouring planes, which are far apart
+    compared with the pixels (2026-12-05, flow_tests/rebuild_ref.py).
+    z_edge: samples outside the volume in z ('clamp', default: take the nearest edge plane and count as valid, the
+    behaviour before 2026-12-07; 'drop': invalid, i.e. zero weight in a reference and NaN in a registered movie).
+    With 'drop', 27% of the top / bottom reference planes of a 561 test crop received no volume (filled with the
+    median) where the z field there points slightly outside the volume (2026-12-07 review of 901122dc)."""
     nz, ny, nx = vol.shape
     gy, gx = _grid((ny, nx)) if grid is None else grid
     per_plane = flow_yx.ndim == 4
@@ -593,6 +605,8 @@ def warp_volume(vol: np.ndarray, flow_yx: np.ndarray, z_field: Optional[np.ndarr
     valid = (sy >= 0) & (sy <= ny - 1) & (sx >= 0) & (sx <= nx - 1)
     if z_interp not in ('linear', 'nearest'):
         raise ValueError(f"Unknown z interpolation {z_interp!r}")
+    if z_edge not in FLOW_Z_EDGES:
+        raise ValueError(f"Unknown z edge mode {z_edge!r}; expected one of {FLOW_Z_EDGES}")
     if z_field is None or not np.any(z_field):
         warped = np.stack([warp2d(vol[z], flow_yx[z] if per_plane else flow_yx, cval=0., grid=(gy, gx))
                            for z in range(nz)])
@@ -603,7 +617,8 @@ def warp_volume(vol: np.ndarray, flow_yx: np.ndarray, z_field: Optional[np.ndarr
         source_z = z + z_field
         if z_interp == 'nearest':
             source_z = np.rint(source_z)
-        valid[z] &= (source_z >= 0) & (source_z <= nz - 1)
+        if z_edge == 'drop':
+            valid[z] &= (source_z >= 0) & (source_z <= nz - 1)
         coords = [np.clip(source_z, 0, nz - 1), sy[z] if per_plane else sy, sx[z] if per_plane else sx]
         ndimage.map_coordinates(vol, coords, output=warped[z], order=1, mode='constant', cval=0.)
     return warped, valid
@@ -630,7 +645,7 @@ def shift_volume_xy(vol: np.ndarray, offset) -> np.ndarray:
 def _reference_chunk_flow(args):
     from wbfm.utils.segmentation.util.utils_reference_segmentation import _read_volume, _tile_weight
     (video_fname, t0, t1, start, window_flows, window_starts, window, offsets, z_tiles, centers, tiles, use,
-     ref_window, slabs, mid, z_interp) = args
+     ref_window, slabs, mid, z_interp, z_edge) = args
     video = zarr_reader_folder_or_zipstore(video_fname)
     acc = wacc = win_acc = win_w = win_max = None
     n_in_win = 0
@@ -659,7 +674,7 @@ def _reference_chunk_flow(args):
             f = plane_fields(f, slabs, vol.shape[0])
         f = f + offsets[i][:, None, None]
         zf = dense_z_field(z_tiles[i], centers, vol.shape[1:]) if z_tiles is not None else None
-        warped, valid = warp_volume(vol, f, zf, grid, z_interp=z_interp)
+        warped, valid = warp_volume(vol, f, zf, grid, z_interp=z_interp, z_edge=z_edge)
         w = _use_weight(use[i], tiles, hann_sum, w_tile) * valid
         w = np.broadcast_to(w, vol.shape)
         acc += warped * w
@@ -681,13 +696,13 @@ def build_registered_reference_flow(video_fname: str, start: int, end: int, wind
                                     window_starts: np.ndarray, window: int, offsets: np.ndarray, grid,
                                     use: np.ndarray, z_tile_shifts: Optional[np.ndarray] = None,
                                     n_workers: int = 12, chunk: int = 50, ref_window: int = 10, slabs=None,
-                                    n_middle: int = 20, z_interp: str = 'linear'):
+                                    n_middle: int = 20, z_interp: str = 'linear', z_edge: str = 'clamp'):
     """
     Motion-corrected mean and max-of-window-means images in the reference frame (as build_registered_reference), with
     every volume warped by its flow field (+ jump offset) in xy and the dense tile z field; pixels are weighted by the
     Hann-blended use flags of the tiles (use: (n_t, n_tiles) bool, e.g. per-volume quality >= min_tile_quality).
     With slabs, window_flows are the slab flows (n_w, n_slabs, 2, y, x) and every plane gets its own field
-    (plane_fields). z_interp: see warp_volume.
+    (plane_fields). z_interp, z_edge: see warp_volume.
     Returns mean (NaN where no volume contributed), max of window means, weight sum, and a dict with the means of the
     uncorrected volumes: 'raw' (all volumes) and 'middle' (the n_middle volumes around the middle of start..end, with
     little motion), read in the same pass, for the motion-correction check (maxproj_check).
@@ -704,7 +719,7 @@ def build_registered_reference_flow(video_fname: str, start: int, end: int, wind
         ws = _window_slice(window_starts, window, a - start, b - start)   # only the windows this chunk needs
         args.append((video_fname, a, b, start, window_flows[ws], np.asarray(window_starts)[ws], window,
                      offsets[sl(a)], None if z_tile_shifts is None else z_tile_shifts[sl(a)], centers, tiles,
-                     use[sl(a)], ref_window, slabs, mid, z_interp))
+                     use[sl(a)], ref_window, slabs, mid, z_interp, z_edge))
     acc = wacc = wmax = raw = midm = None
     n_raw = n_mid = 0
     # one OpenCV thread per worker (set in each spawned worker by process_pool)
