@@ -136,24 +136,24 @@ def extract_traces_using_config(project_data: ProjectData,
     _save_traces_as_hdf_and_update_configs(final_neuron_names, df_green, df_red, traces_cfg)
 
 
-DEFAULT_REFERENCE_TRACES = dict(placement='subpixel', voxels='fixed')
-
-
 def _blend_reference_segment_traces(project_data: ProjectData, df_red, df_green, coords, params_start_volume):
     """
-    Reference segmentation in overlapping segments (segment_blend_traces, the default): crossfade the traces of the
+    Reference segmentation in overlapping runs (segment_volumes, the default): crossfade the traces of the
     overlapping runs instead of switching at one volume (utils_reference_segmentation_segments.blend_segment_traces).
-    Anything else (other segmentation types, older outputs without full-run masks) is returned unchanged.
+    Anything else (other segmentation types, one reference, older outputs without full-run masks) is returned
+    unchanged.
     """
     project_cfg = project_data.project_config
     segment_cfg = project_cfg.get_segmentation_config()
     if segment_cfg.config.get('segmentation_type', None) != 'reference_propagation':
         return df_red, df_green
     params = segment_cfg.config.get('reference_segmentation_params', None) or {}
-    if not params.get('segment_volumes', None) or not params.get('segment_blend_traces', True):
+    from wbfm.utils.segmentation.util.utils_reference_segmentation import DEFAULT_SEGMENT_VOLUMES
+    if not params.get('segment_volumes', DEFAULT_SEGMENT_VOLUMES):
         return df_red, df_green
     from wbfm.utils.segmentation.util.utils_reference_segmentation import reference_segmentation_dir
-    from wbfm.utils.segmentation.util.utils_reference_segmentation_segments import blend_segment_traces
+    from wbfm.utils.segmentation.util.utils_reference_segmentation_segments import (
+        blend_segment_traces, DEFAULT_REFERENCE_TRACES, LABEL_VIDEO_TRACES)
     refseg_dir = reference_segmentation_dir(segment_cfg)
     if not (refseg_dir / 'segments.npz').exists():
         return df_red, df_green
@@ -163,8 +163,8 @@ def _blend_reference_segment_traces(project_data: ProjectData, df_red, df_green,
     # How the masks are measured (traces config, reference_traces; see blend_segment_traces): placement 'rounded' /
     # 'subpixel', voxels 'per_volume' / 'fixed', subpixel_z, offset (None, a number or 'auto'). Not set: sub-pixel
     # placement with fixed voxels (DEFAULT_REFERENCE_TRACES; 2026-12-06, 5 recordings: steps > 5% -28 to -49%), or the
-    # label videos where that is not possible (carried masks, per-segment shapes, shared_overlap 'volume'); with
-    # options set explicitly, such runs raise
+    # label videos where that is not possible (carried masks; outputs of removed variants); with options set
+    # explicitly, such runs raise
     # Given options override the defaults one by one ({offset: auto} keeps sub-pixel / fixed)
     given = project_cfg.get_traces_config().config.get('reference_traces', None)
     if given is not None and not isinstance(given, dict):
@@ -188,7 +188,7 @@ def _blend_reference_segment_traces(project_data: ProjectData, df_red, df_green,
         if given:
             raise
         project_cfg.logger.warning(f"Traces from the label videos (rounded placement): {e}")
-        return blend_segment_traces(*args, **kw)
+        return blend_segment_traces(*args, **kw, **LABEL_VIDEO_TRACES)
 
 
 def calc_paper_traces_using_config(project_data: ProjectData,

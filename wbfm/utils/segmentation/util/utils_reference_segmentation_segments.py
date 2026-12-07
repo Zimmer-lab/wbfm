@@ -1312,9 +1312,15 @@ def camera_offset(video, n_samples: int = 20, percentile: float = 10) -> float:
     return float(np.median([np.percentile(np.asarray(video[t])[:, ::4, ::4], percentile) for t in ts]))
 
 
+# How the traces step measures the runs' masks (traces config reference_traces overrides these key by key)
+DEFAULT_REFERENCE_TRACES = dict(placement='subpixel', voxels='fixed')
+# The label videos' voxels (the traces before 2026-12-06; the only mode for carried masks)
+LABEL_VIDEO_TRACES = dict(placement='rounded', voxels='per_volume')
+
+
 def blend_segment_traces(refseg_dir, df_red: pd.DataFrame, df_green: Optional[pd.DataFrame], red_video, green_video,
                          coords=('z', 'x', 'y'), max_dist: float = 3.0, n_workers: int = 4,
-                         placement: str = 'rounded', voxels: str = 'per_volume', subpixel_z: bool = False,
+                         placement: str = 'subpixel', voxels: str = 'fixed', subpixel_z: bool = False,
                          offset=None, max_overlap_fraction: float = 0.5, min_kept_fraction: float = 0.5,
                          all_volumes: Optional[bool] = None):
     """
@@ -1337,8 +1343,10 @@ def blend_segment_traces(refseg_dir, df_red: pd.DataFrame, df_green: Optional[pd
     volumes), changed in place in the blended volumes and returned. df_green / green_video None: single channel.
     coords: the names of the centroid columns for the array axes 0, 1, 2 (as in the traces step).
 
-    Measuring from the saved shifts instead of the label videos (placement / voxels other than 'rounded' /
-    'per_volume', or all_volumes): every volume any run covers is measured (not only the blended ones), each run's
+    placement / voxels: 'subpixel' / 'fixed' (default, DEFAULT_REFERENCE_TRACES) or 'rounded' / 'per_volume'
+    (LABEL_VIDEO_TRACES: the label videos' voxels, measured only in the blended volumes; the other volumes keep the
+    step-4 values, which come from the same label video). Measuring from the saved shifts instead of the label videos
+    (anything but 'rounded' / 'per_volume', or all_volumes): every volume any run covers is measured, each run's
     masks at their place in that volume (RunPlacement.volume_props: placement 'subpixel' samples the mask voxels at the
     continuous shift; voxels 'fixed' keeps every mask voxel in every volume), then crossfaded as above. Why (2026-12-06,
     flow_tests/jumps): with the rounded shift a mask jumps by a whole pixel when the rounding flips (dy ~ 0.5 toggles
@@ -1352,8 +1360,8 @@ def blend_segment_traces(refseg_dir, df_red: pd.DataFrame, df_green: Optional[pd
     voxel from the sums (intensity_image = sum(raw - offset)), so that ratios / dF/F are not diluted by the offset.
     Note that relative steps and noise of such traces are larger (the offset no longer pads the denominator). With
     an offset every volume is measured from the saved shifts (as all_volumes), so that it is subtracted everywhere.
-    Runs propagated with shared_overlap 'volume' or with carried masks: NotImplementedError when measuring from the
-    shifts (segments.npz without shared_overlap: 'reference', the default).
+    Runs with carried masks (and outputs of removed variants: per-segment shapes, shared_overlap 'volume'):
+    NotImplementedError when measuring from the shifts; use LABEL_VIDEO_TRACES for them.
     """
     import concurrent.futures
     refseg_dir = Path(refseg_dir)

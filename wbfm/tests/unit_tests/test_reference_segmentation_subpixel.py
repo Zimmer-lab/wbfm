@@ -9,8 +9,8 @@ import pytest
 
 from wbfm.utils.segmentation.util.utils_reference_segmentation import place_masks_without_overlap
 from wbfm.utils.segmentation.util.utils_reference_segmentation_segments import (
-    RunPlacement, _run_props_one_volume, blend_segment_traces, propagate_shared_masks, segment_blend_weights,
-    segment_bounds, stitch_ranges)
+    LABEL_VIDEO_TRACES, RunPlacement, _run_props_one_volume, blend_segment_traces, propagate_shared_masks,
+    segment_blend_weights, segment_bounds, stitch_ranges)
 
 SHAPE = (4, 24, 24)
 
@@ -167,8 +167,8 @@ def test_rounded_from_shifts_reproduces_the_label_video_blend(tmp_path):
     """blend_segment_traces from the saved shifts (rounded, per volume, all volumes) == the label-video blend in the
     blended volumes, and == the run's label video sums where one run covers the volume."""
     d, red, df, b, r, n = _two_runs(tmp_path)
-    old, _ = blend_segment_traces(d, df.copy(), None, red, None, n_workers=2)
-    new, _ = blend_segment_traces(d, df.copy(), None, red, None, n_workers=2, all_volumes=True)
+    old, _ = blend_segment_traces(d, df.copy(), None, red, None, n_workers=2, **LABEL_VIDEO_TRACES)
+    new, _ = blend_segment_traces(d, df.copy(), None, red, None, n_workers=2, all_volumes=True, **LABEL_VIDEO_TRACES)
     w = segment_blend_weights(b, r, 20)
     both = (w > 0).sum(0) >= 2
     for g in range(1, n + 1):
@@ -283,8 +283,8 @@ def test_offset_with_the_label_video_mode_has_no_step_at_the_overlap_edges(tmp_p
     """An offset with rounded / per-volume voxels: every volume is measured (from the saved shifts), so the offset is
     subtracted everywhere, not only in the blended volumes (that stepped the trace at each overlap edge)."""
     d, red, df, b, r, n = _two_runs(tmp_path)
-    ref, _ = blend_segment_traces(d, df.copy(), None, red, None, n_workers=2, all_volumes=True)
-    o, _ = blend_segment_traces(d, df.copy(), None, red, None, n_workers=2, offset=90.0)
+    ref, _ = blend_segment_traces(d, df.copy(), None, red, None, n_workers=2, all_volumes=True, **LABEL_VIDEO_TRACES)
+    o, _ = blend_segment_traces(d, df.copy(), None, red, None, n_workers=2, offset=90.0, **LABEL_VIDEO_TRACES)
     both = (segment_blend_weights(b, r, 20) > 0).sum(0) >= 2
     assert both.any() and (~both).any()
     for g in range(1, n + 1):
@@ -303,7 +303,7 @@ def test_shared_overlap_volume_runs_raise_not_implemented(tmp_path):
     np.savez(d / 'segments.npz', **dict(s, shared_overlap='volume'))
     with pytest.raises(NotImplementedError):
         blend_segment_traces(d, df.copy(), None, red, None, placement='subpixel', voxels='fixed')
-    blend_segment_traces(d, df.copy(), None, red, None)       # the label-video blend is still possible
+    blend_segment_traces(d, df.copy(), None, red, None, **LABEL_VIDEO_TRACES)   # the label-video blend still works
     np.savez(d / 'segments.npz', **dict(s, shared_overlap='none'))                             # per-segment shapes
     with pytest.raises(NotImplementedError, match='shared mask shapes'):
         blend_segment_traces(d, df.copy(), None, red, None, placement='subpixel', voxels='fixed')
@@ -389,7 +389,7 @@ def test_reference_traces_fallback_only_when_nothing_was_set(tmp_path, blend_cal
     calls, state = blend_calls
     state['fail'] = True
     assert _blend_reference_segment_traces(_fake_project(tmp_path, 'unset'), 'r', 'g', None, 0) == ('red', 'green')
-    assert len(calls) == 2 and 'placement' not in calls[1]          # second call: the label-video defaults
+    assert len(calls) == 2 and (calls[1]['placement'], calls[1]['voxels']) == ('rounded', 'per_volume')   # label videos
     calls.clear()
     with pytest.raises(NotImplementedError):
         _blend_reference_segment_traces(_fake_project(tmp_path, dict(placement='subpixel')), 'r', 'g', None, 0)
@@ -434,8 +434,8 @@ def test_gate_median_over_the_crossfade_only(tmp_path):
     red = np.random.default_rng(0).uniform(100, 200, (T,) + SHAPE)
     cols = pd.MultiIndex.from_product([['neuron_001'], ['area', 'z', 'x', 'y', 'intensity_image', 'label']])
     df = pd.DataFrame(0.0, index=np.arange(T), columns=cols)
-    old, _ = blend_segment_traces(d, df.copy(), None, red, None, n_workers=1)
-    new, _ = blend_segment_traces(d, df.copy(), None, red, None, n_workers=1, all_volumes=True)
+    old, _ = blend_segment_traces(d, df.copy(), None, red, None, n_workers=1, **LABEL_VIDEO_TRACES)
+    new, _ = blend_segment_traces(d, df.copy(), None, red, None, n_workers=1, all_volumes=True, **LABEL_VIDEO_TRACES)
     F_old, F_new = old[('neuron_001', 'intensity_image')], new[('neuron_001', 'intensity_image')]
     np.testing.assert_allclose(F_new[xfade], F_old[xfade], rtol=1e-10)
     # gated: run 0 (the larger weight) alone in the first half of the crossfade

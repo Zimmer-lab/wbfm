@@ -3,7 +3,7 @@ import numpy as np
 import pytest
 
 from wbfm.utils.segmentation.util.utils_reference_segmentation_segments import (
-    link_masks, run_reference_segmentation_in_segments, segment_bounds, segment_split_volumes)
+    LABEL_VIDEO_TRACES, link_masks, run_reference_segmentation_in_segments, segment_bounds, segment_split_volumes)
 
 
 def overlap_iou(masks_a, masks_b, volumes):
@@ -433,7 +433,8 @@ def test_blend_segment_traces(tmp_path):
                                                                                    segment_blend_weights)
     d, red, df, b, r = _blend_fixture(tmp_path, gap=1)
     w = segment_blend_weights(b, r, 20)
-    df_red, df_green = blend_segment_traces(d, df.copy(), None, red, None, max_dist=3.0, n_workers=2)
+    df_red, df_green = blend_segment_traces(d, df.copy(), None, red, None, max_dist=3.0, n_workers=2,
+                                            **LABEL_VIDEO_TRACES)
     s0 = red[:, :, 2:5, 2:5].sum((1, 2, 3))
     s1 = red[:, :, 2:5, 3:6].sum((1, 2, 3))
     blended = (w[0] >= 0) & ((w > 0).sum(0) >= 2)
@@ -456,7 +457,8 @@ def test_blend_segment_traces_gate(tmp_path):
     from wbfm.utils.segmentation.util.utils_reference_segmentation_segments import blend_segment_traces
     d, red, df, b, r = _blend_fixture(tmp_path, gap=5)
     green = red[:, :, ::-1, :].copy()
-    df_red, df_green = blend_segment_traces(d, df.copy(), df.copy(), red, green, max_dist=3.0, n_workers=2)
+    df_red, df_green = blend_segment_traces(d, df.copy(), df.copy(), red, green, max_dist=3.0, n_workers=2,
+                                            **LABEL_VIDEO_TRACES)
     s0 = red[:, :, 10:13, 10:13].sum((1, 2, 3))
     s1 = red[:, :, 10:13, 15:18].sum((1, 2, 3))
     got = df_red[('neuron_002', 'intensity_image')].to_numpy()
@@ -472,8 +474,9 @@ def test_blend_segment_traces_gate(tmp_path):
     s = dict(np.load(d / 'segments.npz'))
     s['blend_traces'] = False
     np.savez(d / 'segments.npz', **s)
-    out, _ = blend_segment_traces(d, df.copy(), None, red, None)
-    assert out.equals(df)
+    for opts in (LABEL_VIDEO_TRACES, {}):
+        out, _ = blend_segment_traces(d, df.copy(), None, red, None, **opts)
+        assert out.equals(df)
 
 
 def test_blend_gate_is_per_neuron_and_boundary(tmp_path):
@@ -489,7 +492,7 @@ def test_blend_gate_is_per_neuron_and_boundary(tmp_path):
     v[v == 1] = 0
     v[:, 2:5, 9:12] = 1                     # neuron 1 of run 1 is 7 px off in this one volume
     m[vol[1]] = v
-    df_red, _ = blend_segment_traces(d, df.copy(), None, red, None, max_dist=3.0, n_workers=2)
+    df_red, _ = blend_segment_traces(d, df.copy(), None, red, None, max_dist=3.0, n_workers=2, **LABEL_VIDEO_TRACES)
     s0 = red[:, :, 2:5, 2:5].sum((1, 2, 3))
     s1 = red[:, :, 2:5, 3:6].sum((1, 2, 3))
     s1[vol[1]] = red[vol[1], :, 2:5, 9:12].sum()

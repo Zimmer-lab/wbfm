@@ -1314,6 +1314,9 @@ def _compare_with_final_tracks(project_cfg, df_tracks) -> Optional[bool]:
     return same
 
 
+# Runs of the pipeline step (segment_volumes); the traces step reads the same default
+DEFAULT_SEGMENT_VOLUMES = 150
+
 # Options of earlier versions that were removed: their only remaining behaviour (missing / null is fine too)
 REMOVED_PARAMS = dict(epoch_volumes=None, segment_mask_shapes='shared', segment_shared_overlap='reference',
                       segment_link_gated=True, segment_blend_traces=True)
@@ -1441,13 +1444,13 @@ def segment_video_using_reference(preprocessing_cfg, segment_cfg, project_cfg, c
                   flow_z_interp=params.get('flow_z_interp', 'linear') or 'linear',
                   flow_slab_mode=params.get('flow_slab_mode', 'residual') or 'residual',
                   masks_out_fname=abs_mask_fname, tracks_out_fname=tracks_fname)
-    if params.get('segment_volumes', 150):
+    if params.get('segment_volumes', DEFAULT_SEGMENT_VOLUMES):
         # one reference per segment of the recording, linked by mask overlap (utils_reference_segmentation_segments)
         from wbfm.utils.segmentation.util.utils_reference_segmentation_segments import \
             run_reference_segmentation_in_segments
         run_reference_segmentation_in_segments(video_fname, 0, num_frames, out_dir, n_total=num_frames,
-                                               segment_volumes=int(params.get('segment_volumes', 150)),
-                                               overlap=int(params.get('segment_overlap', 150)),
+                                               segment_volumes=int(params.get('segment_volumes', DEFAULT_SEGMENT_VOLUMES)),
+                                               overlap=int(params.get('segment_overlap', DEFAULT_SEGMENT_VOLUMES)),
                                                min_iou=float(params.get('segment_min_iou', 0.3)),
                                                link_volumes=params.get('segment_link_volumes', 30),
                                                link_reid=params.get('segment_link_reid', None),
