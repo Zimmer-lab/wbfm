@@ -150,6 +150,7 @@ def _run_step_1(sp, monkeypatch, with_new_keys=True):
     prep_cfg.update_self_on_disk()
     seg_cfg = cfg.get_segmentation_config()
     seg_cfg.config['segmentation_type'] = 'reference_propagation'
+    seg_cfg.config['reference_segmentation_params'] = dict(segment_volumes=None)   # one run (faked below)
     seg_cfg.update_self_on_disk()
     # Fresh project: no final tracks yet (step 1 sets the default path)
     track_cfg = cfg.get_tracking_config()
