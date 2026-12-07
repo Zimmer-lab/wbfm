@@ -28,7 +28,7 @@ from wbfm.utils.general.preprocessing.deconvolution import ImageScaler, CustomPS
     sharpen_volume_using_bilateral
 from wbfm.utils.external.utils_rigid_alignment import align_stack_to_middle_slice, \
     cumulative_alignment_of_stack, apply_alignment_matrix_to_stack, calculate_alignment_matrix_two_stacks, \
-    estimate_camera_alignment_tiles, check_camera_alignment
+    estimate_camera_alignment_tiles, check_camera_alignment, CameraAlignmentFitError
 from wbfm.utils.projects.project_config_classes import ModularProjectConfig, ConfigFileWithProjectContext
 from wbfm.utils.general.utils_filenames import add_name_suffix
 from wbfm.utils.external.utils_yaml import edit_config
@@ -339,7 +339,7 @@ class PreprocessingSettings(RawFluorescenceData):
         if self.camera_alignment_method == 'data':
             try:
                 self.calculate_warp_mat_from_tiles(green_is_mirrored=mirrored)
-            except ValueError as e:
+            except CameraAlignmentFitError as e:
                 # Too little common structure in the two channels (e.g. a very dim green): keep the pipeline running
                 # with the previous method, but loudly
                 logging.warning(f"CHECK THE CAMERA ALIGNMENT: the tile-based fit failed ({e}); falling back to the "

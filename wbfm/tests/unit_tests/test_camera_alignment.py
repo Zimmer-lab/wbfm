@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 
 from wbfm.utils.external.utils_rigid_alignment import estimate_camera_alignment_tiles, check_camera_alignment, \
-    apply_alignment_matrix_to_stack, tile_shifts, cumulative_alignment_of_stack
+    apply_alignment_matrix_to_stack, tile_shifts, cumulative_alignment_of_stack, CameraAlignmentFitError
 
 
 def _blobs(shape=(400, 560), n=260, sigma=2.0, seed=0, region=None, intensities=None):
@@ -85,7 +85,7 @@ def test_different_content_and_background_do_not_bias_the_fit():
 def test_too_little_common_structure_raises():
     red, _ = _blobs(region=((10, 40), (10, 40)), n=3)
     green = np.random.default_rng(0).normal(100, 5, red.shape).astype(np.float32)
-    with pytest.raises(ValueError):
+    with pytest.raises(CameraAlignmentFitError):
         estimate_camera_alignment_tiles(red, green)
 
 
@@ -184,7 +184,8 @@ def test_structureless_green_falls_back_to_ecc_with_a_warning(caplog):
     with caplog.at_level(logging.WARNING):
         s.calculate_warp_mat(None)
     assert s.camera_alignment_matrix is not None
-    assert s.camera_alignment_qc['problems'] and 'CHECK THE CAMERA ALIGNMENT' in caplog.text
+    assert 'tile-based fit failed' in s.camera_alignment_qc['problems'][0]
+    assert 'CHECK THE CAMERA ALIGNMENT' in caplog.text
 
 
 def test_ecc_method_mirrors_green_too():

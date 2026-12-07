@@ -183,6 +183,10 @@ def calculate_alignment_matrix_two_stacks(stack_template: np.ndarray, stack_rota
     return final_warp_mat
 
 
+class CameraAlignmentFitError(ValueError):
+    """The camera alignment cannot be fit from the data (too little common structure in the two channels)"""
+
+
 def _dog(img, sigmas=(1., 4.)):
     img = np.asarray(img, dtype=np.float32)
     return cv2.GaussianBlur(img, (0, 0), sigmas[0]) - cv2.GaussianBlur(img, (0, 0), sigmas[1])
@@ -284,11 +288,11 @@ def estimate_camera_alignment_tiles(templates, movings, tile: int = 128, step: i
     for n_done in range(1, max_iterations + 1):
         src, dst, n_total = points(M3[:2].astype(np.float32))
         if len(src) < 6:
-            raise ValueError(f"Camera alignment: only {len(src)} of {n_total} tiles have common structure in both "
+            raise CameraAlignmentFitError(f"Camera alignment: only {len(src)} of {n_total} tiles have common structure in both "
                              f"channels (correlation >= {min_corr}); cannot fit")
         R, inliers = fit(src, dst, **opt)      # OpenCV's RANSAC uses a fixed seed: same data, same matrix
         if R is None:
-            raise ValueError("Camera alignment: the fit of the tile shifts failed")
+            raise CameraAlignmentFitError("Camera alignment: the fit of the tile shifts failed")
         R3 = np.eye(3)
         R3[:2] = R
         # template p -> aligned coords R p -> moving coords M (R p)
