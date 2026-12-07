@@ -1,0 +1,167 @@
+"""
+The fast NWB read path (utils_nwb_read) must give the same ProjectData contents as a full pynwb read.
+
+Uses a small synthetic file written by the real writer (nwb_with_traces_from_components), which creates one
+PlaneSegmentation per time point like the exported Zimmer files.
+"""
+import types
+from datetime import datetime
+
+import numpy as np
+import pandas as pd
+import pytest
+from dateutil import tz
+from pynwb import NWBHDF5IO
+
+from wbfm.utils.nwb import utils_nwb_read
+from wbfm.utils.nwb.utils_nwb_export import (nwb_with_traces_from_components, convert_nwb_to_trace_dataframe,
+                                             _voxel_mask_to_int_array, _voxel_masks_to_position_dataframe,
+                                             _int_arrays_to_position_dataframe_general)
+from wbfm.utils.nwb.utils_nwb_read import (single_type_map_copy, NWBHDF5IOSkipPerTimepointTables,
+                                           read_plane_segmentation_voxel_masks)
+
+N_TIMES, N_NEURONS = 6, 4
+
+
+def _trace_df(rng, with_gaps=True):
+    names = [f"neuron_{i + 1:03d}" for i in range(N_NEURONS)]
+    cols = {}
+    for i, n in enumerate(names):
+        xyz = rng.uniform(1, 50, size=(N_TIMES, 3))
+        if with_gaps:
+            xyz[i % N_TIMES] = np.nan  # a tracking gap per neuron
+        cols[(n, 'x')], cols[(n, 'y')], cols[(n, 'z')] = xyz.T
+        cols[(n, 'intensity_image')] = rng.uniform(10, 100, size=N_TIMES)
+        cols[(n, 'label')] = np.full(N_TIMES, i + 1.0)
+    return pd.DataFrame(cols)
+
+
+@pytest.fixture(scope='module')
+def synthetic_nwb(tmp_path_factory):
+    rng = np.random.default_rng(0)
+    gce_quant_dict = {k: _trace_df(rng) for k in ['red', 'green', 'ratio']}
+    # Same positions in all channels, like the real export
+    for k in ['green', 'ratio']:
+        for col in gce_quant_dict['red'].columns:
+            if col[1] != 'intensity_image':
+                gce_quant_dict[k][col] = gce_quant_dict['red'][col]
+    # The exporter passes (feature, neuron) columns (see nwb_using_project_data)
+    gce_quant_dict = {k: v.swaplevel(i=0, j=1, axis=1) for k, v in gce_quant_dict.items()}
+    physical_units = types.SimpleNamespace(grid_spacing=[0.3, 0.3, 1.5], volumes_per_second=3.0)
+    out = tmp_path_factory.mktemp('nwb') / 'synthetic.nwb'
+    _, fname = nwb_with_traces_from_components(
+        calcium_video_dict={'red': None, 'green': None}, segmentation_video=None, gce_quant_dict=gce_quant_dict,
+        session_start_time=datetime(2022, 12, 10, tzinfo=tz.gettz('Europe/Vienna')), subject_id='w1', strain='test',
+        physical_units_class=physical_units, behavior_video=None, behavior_time_series_dict=None, df_tracking=None,
+        output_fname=str(out), include_image_data=False)
+    return str(fname)
+
+
+def _read(path, io_class):
+    io = io_class(path, mode='r', load_namespaces=True)
+    return io, io.read()
+
+
+def test_skip_io_leaves_out_only_unreferenced_tables(synthetic_nwb):
+    io, nwb = _read(synthetic_nwb, NWBHDF5IOSkipPerTimepointTables)
+    try:
+        coords = nwb.processing['CalciumActivity']['CalciumSeriesSegmentationCoords']
+        assert list(coords.plane_segmentations) == ['Seg_tpoint_0']
+        assert sorted(io.skipped_per_timepoint_tables) == sorted(f'Seg_tpoint_{t}' for t in range(1, N_TIMES))
+        # References into the kept table still resolve
+        rois = nwb.processing['CalciumActivity']['SignalFluorescence']['SignalCalciumImResponseSeries'].rois
+        assert rois.table is coords.plane_segmentations['Seg_tpoint_0']
+    finally:
+        io.close()
+
+
+def test_voxel_masks_and_traces_match_full_read(synthetic_nwb):
+    io_full, nwb_full = _read(synthetic_nwb, NWBHDF5IO)
+    io_fast, nwb_fast = _read(synthetic_nwb, NWBHDF5IOSkipPerTimepointTables)
+    try:
+        act_full, act_fast = (n.processing['CalciumActivity'] for n in (nwb_full, nwb_fast))
+        vm_full = read_plane_segmentation_voxel_masks(act_full['CalciumSeriesSegmentationCoords'], io_full)
+        vm_fast = read_plane_segmentation_voxel_masks(act_fast['CalciumSeriesSegmentationCoords'], io_fast)
+        assert list(vm_full) == list(vm_fast)
+        for k in vm_full:
+            assert vm_full[k].dtype == vm_fast[k].dtype
+            np.testing.assert_array_equal(vm_full[k], vm_fast[k])
+
+        traces_full = convert_nwb_to_trace_dataframe(nwb_full)
+        traces_fast = convert_nwb_to_trace_dataframe(nwb_fast)
+        assert set(traces_full) == {'Signal', 'Reference'} == set(traces_fast)
+        for k in traces_full:
+            pd.testing.assert_frame_equal(traces_full[k], traces_fast[k], check_exact=True)
+            assert traces_full[k].shape == (N_TIMES, N_NEURONS * 6)
+    finally:
+        io_full.close()
+        io_fast.close()
+
+
+def test_fast_and_general_position_builders_agree(synthetic_nwb):
+    io, nwb = _read(synthetic_nwb, NWBHDF5IO)
+    try:
+        coords = nwb.processing['CalciumActivity']['CalciumSeriesSegmentationCoords']
+        vm = read_plane_segmentation_voxel_masks(coords)
+    finally:
+        io.close()
+    df_fast, map_fast = _voxel_masks_to_position_dataframe(vm)
+    arrays = {int(k.split('_')[-1]): _voxel_mask_to_int_array(v) for k, v in vm.items()}
+    df_general, map_general = _int_arrays_to_position_dataframe_general(arrays)
+    assert map_fast == map_general
+    pd.testing.assert_frame_equal(df_fast, df_general, check_exact=True)
+    # Tracking gaps (nan -> 0 on write) come back as nan
+    assert df_fast.isna().any().any()
+
+
+def test_project_data_identical_with_and_without_full_read(synthetic_nwb, monkeypatch):
+    from wbfm.utils.projects.finished_project_data import ProjectData
+    monkeypatch.delenv('WBFM_NWB_FULL_READ', raising=False)
+    with monkeypatch.context() as stable:
+        def unexpected_experimental_read(path):
+            pytest.fail("Default loader entered the experimental read path")
+        stable.setattr(utils_nwb_read, 'read_experimental_nwb', unexpected_experimental_read)
+        p_full = ProjectData.load_final_project_data_from_nwb(synthetic_nwb)
+    try:
+        assert type(p_full._nwb_io) is NWBHDF5IO
+        coords = p_full._nwb_obj.processing['CalciumActivity']['CalciumSeriesSegmentationCoords']
+        assert len(coords.plane_segmentations) == N_TIMES
+        p_fast = ProjectData.load_final_project_data_from_nwb(synthetic_nwb, full_pynwb_read=False)
+        try:
+            assert p_fast._nwb_io.skipped_per_timepoint_tables
+            for attr in ['red_traces', 'green_traces', 'final_tracks']:
+                pd.testing.assert_frame_equal(getattr(p_full, attr), getattr(p_fast, attr), check_exact=True)
+        finally:
+            p_fast._nwb_io.close()
+    finally:
+        p_full._nwb_io.close()
+
+
+def test_single_type_map_copy_restores_methods():
+    import pynwb.core
+    import hdmf.container
+    before = (vars(pynwb.core.NWBMixin)['_get_type_map'], vars(hdmf.container.AbstractContainer)['_get_type_map'])
+    with single_type_map_copy():
+        with single_type_map_copy():
+            assert vars(pynwb.core.NWBMixin)['_get_type_map'] is not before[0]
+        # Still patched until the outermost context exits
+        assert vars(pynwb.core.NWBMixin)['_get_type_map'] is not before[0]
+    after = (vars(pynwb.core.NWBMixin)['_get_type_map'], vars(hdmf.container.AbstractContainer)['_get_type_map'])
+    assert before == after
+    assert utils_nwb_read._patch_depth == 0
+
+
+def test_h5_file_with_path_references(synthetic_nwb):
+    import h5py
+    from wbfm.utils.nwb.utils_nwb_read import open_h5_file_for_reading
+    with open_h5_file_for_reading(synthetic_nwb) as f, h5py.File(synthetic_nwb, 'r') as f_plain:
+        spec_ref = f.attrs['.specloc']
+        spec = f[spec_ref]
+        assert spec.id == f_plain[spec_ref].id
+        assert spec.name == f_plain[spec_ref].name == '/specifications'
+        # Non-root targets are returned as h5py returns them
+        rois = f['processing/CalciumActivity/SignalFluorescence/SignalCalciumImResponseSeries/rois']
+        table = f[rois.attrs['table']]
+        assert table.id == f['processing/CalciumActivity/CalciumSeriesSegmentationCoords/Seg_tpoint_0'].id
+        # Plain paths are unaffected
+        assert f['processing'].name == '/processing'

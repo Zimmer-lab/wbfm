@@ -755,9 +755,17 @@ class ProjectData:
             nwb_filename = cfg_nwb.resolve_relative_path_from_config('nwb_filename')
             if nwb_filename is not None and os.path.exists(nwb_filename):
                 project_data.logger.info(f"Found nwb file at {nwb_filename}; attempting to load additional data or analysis")
-                initialization_kwargs = kwargs.get('initialization_kwargs', dict())
+                initialization_kwargs = dict(kwargs.get('initialization_kwargs') or {})
+                if project_data.segmentation is not None and project_data.raw_segmentation is not None:
+                    # The nwb segmentations are only copied over if the project lacks them (fields_to_load below);
+                    # do not read them into memory just to discard them (2 x ~20 GB for a 1667-volume Zimmer file)
+                    initialization_kwargs['lazy_segmentation'] = True
+                if all(getattr(project_data, f, None) is not None for f in ('red_traces', 'green_traces', 'final_tracks')):
+                    # Same for the traces: they would be discarded. intermediate_global_tracks (the nwb centroids)
+                    # does not depend on them
+                    initialization_kwargs['load_traces'] = False
                 project_data_nwb = ProjectData.load_final_project_data_from_nwb(nwb_filename, **initialization_kwargs)
-                
+
                 # First: raw data loaded from the nwb file
                 nwb_preprocessing_class = project_data_nwb.project_config.get_preprocessing_class()
                 preprocessing_class = project_data.project_config.get_preprocessing_class()
@@ -849,7 +857,7 @@ class ProjectData:
 
     @staticmethod
     def load_final_project_data_from_nwb(nwb_path: Union[str, os.PathLike], lazy_segmentation: Optional[bool] = None,
-                                         **kwargs):
+                                         full_pynwb_read: Optional[bool] = None, load_traces: bool = True, **kwargs):
         """
         Like load_final_project_data_from_config, but for NWB files
 
@@ -862,24 +870,32 @@ class ProjectData:
             on load (tens of GB for long recordings). If None, read the environment variable
             WBFM_NWB_LAZY_SEGMENTATION ('1'/'true' to enable).
             Lazy image data has crashed napari before (2f409136), so this stays opt-in.
+        full_pynwb_read: True (default) uses the standard PyNWB reader and constructs the complete NWBFile.
+            False enables the experimental WBFM reader, which patches the type map, substitutes an h5py file,
+            and omits unreferenced per-time-point centroid tables from the raw NWBFile.
+            If None, WBFM_NWB_FULL_READ overrides the default ('0'/'false'/'no' selects the experimental reader).
+        load_traces: if False, do not build red_traces / green_traces (and final_tracks falls back to the centroids
+            only). Used by hybrid loading when the project already has its own traces.
         """
         if lazy_segmentation is None:
             lazy_segmentation = os.environ.get('WBFM_NWB_LAZY_SEGMENTATION', '').strip().lower() in ('1', 'true', 'yes')
+        if full_pynwb_read is None:
+            full_pynwb_read = os.environ.get('WBFM_NWB_FULL_READ', '').strip().lower() not in ('0', 'false', 'no')
 
         # Do not use a with block in order to keep the file open
         # This allows "weak" closing of the file
         # https://docs.h5py.org/en/stable/high/file.html#closing-files
 
-        from pynwb import NWBHDF5IO, NWBFile
+        from pynwb import NWBHDF5IO
         from wbfm.utils.general.preprocessing.utils_preprocessing import PreprocessingSettings
         from wbfm.utils.nwb.utils_nwb_export import convert_nwb_to_trace_dataframe
 
-        nwb_io = NWBHDF5IO(nwb_path, mode='r', load_namespaces=True)
-        if isinstance(nwb_io, NWBFile):
-            obj.logger.debug('NWB file loaded successfully')
-            nwb_obj = nwb_io
-        else:
+        if full_pynwb_read:
+            nwb_io = NWBHDF5IO(nwb_path, mode='r', load_namespaces=True)
             nwb_obj = nwb_io.read()
+        else:
+            from wbfm.utils.nwb.utils_nwb_read import read_experimental_nwb
+            nwb_io, nwb_obj = read_experimental_nwb(nwb_path)
 
         # Dummy project_config class (will give warnings)
         project_config = ModularProjectConfig(None)
@@ -923,12 +939,13 @@ class ProjectData:
 
         # Traces
         try:
-            # Load the traces, and the tracks using the same dataframes (they should all have xyz info)
-            both_df_traces = convert_nwb_to_trace_dataframe(nwb_obj)
-            # There may not be a reference, but there is always the signal
-            obj.green_traces = both_df_traces['Signal']
-            obj.red_traces = both_df_traces.get('Reference', obj.green_traces.copy())
-            obj.final_tracks = obj.red_traces.copy()
+            if load_traces:
+                # Load the traces, and the tracks using the same dataframes (they should all have xyz info)
+                both_df_traces = convert_nwb_to_trace_dataframe(nwb_obj)
+                # There may not be a reference, but there is always the signal
+                obj.green_traces = both_df_traces['Signal']
+                obj.red_traces = both_df_traces.get('Reference', obj.green_traces.copy())
+                obj.final_tracks = obj.red_traces.copy()
 
         except KeyError as e:
             obj.logger.info(f"Could not load traces from NWB file: {e}")

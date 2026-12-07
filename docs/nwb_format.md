@@ -36,6 +36,31 @@ shape `(460, 157, 184, 10, 2)` = (T, X, Y, Z, C) with `data[..., 0]` = red and
 
 ---
 
+## NWB loading performance
+
+`ProjectData.load_final_project_data_from_nwb(path)` uses the standard
+`NWBHDF5IO.read()` and returns a complete PyNWB object. WBFM builds the
+position dataframe once for both fluorescence channels. It uses NumPy to
+assemble positions when the ROI counts match and retains pandas alignment
+for uneven counts. Hybrid loading also skips trace conversion when the
+project already has both trace channels and final tracks, and keeps NWB masks
+lazy when the project already has both segmentations.
+
+For NWB-only loading, `lazy_segmentation=True` (or
+`WBFM_NWB_LAZY_SEGMENTATION=1`) defers mask reads through Dask. This uses
+public APIs, but the arrays need the open file and lazy image access has
+previously caused problems with napari. Eager segmentation remains the default.
+
+Passing `full_pynwb_read=False` (or setting `WBFM_NWB_FULL_READ=0`) opts
+into three experimental shortcuts together. An explicit argument overrides
+the environment setting.
+
+| Shortcut | Dependency or limitation |
+|---|---|
+| Cache one type map per read | Temporarily replaces private PyNWB and HDMF class methods process-wide. Concurrent container construction can observe the patch. |
+| Skip per-volume centroid tables | Uses HDMF's private builder cache and group reader, and reads voxel masks directly from the WBFM export layout. The resulting raw NWB object is incomplete and unsuitable for writing back. |
+| Reopen HDF5 reference targets by path | Substitutes an h5py File subclass and imports an internal HDMF cache constant. The speedup depends on how HDMF resolves cached specification groups. |
+
 ## Minimal required contents
 
 To create a project and run the pipeline, the NWB must contain at least:
