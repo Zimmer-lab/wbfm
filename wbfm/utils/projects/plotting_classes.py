@@ -22,7 +22,6 @@ from wbfm.utils.tracklets.utils_tracklets import get_time_overlap_of_candidate_t
     split_tracklet_within_sparse_dataframe, get_tracklet_at_time
 from wbfm.utils.tracklets.tracklet_class import DetectedTrackletsAndNeurons
 from wbfm.utils.segmentation.util.utils_metadata import DetectedNeurons
-from wbfm.utils.segmentation.util.utils_postprocessing import split_neuron_interactive
 from wbfm.utils.projects.project_config_classes import SubfolderConfigFile
 from wbfm.utils.general.utils_filenames import read_if_exists, pickle_load_binary, get_sequential_filename
 from wbfm.utils.visualization.filtering_traces import trace_from_dataframe_factory, \
@@ -432,9 +431,6 @@ class TrackletAndSegmentationAnnotator:
     time_of_candidate: int = None
     indices_of_original_neurons: List[int] = None
 
-    buffer_masks: zarr.Array = None
-    t_buffer_masks: List[int] = None
-
     segmentation_options: dict = None
 
     # Visualization options
@@ -458,9 +454,6 @@ class TrackletAndSegmentationAnnotator:
             self.manual_global2tracklet_names = defaultdict(list)
         if self.manual_global2tracklet_removals is None:
             self.manual_global2tracklet_removals = defaultdict(list)
-        # Keep track of all segmentation changes
-        if self.t_buffer_masks is None:
-            self.t_buffer_masks = []
 
         if self.to_setup_interactivity:
             self.logger.info("Setting up interactivity for the annotator, may take a minute")
@@ -987,10 +980,6 @@ class TrackletAndSegmentationAnnotator:
         if state_changed:
             self._tracklets_updated = True
 
-    @property
-    def segmentation_updated(self):
-        return len(self.t_buffer_masks) > 0
-
     def save_manual_matches_to_disk(self):
         if not self._tracklets_updated:
             self.logger.info("No tracklet changes to save")
@@ -1146,10 +1135,6 @@ class TrackletAndSegmentationAnnotator:
             elif 'alt' in click_modifiers:
                 self.logger.warning("Alt-click is not implemented")
                 return
-                # Shortcut for clearing all neurons, adding this one, and attempting to split
-                # self.set_selected_segmentation(time_index, seg_index)
-                # self.split_current_neuron_and_add_napari_layer(viewer, split_method="Gaussian")
-                # segmentation_click_type = True
             else:
                 segmentation_click_type = False
 
@@ -1196,92 +1181,6 @@ class TrackletAndSegmentationAnnotator:
                               colormap='hsv', blending='opaque', opacity=1.0)
         if self.verbose >= 2:
             print(df_single_track.dropna(inplace=False))
-
-    def split_current_neuron_and_add_napari_layer(self, viewer, split_method):
-        # Note: keeps both indices saved in the object
-        seg_index = self.indices_of_original_neurons
-        if len(seg_index) > 1:
-            self.logger.warning("Multiple neurons selected, splitting is ambiguous... returning")
-            return
-        else:
-            seg_index = seg_index[0]
-            time_index = self.time_of_candidate
-
-        full_mask = viewer.layers['Raw segmentation'].data[time_index]
-        red_volume = viewer.layers['Red data'].data[time_index]
-        new_full_mask = split_neuron_interactive(full_mask, red_volume, seg_index,
-                                                 min_separation=2,
-                                                 verbose=3,
-                                                 method=split_method,
-                                                 **self.segmentation_options)
-        plt.show()
-        split_succeeded = new_full_mask is not None
-        if split_succeeded:
-            self.add_candidate_mask_layer(viewer, new_full_mask)
-
-    def merge_current_neurons(self, viewer):
-        # NOTE: will keep the index of the first selected neuron
-        if len(self.indices_of_original_neurons) <= 1:
-            self.logger.warning(f"Too few neurons selected ({len(self.indices_of_original_neurons)}), aborting")
-            return
-        elif len(self.indices_of_original_neurons) > 2:
-            self.logger.warning(f"Merging than 2 neurons not supported, aborting")
-            return
-
-        time_index = self.time_of_candidate
-        new_full_mask = viewer.layers['Raw segmentation'].data[time_index].copy()
-
-        indices_to_overwrite = self.indices_of_original_neurons[1:]
-        target_index = self.indices_of_original_neurons[0]
-        for i in indices_to_overwrite:
-            new_full_mask[new_full_mask == i] = target_index
-
-        self.add_candidate_mask_layer(viewer, new_full_mask)
-
-        # Keep the saved indices as both
-        # self.set_selected_segmentation(self.time_of_candidate, target_index)
-
-    def add_candidate_mask_layer(self, viewer, new_full_mask=None):
-        """
-        Adds a new layer to the napari viewer. Either a passed new mask, or a copy of the mask at the current time
-
-        Parameters
-        ----------
-        viewer
-        new_full_mask
-
-        Returns
-        -------
-
-        """
-        if new_full_mask is None:
-            # Add copy of current point
-            t = self.time_of_candidate
-            if t is None:
-                self.logger.warning("Attempted to add a mask, but no time was saved; aborting")
-                return
-            new_full_mask = viewer.layers['Raw segmentation'].data[t].copy()
-            self.logger.debug(f"Adding segmentation mask candidate at t={t}")
-        # Add as a new candidate layer
-        layer_name = f"Candidate_mask"
-        viewer.add_labels(new_full_mask, name=layer_name, opacity=1.0, scale=(self.z_to_xy_ratio, 1.0, 1.0))
-        # Save for later combining with original mask
-        self.candidate_mask = new_full_mask
-
-    def modify_buffer_segmentation(self, t, new_mask):
-        self.buffer_masks[t, ...] = new_mask
-        self.t_buffer_masks.append(t)
-
-    def update_segmentation_layer_using_buffer(self, layer, t=None):
-        """WARNING: this will update the data on disk unless Napari is opened with a zarr copy"""
-        if t is None:
-            # Default to most recent buffer change
-            t = self.t_buffer_masks[-1]
-        elif t not in self.t_buffer_masks:
-            self.logger.warning(f"Tried to update segmentation layer at t={t}, but no buffer mask found")
-            return
-        self.logger.warning("This will update the data on disk unless Napari is opened with a zarr copy")
-        layer.data[t] = self.buffer_masks[t]
 
     def clear_currently_selected_segmentations(self, do_callbacks=True):
         self.update_time_of_candidate_mask(None)

@@ -1,3 +1,4 @@
+import logging
 import os
 import os.path as osp
 import pathlib
@@ -31,6 +32,57 @@ def get_relative_project_name(basename=None, experimenter='', task='') -> str:
         project_name = f"{experimenter}-" + project_name
 
     return project_name
+
+
+def iter_project_configs(target: typing.Union[str, Path], max_depth: int = 1,
+                         errors: list = None) -> typing.Iterator[Path]:
+    """
+    Yields the (absolute) project_config.yaml of every project in target, which can be:
+        a project_config.yaml, a project folder, or a folder with projects up to max_depth folder levels below it
+        (1 = direct subfolders only)
+
+    Project folders themselves are not searched further, and neither are zarr or hidden folders
+    Folders that can't be searched (e.g. no permission) are appended to errors as (folder, message), if passed
+    """
+    # Absolute, because project configs can't be loaded using relative paths
+    # Note: symlinks are kept (only resolved to find duplicates), so that a symlinked project_config.yaml gives the same
+    # project folder as its containing folder
+    target = Path(os.path.abspath(target))
+    if not target.exists():
+        raise FileNotFoundError(f"Target not found: {target}")
+    if target.is_file():
+        if target.name != "project_config.yaml":
+            raise ValueError(f"Target must be a project_config.yaml or a folder, but got the file {target}")
+        yield target
+        return
+    already_found = set()
+
+    def _search(folder: Path, depth: int):
+        fname = folder / "project_config.yaml"
+        try:
+            is_project = fname.is_file()
+            if not is_project and depth < max_depth:
+                subfolders = sorted(sub for sub in folder.iterdir() if sub.is_dir())
+        except OSError as e:
+            # E.g. no permission for a folder of another user
+            logging.warning(f"Could not search {folder}: {e}")
+            if errors is not None:
+                errors.append((folder, f"{type(e).__name__}: {e}"))
+            return
+        if is_project:
+            # Symlinks could make the same project show up twice
+            if fname.resolve() not in already_found:
+                already_found.add(fname.resolve())
+                yield fname
+            return
+        if depth >= max_depth:
+            return
+        for sub in subfolders:
+            if sub.name.startswith('.') or '.zarr' in sub.name:
+                continue
+            yield from _search(sub, depth + 1)
+
+    yield from _search(target, 0)
 
 
 #####################
@@ -144,7 +196,35 @@ def update_snakemake_config_path(abs_dir_name):
     edit_config(snakemake_fname, snakemake_updates)
 
 
-def refresh_snakemake_folder(project_dir_or_config, backup=True, verbose=1):
+def _get_backup_filename(fname: Path) -> Path:
+    """fname.bak, or fname.bak1, fname.bak2, ... so that earlier backups are never overwritten"""
+    bak = fname.with_name(fname.name + '.bak')
+    i = 1
+    while bak.exists():
+        bak = fname.with_name(f"{fname.name}.bak{i}")
+        i += 1
+    return bak
+
+
+def _get_snakemake_config_keys_with_system_defaults() -> set:
+    """
+    Keys that the pipeline takes from wbfm_config.yaml (behavior_paths) unless the project's snakemake_config.yaml
+    sets them. They must not be added to an old project's snakemake_config.yaml, which would change their values
+    """
+    from wbfm.utils.general.utils_hardcoded import load_hardcoded_neural_network_paths, is_zimmer_lab
+    wbfm_config = None
+    # The config that the pipeline uses (e.g. ~/.wbfm/config.yaml). If there is none, loading it would create one
+    if Path.home().joinpath('.wbfm', 'config.yaml').exists() or 'WBFM_CONFIG_PATH' in os.environ or is_zimmer_lab():
+        try:
+            wbfm_config = load_hardcoded_neural_network_paths()
+        except Exception as e:
+            logging.warning(f"Could not load the wbfm config; using the package defaults instead: {e}")
+    if wbfm_config is None:
+        wbfm_config = load_config(Path(__file__).parent / 'wbfm_config.yaml') or {}
+    return set((wbfm_config.get('behavior_paths') or {}).keys())
+
+
+def refresh_snakemake_folder(project_dir_or_config, backup=True, verbose=1, alternative_pipeline: str = None):
     """Refresh an old project's snakemake/ folder from the installed template.
 
     Old projects copy pipeline.smk/RUNME.sh at creation time, so they go stale
@@ -152,14 +232,27 @@ def refresh_snakemake_folder(project_dir_or_config, backup=True, verbose=1):
     returning 6 values instead of 2, causing
     "ValueError: too many values to unpack (expected 2)").
 
+    pipeline.smk and RUNME.sh are replaced. snakemake_config.yaml and cluster_config.yaml are kept (e.g. the longer
+    time limits of long videos), but keys that are missing are added from the template; existing values are not
+    changed. Keys that the pipeline otherwise takes from wbfm_config.yaml (e.g. pca_model) are not added.
+
+    Refuses projects whose raw segmentation was not converted to masks.zarr.zip (including snakemake's records) by
+    wbfm/scripts/hardcoded_protocols/fix_old_projects/zip_raw_segmentation.py; otherwise the new pipeline can re-run
+    segmentation and delete it.
+
     Parameters
     ----------
     project_dir_or_config : str or Path
         Either the project directory, or the path to project_config.yaml
     backup : bool
-        If True, save existing pipeline.smk/RUNME.sh as *.bak before overwriting
+        If True, save each changed file as *.bak (or *.bak1, *.bak2, ... if that exists) before changing it
+    alternative_pipeline : str, optional
+        Name of a folder in wbfm/alternative_project_defaults with a pipeline.smk (e.g. 'barlow_tracklets' or
+        'non_equidistant_kymograph') to take pipeline.smk from, for projects that use an alternative pipeline.
+        Default: the default pipeline
     """
-    from wbfm.utils.general.utils_filenames import get_location_of_new_project_defaults
+    from wbfm.utils.general.utils_filenames import get_location_of_new_project_defaults, \
+        get_location_of_alternative_project_defaults
 
     p = Path(str(project_dir_or_config))
     if p.suffix == '.yaml' or p.name == 'project_config.yaml':
@@ -167,21 +260,45 @@ def refresh_snakemake_folder(project_dir_or_config, backup=True, verbose=1):
     else:
         project_dir = p
     project_dir = project_dir.resolve()
+    if not (project_dir / 'project_config.yaml').is_file():
+        # E.g. the snakemake folder itself was passed
+        raise FileNotFoundError(f"Not a project folder (no project_config.yaml): {project_dir}")
+    from wbfm.utils.projects.utils_snakemake_compatibility import get_unfinished_zip_conversion, \
+        how_to_zip_segmentation
+    unfinished_conversion = get_unfinished_zip_conversion(str(project_dir))
+    if unfinished_conversion is not None:
+        # The new pipeline would re-run segmentation (deleting the masks) e.g. if project_config.yaml was touched
+        raise RuntimeError(f"Can't refresh the snakefile of {project_dir}: {unfinished_conversion}. The current "
+                           f"pipeline could delete the segmentation. Nothing was changed. "
+                           f"{how_to_zip_segmentation(str(project_dir))}")
     target = project_dir / 'snakemake'
     src = Path(get_location_of_new_project_defaults()) / 'snakemake'
-    fnames = ['pipeline.smk', 'RUNME.sh', 'cluster_config.yaml']
-    for fname in fnames:
-        src_file = src / fname
+    src_files = {fname: src / fname for fname in ['pipeline.smk', 'RUNME.sh']}
+    if alternative_pipeline is not None:
+        src_files['pipeline.smk'] = Path(get_location_of_alternative_project_defaults()) / alternative_pipeline / \
+                                    'pipeline.smk'
+        if not src_files['pipeline.smk'].exists():
+            raise FileNotFoundError(f"Alternative pipeline not found: {src_files['pipeline.smk']}. Note that some "
+                                    f"alternative project defaults (e.g. 'barlow') only change config files, and use "
+                                    f"the default pipeline")
+    target.mkdir(exist_ok=True)
+
+    def _backup(dst_file):
+        if dst_file.exists() and backup:
+            bak = _get_backup_filename(dst_file)
+            shutil.copy2(dst_file, bak)
+            if verbose >= 1:
+                print(f"Backed up {dst_file} -> {bak}")
+
+    for fname, src_file in src_files.items():
         dst_file = target / fname
         if not src_file.exists():
             if verbose >= 1:
                 print(f"Skipping {fname}: not in template {src}")
             continue
-        if dst_file.exists() and backup:
-            bak = dst_file.with_suffix(dst_file.suffix + '.bak')
-            shutil.copy2(dst_file, bak)
-            if verbose >= 1:
-                print(f"Backed up {dst_file} -> {bak}")
+        if dst_file.exists() and dst_file.read_bytes() == src_file.read_bytes():
+            continue
+        _backup(dst_file)
         shutil.copy2(src_file, dst_file)
         if verbose >= 1:
             print(f"Refreshed {dst_file} from {src_file}")
@@ -189,6 +306,23 @@ def refresh_snakemake_folder(project_dir_or_config, backup=True, verbose=1):
     runme = target / 'RUNME.sh'
     if runme.exists():
         runme.chmod(runme.stat().st_mode | 0o111)
+
+    # The new pipeline may need config keys (or cluster settings of rules) that did not exist when the project was
+    # created
+    keys_with_system_defaults = _get_snakemake_config_keys_with_system_defaults()
+    for fname, keys_to_skip in [('snakemake_config.yaml', keys_with_system_defaults), ('cluster_config.yaml', set())]:
+        dst_file, template_file = target / fname, src / fname
+        if not template_file.exists():
+            continue
+        template_config = load_config(template_file) or {}
+        project_config = load_config(dst_file) if dst_file.exists() else None
+        missing = {k: v for k, v in template_config.items()
+                   if (project_config is None or k not in project_config) and k not in keys_to_skip}
+        if missing:
+            _backup(dst_file)
+            edit_config(str(dst_file), missing, allow_empty_file=project_config is None)
+            if verbose >= 1:
+                print(f"Added missing keys to {dst_file} from the template: {list(missing)}")
     # Re-point the snakemake config at this project dir (preserves other keys)
     try:
         update_snakemake_config_path(str(project_dir))

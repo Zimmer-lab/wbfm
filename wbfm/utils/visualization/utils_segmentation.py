@@ -10,6 +10,7 @@ import pandas as pd
 import zarr
 from skimage.measure import regionprops
 
+from wbfm.utils.external.utils_zarr import zarr_reader_folder_or_zipstore
 from wbfm.utils.projects.finished_project_data import ProjectData
 from wbfm.utils.external.utils_neuron_names import int2name_neuron
 from wbfm.utils.general.high_performance_pandas import get_names_from_df
@@ -105,7 +106,7 @@ def create_spherical_segmentation(this_config, sphere_radius, DEBUG=False):
     with safe_cd(Path(this_config['project_path']).parent):
         # Get original segmentation, just for shaping
         seg_fname = seg_cfg['output_masks']
-        seg_masks = zarr.open(seg_fname)
+        seg_masks = zarr_reader_folder_or_zipstore(seg_fname)
 
         # Initialize the masks at 0
         out_fname = os.path.join("3-tracking", "segmentation_from_tracking.zarr")
@@ -278,7 +279,7 @@ def reindex_segmentation_only_training_data(cfg: ModularProjectConfig,
         segmentation_metadata = pickle_load_binary(fname)
 
         fname = segment_cfg.resolve_relative_path_from_config('output_masks')
-        masks = zarr.open(fname)
+        masks = zarr_reader_folder_or_zipstore(fname)
 
     logging.info("Convert dataframe to matches per frame")
     # NOTE: only works with updated tracklet dataframe

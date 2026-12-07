@@ -440,7 +440,6 @@ class ProjectData:
             tracking_cfg=tracking_cfg,
             training_cfg=training_cfg,
             z_to_xy_ratio=self.physical_unit_conversion.z_to_xy_ratio,
-            buffer_masks=zarr.zeros_like(self.raw_segmentation),
             to_setup_interactivity=self.set_up_tracklet_interactivity,
             logger=self.logger,
             verbose=self.verbose,
@@ -658,7 +657,6 @@ class ProjectData:
 
         # Read ahead of time because they may be needed for classes in the threading environment
         _ = obj.final_tracks
-        zarr_reader_readwrite = lambda fname: zarr.open(fname, mode='r+')
         cfg.logger.debug("Starting threads to read data...")
 
         with safe_cd(cfg.project_dir):
@@ -675,7 +673,7 @@ class ProjectData:
                 green_data = ex.submit(read_if_exists, green_dat_fname, zarr_reader_folder_or_zipstore).result()
                 red_traces = ex.submit(read_if_exists, red_traces_fname).result()
                 green_traces = ex.submit(read_if_exists, green_traces_fname).result()
-                raw_segmentation = ex.submit(read_if_exists, seg_fname_raw, zarr_reader_readwrite).result()
+                raw_segmentation = ex.submit(read_if_exists, seg_fname_raw, zarr_reader_folder_or_zipstore).result()
                 segmentation = ex.submit(read_if_exists, seg_fname, zarr_reader_folder_or_zipstore).result()
 
             if red_traces is not None:
@@ -1668,91 +1666,6 @@ class ProjectData:
         for pair, obj in frame_matches.items():
             matches = obj.modify_confidences_using_image_features(**opt)
             obj.final_matches = matches
-
-    def modify_segmentation_using_manual_correction(self, t=None, new_mask=None):
-        """
-        Modifies single segmentation, but does NOT update the disk, but rather a buffer zarr array in the
-        tracklet_annotator class
-
-        NOTE: will invalidate raw_frames and raw_matches if a new mask is created (not if one is just modified)
-
-        Parameters
-        ----------
-        t
-        new_mask
-
-        Returns
-        -------
-
-        """
-        if new_mask is None or t is None:
-            new_mask = self.tracklet_annotator.candidate_mask
-            t = self.tracklet_annotator.time_of_candidate
-        if new_mask is None:
-            self.logger.warning("Modification attempted, but no valid candidate mask exists; aborting")
-            self.logger.warning("HINT: if you produce a mask but then click different neurons, it invalidates the mask!")
-            self.logger.warning("===================================================================")
-            self.logger.warning("DID NOT SAVE ANYTHING!!!")
-            self.logger.warning("===================================================================")
-            return
-        if t is None:
-            self.logger.warning("Modification attempted, but no valid time exists; aborting")
-            self.logger.warning("===================================================================")
-            self.logger.warning("DID NOT SAVE ANYTHING!!!")
-            self.logger.warning("===================================================================")
-            return
-
-        affected_masks = self.tracklet_annotator.indices_of_original_neurons
-        if len(affected_masks) == 0:
-            self.logger.info("No saved affected masks found; this is fine if masks were changed manually")
-            this_seg = self.raw_segmentation[t, ...]
-            affected_ind = (this_seg - new_mask) != 0
-            affected_masks = np.hstack([np.unique(this_seg[affected_ind]),np.unique(new_mask[affected_ind])])
-
-        self.logger.info(f"Updating raw segmentation at t = {t}; affected masks={affected_masks}")
-        self.tracklet_annotator.modify_buffer_segmentation(t, new_mask)
-        # self.raw_segmentation[t, ...] = new_mask
-
-        self.logger.info(f"Updating metadata at t, but NOT writing to disk...")
-        red_volume = self.red_data[t, ...]
-        self.segmentation_metadata.modify_segmentation_metadata(t, new_mask, red_volume)
-
-        self.logger.info("Updating affected tracklets, but NOT writing to disk")
-        for m in affected_masks:
-            if m == 0:
-                continue
-            # Explicitly check to see if there actually was a tracklet before the segmentation was changed
-            # Note that this metadata refers to the old masks, even if the mask is deleted above
-            tracklet_name = self.tracklets_and_neurons_class.get_tracklet_from_segmentation_index(t, m)
-            if tracklet_name is not None:
-                self.tracklets_and_neurons_class.update_tracklet_metadata_using_segmentation_metadata(
-                    t, tracklet_name=tracklet_name, mask_ind=m, likelihood=1.0, verbose=1
-                )
-                self.logger.info(f"Updating {tracklet_name} corresponding to segmentation {m}")
-            else:
-                self.logger.info(f"No tracklet corresponding to segmentation {m}; not updated")
-        self.logger.debug("Segmentation and tracklet metadata modified successfully")
-
-    def modify_segmentation_on_disk_using_buffer(self):
-        """
-        Modifies single segmentation ON DISK using tracklet_annotator class
-
-        NOTE: invalidates raw_frames and raw_matches!!
-
-        See: modify_segmentation_using_manual_correction
-
-        """
-
-        if self.tracklet_annotator.segmentation_updated:
-            self.logger.info(f"Updating masks at t = {self.tracklet_annotator.t_buffer_masks}")
-            self.logger.warning(f"Invalidates raw_frames and raw_matches; if tracking is needed, re-run all steps after"
-                                f" segmentation")
-            for t in self.tracklet_annotator.t_buffer_masks:
-                self.raw_segmentation[t, ...] = self.tracklet_annotator.buffer_masks[t, ...]
-            return True
-        else:
-            self.logger.info("No segmentation changes to save")
-            return None
 
     def shade_axis_using_behavior(self, ax=None, plotly_fig=None, **kwargs):
         """
