@@ -653,13 +653,11 @@ def _reference_chunk(args):
 
 
 def build_registered_reference(video_fname: str, start: int, end: int, grid: TileGrid, shifts: np.ndarray,
-                               use: np.ndarray, n_workers: int = 12, chunk: int = 50, window: int = 10,
-                               return_chunks: bool = False):
+                               use: np.ndarray, n_workers: int = 12, chunk: int = 50, window: int = 10):
     """
-    Motion-corrected mean and max-of-window-means images in the reference frame.
-    shifts: (n_t, n_tiles, 3) with NaN for unusable tiles; use: (n_t, n_tiles) bool.
-    return_chunks: also return the weighted sums per chunk of volumes, [(t0, t1, sum, weight), ...], from which
-    references of parts of the recording are made without reading the video again (epoch_reference_mips).
+    Motion-corrected mean and max-of-window-means images in the reference frame (tile motion model): every tile of
+    every volume read at its shifted place, Hann-blended. shifts: (n_t, n_tiles, 3) with NaN for unusable tiles;
+    use: (n_t, n_tiles) bool. Returns mean (NaN where no tile contributed), max of window means, weight sum.
     """
     assert chunk % window == 0
     tiles = grid.tiles
@@ -667,11 +665,8 @@ def build_registered_reference(video_fname: str, start: int, end: int, grid: Til
     args = [(video_fname, a, min(a + chunk, end), tiles, shifts[a - start:min(a + chunk, end) - start],
              use[a - start:min(a + chunk, end) - start], window) for a in range(start, end, chunk)]
     acc, wacc, wmax = None, None, None
-    chunks = []
     with process_pool(n_workers) as ex:
-        for arg, (a, w, m) in zip(args, ex.map(_reference_chunk, args)):
-            if return_chunks:
-                chunks.append((arg[1], arg[2], a.copy(), w.copy()))
+        for a, w, m in ex.map(_reference_chunk, args):
             if acc is None:
                 acc, wacc, wmax = a, w, m
             else:
@@ -680,36 +675,7 @@ def build_registered_reference(video_fname: str, start: int, end: int, grid: Til
                 np.maximum(wmax, m, out=wmax)
     with np.errstate(invalid='ignore', divide='ignore'):
         mean = np.where(wacc > 0, acc / np.maximum(wacc, 1e-6), np.nan)
-    if return_chunks:
-        return mean, wmax, wacc, chunks
     return mean, wmax, wacc
-
-
-def epoch_reference_mips(chunks, start: int, end: int, epoch_volumes: int = 200, epoch_step: int = 100):
-    """
-    Max projections (over z) of the motion-corrected references of overlapping epochs of epoch_volumes volumes,
-    starting every epoch_step volumes, from the per-chunk sums of build_registered_reference(return_chunks=True).
-    A chunk belongs to an epoch if its middle lies in it. The epoch length is fixed in volumes, independent of the
-    recording length. Returns (epoch_starts, epoch_ends, mips (n_epochs, y, x)).
-    """
-    starts = list(range(start, max(end - epoch_volumes, start) + 1, epoch_step))
-    if starts[-1] + epoch_volumes < end:
-        starts.append(max(end - epoch_volumes, start))
-    ends = [min(a + epoch_volumes, end) for a in starts]
-    mips = []
-    for a, b in zip(starts, ends):
-        acc, w = None, None
-        inside = [c for c in chunks if a <= (c[0] + c[1]) / 2 < b]
-        if not inside:   # epoch shorter than a chunk: the chunk nearest to its middle
-            inside = [min(chunks, key=lambda c: abs((c[0] + c[1]) / 2 - (a + b) / 2))]
-        for t0, t1, c_acc, c_w in inside:
-            acc = c_acc.copy() if acc is None else acc + c_acc
-            w = c_w.copy() if w is None else w + c_w
-        with np.errstate(invalid='ignore', divide='ignore'):
-            mean = np.where(w > 0, acc / np.maximum(w, 1e-6), np.nan)
-        mean = np.nan_to_num(mean, nan=float(np.nanmedian(mean)) if np.isfinite(mean).any() else 0.0)
-        mips.append(mean.max(0))
-    return np.array(starts), np.array(ends), np.array(mips, dtype=np.float32)
 
 
 def _mask_boxes(centroids_yx, shape_yx, patch, offsets=None):
@@ -739,78 +705,6 @@ def _match(img_d, template, box, guess, R):
         return None, np.nan
     iy, ix = np.unravel_index(np.nanargmax(np.where(np.isfinite(res), res, -np.inf)), res.shape)
     return np.array([iy - R, ix - R], dtype=np.float64), float(res[iy, ix])
-
-
-def mask_offsets_per_epoch(ref_mip: np.ndarray, epoch_mips: np.ndarray, centroids_yx: np.ndarray, patch: int = 64,
-                           search_radius: int = 4, direct_match: float = 0.7, min_match: float = 0.5):
-    """
-    Where each mask's neighbourhood is in each epoch reference, relative to its place in the full reference (all in
-    the same motion-corrected frame; non-zero where the worm slowly deforms, which a per-tile shift does not follow).
-
-    Per mask: the epoch whose reference matches the full-reference patch best is the anchor. From there, epoch by
-    epoch in both directions, the offset is searched within +-search_radius px of the previous epoch's offset:
-        - with the full-reference patch as template, if it matches with NCC >= direct_match (no accumulation of
-          errors while the shape is unchanged)
-        - otherwise with the previous epoch's patch as template (neighbouring epochs overlap and look alike), if
-          NCC >= min_match
-        - otherwise the previous offset is kept.
-    Returns offsets (n_epochs, n_masks, 2) (y, x, integer px), quality (n_epochs, n_masks): NCC of the match used,
-    and link (n_epochs, n_masks) int8: how the place was found, EPOCH_DIRECT (matches the full reference, NCC >=
-    direct_match; the identity is certain), EPOCH_CHAINED (only via the neighbouring epoch) or EPOCH_KEPT (no match).
-    """
-    n_e, n_m = len(epoch_mips), len(centroids_yx)
-    R = search_radius
-    ref_d = dog2d(ref_mip)
-    ep_d = [dog2d(m) for m in epoch_mips]
-    boxes0, _ = _mask_boxes(centroids_yx, ref_mip.shape, patch)
-    offsets = np.zeros((n_e, n_m, 2))
-    quality = np.full((n_e, n_m), np.nan)
-    link = np.full((n_e, n_m), EPOCH_KEPT, dtype=np.int8)
-    for m in range(n_m):
-        y0, y1, x0, x1 = boxes0[m]
-        t_full = ref_d[y0:y1, x0:x1]
-        direct = [_match(ep_d[e], t_full, boxes0[m], (0, 0), R) for e in range(n_e)]
-        qs = np.array([q if np.isfinite(q) else -np.inf for _, q in direct])
-        e0 = int(np.argmax(qs))
-        if direct[e0][0] is not None and qs[e0] >= min_match:
-            offsets[e0, m], quality[e0, m] = direct[e0][0], qs[e0]
-            link[e0, m] = EPOCH_DIRECT if qs[e0] >= direct_match else EPOCH_CHAINED
-        for order in (range(e0 + 1, n_e), range(e0 - 1, -1, -1)):
-            prev = e0
-            for e in order:
-                o_prev = offsets[prev, m]
-                d_off, d_q = _match(ep_d[e], t_full, boxes0[m], o_prev, R)
-                if d_off is not None and d_q >= direct_match:
-                    offsets[e, m], quality[e, m] = o_prev + d_off, d_q
-                    link[e, m] = EPOCH_DIRECT
-                else:
-                    (bp,), (ap,) = _mask_boxes(centroids_yx[m:m + 1], ref_mip.shape, patch, o_prev[None])
-                    py0, py1, px0, px1 = bp
-                    t_prev = ep_d[prev][py0:py1, px0:px1]
-                    c_off, c_q = _match(ep_d[e], t_prev, boxes0[m], ap, R)
-                    if c_off is not None and c_q >= min_match:
-                        offsets[e, m], quality[e, m] = o_prev + c_off, c_q
-                        link[e, m] = EPOCH_CHAINED
-                    else:
-                        offsets[e, m] = o_prev
-                prev = e
-    return offsets, quality, link
-
-
-EPOCH_DIRECT, EPOCH_CHAINED, EPOCH_KEPT = 0, 1, 2
-
-
-def epoch_split_volumes(epoch_link: np.ndarray, epoch_starts: np.ndarray, epoch_ends: np.ndarray) -> list:
-    """
-    Per mask, the volumes at which its track should start a new tracklet because the identity across an epoch
-    boundary is not certain: either neighbouring epoch was not placed by a direct match to the full reference
-    (mask_offsets_per_epoch). The boundary is where the windows switch to the next epoch's template (halfway between
-    the epoch middles). The final tracks still join these tracklets; the splits mark where a human should check.
-    """
-    mid = (np.asarray(epoch_starts) + np.asarray(epoch_ends) - 1) / 2
-    bounds = np.ceil((mid[:-1] + mid[1:]) / 2).astype(int)
-    uncertain = (epoch_link[1:] != EPOCH_DIRECT) | (epoch_link[:-1] != EPOCH_DIRECT)   # (n_e - 1, n_m)
-    return [bounds[uncertain[:, m]].tolist() for m in range(epoch_link.shape[1])]
 
 
 def interpolate_shift_at(points_yx: np.ndarray, centers: np.ndarray, shifts_t: np.ndarray, quality_t: np.ndarray,
@@ -850,78 +744,47 @@ def fill_tile_shifts(shifts: np.ndarray, quality: np.ndarray, centers: np.ndarra
 
 def mask_shifts_per_window(mips: np.ndarray, window_starts: np.ndarray, window: int, ref_mip: np.ndarray,
                            centroids_yx: np.ndarray, tile_window_shifts: np.ndarray, centers: np.ndarray,
-                           active: np.ndarray, patch: int = 64, search_radius: int = 4, min_match: float = 0.3,
-                           epoch_mips: Optional[np.ndarray] = None, epoch_centers: Optional[np.ndarray] = None,
-                           epoch_offsets: Optional[np.ndarray] = None):
+                           active: np.ndarray, patch: int = 64, search_radius: int = 4, min_match: float = 0.3):
     """
-    Local refinement per mask, sequential in time: predict the mask's shift in each window as its previous shift plus
-    the local tile motion since the previous window, then search only within +-search_radius px of that prediction
-    for the best normalized match between a patch around the mask (DoG of the window-mean MIP) and the same patch of
-    the motion-corrected reference MIP. The small search radius prevents hopping to a neighbouring neuron in
-    periodic structures (e.g. the ventral cord); the fixed template prevents drift from accumulating.
-
-    Epoch templates (epoch_mips, epoch_centers, epoch_offsets from epoch_reference_mips / mask_offsets_per_epoch):
-    each window is matched against the reference of the epoch whose middle is nearest instead of the full reference,
-    with the template taken where the mask's neighbourhood is in that epoch (full-reference place + epoch offset).
-    The full reference averages all shapes of a slowly deforming worm; an epoch reference has the shape of its time.
-    A mask's shift then includes its epoch offset; identities are unchanged (one set of masks).
+    Local refinement per mask (tile motion model), sequential in time: predict the mask's shift in each window as its
+    previous shift plus the local tile motion since the previous window, then search only within +-search_radius px
+    of that prediction for the best normalized match between a patch around the mask (DoG of the window-mean MIP) and
+    the same patch of the motion-corrected reference MIP. The small search radius prevents hopping to a neighbouring
+    neuron in periodic structures (e.g. the ventral cord); the fixed template prevents drift from accumulating.
 
     Returns shifts (n_windows, n_masks, 2) and quality (n_windows, n_masks) (NCC of the patch after the shift).
     """
     n_w, n_m = len(window_starts), len(centroids_yx)
-    use_epochs = epoch_mips is not None
-    if use_epochs:
-        epoch_d = {}
-        wc = np.asarray(window_starts) + (window - 1) / 2
-        epoch_of_window = np.argmin(np.abs(wc[:, None] - np.asarray(epoch_centers)[None]), axis=1)
-    else:
-        epoch_of_window = np.zeros(n_w, dtype=int)
-        epoch_offsets = np.zeros((1, n_m, 2))
     shifts = np.full((n_w, n_m, 2), np.nan, dtype=np.float32)
     quality = np.full((n_w, n_m), np.nan, dtype=np.float32)
     R = search_radius
     tile_q = np.where(active[None], 1.0, np.nan) * np.ones(tile_window_shifts.shape[:2])
-    prev, prev_tiles, prev_e = None, None, None
-    templates, corr = None, None
-    # search regions are around the unmoved boxes: the guess p_box below already contains the template's offset
-    boxes0, _ = _mask_boxes(centroids_yx, ref_mip.shape, patch)
+    ref_d = dog2d(ref_mip)
+    boxes, _ = _mask_boxes(centroids_yx, ref_mip.shape, patch)
+    templates = [ref_d[y0:y1, x0:x1] for y0, y1, x0, x1 in boxes]
+    prev, prev_tiles = None, None
     for k, a in enumerate(window_starts):
-        e = int(epoch_of_window[k])
-        if e != prev_e:
-            if use_epochs:
-                if e not in epoch_d:
-                    epoch_d = {e: dog2d(epoch_mips[e])}   # one epoch at a time (windows are in time order)
-                img_d = epoch_d[e]
-            else:
-                img_d = dog2d(ref_mip)
-            boxes, applied = _mask_boxes(centroids_yx, ref_mip.shape, patch, epoch_offsets[e])
-            templates = [img_d[y0:y1, x0:x1] for y0, y1, x0, x1 in boxes]
-            # the template box is moved by `applied` (offset rounded and kept inside the image); the mask is at
-            # its epoch offset, so the found position is corrected by the difference
-            corr = epoch_offsets[e] - applied
         d = dog2d(mips[a:a + window].astype(np.float32).mean(0))
         s_tiles = np.where(active[:, None], tile_window_shifts[k], np.nan)
         pred_tiles, _ = interpolate_shift_at(centroids_yx, centers, s_tiles, tile_q[k])
         if prev is None:
-            pred = pred_tiles + epoch_offsets[e]
+            pred = pred_tiles
         else:
-            # Continuity: previous position of this mask plus the local motion of the tiles since then, plus the
-            # change of its epoch offset
-            step = pred_tiles - prev_tiles + (epoch_offsets[e] - epoch_offsets[prev_e])
-            pred = np.where(np.isnan(prev), pred_tiles + epoch_offsets[e], prev + step)
+            # Continuity: previous position of this mask plus the local motion of the tiles since then
+            pred = np.where(np.isnan(prev), pred_tiles, prev + (pred_tiles - prev_tiles))
         for m in range(n_m):
             p = pred[m]
             if np.isnan(p[0]):
                 continue
-            p_box = np.round(p - corr[m])
-            off, q = _match(d, templates[m], boxes0[m], p_box, R)
+            p_box = np.round(p)
+            off, q = _match(d, templates[m], boxes[m], p_box, R)
             if off is None:
-                shifts[k, m] = p_box + corr[m]
+                shifts[k, m] = p_box
                 continue
             # Weak matches (quiet neighbourhood) only follow the tiles
-            shifts[k, m] = p_box + off + corr[m] if q >= min_match else p_box + corr[m]
+            shifts[k, m] = p_box + off if q >= min_match else p_box
             quality[k, m] = q
-        prev, prev_tiles, prev_e = shifts[k].astype(np.float64), pred_tiles, e
+        prev, prev_tiles = shifts[k].astype(np.float64), pred_tiles
     return shifts, quality
 
 
@@ -1028,22 +891,22 @@ def remove_contact_voxels(masks: np.ndarray, max_loss: float = 0.5) -> np.ndarra
 def _propagate_chunk(args):
     out_fname, t0, t1, coords_list, labels, shifts, ok, shape, shifts_z, max_overlap_fraction, min_kept_fraction = args
     import zarr
-    z = zarr.open(out_fname, mode='r+')
+    z = zarr.open(out_fname, mode='r+') if out_fname is not None else None
     dropped = np.zeros((t1 - t0, len(labels)), dtype=bool)
     n_vox = np.zeros((t1 - t0, len(labels)), dtype=np.int64)
     for i, t in enumerate(range(t0, t1)):
         vol, dropped[i], n_vox[i] = place_masks_without_overlap(
             coords_list, labels, shifts[i], ok[i], shape, None if shifts_z is None else shifts_z[i],
             max_overlap_fraction=max_overlap_fraction, min_kept_fraction=min_kept_fraction)
-        z[t] = vol
+        if z is not None:
+            z[t] = vol
     return t0, dropped, n_vox
 
 
 def propagate_masks_to_zarr(masks_ref: np.ndarray, shifts: np.ndarray, ok: np.ndarray, out_fname: str,
                             start: int, n_total: int, n_workers: int = 12, chunk: int = 25,
                             shifts_z: Optional[np.ndarray] = None, max_overlap_fraction: float = 0.5,
-                            min_kept_fraction: float = 0.5, coords_list: Optional[list] = None,
-                            labels: Optional[list] = None):
+                            min_kept_fraction: float = 0.5):
     """
     Write a label video (n_total, z, y, x) where volume t contains every reference mask moved rigidly by
     shifts[t - start, m] (y, x) and, if given, shifts_z[t - start, m] planes (rounded); masks with ok == False are
@@ -1053,17 +916,17 @@ def propagate_masks_to_zarr(masks_ref: np.ndarray, shifts: np.ndarray, ok: np.nd
     Volumes outside [start, end) stay empty. Labels are the reference labels, identical in all volumes.
 
     Returns (overlap_dropped, n_voxels), both (n_t, n_masks): masks left out by these checks (use them to update
-    ok, e.g. for the tracks), and the number of voxels of each mask in each volume.
-    coords_list, labels: the masks as voxel coords (may overlap each other) and their labels, instead of masks_ref's
-    masks (masks_ref then only gives the volume shape).
+    ok, e.g. for the tracks), and the number of voxels of each mask in each volume. out_fname None: only these (no
+    label video is written).
     """
     import zarr
     from skimage.measure import regionprops
-    if coords_list is None:
-        props = regionprops(masks_ref)
-        labels = [p.label for p in props]
-        coords_list = [p.coords for p in props]
-    zarr.open(out_fname, mode='w', shape=(n_total,) + masks_ref.shape, chunks=(1,) + masks_ref.shape, dtype=np.uint16)
+    props = regionprops(masks_ref)
+    labels = [p.label for p in props]
+    coords_list = [p.coords for p in props]
+    if out_fname is not None:
+        zarr.open(out_fname, mode='w', shape=(n_total,) + masks_ref.shape, chunks=(1,) + masks_ref.shape,
+                  dtype=np.uint16)
     end = start + shifts.shape[0]
     sl = lambda a: slice(a - start, min(a + chunk, end) - start)
     args = [(out_fname, a, min(a + chunk, end), coords_list, labels, shifts[sl(a)], ok[sl(a)], masks_ref.shape,
@@ -1082,10 +945,9 @@ def run_reference_segmentation(video_fname: str, start: int, end: int, out_dir, 
                                stardist_model_name: str = 'students_and_lukas_3d_zarr', max_objects: int = 220,
                                window: int = 5, tile_size: int = 128, tile_stride: int = 64,
                                min_tile_quality: float = 0.7, min_mask_quality: float = 0.5, n_workers: int = 12,
-                               masks_out_fname: Optional[str] = None, tracks_out_fname: Optional[str] = None,
+                               masks_out_fname=None, tracks_out_fname: Optional[str] = None,
                                track_z: bool = True, z_block: int = 16, z_jump_penalty: float = 0.15,
                                max_overlap_fraction: float = 0.5, min_kept_fraction: float = 0.5,
-                               epoch_volumes: Optional[int] = None, epoch_step: int = 100,
                                motion_model: str = 'tiles', flow_slabs: int = 6, flow_mask_patch: int = 32,
                                flow_mask_search: int = 0, anchor: str = 'start', contact_gap: bool = False,
                                flow_chain: str = 'time', flow_refine: bool = False,
@@ -1095,17 +957,12 @@ def run_reference_segmentation(video_fname: str, start: int, end: int, out_dir, 
     Full segmentation-only pipeline (no tracking): motion map -> motion-corrected reference -> StarDist once ->
     per-mask refinement -> propagated label video (labels identical in all volumes, so it doubles as a tracking)
     and the matching final-tracks table. Intermediate results are saved in out_dir; the label video and tracks go to
-    masks_out_fname / tracks_out_fname (default: propagated_masks.zarr / tracks_propagated.h5 in out_dir).
+    masks_out_fname / tracks_out_fname (default: propagated_masks.zarr / tracks_propagated.h5 in out_dir;
+    masks_out_fname False: no label video, e.g. for the runs in segments, which are propagated again).
 
     track_z: also follow local z motion per tile (track_tiles_z) and move the masks in z; otherwise masks keep the
     reference planes. z_jump_penalty: cost of a z change per plane (see continuous_shift_path).
     max_overlap_fraction, min_kept_fraction: overlap / edge check of the moved masks (see place_masks_without_overlap).
-    epoch_volumes, epoch_step: if set (e.g. 200, 100), the masks are matched against references of overlapping epochs
-    (epoch_volumes long, every epoch_step volumes) instead of the full reference, to follow slow deformation
-    (mask_shifts_per_window), and tracklets are split where an epoch link is uncertain. Off by default: on two
-    recordings (2026-12-03) it did not place the masks better than the full reference (worse in ~58% of the
-    mask-windows where the two differ) and made the quality gate less selective; see
-    docs/plan_immobilized_segmentation.md.
     motion_model: 'tiles' (rigid xy tiles, track_tiles) or 'flow' (dense optical flow chained over the window means;
     utils_reference_segmentation_flow). With 'flow', the tile grid is still used for the per-volume quality (twitch
     flags, which volumes / regions go into the reference) and the z model, both from the flow of the full MIPs; the xy
@@ -1144,8 +1001,6 @@ def run_reference_segmentation(video_fname: str, start: int, end: int, out_dir, 
     from skimage.measure import regionprops
     if motion_model not in ('tiles', 'flow'):
         raise ValueError(f"motion_model must be 'tiles' or 'flow', not {motion_model}")
-    if motion_model == 'flow' and epoch_volumes:
-        raise NotImplementedError("epoch_volumes is not supported with motion_model='flow'")
     if anchor not in ('start', 'middle'):
         raise ValueError(f"anchor must be 'start' or 'middle', not {anchor}")
     if anchor != 'start' and motion_model != 'flow':
@@ -1220,23 +1075,15 @@ def run_reference_segmentation(video_fname: str, start: int, end: int, out_dir, 
 
     use = q_full >= min_tile_quality
     s3 = np.concatenate([z_full[..., None], s_full], axis=2)
-    # epochs are built from whole chunks of the reference pass: chunks no longer than the epoch step (multiple of 10)
-    chunk = 50 if not epoch_volumes else int(max(10, min(50, epoch_step) // 10 * 10))
+    chunk = 50
     if motion_model == 'flow':
         res = F.build_registered_reference_flow(video_fname, start, end, wflows if slabs is None else sflows, starts,
                                                 window, offsets, grid, use, z_tile_shifts=z_full if track_z else None,
                                                 n_workers=n_workers, chunk=chunk, slabs=slabs, z_interp=flow_z_interp)
     else:
-        res = build_registered_reference(video_fname, start, end, grid, s3, use, n_workers=n_workers, chunk=chunk,
-                                         return_chunks=bool(epoch_volumes))
+        res = build_registered_reference(video_fname, start, end, grid, s3, use, n_workers=n_workers, chunk=chunk)
     ref_mean, ref_wmax = res[0], res[1]
-    chunks = res[3] if epoch_volumes else None
     ref_mean = np.nan_to_num(ref_mean, nan=float(np.nanmedian(ref_mean)))
-    ep_starts, ep_ends = np.zeros(0, int), np.zeros(0, int)
-    if epoch_volumes:
-        ep_starts, ep_ends, ep_mips = epoch_reference_mips(chunks, start, end, epoch_volumes, epoch_step)
-        np.savez(out_dir / 'epoch_references.npz', starts=ep_starts, ends=ep_ends, mips=ep_mips)
-    del chunks
     np.save(out_dir / 'ref_mean.npy', ref_mean.astype(np.float32))
     np.save(out_dir / 'ref_wmax.npy', ref_wmax.astype(np.float32))
     if motion_model == 'flow':
@@ -1269,16 +1116,6 @@ def run_reference_segmentation(video_fname: str, start: int, end: int, out_dir, 
     cents = np.array([p.centroid[1:] for p in props])
     logging.info(f"{len(labels)} masks in the reference")
 
-    ep_kw, ep_off, ep_q = {}, np.zeros((0, len(labels), 2)), np.zeros((0, len(labels)))
-    ep_link = np.zeros((0, len(labels)), dtype=np.int8)
-    if epoch_volumes:
-        ep_off, ep_q, ep_link = mask_offsets_per_epoch(ref_mean.max(0), ep_mips, cents)
-        ep_kw = dict(epoch_mips=ep_mips, epoch_centers=(ep_starts + ep_ends - 1) / 2 - start, epoch_offsets=ep_off)
-        mag = np.linalg.norm(ep_off, axis=2)
-        logging.info(f"{len(ep_starts)} epoch references; mask offsets vs the full reference: median "
-                     f"{np.median(mag):.2f} px, 95th percentile {np.percentile(mag, 95):.2f} px, max {mag.max():.1f} px; "
-                     f"placed by a direct match {np.mean(ep_link == EPOCH_DIRECT):.3f}, chained "
-                     f"{np.mean(ep_link == EPOCH_CHAINED):.3f}, not matched {np.mean(ep_link == EPOCH_KEPT):.3f}")
     if motion_model == 'flow':
         feet = [np.unique(p.coords[:, 1:], axis=0) for p in props]
         mws, mwq = F.mask_shifts_from_flow(mips_c, starts, window, ref_mean.max(0), cents, feet, wflows,
@@ -1286,8 +1123,7 @@ def run_reference_segmentation(video_fname: str, start: int, end: int, out_dir, 
                                            slabs=slabs, mask_coords=[p.coords for p in props], nz=nz)
         del wflows, sflows
     else:
-        mws, mwq = mask_shifts_per_window(mips_c, starts, window, ref_mean.max(0), cents, ws, grid.centers, active,
-                                          **ep_kw)
+        mws, mwq = mask_shifts_per_window(mips_c, starts, window, ref_mean.max(0), cents, ws, grid.centers, active)
     wc = starts + (window - 1) / 2
     tt = np.arange(n_t)
     shifts = np.stack([np.stack([np.interp(tt, wc, mws[:, m, c]) for c in range(2)], -1)
@@ -1302,7 +1138,9 @@ def run_reference_segmentation(video_fname: str, start: int, end: int, out_dir, 
     # the per-volume quality that becomes the tracks' likelihood
     # z: from the tiles at the mask's xy position in the reference (the local z motion of that part of the worm)
     shifts_z = z_shifts_at(cents, z_full, grid.centers)
-    masks_out_fname = str(out_dir / 'propagated_masks.zarr') if masks_out_fname is None else str(masks_out_fname)
+    if masks_out_fname is None:
+        masks_out_fname = str(out_dir / 'propagated_masks.zarr')
+    masks_out_fname = None if masks_out_fname is False else str(masks_out_fname)
     masks_prop = masks
     if contact_gap:
         masks_prop = remove_contact_voxels(masks)
@@ -1320,8 +1158,7 @@ def run_reference_segmentation(video_fname: str, start: int, end: int, out_dir, 
                  f"{np.median(lost) if len(lost) else 0:.3f} (95th percentile {np.percentile(lost, 95) if len(lost) else 0:.3f})")
     np.savez(out_dir / 'mask_shifts.npz', labels=labels, centroids=cents, window_shifts=mws, window_quality=mwq,
              shifts=shifts, ok=ok, twitch=twitch, overlap=overlap, n_voxels=n_voxels, quality=mwq[nearest_w],
-             window=window, shifts_z=shifts_z, epoch_offsets=ep_off, epoch_quality=ep_q, epoch_link=ep_link,
-             epoch_starts=ep_starts, epoch_ends=ep_ends)
+             window=window, shifts_z=shifts_z)
     logging.info(f"Propagated {len(labels)} masks; present in {ok.mean():.3f} of mask-volumes")
     df_tracks = tracks_from_propagation(masks_prop, labels, shifts, ok, mwq[nearest_w], start, n_total,
                                         shifts_z=shifts_z, n_voxels=n_voxels)
@@ -1333,7 +1170,7 @@ def run_reference_segmentation(video_fname: str, start: int, end: int, out_dir, 
 
 def tracks_from_propagation(masks_ref: np.ndarray, labels: np.ndarray, shifts: np.ndarray, ok: np.ndarray,
                             quality: np.ndarray, start: int, n_total: int, shifts_z: Optional[np.ndarray] = None,
-                            n_voxels: Optional[np.ndarray] = None, centroids: Optional[dict] = None):
+                            n_voxels: Optional[np.ndarray] = None):
     """
     Final-tracks DataFrame (same layout as 3-tracking/postprocessing/combined_3d_tracks.h5) from propagated masks.
 
@@ -1345,17 +1182,16 @@ def tracks_from_propagation(masks_ref: np.ndarray, labels: np.ndarray, shifts: n
     Use together with the propagated label video as raw segmentation; the traces step then matches by index.
 
     shifts: (n_t, n_masks, 2) as (axis1, axis2); ok, quality: (n_t, n_masks).
-    centroids: label -> reference centroid (z, axis1, axis2), instead of masks_ref's (then n_voxels is required).
     """
     import pandas as pd
     from skimage.measure import regionprops
-    props = {} if centroids is not None else {p.label: p for p in regionprops(masks_ref)}
+    props = {p.label: p for p in regionprops(masks_ref)}
     n_t = shifts.shape[0]
     index = np.arange(n_total)
     cols, data = [], []
     for m, lab in enumerate(labels):
-        p = props.get(int(lab))
-        cz, c1, c2 = p.centroid if centroids is None else centroids[int(lab)]
+        p = props[int(lab)]
+        cz, c1, c2 = p.centroid
         valid = np.zeros(n_total, bool)
         valid[start:start + n_t] = ok[:, m]
         full = lambda v: np.concatenate([np.full(start, np.nan), v, np.full(n_total - start - n_t, np.nan)])
@@ -1425,8 +1261,8 @@ def write_reference_tracklets_using_config(project_cfg, df_tracks=None, check_fi
     Tracklets and tracklet matches for a `reference_propagation` project, so that the tracklet machinery (trace
     explorer GUI with tracklets, manual correction, 3b+update_after_manual_annotation.py) works although steps 2 and 3
     are skipped. One tracklet per neuron and run of volumes where its mask is present; it is split wherever the mask
-    is left out (mask_shifts.npz `ok` == False: twitches and poorly matched windows), and at epoch boundaries where
-    the mask's identity across the boundary is not certain (epoch_split_volumes). Every tracklet is matched to its
+    is left out (mask_shifts.npz `ok` == False: twitches and poorly matched windows), and, for runs in segments, at
+    every switch between runs (segment_split_volumes), so a human checks the links there. Every tracklet is matched to its
     neuron, so final tracks rebuilt from tracklets + matches equal the identity tracks.
 
     Called at the end of step 1; can be rerun on a finished project (only the step-1 outputs and the segmentation
@@ -1449,22 +1285,11 @@ def write_reference_tracklets_using_config(project_cfg, df_tracks=None, check_fi
         if check_final_tracks:
             _compare_with_final_tracks(project_cfg, df_tracks)
     metadata = DetectedNeurons(segment_cfg.resolve_relative_path_from_config('output_metadata'))
-    split_before = None
     from wbfm.utils.segmentation.util.utils_reference_segmentation_segments import segment_split_volumes
-    seg_splits = segment_split_volumes(reference_segmentation_dir(segment_cfg))
-    ms_fname = reference_segmentation_dir(segment_cfg) / 'mask_shifts.npz'
-    if seg_splits is not None:
-        split_before = seg_splits
+    split_before = segment_split_volumes(reference_segmentation_dir(segment_cfg))
+    if split_before is not None:
         project_cfg.logger.info(f"Segment-wise reference segmentation: tracklets split at every segment boundary "
-                                f"({len(next(iter(seg_splits.values()), []))} boundaries)")
-    elif ms_fname.exists():
-        ms = np.load(ms_fname)
-        if 'epoch_link' in ms.files and len(ms['epoch_starts']) > 1:
-            per_mask = epoch_split_volumes(ms['epoch_link'], ms['epoch_starts'], ms['epoch_ends'])
-            split_before = {f"neuron_{m + 1:03d}": v for m, v in enumerate(per_mask)}
-            n_split = sum(len(v) for v in per_mask)
-            project_cfg.logger.info(f"Splitting tracklets at {n_split} uncertain epoch boundaries "
-                                    f"({len(ms['epoch_starts']) - 1} boundaries x {len(per_mask)} masks)")
+                                f"({len(next(iter(split_before.values()), []))} boundaries)")
     df_tracklets, global2tracklet = tracklets_from_identity_tracks(df_tracks, metadata, split_before=split_before)
     return save_tracklets_and_matches_using_config(project_cfg, df_tracklets, global2tracklet)
 
@@ -1489,6 +1314,20 @@ def _compare_with_final_tracks(project_cfg, df_tracks) -> Optional[bool]:
     return same
 
 
+# Options of earlier versions that were removed: their only remaining behaviour (missing / null is fine too)
+REMOVED_PARAMS = dict(epoch_volumes=None, segment_mask_shapes='shared', segment_shared_overlap='reference',
+                      segment_link_gated=True, segment_blend_traces=True)
+
+
+def check_removed_params(params: dict):
+    """A ValueError if reference_segmentation_params asks for an option that was removed (rather than silently running
+    something else)."""
+    for key, kept in REMOVED_PARAMS.items():
+        v = params.get(key, None)
+        if v is not None and v != kept and not (kept is None and not v):
+            raise ValueError(f"reference_segmentation_params {key}: {v!r} is no longer supported (only {kept!r})")
+
+
 def segment_video_using_reference(preprocessing_cfg, segment_cfg, project_cfg, continue_from_frame=None,
                                   DEBUG: bool = False) -> None:
     """
@@ -1501,46 +1340,44 @@ def segment_video_using_reference(preprocessing_cfg, segment_cfg, project_cfg, c
     tracklet matches are written as well (`write_reference_tracklets_using_config`), for the GUI and manual
     correction.
 
-    Optional settings in segment_config, under `reference_segmentation_params` (defaults in brackets):
+    Optional settings in segment_config, under `reference_segmentation_params` (defaults in brackets). The defaults are
+    the final pipeline (2026-12-06, all 561 and 488 / 505 recordings): flow motion model, middle-anchored runs of 150
+    volumes overlapping by 150, adaptive time resolution, residual slab fields, contact gap. See the module docstring
+    for when the alternatives make sense.
         window [5], tile_size [128], tile_stride [64], min_tile_quality [0.7], min_mask_quality [0.5],
         n_workers [12], write_identity_tracks [True], track_z [True] (follow local z motion), z_block [16],
         z_jump_penalty [0.15] (cost per plane of a z change; see continuous_shift_path),
         max_number_of_objects [220] (masks kept in the reference; immobilized recordings including the tail),
-        max_overlap_fraction [0.5] (overlap check; see place_masks_without_overlap),
-        Defaults = the final pipeline (2026-12-06, all 561 and 488 / 505 recordings): flow motion model, middle-anchored
-        runs of 150 volumes overlapping by 150, adaptive time resolution, residual slab fields, contact gap.
-        motion_model ['flow'] (dense optical flow; 'tiles': rigid tiles, the first model; see
-        run_reference_segmentation), flow_slabs [6], flow_mask_patch [32], flow_mask_search [0],
+        max_overlap_fraction [0.5], min_kept_fraction [0.5] (overlap / edge check; see place_masks_without_overlap),
+        motion_model ['flow'] (dense optical flow; 'tiles': rigid tiles, cheaper, for near-rigid motion; needs
+        anchor 'start'; see run_reference_segmentation), flow_slabs [6], flow_mask_patch [32], flow_mask_search [0],
         anchor ['middle'] ('start': reference frame at the first window),
         contact_gap [True] (1-px gap between touching masks, see remove_contact_voxels),
-        flow_chain ['tree'] ('time': chain the window flows in time), flow_refine [True] (match every window
-        directly to the reference window after the chain; both only used when flow_adaptive_step is null, which always
-        uses tree + refine; see run_reference_segmentation),
         flow_adaptive_step [2.0] (time resolution adapted to the motion, single volumes where the field moves more
         than this many px between windows; null: fixed windows; see run_reference_segmentation),
+        flow_chain ['tree'] ('time': chain the window flows in time), flow_refine [True] (match every window
+        directly to the reference window after the chain; both only used when flow_adaptive_step is null, which always
+        uses tree + refine),
         flow_z_interp ['linear'] ('nearest': the reference takes the nearest plane for the z shifts instead of mixing
-        neighbouring planes; see run_reference_segmentation),
+        neighbouring planes),
         flow_slab_mode ['residual'] (slab fields = the common MIP field + a small per-slab residual against the
-        reference slab; 'chain': an independent chain per slab; see run_reference_segmentation),
+        reference slab; 'chain': an independent chain per slab),
         segment_volumes [150] (one reference per run of that many volumes, linked; null: one reference for the whole
         recording; see utils_reference_segmentation_segments), segment_overlap [150] (= segment_volumes: every volume
         is in two runs, which the traces step crossfades), segment_min_iou [0.3],
         segment_link_volumes [30] (overlap volumes used for the links, evenly spaced),
-        segment_link_reid [None] (e.g. ['superglue', 'barlow']: re-ID check of the links, see
-        utils_reference_segmentation_reid), segment_mask_shapes ['shared'] (one mask shape per neuron in all
-        segments; 'per_segment': each segment's own masks, the traces step at the segment switches),
-        segment_shared_overlap ['reference'] (conflicts of the shared shapes resolved in each segment's reference;
-        'volume': in each moved volume), segment_shared_max_dev [[1, 1, 1]] ((z, y, x) px: how far the continuous
-        placement of a shared shape may be from the segment's own mask before the mask is re-anchored on it),
-        segment_link_gated [True] (link IoU only over the volumes where both masks pass their run's gate),
+        segment_shared_max_dev [[1, 1, 1]] ((z, y, x) px: how far the continuous placement of a shared shape may be
+        from the segment's own mask before the mask is re-anchored on it),
         segment_shared_cut_overlaps [True] (cut the overlaps of the shared shapes in any segment from all segments),
-        segment_blend_traces [True] (shared masks over each whole run; the traces step crossfades the runs,
-        utils_reference_segmentation_segments.blend_segment_traces),
+        segment_link_reid [None] (e.g. ['superglue', 'barlow']: re-ID check of the links, see
+        utils_reference_segmentation_reid), segment_link_reid_barlow_networks [None] (paths of the Barlow networks'
+        resnet50.pth; default: the Zimmer lab networks, BARLOW_NETWORK_FOLDER),
         segment_carry_runs [0] (carry every neuron with the flow into up to this many runs on each side of the runs
         that segmented it, where the flow agrees with the neighbouring landmarks; carry_unlinked_masks),
         segment_carry_max_landmark_error [1.0] (px),
         segment_carry_rescue_prob [None] (e.g. 0.3: place a carried neuron on a StarDist object of the run's reference
         down to this probability where one lies at the carried place; stardist_candidates)
+    Removed options (REMOVED_PARAMS) are refused unless set to the behaviour that remains.
     postprocessing_params.max_number_of_objects is not used here: its default (180) is meant for moving recordings.
     """
     from pathlib import Path
@@ -1556,6 +1393,7 @@ def segment_video_using_reference(preprocessing_cfg, segment_cfg, project_cfg, c
     if sum_red_and_green:
         raise NotImplementedError("sum_red_and_green_channels is not supported for reference_propagation")
     params = segment_cfg.config.get('reference_segmentation_params', None) or {}
+    check_removed_params(params)
     max_objects = params.get('max_number_of_objects', 220) or 220
 
     preprocessing = project_cfg.get_preprocessing_class()
@@ -1591,8 +1429,6 @@ def segment_video_using_reference(preprocessing_cfg, segment_cfg, project_cfg, c
                   z_jump_penalty=params.get('z_jump_penalty', 0.15),
                   max_overlap_fraction=params.get('max_overlap_fraction', 0.5),
                   min_kept_fraction=params.get('min_kept_fraction', 0.5),
-                  epoch_volumes=params.get('epoch_volumes', None),
-                  epoch_step=params.get('epoch_step', 100),
                   motion_model=params.get('motion_model', 'flow') or 'flow',
                   flow_slabs=params.get('flow_slabs', 6),
                   flow_mask_patch=params.get('flow_mask_patch', 32),
@@ -1615,12 +1451,8 @@ def segment_video_using_reference(preprocessing_cfg, segment_cfg, project_cfg, c
                                                min_iou=float(params.get('segment_min_iou', 0.3)),
                                                link_volumes=params.get('segment_link_volumes', 30),
                                                link_reid=params.get('segment_link_reid', None),
-                                               mask_shapes=params.get('segment_mask_shapes', 'shared') or 'shared',
-                                               shared_overlap=params.get('segment_shared_overlap', 'reference') or 'reference',
                                                shared_max_dev=params.get('segment_shared_max_dev', None) or (1, 1, 1),
-                                               link_gated=bool(params.get('segment_link_gated', True)),
                                                shared_cut_overlaps=bool(params.get('segment_shared_cut_overlaps', True)),
-                                               blend_traces=bool(params.get('segment_blend_traces', True)),
                                                carry_runs=int(params.get('segment_carry_runs', 0) or 0),
                                                carry_kwargs=dict(max_landmark_error=float(params.get(
                                                    'segment_carry_max_landmark_error', 1.0)),

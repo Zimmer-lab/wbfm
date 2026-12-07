@@ -356,3 +356,17 @@ def test_gui_backend_and_corrections_flow_to_traces(refseg_project):
     for name in ['neuron_002', 'neuron_006']:
         pd.testing.assert_series_equal(traces[name], traces_before[name])
         pd.testing.assert_series_equal(seg_ids[name], seg_ids_before[name])
+
+
+def test_tracklets_split_before():
+    import pandas as pd
+    from wbfm.utils.tracklets.utils_identity_tracklets import tracklets_from_identity_tracks
+    n = 12
+    cols = pd.MultiIndex.from_product([['neuron_001', 'neuron_002'],
+                                       ['z', 'x', 'y', 'likelihood', 'raw_segmentation_id', 'volume']])
+    df = pd.DataFrame(1.0, index=np.arange(n), columns=cols)
+    df.loc[5, ('neuron_002', 'z')] = np.nan   # absent in volume 5
+    tr, g2t = tracklets_from_identity_tracks(df, split_before={'neuron_001': [4, 8], 'neuron_002': [5, 9]})
+    assert len(g2t['neuron_001']) == 3 and len(g2t['neuron_002']) == 3   # 0-3, 4-7, 8-11 / 0-4, 6-8, 9-11
+    runs = [tuple(np.flatnonzero(tr[t]['z'].notna().to_numpy())[[0, -1]]) for t in g2t['neuron_002']]
+    assert runs == [(0, 4), (6, 8), (9, 11)]

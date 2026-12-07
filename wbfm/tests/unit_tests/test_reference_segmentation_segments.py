@@ -3,7 +3,33 @@ import numpy as np
 import pytest
 
 from wbfm.utils.segmentation.util.utils_reference_segmentation_segments import (
-    link_masks, overlap_iou, run_reference_segmentation_in_segments, segment_bounds, segment_split_volumes)
+    link_masks, run_reference_segmentation_in_segments, segment_bounds, segment_split_volumes)
+
+
+def overlap_iou(masks_a, masks_b, volumes):
+    """
+    IoU between every label of label video masks_a and every label of masks_b, voxels summed over `volumes`, without
+    the gate (as the links were made before gated_overlap_iou; a reference for the tests). Returns (labels_a, labels_b, iou (len(labels_a), len(labels_b))).
+    """
+    inter, size_a, size_b = {}, {}, {}
+    for t in volumes:
+        a = np.asarray(masks_a[t]).ravel().astype(np.int64)
+        b = np.asarray(masks_b[t]).ravel().astype(np.int64)
+        for lab, n in zip(*np.unique(a[a > 0], return_counts=True)):
+            size_a[lab] = size_a.get(lab, 0) + n
+        for lab, n in zip(*np.unique(b[b > 0], return_counts=True)):
+            size_b[lab] = size_b.get(lab, 0) + n
+        both = (a > 0) & (b > 0)
+        if both.any():
+            pairs, n = np.unique(a[both] * 65536 + b[both], return_counts=True)
+            for p, c in zip(pairs, n):
+                inter[(p // 65536, p % 65536)] = inter.get((p // 65536, p % 65536), 0) + c
+    la, lb = np.array(sorted(size_a)), np.array(sorted(size_b))
+    ia, ib = {v: i for i, v in enumerate(la)}, {v: i for i, v in enumerate(lb)}
+    iou = np.zeros((len(la), len(lb)))
+    for (x, y), c in inter.items():
+        iou[ia[x], ib[y]] = c / (size_a[x] + size_b[y] - c)
+    return la, lb, iou
 
 
 def test_segment_bounds():
@@ -183,6 +209,8 @@ def test_middle_anchored_overlapping_segments(tmp_path, fake_stardist):
     assert bool(s['blend_traces']) and int(s['n_total']) == 40
     m1 = zarr.open(str(out / str(s['segment_masks'][1])), mode='r')
     assert all(np.asarray(m1[t]).max() > 0 for t in (10, 14, 25, 29))
+    # the runs' own label videos are not written (every run is propagated again with the shared shapes)
+    assert not (out / 'segment_00' / 'masks.zarr').exists() and (out / 'segment_00' / 'tracks.h5').exists()
 
 
 def test_shared_mask_shapes():
@@ -219,7 +247,7 @@ def test_shared_mask_shapes():
     out, _ = shared_mask_shapes([d, e, f], [np.array([1]), np.array([1, 2]), np.array([1])],
                              [g({1: 1}), g({1: 1, 2: 2}), g({1: 1})])
     assert (out[1] == 2).sum() == 27 and (out[1] == 1).sum() == 108 - 18 and set(np.unique(out[1])) == {0, 1, 2}
-    # the full placed shapes (return_shapes), before any conflict rule: the overlap is resolved in each moved volume
+    # the full placed shapes (return_shapes, for carrying neurons), before any conflict rule
     out2, shapes, _ = shared_mask_shapes([d, e, f], [np.array([1]), np.array([1, 2]), np.array([1])],
                                          [g({1: 1}), g({1: 1, 2: 2}), g({1: 1})], return_shapes=True)
     assert all(np.array_equal(o, o2) for o, o2 in zip(out, out2))
@@ -259,85 +287,29 @@ def test_shared_shapes_keep_mask_sizes_across_switches(tmp_path, fake_stardist):
     video = str(tmp_path / 'video.zarr')
     z = zarr.open(video, mode='w', shape=vols.shape, chunks=(1,) + vols.shape[1:], dtype=np.uint16)
     z[:] = vols.astype(np.uint16)
-    res = {}
-    for mode in ('per_segment', 'shared'):
-        out = tmp_path / mode
-        masks_fname, tracks = run_reference_segmentation_in_segments(
-            video, 0, 40, out, segment_volumes=10, overlap=10, n_workers=2, motion_model='flow', anchor='middle',
-            link_volumes=4, flow_slabs=0, mask_shapes=mode)
-        cuts = [int(r[0]) for r in np.load(out / 'segments.npz')['ranges'][1:]]
-        vol = tracks.xs('volume', axis=1, level=1)
-        d = [np.abs(vol.iloc[t] - vol.iloc[t - 1]).dropna() for t in cuts]
-        res[mode] = np.concatenate(d)
-        # voxels of each neuron present on both sides (the tracks' x / y are continuous and can differ by the
-        # rounding of the two runs' shifts even where the voxels are identical)
-        m = zarr.open(masks_fname, mode='r')
-        moved = []
-        for t in cuts:
-            a, b = np.asarray(m[t - 1]), np.asarray(m[t])
-            for lab in set(np.unique(a)) & set(np.unique(b)) - {0}:
-                moved.append(not np.array_equal(np.flatnonzero(a == lab), np.flatnonzero(b == lab)))
-        res[mode + '_moved'] = np.array(moved)
+    out = tmp_path / 'shared'
+    masks_fname, tracks = run_reference_segmentation_in_segments(
+        video, 0, 40, out, segment_volumes=10, overlap=10, n_workers=2, motion_model='flow', anchor='middle',
+        link_volumes=4, flow_slabs=0)
+    cuts = [int(r[0]) for r in np.load(out / 'segments.npz')['ranges'][1:]]
+    vol = tracks.xs('volume', axis=1, level=1)
+    changes = np.concatenate([np.abs(vol.iloc[t] - vol.iloc[t - 1]).dropna() for t in cuts])
+    # voxels of each neuron present on both sides (the tracks' x / y are continuous and can differ by the
+    # rounding of the two runs' shifts even where the voxels are identical)
+    m = zarr.open(masks_fname, mode='r')
+    moved = []
+    for t in cuts:
+        a, b = np.asarray(m[t - 1]), np.asarray(m[t])
+        for lab in set(np.unique(a)) & set(np.unique(b)) - {0}:
+            moved.append(not np.array_equal(np.flatnonzero(a == lab), np.flatnonzero(b == lab)))
     # (a few still change, as within a segment: the overlap check with neighbours differs from volume to volume)
-    assert len(res['shared']) > 100 and np.mean(res['shared'] > 0) < 0.03
-    assert np.mean(res['per_segment'] > 0) > 0.5    # the fake segmentation's masks differ between segments
-    # and they stay on the same voxels at the switches (a static synthetic worm), not so with per-segment masks
-    # (the few that move: re-anchored on their own mask, more than max_dev from the continuous placement)
-    assert np.mean(res['shared_moved']) < 0.06 and np.mean(res['per_segment_moved']) > 0.5
-
-
-def test_shared_shapes_overlap_resolved_per_volume(tmp_path):
-    """Full shared shapes, propagated with their overlaps: the overlap check of the moved volume decides, so a neuron's
-    voxels depend only on where it and its neighbours are in that volume, not on the segment's reference layout."""
-    from wbfm.utils.segmentation.util.utils_reference_segmentation_segments import propagate_shared_masks
-    import zarr
-    shape = (3, 20, 20)
-    n_t = 4
-    seg = tmp_path / 'segment_00'
-    seg.mkdir()
-    # neuron 1 (16 voxels) and neuron 2 (16), overlapping by 4 in the reference; neuron 2 moves away by 2 px at t >= 2
-    s1 = np.argwhere(np.pad(np.ones((1, 4, 4), bool), ((1, 1), (4, 12), (4, 12))))
-    s2 = s1 + np.array([0, 0, 3])
-    shifts = np.zeros((n_t, 2, 2))
-    shifts[2:, 1, 1] = 2
-    np.savez(seg / 'mask_shifts.npz', labels=np.array([1, 2]), shifts=shifts, ok=np.ones((n_t, 2), bool),
-             overlap=np.zeros((n_t, 2), bool), quality=np.ones((n_t, 2)))
-    np.savez(seg / 'motion.npz', start=0)
-    ref = np.zeros(shape, np.uint16)
-    out = str(tmp_path / 'm.zarr')
-    df = propagate_shared_masks(seg, ref, 0, n_t, n_t, out, n_workers=1, shapes={1: s1, 2: s2})
-    m = zarr.open(out, mode='r')
-    assert [(np.asarray(m[t]) == 1).sum() for t in range(n_t)] == [12, 12, 16, 16]
-    assert [(np.asarray(m[t]) == 2).sum() for t in range(n_t)] == [12, 12, 16, 16]
-    assert df[('neuron_001', 'volume')].tolist() == [12, 12, 16, 16]
-    assert abs(df[('neuron_002', 'x')].iloc[0] - 5.5) < 1e-9 and abs(df[('neuron_002', 'y')].iloc[3] - 10.5) < 1e-9
-
-
-def test_shared_shapes_with_a_gap_in_all_segments():
-    """gap_all_segments: a shape loses the voxels that touch or overlap a neighbour in any segment's layout, the same
-    voxels in every segment, so no two shapes touch in any segment."""
-    from scipy import ndimage
-    from wbfm.utils.segmentation.util.utils_reference_segmentation_segments import shared_mask_shapes
-    shape = (3, 20, 30)
-    a, b = np.zeros(shape, np.uint16), np.zeros(shape, np.uint16)
-    a[1, 4:8, 4:8] = 1
-    a[1, 4:8, 10:14] = 2         # 2 px apart in segment 0
-    a[1, 12:16, 20:24] = 3       # alone
-    b[1, 4:8, 4:8] = 1
-    b[1, 4:8, 8:12] = 2          # touching in segment 1
-    b[1, 12:16, 20:24] = 3
-    g = np.array([0, 1, 2, 3])
-    labs = [np.array([1, 2, 3]), np.array([1, 2, 3])]
-    out, shapes, _ = shared_mask_shapes([a, b], labs, [g, g], return_shapes=True, gap_all_segments=True)
-    # the touching column of each (in segment 1's layout) is cut, in both segments
-    assert [len(shapes[k][1]) for k in (0, 1)] == [12, 12] and [len(shapes[k][2]) for k in (0, 1)] == [12, 12]
-    assert [len(shapes[k][3]) for k in (0, 1)] == [16, 16]
-    for k in (0, 1):
-        img = np.zeros(shape, np.uint16)
-        for lab, c in shapes[k].items():
-            img[tuple(c.T)] = lab
-        grown = ndimage.grey_dilation(np.where(img == 1, 1, 0), footprint=np.ones((1, 3, 3)))
-        assert not np.any(grown.astype(bool) & (img == 2))
+    assert len(changes) > 100 and np.mean(changes > 0) < 0.03
+    # the fake segmentation's own masks differ between segments (each its own reference) ...
+    own = [np.load(out / f'segment_{k:02d}' / 'masks_ref.npy') for k in range(2)]
+    assert not np.array_equal(own[0] > 0, own[1] > 0)
+    # ... but the shared shapes stay on the same voxels at the switches (a static synthetic worm; the few that move:
+    # re-anchored on their own mask, more than max_dev from the continuous placement)
+    assert np.mean(moved) < 0.06
 
 
 def test_shared_shapes_overlaps_cut_in_all_segments():
@@ -379,8 +351,7 @@ def test_shared_shapes_with_the_gap_at_the_source():
 def test_gated_link_iou_ignores_volumes_a_run_has_lost(tmp_path):
     """Link IoU only over volumes where both masks pass their gate: where run b has lost the neuron (gate off), its
     misplaced mask does not dilute the IoU."""
-    from wbfm.utils.segmentation.util.utils_reference_segmentation_segments import (gated_overlap_iou, overlap_iou,
-                                                                                    ungated_masks)
+    from wbfm.utils.segmentation.util.utils_reference_segmentation_segments import gated_overlap_iou, ungated_masks
     shape = (3, 20, 20)
     ref = np.zeros(shape, np.uint16)
     ref[1, 5:9, 5:9] = 1
@@ -720,3 +691,22 @@ def test_cached_runs_are_checked(tmp_path):
         check_cached_run(d, run_provenance('v.zarr', 0, 300, dict(motion_model='flow', flow_chain='time')))
     with pytest.raises(ValueError, match='end'):
         check_cached_run(d, run_provenance('v.zarr', 0, 250, dict(motion_model='flow', flow_chain='tree')))
+    # runs saved before an option was removed: reused where the saved value is today's behaviour
+    write_run_provenance(d, run_provenance('v.zarr', 0, 300, dict(motion_model='flow', epoch_volumes=None,
+                                                                   epoch_step=100)))
+    check_cached_run(d, run_provenance('v.zarr', 0, 300, dict(motion_model='flow')))
+    write_run_provenance(d, run_provenance('v.zarr', 0, 300, dict(motion_model='flow', epoch_volumes=200)))
+    with pytest.raises(ValueError, match='epoch_volumes'):
+        check_cached_run(d, run_provenance('v.zarr', 0, 300, dict(motion_model='flow')))
+
+
+def test_removed_params_are_refused():
+    from wbfm.utils.segmentation.util.utils_reference_segmentation import check_removed_params
+    check_removed_params(dict(epoch_volumes=None, motion_model='flow'))
+    with pytest.raises(ValueError, match='epoch_volumes'):
+        check_removed_params(dict(epoch_volumes=200))
+    check_removed_params(dict(segment_mask_shapes='shared', segment_link_gated=True, segment_blend_traces=None))
+    for bad in (dict(segment_mask_shapes='per_segment'), dict(segment_shared_overlap='volume'),
+                dict(segment_link_gated=False), dict(segment_blend_traces=False)):
+        with pytest.raises(ValueError, match=next(iter(bad))):
+            check_removed_params(bad)

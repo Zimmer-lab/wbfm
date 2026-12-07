@@ -192,10 +192,8 @@ def test_flow_pipeline_keeps_masks_on_bent_blobs(tmp_path, fake_stardist):
     assert str(np.load(tmp_path / 'flow' / 'motion.npz')['motion_model']) == 'flow'
 
 
-def test_flow_with_epochs_is_refused(tmp_path):
+def test_unknown_motion_model_is_refused(tmp_path):
     from wbfm.utils.segmentation.util.utils_reference_segmentation import run_reference_segmentation
-    with pytest.raises(NotImplementedError):
-        run_reference_segmentation('unused', 0, 10, tmp_path, motion_model='flow', epoch_volumes=200)
     with pytest.raises(ValueError):
         run_reference_segmentation('unused', 0, 10, tmp_path, motion_model='affine')
 

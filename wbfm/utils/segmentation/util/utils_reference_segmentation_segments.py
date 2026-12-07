@@ -56,32 +56,6 @@ def segment_bounds(start: int, end: int, segment_volumes: int = 300, overlap: in
     return out
 
 
-def overlap_iou(masks_a, masks_b, volumes) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """
-    IoU between every label of label video masks_a and every label of masks_b, voxels summed over `volumes`.
-    Returns (labels_a, labels_b, iou (len(labels_a), len(labels_b))).
-    """
-    inter, size_a, size_b = {}, {}, {}
-    for t in volumes:
-        a = np.asarray(masks_a[t]).ravel().astype(np.int64)
-        b = np.asarray(masks_b[t]).ravel().astype(np.int64)
-        for lab, n in zip(*np.unique(a[a > 0], return_counts=True)):
-            size_a[lab] = size_a.get(lab, 0) + n
-        for lab, n in zip(*np.unique(b[b > 0], return_counts=True)):
-            size_b[lab] = size_b.get(lab, 0) + n
-        both = (a > 0) & (b > 0)
-        if both.any():
-            pairs, n = np.unique(a[both] * 65536 + b[both], return_counts=True)
-            for p, c in zip(pairs, n):
-                inter[(p // 65536, p % 65536)] = inter.get((p // 65536, p % 65536), 0) + c
-    la, lb = np.array(sorted(size_a)), np.array(sorted(size_b))
-    ia, ib = {v: i for i, v in enumerate(la)}, {v: i for i, v in enumerate(lb)}
-    iou = np.zeros((len(la), len(lb)))
-    for (x, y), c in inter.items():
-        iou[ia[x], ib[y]] = c / (size_a[x] + size_b[y] - c)
-    return la, lb, iou
-
-
 def ungated_masks(seg_dir, volumes, shape) -> dict:
     """
     Label volumes (in memory) of a segment's reference masks at the given absolute volumes, every mask moved by its
@@ -111,8 +85,8 @@ def ungated_masks(seg_dir, volumes, shape) -> dict:
 
 def gated_overlap_iou(seg_dir_a, seg_dir_b, volumes, shape, min_volumes: int = 3):
     """
-    IoU between the masks of two segment runs (ungated_masks) like overlap_iou, but per pair only over the volumes
-    where both masks pass their run's gate (mask_shifts.npz 'ok'): the mean of the per-volume IoU there (0 in those
+    IoU between the masks of two segment runs (ungated_masks), per pair only over the volumes where both masks pass
+    their run's gate (mask_shifts.npz 'ok'): the mean of the per-volume IoU there (0 in those
     volumes where they do not overlap); pairs with fewer than min_volumes such volumes get 0. Volumes where one run
     has lost the neuron (e.g. during a fast move, L24 worm6 at volume ~675, 2026-12-04) then do not dilute the IoU of
     a pair that matches everywhere else (that boundary: 99 -> 110 links, no link changed partner).
@@ -184,8 +158,8 @@ def link_masks(la, lb, iou, min_iou: float = 0.3):
 
 def shared_mask_shapes(refs: List[np.ndarray], labels_of: List[np.ndarray], global_of: List[np.ndarray],
                        switch_shifts: Optional[list] = None, max_dev: Tuple[int, int, int] = (1, 1, 1),
-                       contact_gap: bool = False, return_shapes: bool = False, gap_all_segments: bool = False,
-                       max_gap_loss: float = 0.5, cut_overlaps_all_segments: bool = False):
+                       contact_gap: bool = False, return_shapes: bool = False, max_gap_loss: float = 0.5,
+                       cut_overlaps_all_segments: bool = False):
     """
     Reference masks of every segment with one shape per global neuron: each segment's StarDist mask of a neuron is
     replaced by the neuron's shared shape (the mask with the median size among the segments the neuron is linked
@@ -212,26 +186,15 @@ def shared_mask_shapes(refs: List[np.ndarray], labels_of: List[np.ndarray], glob
     differently in the two references, and a gap (or conflict) computed in each reference took different voxels
     (worm1, 2026-12-04: voxel count of linked neurons > 5% different at the switches 25% with a gap per segment,
     8% with the gap at the source).
-    gap_all_segments: instead (use without contact_gap), cut from every shared shape the voxels that overlap or touch
-    another shape (in-plane 8-neighbourhood) in any segment's layout of the placed shapes, so the shape is the same in
-    all segments and has a gap to its neighbours in each of them. With the full shapes propagated (return_shapes) and
-    overlaps resolved per volume, a gap at the source only separates neighbours from the same source segment: shapes
-    from different sources touched, and rounding toggles of their shifts made the overlap check take voxels in some
-    volumes and not in others (worm13, 2026-12-04: big steps 2.0 -> 2.3 per neuron and 100 volumes). A shape that
-    would lose more than max_gap_loss of its voxels loses only the overlapping ones (or none, if those are also more).
-    cut_overlaps_all_segments: cut from every shared shape only the voxels it shares with another shape in any
-    segment's layout (same max_gap_loss rule), so the conflict rule takes the same voxels in every segment: with
+    cut_overlaps_all_segments: cut from every shared shape the voxels it shares with another shape in any segment's
+    layout (unless that is more than max_gap_loss of the shape), so the conflict rule takes the same voxels in every
+    segment: with
     conflicts resolved per segment, a neuron's voxel count changed at the switches for ~45% of the linked neurons
     (worm13), because each segment's layout makes different shapes overlap.
     refs: masks_ref of each segment; labels_of[k]: its labels; global_of[k][label]: global neuron of each label.
     Returns the new masks (one per segment) and the number of neurons placed by continuity / by their own mask.
     return_shapes: also return (second) the full placed shape of every label in every segment (dict label -> voxel
-    coords, inside the volume), before any conflict rule: to propagate these and resolve overlaps in each moved volume
-    instead (propagate_shared_masks with shapes). The conflicts in the reference depend on the segment's layout
-    (neighbours placed on their own masks sit differently in each segment), so the reference masks above still change
-    their voxel count at the switches (worm13, 2026-12-04: 45% of linked neurons; 111 of the 138 trace steps > 5% at
-    the switches); in the moved volumes, neurons placed continuously land on the same voxels on both sides of a switch,
-    and so do their overlaps.
+    coords, inside the volume), before any conflict rule (used to carry neurons into other runs, carry_unlinked_masks).
     """
     from skimage.measure import regionprops
     if contact_gap:
@@ -286,38 +249,19 @@ def shared_mask_shapes(refs: List[np.ndarray], labels_of: List[np.ndarray], glob
             rows[int(lab)] = np.flatnonzero(keep)
         return idx, rows
 
-    if gap_all_segments or cut_overlaps_all_segments:
-        # cut from each shape the voxels that overlap or touch (in-plane 8-neighbourhood) another shape in any
-        # segment's layout: the same shape everywhere, with a gap to its neighbours in every segment
-        from scipy import ndimage
-        fp = np.zeros((3, 3, 3), dtype=bool)
-        fp[1] = True
-        cut = {g: np.zeros(len(sh), dtype=bool) for g, sh in shape_of.items()}
+    if cut_overlaps_all_segments:
+        # cut from each shape the voxels it shares with another shape in any segment's layout: the same shape
+        # everywhere
         over = {g: np.zeros(len(sh), dtype=bool) for g, sh in shape_of.items()}
         for k, labs in enumerate(labels_of):
             idx, rows = placed(k)
-            size = refs[k].size
-            claims = np.zeros(size, dtype=np.uint16)
+            claims = np.zeros(refs[k].size, dtype=np.uint16)
             for ii in idx.values():
                 claims[ii] += 1
-            big = np.iinfo(np.uint16).max
-            img = np.zeros(size, dtype=np.uint16)
             for lab, ii in idx.items():
-                img[ii] = lab
-            img[claims > 1] = big
-            img = img.reshape(refs[k].shape)
-            hi = ndimage.maximum_filter(img, footprint=fp).ravel()
-            lo = ndimage.minimum_filter(np.where(img == 0, big, img), footprint=fp).ravel()
-            for lab, ii in idx.items():
-                g = int(global_of[k][lab])
-                shared = claims[ii] > 1
-                touch = shared | (hi[ii] != lab) | (lo[ii] != lab) if gap_all_segments else shared
-                cut[g][rows[lab][touch]] = True
-                over[g][rows[lab][shared]] = True
+                over[int(global_of[k][lab])][rows[lab][claims[ii] > 1]] = True
         for g in shape_of:
-            if cut[g].sum() <= max_gap_loss * len(shape_of[g]):
-                shape_of[g] = shape_of[g][~cut[g]]
-            elif over[g].sum() <= max_gap_loss * len(shape_of[g]):
+            if over[g].sum() <= max_gap_loss * len(shape_of[g]):
                 shape_of[g] = shape_of[g][~over[g]]
 
     out, full = [], []
@@ -367,13 +311,11 @@ def rounded_shifts_at(seg_dir, t: int) -> dict:
 
 def propagate_shared_masks(seg_dir, masks_ref: np.ndarray, start: int, end: int, n_total: int, out_fname: str,
                            n_workers: int = 12, max_overlap_fraction: float = 0.5, min_kept_fraction: float = 0.5,
-                           shapes: Optional[dict] = None, extra: Optional[dict] = None):
+                           extra: Optional[dict] = None):
     """
     Propagate a segment's masks_ref with new shapes (shared_mask_shapes) over volumes [start, end) of its run, with
     the run's saved per-mask shifts and gate (mask_shifts.npz: the gate before the overlap check, which is redone for
     the new shapes). Writes the label video to out_fname; returns the tracks (as tracks_from_propagation).
-    shapes: label -> voxel coords (may overlap each other); if given, these are propagated instead of masks_ref's
-    masks, so overlaps are resolved only in the moved volumes (place_masks_without_overlap).
     extra: masks added to the run after its own propagation (carried masks, carried_mask_motion): dict with labels
     (all larger than the run's own), and for the whole run shifts (n_t, n, 2), shifts_z (n_t, n), ok (n_t, n),
     quality (n_t, n); appended to the saved ones (masks_ref must contain these labels too).
@@ -394,13 +336,7 @@ def propagate_shared_masks(seg_dir, masks_ref: np.ndarray, start: int, end: int,
         if 'shifts_z' in ms and ms['shifts_z'].ndim == 2:
             ms['shifts_z'] = np.concatenate([ms['shifts_z'], extra['shifts_z']], axis=1)
     labels = ms['labels']
-    if shapes is None:
-        assert [p.label for p in regionprops(masks_ref)] == [int(l) for l in labels], "every label must stay present"
-        coords_list, centroids = None, None
-    else:
-        assert sorted(shapes) == [int(l) for l in labels], "every label needs a shape"
-        coords_list = [shapes[int(l)] for l in labels]
-        centroids = {int(l): shapes[int(l)].mean(0) for l in labels}
+    assert [p.label for p in regionprops(masks_ref)] == [int(l) for l in labels], "every label must stay present"
     sl = slice(start - t0, end - t0)
     shifts = ms['shifts'][sl]
     ok = (ms['ok'] | ms['overlap'])[sl]   # the overlap check only ever removed masks that the gate kept
@@ -408,10 +344,9 @@ def propagate_shared_masks(seg_dir, masks_ref: np.ndarray, start: int, end: int,
     shifts_z = shifts_z[sl] if shifts_z is not None and shifts_z.ndim == 2 else None
     overlap, n_vox = propagate_masks_to_zarr(masks_ref, shifts, ok, out_fname, start, n_total, n_workers=n_workers,
                                              shifts_z=shifts_z, max_overlap_fraction=max_overlap_fraction,
-                                             min_kept_fraction=min_kept_fraction, coords_list=coords_list,
-                                             labels=None if shapes is None else [int(l) for l in labels])
+                                             min_kept_fraction=min_kept_fraction)
     return tracks_from_propagation(masks_ref, labels, shifts, ok & ~overlap, ms['quality'][sl], start, n_total,
-                                   shifts_z=shifts_z, n_voxels=n_vox, centroids=centroids)
+                                   shifts_z=shifts_z, n_voxels=n_vox)
 
 
 class RunFlow:
@@ -903,6 +838,8 @@ def code_version() -> str:
 
 # run_reference_segmentation arguments that do not change a run's result
 _PROVENANCE_IGNORED = {'n_workers'}
+# arguments that were removed, with the value (as saved) that equals today's behaviour (None: any value)
+_PROVENANCE_REMOVED = {'epoch_volumes': 'None', 'epoch_step': None}
 
 
 def run_provenance(video_fname: str, start: int, end: int, kwargs: dict) -> dict:
@@ -922,7 +859,8 @@ def check_cached_run(seg_dir, prov: dict):
     """
     A segment run is reused only if it was made with the same video, volume range and parameters (run_params.json);
     otherwise a ValueError (delete the segment folder to recompute). Runs from before run_params.json existed are
-    reused with a warning. Why (2026-12-05 review): rerunning a project with another motion model in place silently
+    reused with a warning. Arguments that were removed since are ignored where their saved value is today's behaviour
+    (_PROVENANCE_REMOVED). Why (2026-12-05 review): rerunning a project with another motion model in place silently
     kept the old runs.
     """
     import json
@@ -931,6 +869,11 @@ def check_cached_run(seg_dir, prov: dict):
         logging.warning(f"Reusing the cached run {seg_dir} without run_params.json: its parameters cannot be checked")
         return
     old = json.load(open(f))
+    params = dict(old.get('params') or {})
+    for k, same in _PROVENANCE_REMOVED.items():
+        if k in params and k not in prov['params'] and (same is None or params[k] == same):
+            del params[k]
+    old['params'] = params
     diff = {k: (old.get(k), prov[k]) for k in ('video', 'start', 'end', 'params') if old.get(k) != prov[k]}
     if diff:
         if 'params' in diff:
@@ -947,38 +890,34 @@ def run_reference_segmentation_in_segments(video_fname: str, start: int, end: in
                                            masks_out_fname: Optional[str] = None,
                                            tracks_out_fname: Optional[str] = None, n_workers: int = 12,
                                            link_volumes: Optional[int] = 30, link_reid: Optional[List[str]] = None,
-                                           reid_kwargs: Optional[dict] = None, mask_shapes: str = 'shared',
-                                           shared_overlap: str = 'reference', shared_max_dev=(1, 1, 1),
-                                           link_gated: bool = True, shared_cut_overlaps: bool = True,
-                                           blend_traces: bool = True, carry_runs: int = 0,
+                                           reid_kwargs: Optional[dict] = None, shared_max_dev=(1, 1, 1),
+                                           shared_cut_overlaps: bool = True, carry_runs: int = 0,
                                            carry_kwargs: Optional[dict] = None, **kwargs):
     """
     See the module docstring. kwargs go to run_reference_segmentation (e.g. max_objects, track_z, motion_model,
     anchor). link_volumes: at most this many (evenly spaced) overlap volumes are used for the IoU.
     link_reid: re-ID methods ('superglue', 'barlow') that check / complete the IoU links
     (utils_reference_segmentation_reid.reid_links_between_segments; reid_kwargs go there); None: IoU only.
-    mask_shapes: 'shared' (default): every global neuron has one mask shape in all segments (shared_mask_shapes; the
-    stitched volumes are propagated again with it, saved as segment_XX/masks_shared.zarr, masks_ref_shared.npy);
-    'per_segment': each segment's own StarDist masks (the traces step where the output switches segments).
-    shared_overlap: 'reference' (default): conflicts of the shared shapes resolved in each segment's reference (with
-    contact_gap: the gap cut in each shape's source layout); 'volume': the full shapes are propagated and overlaps
-    resolved in each moved volume (with contact_gap: gap_all_segments). worm13, 2026-12-04 (red traces, large steps
-    per neuron and 100 volumes): reference 2.02, volume 2.34 (overlaps of shapes from different sources flicker with
-    the rounding of the shifts: area changes in 8.6% of mask-volumes vs 5.1%), volume + gap_all_segments 2.98 (the
-    flicker is gone, 0.4%, but the masks are 13% smaller and their 1-px moves change the sums more), even though the
-    voxel counts change less at the switches.
+    Every global neuron has one mask shape in all segments (shared_mask_shapes), with conflicts resolved in each
+    segment's reference (with contact_gap: the gap cut in each shape's source layout); each run is propagated again
+    with these shapes over its whole run (segment_XX/masks_shared.zarr, masks_ref_shared.npy), and segments.npz is
+    marked so that the traces step crossfades the runs (blend_segment_traces) instead of switching at one volume. The
+    runs' own label videos (with their StarDist masks) are not written. Variants that were measured and dropped
+    (worm13 / worm1 / L24 worm6, 2026-12-04 / 05): each segment's own StarDist masks (the traces stepped where the
+    output switched segments: median 4 - 5% of the summed intensity, p90 14 - 19%); the full shapes propagated with
+    their overlaps resolved per moved volume (large steps per neuron and 100 volumes 2.34 instead of 2.02: overlaps of
+    shapes from different sources flicker with the rounding of the shifts); switching runs at one volume instead of
+    the crossfade (11.8% instead of 0.9% of the neurons step > 5% at each switch); link IoU over all link volumes
+    instead of the gated ones (fewer links, none better).
     shared_max_dev: (z, y, x) how far the continuous placement may be from a segment's own mask (shared_mask_shapes).
     shared_cut_overlaps: cut the voxels each shared shape overlaps another one in any segment from it in all segments
     (shared_mask_shapes cut_overlaps_all_segments). worm13 / L24 worm6, 2026-12-04: trace steps > 5% at the switches
     138 -> 104 / 171 -> 131 (of ~870 neurons x switches), simultaneous step events 2 -> 0 / 7 -> 7; masks 5-6%
     smaller, large steps of the same neurons +1% / +2.5%.
-    link_gated: link IoU only over the volumes where both masks pass their gate (gated_overlap_iou); else overlap_iou
-    of the ungated masks over all link volumes.
-    blend_traces: propagate each segment's shared masks over its whole run (not only its stitched range), and mark
-    segments.npz so that the traces step crossfades the runs (blend_segment_traces) instead of switching at one volume.
+    Links: IoU only over the volumes where both masks pass their gate (gated_overlap_iou).
     carry_runs: carry every neuron with the flow into the runs (up to this many away from the nearest one that
     segmented it) that did not segment it (carry_unlinked_masks; carry_kwargs go there), so the identity continues
-    there instead of ending; 0: off. Needs mask_shapes 'shared' and shared_overlap 'reference'. Carried masks are saved
+    there instead of ending; 0: off. Carried masks are saved
     as segments.npz carried_XX (label, global neuron, hops). Before carrying, identities on either side of runs that
     lack the neuron are joined (link_across_gaps, over up to carry_runs runs; carry_kwargs gap_links=False: not),
     saved as segments.npz gap_links (the joined identities, as renumbered). carry_kwargs rescue_prob (e.g. 0.3): place a carried neuron on a
@@ -997,20 +936,18 @@ def run_reference_segmentation_in_segments(video_fname: str, start: int, end: in
     ranges = stitch_ranges(bounds, anchor)
     logging.info(f"Reference segmentation in {len(bounds)} segments: {[(b[0], b[1]) for b in bounds]}")
 
-    seg_dirs, seg_masks, seg_tracks = [], [], []
+    seg_dirs = []
     for k, (ca, cb, ra, rb) in enumerate(bounds):
         d = out_dir / f'segment_{k:02d}'
         prov = run_provenance(video_fname, ra, rb, kwargs)
         if (d / 'tracks.h5').exists():
             check_cached_run(d, prov)
         else:
+            # the run's own label video is not needed: every run is propagated again with the shared shapes
             run_reference_segmentation(video_fname, ra, rb, d, n_total=n_total, n_workers=n_workers,
-                                       masks_out_fname=str(d / 'masks.zarr'), tracks_out_fname=str(d / 'tracks.h5'),
-                                       **kwargs)
+                                       masks_out_fname=False, tracks_out_fname=str(d / 'tracks.h5'), **kwargs)
             write_run_provenance(d, prov)
         seg_dirs.append(d)
-        seg_masks.append(str(d / 'masks.zarr'))
-        seg_tracks.append(pd.read_hdf(d / 'tracks.h5'))
 
     # Links between neighbouring segments, and a global neuron for every (segment, label)
     labels_of = [np.load(d / 'mask_shifts.npz')['labels'] for d in seg_dirs]
@@ -1025,11 +962,7 @@ def run_reference_segmentation_in_segments(video_fname: str, start: int, end: in
         # the overlap volumes: start of run k .. end of run k-1
         shared = link_volume_subset(range(bounds[k][2], bounds[k - 1][3]), link_volumes)
         vol_shape = np.load(seg_dirs[k] / 'masks_ref.npy', mmap_mode='r').shape
-        if link_gated:
-            la, lb, iou = gated_overlap_iou(seg_dirs[k - 1], seg_dirs[k], shared, vol_shape)
-        else:
-            la, lb, iou = overlap_iou(ungated_masks(seg_dirs[k - 1], shared, vol_shape),
-                                      ungated_masks(seg_dirs[k], shared, vol_shape), shared)
+        la, lb, iou = gated_overlap_iou(seg_dirs[k - 1], seg_dirs[k], shared, vol_shape)
         links = link_masks(la, lb, iou, min_iou)
         if link_reid:
             from wbfm.utils.segmentation.util.utils_reference_segmentation_reid import reid_links_between_segments
@@ -1053,85 +986,74 @@ def run_reference_segmentation_in_segments(video_fname: str, start: int, end: in
                      f"{len(labels_of[k]) - len(links)} new neurons")
 
     carry_info = {}
-    if carry_runs and mask_shapes != 'shared':
-        raise ValueError("carry_runs needs mask_shapes 'shared'")
-    if mask_shapes == 'shared':
-        refs = [np.load(d / 'masks_ref.npy') for d in seg_dirs]
-        # switch volume between k - 1 and k: the first stitched volume of k (or the one before, if k - 1's run does
-        # not reach it); both runs must have shifts there
-        switch = [None]
-        for k in range(1, len(seg_dirs)):
-            t = int(ranges[k][0])
-            t = t if t < bounds[k - 1][3] else t - 1
-            switch.append((rounded_shifts_at(seg_dirs[k - 1], t), rounded_shifts_at(seg_dirs[k], t)))
-        new_refs, shapes, (n_chained, n_own) = shared_mask_shapes(
-            refs, labels_of, global_of, switch_shifts=switch, return_shapes=True,
-            contact_gap=bool(kwargs.get('contact_gap', False)) and shared_overlap != 'volume',
-            gap_all_segments=bool(kwargs.get('contact_gap', False)) and shared_overlap == 'volume',
-            max_dev=tuple(int(v) for v in shared_max_dev), cut_overlaps_all_segments=shared_cut_overlaps)
-        if shared_overlap not in ('volume', 'reference'):
-            raise ValueError(f"shared_overlap must be 'volume' or 'reference', not {shared_overlap!r}")
-        logging.info(f"Shared mask shapes: {n_chained} masks placed continuously at the switches, {n_own} on their own "
-                     f"mask")
-        n_changed = sum(int((a != b).sum()) for a, b in zip(refs, new_refs))
-        logging.info(f"Shared mask shapes: {n_changed} of {sum(r.size for r in refs)} reference voxels changed")
-        extras = [None] * len(seg_dirs)
-        if carry_runs and len(seg_dirs) > 1:
-            if shared_overlap != 'reference':
-                raise ValueError("carry_runs needs shared_overlap 'reference'")
-            ck = dict(carry_kwargs or {})
-            if ck.pop('gap_links', True):
-                joined = link_across_gaps(seg_dirs, bounds, ranges, labels_of, global_of, shapes,
-                                          max_runs=int(carry_runs))
-                # renumber 1..n (the joined identities leave gaps); gap_links: the new numbers of the joined ones
-                used = sorted({int(global_of[k][lab]) for k in range(len(seg_dirs)) for lab in labels_of[k]})
-                renum = np.zeros(n_global + 1, dtype=np.int64)
-                renum[used] = np.arange(1, len(used) + 1)
-                for k in range(len(seg_dirs)):
-                    global_of[k] = renum[global_of[k]]
-                n_global = len(used)
-                carry_info['gap_links'] = np.array(sorted(int(renum[keep]) for keep, _ in joined), dtype=np.int64)
-                logging.info(f"Linked across runs that lack the neuron: {len(joined)} identities joined")
-            rescue_prob = ck.pop('rescue_prob', None)
-            if rescue_prob:
-                model = None
-                if not all((d / 'candidates.npz').exists() for d in seg_dirs):
-                    from wbfm.utils.segmentation.util.utils_pipeline import initialize_stardist_model
-                    model = initialize_stardist_model(kwargs.get('stardist_model_name', 'students_and_lukas_3d_zarr'),
-                                                      verbose=0)
-                ck['candidates'] = [stardist_candidates(d, prob_thresh=float(rescue_prob), model=model)
-                                    for d in seg_dirs]
-            carried, stats = carry_unlinked_masks(seg_dirs, bounds, ranges, labels_of, global_of, shapes, new_refs,
-                                                  max_runs=int(carry_runs), **ck)
-            for k, c in enumerate(carried):
-                if not c['labels']:
-                    continue
-                extras[k] = dict(labels=np.array(c['labels']), **carried_mask_motion(
-                    seg_dirs[k], c['coords'], min_mask_quality=kwargs.get('min_mask_quality', 0.5)))
-                labels_of[k] = np.concatenate([labels_of[k], np.array(c['labels'], dtype=labels_of[k].dtype)])
-                g = np.zeros(int(max(c['labels'])) + 1, dtype=np.int64)
-                g[:len(global_of[k])] = global_of[k]
-                g[np.array(c['labels'])] = c['globals']
-                global_of[k] = g
-                carry_info[f'carried_{k:02d}'] = np.array([c['labels'], c['globals'], c['hops'], c['rescued']],
-                                                          dtype=np.int64).T
-            logging.info(f"Carried masks: {stats['carried']} placed ({[len(c['labels']) for c in carried]} per run; "
-                         f"{stats['rescued']} on a StarDist object below its threshold), "
-                         f"{stats['refused']} hops refused (landmarks disagree with the flow, or no volume), "
-                         f"{stats['crowded']} not placed (< half of the shape free); landmark median errors "
-                         f"{ {k: round(v, 2) for k, v in stats['landmarks_median_error'].items()} } px")
-        for k, (ca, cb) in enumerate(ranges):
-            d = seg_dirs[k]
-            np.save(d / 'masks_ref_shared.npy', new_refs[k])
-            seg_masks[k] = str(d / 'masks_shared.zarr')
-            pa, pb = (int(bounds[k][2]), int(bounds[k][3])) if blend_traces else (ca, cb)
-            seg_tracks[k] = propagate_shared_masks(
-                d, new_refs[k], pa, pb, n_total, seg_masks[k], n_workers=n_workers,
-                max_overlap_fraction=kwargs.get('max_overlap_fraction', 0.5),
-                min_kept_fraction=kwargs.get('min_kept_fraction', 0.5),
-                shapes=shapes[k] if shared_overlap == 'volume' else None, extra=extras[k])
-    elif mask_shapes != 'per_segment':
-        raise ValueError(f"mask_shapes must be 'shared' or 'per_segment', not {mask_shapes!r}")
+    # Shared mask shapes
+    refs = [np.load(d / 'masks_ref.npy') for d in seg_dirs]
+    # switch volume between k - 1 and k: the first stitched volume of k (or the one before, if k - 1's run does
+    # not reach it); both runs must have shifts there
+    switch = [None]
+    for k in range(1, len(seg_dirs)):
+        t = int(ranges[k][0])
+        t = t if t < bounds[k - 1][3] else t - 1
+        switch.append((rounded_shifts_at(seg_dirs[k - 1], t), rounded_shifts_at(seg_dirs[k], t)))
+    new_refs, shapes, (n_chained, n_own) = shared_mask_shapes(
+        refs, labels_of, global_of, switch_shifts=switch, return_shapes=True,
+        contact_gap=bool(kwargs.get('contact_gap', False)), max_dev=tuple(int(v) for v in shared_max_dev), cut_overlaps_all_segments=shared_cut_overlaps)
+    logging.info(f"Shared mask shapes: {n_chained} masks placed continuously at the switches, {n_own} on their own "
+                 f"mask")
+    n_changed = sum(int((a != b).sum()) for a, b in zip(refs, new_refs))
+    logging.info(f"Shared mask shapes: {n_changed} of {sum(r.size for r in refs)} reference voxels changed")
+    extras = [None] * len(seg_dirs)
+    if carry_runs and len(seg_dirs) > 1:
+        ck = dict(carry_kwargs or {})
+        if ck.pop('gap_links', True):
+            joined = link_across_gaps(seg_dirs, bounds, ranges, labels_of, global_of, shapes,
+                                      max_runs=int(carry_runs))
+            # renumber 1..n (the joined identities leave gaps); gap_links: the new numbers of the joined ones
+            used = sorted({int(global_of[k][lab]) for k in range(len(seg_dirs)) for lab in labels_of[k]})
+            renum = np.zeros(n_global + 1, dtype=np.int64)
+            renum[used] = np.arange(1, len(used) + 1)
+            for k in range(len(seg_dirs)):
+                global_of[k] = renum[global_of[k]]
+            n_global = len(used)
+            carry_info['gap_links'] = np.array(sorted(int(renum[keep]) for keep, _ in joined), dtype=np.int64)
+            logging.info(f"Linked across runs that lack the neuron: {len(joined)} identities joined")
+        rescue_prob = ck.pop('rescue_prob', None)
+        if rescue_prob:
+            model = None
+            if not all((d / 'candidates.npz').exists() for d in seg_dirs):
+                from wbfm.utils.segmentation.util.utils_pipeline import initialize_stardist_model
+                model = initialize_stardist_model(kwargs.get('stardist_model_name', 'students_and_lukas_3d_zarr'),
+                                                  verbose=0)
+            ck['candidates'] = [stardist_candidates(d, prob_thresh=float(rescue_prob), model=model)
+                                for d in seg_dirs]
+        carried, stats = carry_unlinked_masks(seg_dirs, bounds, ranges, labels_of, global_of, shapes, new_refs,
+                                              max_runs=int(carry_runs), **ck)
+        for k, c in enumerate(carried):
+            if not c['labels']:
+                continue
+            extras[k] = dict(labels=np.array(c['labels']), **carried_mask_motion(
+                seg_dirs[k], c['coords'], min_mask_quality=kwargs.get('min_mask_quality', 0.5)))
+            labels_of[k] = np.concatenate([labels_of[k], np.array(c['labels'], dtype=labels_of[k].dtype)])
+            g = np.zeros(int(max(c['labels'])) + 1, dtype=np.int64)
+            g[:len(global_of[k])] = global_of[k]
+            g[np.array(c['labels'])] = c['globals']
+            global_of[k] = g
+            carry_info[f'carried_{k:02d}'] = np.array([c['labels'], c['globals'], c['hops'], c['rescued']],
+                                                      dtype=np.int64).T
+        logging.info(f"Carried masks: {stats['carried']} placed ({[len(c['labels']) for c in carried]} per run; "
+                     f"{stats['rescued']} on a StarDist object below its threshold), "
+                     f"{stats['refused']} hops refused (landmarks disagree with the flow, or no volume), "
+                     f"{stats['crowded']} not placed (< half of the shape free); landmark median errors "
+                     f"{ {k: round(v, 2) for k, v in stats['landmarks_median_error'].items()} } px")
+    # every run over its whole run (the traces step crossfades the overlapping runs)
+    seg_masks, seg_tracks = [], []
+    for k, d in enumerate(seg_dirs):
+        np.save(d / 'masks_ref_shared.npy', new_refs[k])
+        seg_masks.append(str(d / 'masks_shared.zarr'))
+        seg_tracks.append(propagate_shared_masks(
+            d, new_refs[k], int(bounds[k][2]), int(bounds[k][3]), n_total, seg_masks[k], n_workers=n_workers,
+            max_overlap_fraction=kwargs.get('max_overlap_fraction', 0.5),
+            min_kept_fraction=kwargs.get('min_kept_fraction', 0.5), extra=extras[k]))
 
     # One label video in global labels: each volume from the segment whose core contains it (or, middle-anchored,
     # whose run middle is nearest)
@@ -1179,8 +1101,7 @@ def run_reference_segmentation_in_segments(video_fname: str, start: int, end: in
              **{f'global_of_{k:02d}': g for k, g in enumerate(global_of)},
              **{f'links_{k:02d}': l for k, l in enumerate(links_all, start=1)}, **reid_info, **carry_info,
              n_total=n_total, segment_masks=np.array([str(Path(m).relative_to(out_dir)) for m in seg_masks]),
-             blend_traces=bool(blend_traces or mask_shapes == 'per_segment'),
-             shared_overlap=shared_overlap if mask_shapes == 'shared' else 'none')
+             blend_traces=True, shared_overlap='reference')
     logging.info(f"{n_global} neurons over {len(bounds)} segments")
     return masks_out_fname, df_tracks
 
