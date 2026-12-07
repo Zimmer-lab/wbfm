@@ -459,25 +459,9 @@ def test_dense_z_field_matches_the_tile_interpolation_at_every_pixel():
         assert np.percentile(err, 99) < 0.06, np.percentile(err, 99)
 
 
-def test_dense_shift_field_samples_the_grid_at_the_pixels():
+def test_upsample_grid_samples_the_grid_at_the_pixels():
     from wbfm.utils.segmentation.util.utils_reference_segmentation_flow import upsample_grid
     v = np.add.outer(np.arange(10.0), 10 * np.arange(13.0))       # linear: v(i, j) = i + 10 j at pixel (16 i, 16 j)
     up = upsample_grid(v, 16, (130, 180))
     yy, xx = np.mgrid[0:130, 0:180]
     assert np.allclose(up, yy / 16 + 10 * xx / 16, atol=1e-4)
-
-
-def test_dense_shift_field_matches_the_tile_interpolation_at_every_pixel():
-    """dense_shift_field (tile motion model) = interpolate_shift_at at the pixels (old zoom: p99 ~0.31 px; now ~0.09)."""
-    from wbfm.utils.segmentation.util.utils_reference_segmentation import dense_shift_field, interpolate_shift_at
-    shape = (650, 900)
-    cy, cx = np.meshgrid(np.arange(64, shape[0], 64), np.arange(64, shape[1], 64), indexing='ij')
-    centers = np.stack([cy.ravel(), cx.ravel()], 1).astype(float)
-    s = np.stack([3 * np.sin(centers[:, 0] / 150), 2 * np.cos(centers[:, 1] / 200)], 1)
-    active = np.ones(len(centers), bool)
-    dense = dense_shift_field(s, centers, active, shape)
-    yy, xx = np.meshgrid(np.arange(0, shape[0], 7), np.arange(0, shape[1], 7), indexing='ij')
-    pts = np.stack([yy.ravel(), xx.ravel()], 1).astype(float)
-    exact, _ = interpolate_shift_at(pts, centers, s, np.ones(len(centers)), power=4.0)
-    err = np.abs(np.stack([dense[c][yy, xx].ravel() for c in range(2)], 1) - exact)
-    assert np.percentile(err, 99) < 0.15, np.percentile(err, 99)

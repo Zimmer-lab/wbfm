@@ -813,13 +813,6 @@ def epoch_split_volumes(epoch_link: np.ndarray, epoch_starts: np.ndarray, epoch_
     return [bounds[uncertain[:, m]].tolist() for m in range(epoch_link.shape[1])]
 
 
-def active_tiles_from_reference(ref: np.ndarray, grid: TileGrid, min_rel_signal: float = 0.15) -> np.ndarray:
-    """Tiles with enough structure (DoG energy) to estimate a shift."""
-    d = dog_filter(ref)
-    e = np.array([np.std(d[:, y0:y1, x0:x1]) for y0, y1, x0, x1 in grid.tiles])
-    return e >= min_rel_signal * e.max()
-
-
 def interpolate_shift_at(points_yx: np.ndarray, centers: np.ndarray, shifts_t: np.ndarray, quality_t: np.ndarray,
                          min_quality: float = 0.0, k: int = 4, power: float = 4.0) -> Tuple[np.ndarray, np.ndarray]:
     """
@@ -1494,114 +1487,6 @@ def _compare_with_final_tracks(project_cfg, df_tracks) -> Optional[bool]:
         project_cfg.logger.warning(f"The final tracks in {fname} differ from the identity tracks of step 1 (expected "
                                    f"after manual correction); tracklets are made from the step-1 identity tracks")
     return same
-
-
-def create_project_from_reference_segmentation(src_project_config: str, refseg_dir: str, target_parent: str,
-                                               target_suffix: str = '_refseg', num_frames: Optional[int] = None):
-    """
-    Make a test project whose raw segmentation and final tracks come from run_reference_segmentation, so that the
-    normal traces step (step 4) can run on it. Config files are copied with make_project_like; the preprocessed
-    videos stay in (and are read from) the source project. Nothing in the source project is modified.
-
-    num_frames: set the project's number of volumes (e.g. to drop a final part without signal); default: all.
-    Returns the new project_config.yaml path.
-    """
-    import shutil
-    import zarr
-    from pathlib import Path
-    from wbfm.utils.projects.project_config_classes import make_project_like, ModularProjectConfig
-    from wbfm.utils.projects.finished_project_data import ProjectData
-    from wbfm.utils.segmentation.util.utils_metadata import calc_metadata_full_video
-
-    refseg_dir = Path(refseg_dir)
-    make_project_like(str(src_project_config), str(target_parent), steps_to_keep=['preprocessing'],
-                      target_suffix=target_suffix, verbose=0)
-    new_dir = Path(target_parent) / (Path(src_project_config).parent.name + target_suffix)
-    new_cfg_fname = new_dir / 'project_config.yaml'
-    cfg = ModularProjectConfig(str(new_cfg_fname))
-    if num_frames is not None:
-        cfg.config.setdefault('deprecated_dataset_params', {})['num_frames'] = int(num_frames)
-        cfg.update_self_on_disk()
-
-    # Raw segmentation = propagated label video (labels are identities)
-    seg_cfg = cfg.get_segmentation_config()
-    masks_fname = Path(seg_cfg.resolve_relative_path_from_config('output_masks'))
-    if masks_fname.exists():
-        shutil.rmtree(masks_fname)
-    shutil.copytree(refseg_dir / 'propagated_masks.zarr', masks_fname)
-
-    # Segmentation metadata, computed like the normal segmentation step (on the red channel)
-    p = ProjectData.load_final_project_data(str(new_cfg_fname))
-    masks = zarr.open(str(masks_fname), mode='r')
-    n = masks.shape[0] if num_frames is None else min(int(num_frames), masks.shape[0])
-    calc_metadata_full_video(list(range(n)), masks, p.red_data,
-                             seg_cfg.resolve_relative_path_from_config('output_metadata'))
-
-    # Final tracks (highest precedence 'automatic' slot)
-    track_cfg = cfg.get_tracking_config()
-    tracks_fname = Path(track_cfg.resolve_relative_path_from_config('final_3d_tracks_df'))
-    tracks_fname.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy(refseg_dir / 'tracks_propagated.h5', tracks_fname)
-    return new_cfg_fname
-
-
-def dense_shift_field(shifts_t: np.ndarray, centers: np.ndarray, active: np.ndarray, shape_yx, step: int = 16,
-                      power: float = 4.0) -> np.ndarray:
-    """
-    Smooth per-pixel shift field (2, ny, nx) (axis1, axis2) for one volume, interpolated from the active tiles'
-    shifts (inverse-distance weighting on a coarse grid, then bilinear upsampling). Unlike blending rigid tiles,
-    every pixel gets one shift, so tiles moving differently do not produce double images.
-    """
-    ny, nx = shape_yx
-    gy = np.arange(0, ny + step, step, dtype=np.float64)
-    gx = np.arange(0, nx + step, step, dtype=np.float64)
-    pts = np.stack(np.meshgrid(gy, gx, indexing='ij'), -1).reshape(-1, 2)
-    s = np.where(active[:, None], shifts_t, np.nan)
-    q = np.where(active, 1.0, np.nan)
-    coarse, _ = interpolate_shift_at(pts, centers, s, q, power=power)
-    coarse = np.nan_to_num(coarse).reshape(len(gy), len(gx), 2)
-    out = np.empty((2, ny, nx), dtype=np.float32)
-    from wbfm.utils.segmentation.util.utils_reference_segmentation_flow import upsample_grid
-    for c in range(2):
-        out[c] = upsample_grid(coarse[..., c], step, (ny, nx))
-    return out
-
-
-def _correct_chunk(args):
-    video_fname, out_fname, t0, t1, shifts, centers, active, start = args
-    import zarr
-    video = zarr_reader_folder_or_zipstore(video_fname)
-    out = zarr.open(out_fname, mode='r+')
-    ny, nx = video.shape[2:]
-    yy, xx = np.meshgrid(np.arange(ny, dtype=np.float32), np.arange(nx, dtype=np.float32), indexing='ij')
-    for t in range(t0, t1):
-        vol, video = _read_volume(video_fname, video, t)
-        field = dense_shift_field(shifts[t - t0], centers, active, (ny, nx))
-        coords = np.stack([yy + field[0], xx + field[1]])
-        bg = float(np.median(vol))
-        corrected = np.empty_like(vol)
-        for z in range(vol.shape[0]):
-            corrected[z] = np.round(ndimage.map_coordinates(vol[z].astype(np.float32), coords, order=1,
-                                                            mode='constant', cval=bg)).astype(vol.dtype)
-        out[t - start] = corrected
-    return t0
-
-
-def write_motion_corrected_video(video_fname: str, start: int, end: int, shifts: np.ndarray, centers: np.ndarray,
-                                 active: np.ndarray, out_fname: str, n_workers: int = 12, chunk: int = 25):
-    """
-    Warp every volume in [start, end) into the reference frame: corrected_t(r) = volume_t(r + s_t(r)) with the dense
-    field from the per-volume tile shifts (n_t, n_tiles, 2). z is not corrected. Written as a zarr (n_t, z, y, x).
-    """
-    import zarr
-    video = zarr_reader_folder_or_zipstore(video_fname)
-    zarr.open(out_fname, mode='w', shape=(end - start,) + video.shape[1:], chunks=(1,) + video.shape[1:],
-              dtype=video.dtype)
-    args = [(video_fname, out_fname, a, min(a + chunk, end), shifts[a - start:min(a + chunk, end) - start],
-             centers, active, start) for a in range(start, end, chunk)]
-    with process_pool(n_workers) as ex:
-        list(ex.map(_correct_chunk, args))
-    return out_fname
 
 
 def segment_video_using_reference(preprocessing_cfg, segment_cfg, project_cfg, continue_from_frame=None,

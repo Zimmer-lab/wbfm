@@ -112,7 +112,7 @@ def anchor_window(n_w: int, anchor=0) -> int:
     return a
 
 
-def _chain(inputs, params, grid, anchor: int, out=None, steps=None):
+def _chain(inputs, params, grid, anchor: int, out=None):
     """Chained flows of a sequence of flow inputs relative to inputs[anchor]: forward after the anchor (step k-1 -> k),
     backward before it (step k+1 -> k), F_a->k(r) = F_a->k-+1(r) + step(r + F_a->k-+1(r))."""
     n = len(inputs)
@@ -120,11 +120,8 @@ def _chain(inputs, params, grid, anchor: int, out=None, steps=None):
         out = np.zeros((n, 2) + inputs[0].shape, dtype=np.float32)
     chain = np.zeros((2,) + inputs[0].shape, np.float32)
     for k in range(anchor + 1, n):
-        st = farneback(inputs[k - 1], inputs[k], params)
-        chain = compose_flows(chain, st, grid)
+        chain = compose_flows(chain, farneback(inputs[k - 1], inputs[k], params), grid)
         out[k] = chain
-        if steps is not None:
-            steps[k] = st
     chain = np.zeros((2,) + inputs[0].shape, np.float32)
     for k in range(anchor - 1, -1, -1):
         chain = compose_flows(chain, farneback(inputs[k + 1], inputs[k], params), grid)
@@ -251,33 +248,27 @@ def node_means(x: np.ndarray, nodes) -> np.ndarray:
 
 
 def chained_window_flows(mips: np.ndarray, window: int = 5, sigma: float = 1.0, params: Optional[dict] = None,
-                         return_steps: bool = False, anchor=0, chain: str = 'time', refine: bool = False):
+                         anchor=0, chain: str = 'time', refine: bool = False):
     """
     Motion of every window relative to the anchor window (default the first one; see anchor_window), by chaining the
-    flow between consecutive window means. mips: (n_t, y, x), already without whole-field jumps. Returns window_flows
-    (n_w, 2, y, x) (y, x components), window_starts; with return_steps also the forward step flows (n_w, 2, y, x)
-    (step k: window k-1 -> k, for windows after the anchor; 0 elsewhere; chain 'time' only).
-    chain: 'time' (consecutive windows) or 'tree' (window_tree); refine: then match every window directly to the
-    anchor (refine_to_anchor).
+    flow between window means. mips: (n_t, y, x), already without whole-field jumps. Returns window_flows
+    (n_w, 2, y, x) (y, x components), window_starts. Used with fixed windows (flow_adaptive_step null).
+    chain: 'time' (consecutive windows; about half the flow time of 'tree' + refine) or 'tree' (window_tree);
+    refine: then match every window directly to the anchor (refine_to_anchor).
     """
     wm, starts = window_means(mips, window)
     grid = _grid(wm.shape[1:])
     a = anchor_window(len(starts), anchor)
     flows = np.zeros((len(starts), 2) + wm.shape[1:], dtype=np.float32)
-    steps = np.zeros_like(flows) if return_steps else None
     inputs = [flow_input(w, sigma) for w in wm]
     if chain == 'tree':
-        if return_steps:
-            raise ValueError("return_steps needs chain='time'")
         _tree_chain(inputs, params, grid, a, out=flows)
     elif chain == 'time':
-        _chain(inputs, params, grid, a, out=flows, steps=steps)
+        _chain(inputs, params, grid, a, out=flows)
     else:
         raise ValueError(f"Unknown chain {chain!r}; expected 'time' or 'tree'")
     if refine:
         refine_to_anchor(inputs, flows, a, grid, params)
-    if return_steps:
-        return flows, starts, steps
     return flows, starts
 
 
@@ -728,16 +719,6 @@ def build_registered_reference_flow(video_fname: str, start: int, end: int, wind
     with np.errstate(invalid='ignore', divide='ignore'):
         mean = np.where(wacc > 0, acc / np.maximum(wacc, 1e-6), np.nan)
     return mean, wmax, wacc, dict(raw=raw / max(n_raw, 1), middle=midm / max(n_mid, 1), middle_range=np.array(mid))
-
-
-def mask_footprints(masks_ref: np.ndarray):
-    """Per mask (regionprops order): labels, xy centroids (n, 2) and the xy pixels of its footprint (unique)."""
-    from skimage.measure import regionprops
-    props = regionprops(masks_ref)
-    labels = np.array([p.label for p in props])
-    cents = np.array([p.centroid[1:] for p in props]).reshape(-1, 2)
-    feet = [np.unique(p.coords[:, 1:], axis=0) for p in props]
-    return labels, cents, feet
 
 
 def mask_shifts_from_flow(mips: np.ndarray, window_starts: np.ndarray, window: int, ref_mip: np.ndarray,
