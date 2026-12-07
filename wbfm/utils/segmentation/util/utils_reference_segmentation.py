@@ -1562,6 +1562,13 @@ def segment_video_using_reference(preprocessing_cfg, segment_cfg, project_cfg, c
         segment_shared_max_dev [[1, 1, 1]] ((z, y, x) px: how far the continuous placement of a shared shape may be
         from the segment's own mask before the mask is re-anchored on it),
         segment_shared_cut_overlaps [True] (cut the overlaps of the shared shapes in any segment from all segments),
+        segment_shared_centre ['chain'] (how each run places a neuron's shared shape: 'chain' chains the placement
+        from the previous run, which lets it drift by up to ~1 plane over the runs (6.5% of the neuron x boundary
+        pairs of the 40 final projects differ by >= 1 plane between neighbouring runs); 'own': every run centres
+        the shape on its own mask (sub-plane centroid; 4 recordings: placement >= 1 plane off 17.3% -> 4.0%);
+        'chain_tight': chained only within segment_shared_centre_tol [0.75] planes of the own mask, else 'own'
+        (4.8%); see shared_mask_shapes. Changing them reuses the cached runs (only the shared shapes, their
+        propagation and the stitching are recomputed)),
         segment_link_reid [None] (e.g. ['superglue', 'barlow']: re-ID check of the links, see
         utils_reference_segmentation_reid), segment_link_reid_barlow_networks [None] (paths of the Barlow networks'
         resnet50.pth; default: the Zimmer lab networks, BARLOW_NETWORK_FOLDER),
@@ -1647,6 +1654,10 @@ def segment_video_using_reference(preprocessing_cfg, segment_cfg, project_cfg, c
                                                link_reid=params.get('segment_link_reid', None),
                                                shared_max_dev=params.get('segment_shared_max_dev', None) or (1, 1, 1),
                                                shared_cut_overlaps=bool(params.get('segment_shared_cut_overlaps', True)),
+                                               shared_centre=params.get('segment_shared_centre', None) or 'chain',
+                                               shared_centre_tol=float(params.get('segment_shared_centre_tol')
+                                                                       if params.get('segment_shared_centre_tol')
+                                                                       is not None else 0.75),
                                                carry_runs=int(params.get('segment_carry_runs', 0) or 0),
                                                carry_kwargs=dict(max_landmark_error=float(params.get(
                                                    'segment_carry_max_landmark_error', 1.0)),

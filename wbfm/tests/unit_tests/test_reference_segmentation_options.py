@@ -190,7 +190,8 @@ def test_new_step1_options_reach_the_runs_and_their_cache_key(tmp_path, monkeypa
     video.write_bytes(b'0')
     run_kw = lambda kw: {k: v for k, v in kw.items() if k not in ('overlap', 'segment_volumes', 'min_iou',
                                                                    'link_volumes', 'link_reid', 'shared_max_dev',
-                                                                   'shared_cut_overlaps', 'carry_runs',
+                                                                   'shared_cut_overlaps', 'shared_centre',
+                                                                   'shared_centre_tol', 'carry_runs',
                                                                    'carry_kwargs', 'reid_kwargs', 'n_total', 'n_workers',
                                                                    'masks_out_fname', 'tracks_out_fname')}
     prov = segments.run_provenance(str(video), 0, 8, run_kw(default))

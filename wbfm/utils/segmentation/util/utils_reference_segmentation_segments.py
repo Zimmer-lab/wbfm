@@ -27,6 +27,14 @@ in all segments, centred on each segment's own mask, and every run is propagated
 whole run (shared_mask_shapes, propagate_shared_masks). Each segment's StarDist masks differ in size and shape (the
 references differ in activity and deformation), and the traces stepped where the output switched segments. The traces
 step crossfades the two runs that cover a volume (blend_segment_traces).
+Where a run places a neuron's shape (segment_shared_centre): 'chain' (default) carries the placement over from the
+previous run at the switch volume, accepted within (1, 1, 1) of the run's own mask on integer centres; sub-plane
+offsets random-walk from run to run, so the two runs of a crossfade can put a neuron ~1 plane apart (all 40 final
+projects, 2026-12-07: 6.5% of the neuron x boundary pairs >= 1 plane apart, more the later the boundary; against the
+image, the shared placement was the wrong one). 'own' centres the shape on each run's own
+mask (its centroid within half a plane / pixel of the own mask centroid; 4 recordings: placement >= 1 plane from the
+consensus of both runs' own masks 17.3% -> 4.0%), 'chain_tight' chains only within 0.75 planes of the own mask
+(4.8%). The linking is computed before and does not depend on it.
 
 Saved in out_dir: segment_XX/ (the outputs of run_reference_segmentation for each segment, without its own label
 video; masks_shared.zarr: the run's label video with the shared shapes), segments.npz (bounds, links, global neuron
@@ -185,10 +193,14 @@ def link_masks(la, lb, iou, min_iou: float = 0.3):
     return [(int(la[i]), int(lb[j]), float(iou[i, j])) for i, j in zip(r, c) if eligible[i, j]]
 
 
+# how shared_mask_shapes places a neuron's shared shape in each segment (see there)
+SHARED_CENTRE_MODES = ('chain', 'own', 'chain_tight')
+
+
 def shared_mask_shapes(refs: List[np.ndarray], labels_of: List[np.ndarray], global_of: List[np.ndarray],
                        switch_shifts: Optional[list] = None, max_dev: Tuple[int, int, int] = (1, 1, 1),
                        contact_gap: bool = False, return_shapes: bool = False, max_gap_loss: float = 0.5,
-                       cut_overlaps_all_segments: bool = False):
+                       cut_overlaps_all_segments: bool = False, centre: str = 'chain', centre_tol: float = 0.75):
     """
     Reference masks of every segment with one shape per global neuron: each segment's StarDist mask of a neuron is
     replaced by the neuron's shared shape (the mask with the median size among the segments the neuron is linked
@@ -203,6 +215,23 @@ def shared_mask_shapes(refs: List[np.ndarray], labels_of: List[np.ndarray], glob
     on the own mask, which bounds how far the chained placement can wander from each segment's segmentation. Without
     this, the own-mask centroids of two segments differ by ~0.5 px and up to a plane, so the masks jumped at the
     switches (worm12: 15% of neurons changed plane, 65% their voxel count).
+    centre: how a shape is placed in each segment (SHARED_CENTRE_MODES).
+    - 'chain' (the final pipeline): as above; the own-mask placement is the rounded own centroid, and the chained
+      placement is accepted within max_dev of it, an integer check that ignores the shape's own sub-plane offset
+      (its source centroid - the rounded one). The placement is chained from the previous segment's placement, so
+      offsets of up to ~1 plane random-walk from run to run until one run refuses the chain, and then stay for that
+      whole run. All 40 final projects (2026-12-07): 6.5% of the neuron x boundary pairs have a median |dz| >= 1
+      plane between neighbouring runs (10.6% with step 4's rounded z), more the later the boundary; against the
+      image the shared placement was the wrong one (median 1.14 planes from the best-matching plane, patch
+      correlation 0.87 against 0.96 there).
+    - 'own': no chaining; every segment places the shape so that its centroid (incl. the sub-plane offset) is
+      nearest the segment's own mask centroid (within 0.5 px / plane on every axis). 4 recordings: placement >= 1
+      plane from the consensus of both runs' own masks 17.3% ('chain') -> 4.0%. Cost: about 1 in 3 neuron x
+      boundary pairs sits on neighbouring planes in the two runs (the rounding; each within ~0.5 plane of the
+      neuron), which the traces' crossfade turns into a ramp, and the stitched label video switches plane there.
+    - 'chain_tight': the chained placement is accepted only if the chained shape centroid (incl. its sub-plane
+      offset) is within centre_tol planes in z of the own mask centroid (and within max_dev in y, x of the 'own'
+      placement), otherwise the 'own' placement; 4 recordings, centre_tol 0.75: 4.8%.
     switch_shifts[k] (k >= 1): (shifts of segment k - 1, shifts of segment k) at the switch volume, each a dict
     label -> (dz, dy, dx) rounded as in the propagation (labels absent: no shift there); switch_shifts[0] unused.
 
@@ -235,34 +264,48 @@ def shared_mask_shapes(refs: List[np.ndarray], labels_of: List[np.ndarray], glob
         for lab in labs:
             p = props[k][int(lab)]
             cand.setdefault(int(global_of[k][lab]), []).append((p.area, k, int(lab)))
-    shape_of = {}
+    if centre not in SHARED_CENTRE_MODES:
+        raise ValueError(f"Unknown shared shape centre {centre!r}; one of {SHARED_CENTRE_MODES}")
+    shape_of, frac_of = {}, {}
     for g, c in cand.items():
         _, k, lab = sorted(c)[(len(c) - 1) // 2]
         p = props[k][lab]
         shape_of[g] = p.coords - np.round(p.centroid).astype(int)
+        # the shape's sub-voxel offset: its centroid sits at (placement + frac_of)
+        frac_of[g] = np.asarray(p.centroid) - np.round(p.centroid)
     # placement of every label in every segment (centre of its shape)
     centres = []
     n_chained, n_own = 0, 0
     centre_prev = {}    # global neuron -> (label, centre) in the previous segment
+    chain = switch_shifts is not None and centre != 'own'
     for k, labs in enumerate(labels_of):
         centre_cur, cen_k = {}, {}
         for lab in labs:
             g = int(global_of[k][lab])
-            own = np.round(props[k][int(lab)].centroid).astype(int)
-            centre = own
-            if switch_shifts is not None and k > 0 and g in centre_prev:
+            own_centroid = np.asarray(props[k][int(lab)].centroid)
+            if centre == 'chain':
+                own = np.round(own_centroid).astype(int)
+            else:   # the shape's centroid nearest the own mask's centroid
+                own = np.round(own_centroid - frac_of[g]).astype(int)
+            placement = own
+            if chain and k > 0 and g in centre_prev:
                 lab_prev, c_prev = centre_prev[g]
                 s_prev, s_cur = switch_shifts[k][0].get(lab_prev), switch_shifts[k][1].get(int(lab))
                 if s_prev is not None and s_cur is not None:
                     chained = c_prev + np.asarray(s_prev) - np.asarray(s_cur)
-                    if np.all(np.abs(chained - own) <= np.asarray(max_dev)):
-                        centre = chained
-            if centre is own:
+                    if centre == 'chain':
+                        accept = np.all(np.abs(chained - own) <= np.asarray(max_dev))
+                    else:
+                        accept = np.all(np.abs(chained[1:] - own[1:]) <= np.asarray(max_dev)[1:]) and \
+                            abs(chained[0] + frac_of[g][0] - own_centroid[0]) <= centre_tol
+                    if accept:
+                        placement = chained
+            if placement is own:
                 n_own += 1
             else:
                 n_chained += 1
-            centre_cur[g] = (int(lab), centre)
-            cen_k[int(lab)] = centre
+            centre_cur[g] = (int(lab), placement)
+            cen_k[int(lab)] = placement
         centres.append(cen_k)
         centre_prev = centre_cur
 
@@ -967,7 +1010,8 @@ def run_reference_segmentation_in_segments(video_fname: str, start: int, end: in
                                            link_volumes: Optional[int] = 30, link_reid: Optional[List[str]] = None,
                                            reid_kwargs: Optional[dict] = None, shared_max_dev=(1, 1, 1),
                                            shared_cut_overlaps: bool = True, carry_runs: int = 0,
-                                           carry_kwargs: Optional[dict] = None, **kwargs):
+                                           carry_kwargs: Optional[dict] = None, shared_centre: str = 'chain',
+                                           shared_centre_tol: float = 0.75, **kwargs):
     """
     See the module docstring. kwargs go to run_reference_segmentation (e.g. max_objects, track_z, motion_model,
     anchor). link_volumes: at most this many (evenly spaced) overlap volumes are used for the IoU.
@@ -985,6 +1029,10 @@ def run_reference_segmentation_in_segments(video_fname: str, start: int, end: in
     the crossfade (11.8% instead of 0.9% of the neurons step > 5% at each switch); link IoU over all link volumes
     instead of the gated ones (fewer links, none better).
     shared_max_dev: (z, y, x) how far the continuous placement may be from a segment's own mask (shared_mask_shapes).
+    shared_centre: 'chain' | 'own' | 'chain_tight' (with shared_centre_tol planes): how each segment places the
+    shared shapes (shared_mask_shapes centre / centre_tol). These shared-shape options are not part of the runs'
+    cache key (run_params.json): changing them reuses the cached runs and recomputes only the shared shapes, their
+    propagation and the stitching.
     shared_cut_overlaps: cut the voxels each shared shape overlaps another one in any segment from it in all segments
     (shared_mask_shapes cut_overlaps_all_segments). worm13 / L24 worm6, 2026-12-04: trace steps > 5% at the switches
     138 -> 104 / 171 -> 131 (of ~870 neurons x switches), simultaneous step events 2 -> 0 / 7 -> 7; masks 5-6%
@@ -1016,6 +1064,8 @@ def run_reference_segmentation_in_segments(video_fname: str, start: int, end: in
                              "or segment_link_volumes.")
     if len(bounds) > 1 and overlap > segment_volumes:
         raise ValueError("segment_overlap must be at most segment_volumes for the two-run trace crossfade")
+    if shared_centre not in SHARED_CENTRE_MODES:
+        raise ValueError(f"segment_shared_centre {shared_centre!r}: one of {SHARED_CENTRE_MODES}")
     anchor = kwargs.get('anchor', 'start')
     ranges = stitch_ranges(bounds, anchor)
     logging.info(f"Reference segmentation in {len(bounds)} segments: {[(b[0], b[1]) for b in bounds]}")
@@ -1096,9 +1146,11 @@ def run_reference_segmentation_in_segments(video_fname: str, start: int, end: in
         switch.append((rounded_shifts_at(seg_dirs[k - 1], t), rounded_shifts_at(seg_dirs[k], t)))
     new_refs, shapes, (n_chained, n_own) = shared_mask_shapes(
         refs, labels_of, global_of, switch_shifts=switch, return_shapes=True,
-        contact_gap=bool(kwargs.get('contact_gap', False)), max_dev=tuple(int(v) for v in shared_max_dev), cut_overlaps_all_segments=shared_cut_overlaps)
-    logging.info(f"Shared mask shapes: {n_chained} masks placed continuously at the switches, {n_own} on their own "
-                 f"mask")
+        contact_gap=bool(kwargs.get('contact_gap', False)), max_dev=tuple(int(v) for v in shared_max_dev),
+        cut_overlaps_all_segments=shared_cut_overlaps, centre=shared_centre, centre_tol=float(shared_centre_tol))
+    logging.info(f"Shared mask shapes (centre {shared_centre!r}"
+                 f"{f', tolerance {shared_centre_tol} planes' if shared_centre == 'chain_tight' else ''}): "
+                 f"{n_chained} masks placed continuously at the switches, {n_own} on their own mask")
     n_changed = sum(int((a != b).sum()) for a, b in zip(refs, new_refs))
     logging.info(f"Shared mask shapes: {n_changed} of {sum(r.size for r in refs)} reference voxels changed")
     extras = [None] * len(seg_dirs)
@@ -1200,7 +1252,8 @@ def run_reference_segmentation_in_segments(video_fname: str, start: int, end: in
              **{f'global_of_{k:02d}': g for k, g in enumerate(global_of)},
              **{f'links_{k:02d}': l for k, l in enumerate(links_all, start=1)}, **reid_info, **carry_info,
              n_total=n_total, segment_masks=np.array([str(Path(m).relative_to(out_dir)) for m in seg_masks]),
-             blend_traces=True, shared_overlap='reference')
+             blend_traces=True, shared_overlap='reference', shared_centre=shared_centre,
+             shared_centre_tol=float(shared_centre_tol))
     logging.info(f"{n_global} neurons over {len(bounds)} segments")
     return masks_out_fname, df_tracks
 
