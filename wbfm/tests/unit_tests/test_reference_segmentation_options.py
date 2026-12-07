@@ -279,3 +279,38 @@ def test_kept_selection_newer_than_step1_output_is_info(tmp_path, caplog):
     cfg = _selection_cfg(tmp_path, None)
     select_automatic_output_if_unset(cfg, 'final_3d_tracks_df', 'auto.h5')
     assert cfg.config['final_3d_tracks_df'] == 'auto.h5'
+
+
+@pytest.mark.parametrize('blend_gate', ['xy_median', 'xy_median_and_z', '3d_per_volume'])
+def test_blend_gate_reaches_blend_segment_traces(tmp_path, monkeypatch, blend_gate):
+    from wbfm.tests.unit_tests.test_reference_segmentation_subpixel import _fake_project
+    from wbfm.pipeline.traces import _blend_reference_segment_traces
+    from wbfm.utils.segmentation.util import utils_reference_segmentation_segments as segs
+    calls, fail = [], {}
+
+    def fake(*args, **kw):
+        calls.append(kw)
+        if fail and kw['placement'] != 'rounded':
+            raise NotImplementedError('carried masks')
+        return 'red', 'green'
+    monkeypatch.setattr(segs, 'blend_segment_traces', fake)
+    monkeypatch.setattr(R, 'reference_segmentation_dir', lambda cfg: tmp_path)
+    given = {} if blend_gate == 'xy_median' else dict(blend_gate=blend_gate)
+    _blend_reference_segment_traces(_fake_project(tmp_path, given), 'r', 'g', None, 0)
+    assert calls[-1]['blend_gate'] == blend_gate and calls[-1]['placement'] == 'subpixel'
+    # the label-video fallback keeps the gate (setting only blend_gate does not make the measurement explicit)
+    fail['on'] = True
+    calls.clear()
+    _blend_reference_segment_traces(_fake_project(tmp_path, given), 'r', 'g', None, 0)
+    assert len(calls) == 2 and calls[1]['placement'] == 'rounded' and calls[1]['blend_gate'] == blend_gate
+
+
+def test_unknown_blend_gate_is_refused(tmp_path, monkeypatch):
+    from wbfm.tests.unit_tests.test_reference_segmentation_subpixel import _fake_project
+    from wbfm.pipeline.traces import _blend_reference_segment_traces
+    from wbfm.utils.segmentation.util.utils_reference_segmentation_segments import blend_segment_traces
+    monkeypatch.setattr(R, 'reference_segmentation_dir', lambda cfg: tmp_path)
+    with pytest.raises(ValueError, match='Unknown reference_traces options'):
+        _blend_reference_segment_traces(_fake_project(tmp_path, dict(gate='3d')), 'r', 'g', None, 0)
+    with pytest.raises(ValueError, match='blend_gate'):
+        blend_segment_traces(tmp_path, None, None, None, None, blend_gate='3d')

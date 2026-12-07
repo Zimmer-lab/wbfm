@@ -465,7 +465,8 @@ def test_unblended_single_channel_has_both_tables(tmp_path, empty):
     pd.testing.assert_frame_equal(result, green)
 
 
-def test_axial_disagreement_uses_project_voxel_spacing(tmp_path):
+@pytest.mark.parametrize('blend_gate', ['xy_median', 'xy_median_and_z', '3d_per_volume'])
+def test_axial_disagreement_uses_project_voxel_spacing(tmp_path, blend_gate):
     from wbfm.tests.unit_tests.test_reference_segmentation_segments import _blend_fixture
     import zarr
     d, red, df, bounds, ranges = _blend_fixture(tmp_path / 'axial')
@@ -477,11 +478,15 @@ def test_axial_disagreement_uses_project_voxel_spacing(tmp_path):
             v[v == 1] = 0
             v[k, 2:5, 2:5] = 1
             m[t] = v
-    out, _ = blend_segment_traces(d, df, None, red, None, z_to_xy_ratio=5., **LABEL_VIDEO_TRACES)
+    out, _ = blend_segment_traces(d, df, None, red, None, z_to_xy_ratio=5., blend_gate=blend_gate,
+                                  **LABEL_VIDEO_TRACES)
     common = np.flatnonzero((w > 0).sum(0) == 2)
     for t in common:
         k = int(w[:, t].argmax())
-        assert out.loc[t, ('neuron_001', 'intensity_image')] == pytest.approx(red[t, k, 2:5, 2:5].sum())
+        # the two runs place the neuron one plane apart, at the same xy: gated unless the gate is xy only
+        expected = (w[0, t] * red[t, 0, 2:5, 2:5].sum() + w[1, t] * red[t, 1, 2:5, 2:5].sum()
+                    if blend_gate == 'xy_median' else red[t, k, 2:5, 2:5].sum())
+        assert out.loc[t, ('neuron_001', 'intensity_image')] == pytest.approx(expected)
 
 
 @pytest.fixture

@@ -180,15 +180,18 @@ def _blend_reference_segment_traces(project_data: ProjectData, df_red, df_green,
     # placement with fixed voxels (DEFAULT_REFERENCE_TRACES; 2026-12-06, 5 recordings: steps > 5% -28 to -49%), or the
     # label videos where that is not possible (carried masks; outputs of removed variants); with options set
     # explicitly, such runs raise
-    # Given options override the defaults one by one ({offset: auto} keeps sub-pixel / fixed)
+    # Given options override the defaults one by one ({offset: auto} keeps sub-pixel / fixed). blend_gate: which
+    # neuron x boundary pairs are left to one run ('xy_median', default; 'xy_median_and_z'; '3d_per_volume'; see
+    # blend_segment_traces); it applies to the label-video fallback as well
     given = project_cfg.get_traces_config().config.get('reference_traces', None)
     if given is not None and not isinstance(given, dict):
         raise ValueError(f"reference_traces in the traces config must be a mapping (e.g. {{placement: subpixel}}), "
                          f"not {given!r}")
     opts = {**DEFAULT_REFERENCE_TRACES, **(given or {})}
-    unknown = set(opts) - {'placement', 'voxels', 'subpixel_z', 'offset'}
+    unknown = set(opts) - {'placement', 'voxels', 'subpixel_z', 'offset', 'blend_gate'}
     if unknown:
         raise ValueError(f"Unknown reference_traces options: {sorted(unknown)}")
+    given_measurement = set(given or {}) - {'blend_gate'}
     project_cfg.logger.info(f"Crossfading the traces of the overlapping segment runs ({refseg_dir}); {opts}")
     single_channel = project_data.is_single_channel
     kw = dict(coords=coords, max_dist=float(params.get('segment_blend_max_dist', 3.0)),
@@ -236,10 +239,10 @@ def _blend_reference_segment_traces(project_data: ProjectData, df_red, df_green,
     try:
         return blend_segment_traces(*args, **kw, **opts)
     except NotImplementedError as e:
-        if given:
+        if given_measurement:
             raise
         project_cfg.logger.warning(f"Traces from the label videos (rounded placement): {e}")
-        return blend_segment_traces(*args, **kw, **LABEL_VIDEO_TRACES)
+        return blend_segment_traces(*args, **kw, **LABEL_VIDEO_TRACES, blend_gate=opts['blend_gate'])
 
 
 def calc_paper_traces_using_config(project_data: ProjectData,

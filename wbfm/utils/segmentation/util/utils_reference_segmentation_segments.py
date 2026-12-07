@@ -1409,8 +1409,12 @@ def camera_offset(video, n_samples: int = 20, percentile: float = 10) -> float:
     return float(np.median([np.percentile(np.asarray(video[t])[:, ::4, ::4], percentile) for t in ts]))
 
 
-# How the traces step measures the runs' masks (traces config reference_traces overrides these key by key)
-DEFAULT_REFERENCE_TRACES = dict(placement='subpixel', voxels='fixed')
+# Which neuron x boundary pairs the crossfade gate leaves to one run (blend_segment_traces blend_gate)
+BLEND_GATES = ('xy_median', 'xy_median_and_z', '3d_per_volume')
+# xy_median_and_z: the runs also disagree where their median z distance over the crossfade is at least this (planes)
+BLEND_GATE_MAX_DZ = 1.0
+# How the traces step measures and blends the runs' masks (traces config reference_traces overrides these key by key)
+DEFAULT_REFERENCE_TRACES = dict(placement='subpixel', voxels='fixed', blend_gate='xy_median')
 # The label videos' voxels (the traces before 2026-12-06; the only mode for carried masks)
 LABEL_VIDEO_TRACES = dict(placement='rounded', voxels='per_volume')
 
@@ -1476,17 +1480,25 @@ def blend_segment_traces(refseg_dir, df_red: pd.DataFrame, df_green: Optional[pd
                          placement: str = 'subpixel', voxels: str = 'fixed', subpixel_z: bool = False,
                          offset=None, max_overlap_fraction: float = 0.5, min_kept_fraction: float = 0.5,
                          all_volumes: Optional[bool] = None, assigned_sources: Optional[pd.DataFrame] = None,
-                         z_to_xy_ratio: float = 1.0):
+                         z_to_xy_ratio: float = 1.0, blend_gate: str = 'xy_median'):
     """
     Crossfade the traces of overlapping segment runs instead of switching at one volume (traces step).
 
     In every volume covered by two runs (the overlaps of the middle-anchored runs), each run's masks of a neuron (its
     shared shape, moved by that run's tracking; segment_XX/masks_shared.zarr over the whole run) give an area, red and
     green sums and weighted centroids; these are averaged with the crossfade weights (segment_blend_weights;
-    renormalised where only one run has the neuron). Where two runs place a neuron more than max_dist lateral pixels apart
-    (median over their overlap), they disagree on where it is (one may follow a neighbour): there only the run
-    with the larger weight is kept. This also applies in individual volumes where the distance exceeds max_dist.
-    The axial distance is converted to lateral pixels with z_to_xy_ratio.
+    renormalised where only one run has the neuron). Where two runs place a neuron more than max_dist px apart in the
+    plane (median over their crossfade), they disagree on where it is (one may follow a neighbour): there only the run
+    with the larger weight is kept (middle-anchored runs: the run of the stitched output), for that neuron and
+    boundary. A gate per volume flickers in and out of the blend (worm13: large steps 1.59 instead of 1.47).
+    The label video (reindexed masks) stays the stitched one.
+    blend_gate (traces config reference_traces; BLEND_GATES): 'xy_median' (default; the gate above), 'xy_median_and_z'
+    (also gated where the median |dz| over the crossfade is >= BLEND_GATE_MAX_DZ planes, i.e. the runs place the
+    neuron in different planes; no per-volume term) or '3d_per_volume' (the variant of 2026-12-07, 901122dc: the
+    distance in 3D with z converted to lateral px by z_to_xy_ratio, gated on the median and also in every single
+    volume where it exceeds max_dist; on two 450-volume test crops this gated 26 instead of 4 / 13 instead of 0
+    neuron x boundary pairs and turned smooth crossfades into one-volume switches: Leifer crop red steps > 5% 3 -> 12,
+    7 neurons stepping together at one volume).
 
     Why (2026-12-05, worm13, red traces from the same masks): with one switch volume 11.8% of the neurons step > 5% at
     each switch (control volumes: 2.5%), all in the same volume; crossfaded, 0.9%. Large steps per neuron and 100
@@ -1518,6 +1530,8 @@ def blend_segment_traces(refseg_dir, df_red: pd.DataFrame, df_green: Optional[pd
     NotImplementedError when measuring from the shifts; use LABEL_VIDEO_TRACES for them.
     """
     import concurrent.futures
+    if blend_gate not in BLEND_GATES:
+        raise ValueError(f"blend_gate must be one of {BLEND_GATES}, not {blend_gate!r}")
     refseg_dir = Path(refseg_dir)
     s = np.load(refseg_dir / 'segments.npz')
     if not ('blend_traces' in s.files and bool(s['blend_traces'])):
@@ -1580,20 +1594,31 @@ def blend_segment_traces(refseg_dir, df_red: pd.DataFrame, df_green: Optional[pd
 
     # weights per run and neuron (0 where the run lacks it); gate per neuron and boundary: if two neighbouring runs
     # place the neuron more than max_dist px apart in the plane (median over the overlap), only one of them counts
+    # (blend_gate: see the docstring)
     Ws = [w[k][ts][:, None] * np.isfinite(acc['area']) for k, (ts, acc) in enumerate(runs)]
     n_gated = 0
     for k in range(1, len(runs)):
         (ta, A), (tb, B) = runs[k - 1], runs[k]
         common, ia, ib = np.intersect1d(ta, tb, return_indices=True)
-        delta = B['c'][ib] - A['c'][ia]
-        delta[..., 0] *= z_to_xy_ratio
-        d = np.linalg.norm(delta, axis=-1)
+        delta = B['c'][ib] - A['c'][ia]     # (z, y, x) in voxels
+        if blend_gate == '3d_per_volume':
+            d = np.linalg.norm(delta * np.array([z_to_xy_ratio, 1.0, 1.0]), axis=-1)
+        else:
+            d = np.hypot(delta[..., 1], delta[..., 2])
         # the median over the crossfade only (both weights > 0): measured from the shifts, the runs also share
         # volumes where one of them has weight 0, and the gate must not depend on the mode (worm10 neuron_192, 2.83
         # px over 750 - 899 but > 3 px over the crossfade 751 - 843)
         both = np.isfinite(d) & ((w[k - 1][common] > 0) & (w[k][common] > 0))[:, None]
-        med = np.array([np.median(d[both[:, g], g]) if both[:, g].any() else 0.0 for g in range(d.shape[1])])
-        bad = both & ((med > max_dist)[None, :] | (d > max_dist))
+
+        def median_over_both(x):
+            return np.array([np.median(x[both[:, g], g]) if both[:, g].any() else 0.0 for g in range(x.shape[1])])
+
+        gated = median_over_both(d) > max_dist
+        if blend_gate == 'xy_median_and_z':
+            gated |= median_over_both(np.abs(delta[..., 0])) >= BLEND_GATE_MAX_DZ
+        bad = both & gated[None, :]
+        if blend_gate == '3d_per_volume':
+            bad |= both & (d > max_dist)
         n_gated += int(bad.any(axis=0).sum())
         # keep the run with the larger crossfade weight (on a tie, the run of the stitched output)
         wa, wb = w[k - 1][common], w[k][common]

@@ -693,8 +693,10 @@ def test_blend_segment_traces_gate(tmp_path):
         assert out.equals(df)
 
 
-def test_blend_gate_is_per_neuron_and_boundary(tmp_path):
-    """A transient jump gates that neuron in that volume, while the other volumes still blend."""
+@pytest.mark.parametrize('blend_gate', ['xy_median', 'xy_median_and_z', '3d_per_volume'])
+def test_blend_gate_is_per_neuron_and_boundary(tmp_path, blend_gate):
+    """A transient jump gates that neuron in that volume only with the per-volume gate ('3d_per_volume'), while the
+    other volumes still blend; the median gates (default) keep blending it."""
     import zarr
     from wbfm.utils.segmentation.util.utils_reference_segmentation_segments import (blend_segment_traces,
                                                                                    segment_blend_weights)
@@ -706,13 +708,15 @@ def test_blend_gate_is_per_neuron_and_boundary(tmp_path):
     v[v == 1] = 0
     v[:, 2:5, 9:12] = 1                     # neuron 1 of run 1 is 7 px off in this one volume
     m[vol[1]] = v
-    df_red, _ = blend_segment_traces(d, df.copy(), None, red, None, max_dist=3.0, n_workers=2, **LABEL_VIDEO_TRACES)
+    df_red, _ = blend_segment_traces(d, df.copy(), None, red, None, max_dist=3.0, n_workers=2,
+                                     blend_gate=blend_gate, **LABEL_VIDEO_TRACES)
     s0 = red[:, :, 2:5, 2:5].sum((1, 2, 3))
     s1 = red[:, :, 2:5, 3:6].sum((1, 2, 3))
     s1[vol[1]] = red[vol[1], :, 2:5, 9:12].sum()
     got = df_red[('neuron_001', 'intensity_image')].to_numpy()
     expected = w[0] * s0 + w[1] * s1
-    expected[vol[1]] = s0[vol[1]] if w[0, vol[1]] > w[1, vol[1]] else s1[vol[1]]
+    if blend_gate == '3d_per_volume':
+        expected[vol[1]] = s0[vol[1]] if w[0, vol[1]] > w[1, vol[1]] else s1[vol[1]]
     assert np.allclose(got[vol], expected[vol])
 
 
