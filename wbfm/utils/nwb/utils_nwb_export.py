@@ -35,7 +35,6 @@ from wbfm.utils.projects.finished_project_data import ProjectData
 from wbfm.utils.external.utils_neuron_names import int2name_neuron
 from wbfm.utils.projects.utils_project_status import check_all_needed_data_for_step
 from wbfm.utils.general.utils_filenames import get_sequential_filename
-from wbfm.utils.nwb.utils_nwb_read import read_plane_segmentation_voxel_masks
 
 
 def get_nwb_export_fname(project_data, output_folder, include_image_data: bool) -> str:
@@ -1152,8 +1151,12 @@ def convert_nwb_to_trace_dataframe(nwbfile):
         if rois is not None:
             if df_positions is None:
                 # Positions are the same for both channels; read them once
-                # Includes the per-time-point tables that NWBHDF5IOSkipPerTimepointTables left out of the pynwb object
-                voxel_masks = read_plane_segmentation_voxel_masks(rois, getattr(nwbfile, 'read_io', None))
+                read_io = getattr(nwbfile, 'read_io', None)
+                if getattr(read_io, 'skipped_per_timepoint_tables', None):
+                    from wbfm.utils.nwb.utils_nwb_read import read_plane_segmentation_voxel_masks
+                    voxel_masks = read_plane_segmentation_voxel_masks(rois, read_io)
+                else:
+                    voxel_masks = {name: ps.voxel_mask.data[:] for name, ps in rois.plane_segmentations.items()}
                 df_positions, id_mapping = _voxel_masks_to_position_dataframe(voxel_masks)
             df_traces = df_positions.copy()
 

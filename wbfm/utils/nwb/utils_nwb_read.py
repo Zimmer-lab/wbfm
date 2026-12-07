@@ -1,5 +1,5 @@
 """
-Faster reading of wbfm NWB files through pynwb.
+Experimental reader for WBFM NWB files. Selected with full_pynwb_read=False.
 
 Opening a wbfm NWB file with plain ``NWBHDF5IO(...).read()`` took ~90 s for a 38 MB Zimmer file. Main cause:
 hdmf 3.14 / pynwb 2.8 call ``get_type_map()`` in every field setter of every container that is constructed
@@ -245,3 +245,15 @@ def read_plane_segmentation_voxel_masks(image_segmentation, read_io: Optional[NW
         raise ValueError(f"PlaneSegmentations {sorted(missing)} are in the pynwb object but not in "
                          f"{PER_TIMEPOINT_SEGMENTATION_PATH}")
     return out
+
+
+def read_experimental_nwb(path):
+    """Open a read-only, partial NWBFile using the version-specific WBFM shortcuts."""
+    with single_type_map_copy():
+        h5_file = open_h5_file_for_reading(path)
+        try:
+            io = NWBHDF5IOSkipPerTimepointTables(path, mode='r', load_namespaces=True, file=h5_file)
+            return io, io.read()
+        except BaseException:
+            h5_file.close()
+            raise

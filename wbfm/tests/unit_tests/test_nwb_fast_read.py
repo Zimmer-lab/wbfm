@@ -58,9 +58,8 @@ def synthetic_nwb(tmp_path_factory):
 
 
 def _read(path, io_class):
-    with single_type_map_copy():
-        io = io_class(path, mode='r', load_namespaces=True)
-        return io, io.read()
+    io = io_class(path, mode='r', load_namespaces=True)
+    return io, io.read()
 
 
 def test_skip_io_leaves_out_only_unreferenced_tables(synthetic_nwb):
@@ -115,13 +114,27 @@ def test_fast_and_general_position_builders_agree(synthetic_nwb):
     assert df_fast.isna().any().any()
 
 
-def test_project_data_identical_with_and_without_full_read(synthetic_nwb):
+def test_project_data_identical_with_and_without_full_read(synthetic_nwb, monkeypatch):
     from wbfm.utils.projects.finished_project_data import ProjectData
-    p_full = ProjectData.load_final_project_data_from_nwb(synthetic_nwb, full_pynwb_read=True)
-    p_fast = ProjectData.load_final_project_data_from_nwb(synthetic_nwb, full_pynwb_read=False)
-    for attr in ['red_traces', 'green_traces', 'final_tracks']:
-        pd.testing.assert_frame_equal(getattr(p_full, attr), getattr(p_fast, attr), check_exact=True)
-    assert len(p_full._nwb_obj.processing['CalciumActivity']['CalciumSeriesSegmentationCoords'].plane_segmentations) == N_TIMES
+    monkeypatch.delenv('WBFM_NWB_FULL_READ', raising=False)
+    with monkeypatch.context() as stable:
+        def unexpected_experimental_read(path):
+            pytest.fail("Default loader entered the experimental read path")
+        stable.setattr(utils_nwb_read, 'read_experimental_nwb', unexpected_experimental_read)
+        p_full = ProjectData.load_final_project_data_from_nwb(synthetic_nwb)
+    try:
+        assert type(p_full._nwb_io) is NWBHDF5IO
+        coords = p_full._nwb_obj.processing['CalciumActivity']['CalciumSeriesSegmentationCoords']
+        assert len(coords.plane_segmentations) == N_TIMES
+        p_fast = ProjectData.load_final_project_data_from_nwb(synthetic_nwb, full_pynwb_read=False)
+        try:
+            assert p_fast._nwb_io.skipped_per_timepoint_tables
+            for attr in ['red_traces', 'green_traces', 'final_tracks']:
+                pd.testing.assert_frame_equal(getattr(p_full, attr), getattr(p_fast, attr), check_exact=True)
+        finally:
+            p_fast._nwb_io.close()
+    finally:
+        p_full._nwb_io.close()
 
 
 def test_single_type_map_copy_restores_methods():
