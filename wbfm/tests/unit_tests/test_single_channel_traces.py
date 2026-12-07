@@ -55,6 +55,29 @@ def _ground_truth_df_over_f(sp, df_result: pd.DataFrame, quantile: float) -> pd.
     return activity / f0 - 1
 
 
+def _check_complete_fitted_trace(p, sp, channel_mode, quantile):
+    """Independent model fit on raw voxel sums, including the final frame."""
+    from scipy.optimize import curve_fit
+    t = np.arange(len(sp.masks))
+    def bleach_curve(t, amplitude, tau):
+        return amplitude * np.exp(-t / tau)
+
+    def fitted_signal(video):
+        signal = np.column_stack([[np.sum(video[i][sp.masks[i] == g + 1].astype(float) - 75) for i in t]
+                                  for g in range(len(sp.neuron_names))])
+        for g in range(signal.shape[1]):
+            params, _ = curve_fit(bleach_curve, t, signal[:, g], p0=(signal[0, g], 40))
+            signal[:, g] /= bleach_curve(t, *params)
+        return signal
+
+    fitted = fitted_signal(p.green_data)
+    if not p.is_single_channel:
+        fitted /= fitted_signal(p.red_data)
+    expected = fitted / np.quantile(fitted, quantile, axis=0) - 1
+    actual = p.calc_default_traces(channel_mode=channel_mode, **RAW_TRACE_OPT)
+    np.testing.assert_allclose(actual[sp.neuron_names], expected, atol=1e-4)
+
+
 ##
 ## Helpers (no project needed)
 ##
@@ -113,7 +136,7 @@ def test_loading_with_red_traces_but_no_green_traces(tmp_path, single_channel):
     sp = make_synthetic_project(tmp_path, single_channel=single_channel)
     cols = pd.MultiIndex.from_product([sp.neuron_names, ['intensity_image', 'area', 'z', 'x', 'y']])
     df_red = pd.DataFrame(np.ones((len(sp.activity), len(cols))), columns=cols)
-    df_red.iloc[0, 0] = 0  # Should be replaced by nan when loading
+    df_red.loc[0, (sp.neuron_names[0], 'area')] = 0  # Empty ROI marks the measurement missing
     cfg = ModularProjectConfig(str(sp.project_config_fname))
     traces_cfg = cfg.get_traces_config()
     traces_cfg.save_data_in_local_project(df_red, os.path.join('4-traces', 'red_traces.h5'))
@@ -264,9 +287,14 @@ def test_two_channel_defaults_unchanged(two_channel_project):
 @pytest.mark.parametrize('channel_mode,quantile', [('df_over_f_50', 0.5), ('df_over_f_20', 0.2)])
 def test_single_channel_df_over_f_recovers_activity(single_project, channel_mode, quantile):
     p = _load(single_project)
+    _check_complete_fitted_trace(p, single_project, channel_mode, quantile)
+    p = _load(single_project)
+    # Keep the original synthetic activity recovery benchmark, which has 29 usable samples
+    # and one missing frame. The independent fit above exercises all 30 acquired frames.
+    p.green_traces.iloc[-1] = p.red_traces.iloc[-1] = np.nan
     df = p.calc_default_traces(channel_mode=channel_mode, **RAW_TRACE_OPT)
     df.index = range(df.shape[0])
-    assert df.notna().sum().min() >= len(df) - 1  # Last volume is not matched (see match_segmentation_and_tracks)
+    assert df.iloc[:-1].notna().all().all() and df.iloc[-1].isna().all()
     expected = _ground_truth_df_over_f(single_project, df, quantile)[df.columns]
     err = (df - expected).abs()
     # The per-trace exponential bleach fit absorbs a little of the activity, so this is not exact
@@ -284,6 +312,9 @@ def test_single_channel_df_over_f_recovers_activity(single_project, channel_mode
 
 def test_two_channel_dr_over_r_recovers_activity(two_channel_project):
     p = _load(two_channel_project)
+    _check_complete_fitted_trace(p, two_channel_project, 'dr_over_r_50', 0.5)
+    p = _load(two_channel_project)
+    p.green_traces.iloc[-1] = p.red_traces.iloc[-1] = np.nan
     df = p.calc_default_traces(channel_mode='dr_over_r_50', **RAW_TRACE_OPT)
     df.index = range(df.shape[0])
     expected = _ground_truth_df_over_f(two_channel_project, df, 0.5)[df.columns]
@@ -333,3 +364,28 @@ def test_rerun_of_step_4_recalculates_cached_paper_traces(tmp_path):
             assert np.corrcoef(df[name].values, fresh[name].values)[0, 1] > 0.99
     assert np.nanstd(pd.read_hdf(cache_dir / 'paper_traces_no_interpolation.h5').values) > 0
     assert not (cache_dir / 'paper_traces_r20.h5').exists()
+
+
+@pytest.mark.parametrize('interactive', [False, True])
+@pytest.mark.parametrize('single_channel, expected', [(True, 'df_over_f_50'), (False, 'ratio')])
+def test_grid_default_reads_project_channel_count(tmp_path, monkeypatch, interactive, single_channel, expected):
+    from types import SimpleNamespace
+    from wbfm.utils.visualization.plot_traces import make_grid_plot_from_project
+    from wbfm.gui.utils.utils_gui_matplot import ClickableGridPlot
+
+    class TracesRequested(Exception):
+        pass
+
+    def record_mode(channel_mode, **kwargs):
+        assert channel_mode == expected
+        if interactive:
+            assert kwargs.get('high_pass_bleach_correct') is True
+        raise TracesRequested()
+
+    project = SimpleNamespace(calc_default_traces=record_mode, project_dir=tmp_path, neuron_names=['neuron_001'],
+                              is_single_channel=single_channel)
+    with pytest.raises(TracesRequested):
+        if interactive:
+            ClickableGridPlot(project)
+        else:
+            make_grid_plot_from_project(project)

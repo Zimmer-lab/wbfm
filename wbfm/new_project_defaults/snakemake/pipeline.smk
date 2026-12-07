@@ -6,6 +6,10 @@ from wbfm.utils.external.custom_errors import NoBehaviorDataError, RawDataFormat
 from wbfm.utils.projects.finished_project_data import ProjectData
 import snakemake
 
+from wbfm.utils.tracklets.utils_identity_tracklets import (
+    DEFAULT_IDENTITY_TRACKS_FNAME, DEFAULT_TRACKLETS_FNAME, DEFAULT_GLOBAL2TRACKLET_FNAME,
+)
+
 from wbfm.utils.general.utils_hardcoded import load_hardcoded_neural_network_paths
 
 
@@ -95,11 +99,33 @@ def _cleanup_helper(output_path):
 # Alternate: function to split the branches
 # Note that this is needed instead of ruleorder because the output files are different
 # https://stackoverflow.com/questions/40510347/can-snakemake-avoid-ambiguity-when-two-different-rule-paths-can-generate-a-given
+segmentation_cfg = project_config.get_segmentation_config()
+segment_config = segmentation_cfg.config
+segment_folder = segment_config.get('output_folder') or '1-segmentation'
+mask_output = segmentation_cfg.resolve_relative_path(
+    segment_config.get('output_masks') or os.path.join(segment_folder, 'masks.zarr'))
+metadata_output = segmentation_cfg.resolve_relative_path(
+    segment_config.get('output_metadata') or os.path.join(segment_folder, 'metadata.pickle'))
+reference_params = segment_config.get('reference_segmentation_params') or {}
+write_reference_tracks = (segment_config.get('segmentation_type') == 'reference_propagation'
+                          and reference_params.get('write_identity_tracks', True))
+reference_outputs = []
+if write_reference_tracks:
+    reference_outputs = [os.path.join(project_dir, path) for path in
+                         (DEFAULT_IDENTITY_TRACKS_FNAME, DEFAULT_TRACKLETS_FNAME, DEFAULT_GLOBAL2TRACKLET_FNAME)]
+
 def _choose_tracker():
+    if write_reference_tracks:
+        return project_data.final_tracks_fname or reference_outputs[0]
     if config.get('use_barlow_tracker', False):
         return os.path.join(project_dir, "3-tracking/barlow_tracker/df_barlow_tracks.h5")
     else:
         return os.path.join(project_dir, "3-tracking/postprocessing/combined_3d_tracks.h5")
+
+# Both segmentation rules can produce the automatic tracks in a reference project.
+if write_reference_tracks:
+    ruleorder: segmentation > combine_tracking_and_tracklets > postprocess_matches_to_tracklets
+    ruleorder: alt_segmentation > combine_tracking_and_tracklets > postprocess_matches_to_tracklets
 
 # For skipping some steps, use ruleorder
 if project_data.check_segmentation():
@@ -180,8 +206,9 @@ rule segmentation:
         cfg=project_cfg_fname,
         files=os.path.join(project_dir, "dat/bounding_boxes.pickle")
     output:
-        metadata=os.path.join(project_dir, "1-segmentation/metadata.pickle"),
-        masks=directory(os.path.join(project_dir, "1-segmentation/masks.zarr"))
+        metadata=metadata_output,
+        masks=directory(mask_output),
+        identity=reference_outputs
     threads: 56
     run:
         _run_helper("1-segment_video", str(input.cfg))
@@ -190,8 +217,9 @@ rule segmentation:
 rule alt_segmentation:
     input: cfg=project_cfg_fname
     output:
-        metadata=os.path.join(project_dir, "1-segmentation/metadata.pickle"),
-        masks=directory(os.path.join(project_dir, "1-segmentation/masks.zarr"))
+        metadata=metadata_output,
+        masks=directory(mask_output),
+        identity=reference_outputs
     threads: 56
     run:
         _run_helper("1-segment_video", str(input.cfg))
@@ -203,8 +231,8 @@ rule alt_segmentation:
 rule build_frame_objects:
     input:
         cfg=project_cfg_fname,
-        masks=os.path.join(project_dir, "1-segmentation/masks.zarr"),
-        metadata=os.path.join(project_dir, "1-segmentation/metadata.pickle")
+        masks=mask_output,
+        metadata=metadata_output
     output:
         os.path.join(project_dir, "2-training_data/raw/frame_dat.pickle")
     threads: 56
@@ -275,7 +303,7 @@ rule combine_tracking_and_tracklets:
 rule barlow_embedding:
     input:
         cfg=project_cfg_fname,
-        metadata=os.path.join(project_dir, "1-segmentation/metadata.pickle"),
+        metadata=metadata_output,
     output:
         embedding=os.path.join(project_dir, "3-tracking/barlow_tracker/worm_tracker_barlow.pickle"),
     threads: 48
@@ -311,6 +339,7 @@ rule extract_full_traces:
     input:
         cfg=project_cfg_fname,
         tracks_combined=_choose_tracker(),
+        reference_segmentation=[mask_output, metadata_output] if write_reference_tracks else [],
     output:
         os.path.join(project_dir, "4-traces/all_matches.pickle"),
         os.path.join(project_dir, "4-traces/red_traces.h5"),

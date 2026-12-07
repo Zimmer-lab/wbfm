@@ -36,21 +36,26 @@ from wbfm.utils.segmentation.util.utils_reference_segmentation import (build_reg
                                                                        fill_tile_shifts)
 
 
-def load_motion_model(refseg_dir, min_tile_quality: float = 0.7):
+def load_motion_model(refseg_dir, min_tile_quality: Optional[float] = None):
     """Per-volume tile shifts (z, y, x) and the usable tiles exactly as run_reference_segmentation built the reference."""
     m = np.load(Path(refseg_dir) / 'motion.npz')
     active, centers = m['active'], m['centers']
     s_full, q_full = fill_tile_shifts(m['shifts'], m['quality'], centers, active)
     z = m['z_shifts'] if 'z_shifts' in m.files else np.zeros(s_full.shape[:2], dtype=np.float32)
     s3 = np.concatenate([np.nan_to_num(z)[..., None], s_full], axis=2)
+    if min_tile_quality is None:
+        min_tile_quality = float(m['min_tile_quality']) if 'min_tile_quality' in m else 0.7
     use = q_full >= min_tile_quality
+    if 'z_support' in m:
+        use &= m['z_support']
     grid = SimpleNamespace(tiles=[tuple(int(v) for v in t) for t in m['tiles']])
     return dict(shifts=s3, use=use, grid=grid, active=active, centers=centers, start=int(m['start']),
-                end=int(m['end']))
+                end=int(m['end']), motion_model=str(m['motion_model']) if 'motion_model' in m else 'tiles',
+                min_tile_quality=min_tile_quality)
 
 
 def _fill(ref):
-    return np.nan_to_num(ref, nan=float(np.nanmedian(ref)))
+    return np.nan_to_num(ref, nan=float(np.nanmedian(ref)) if np.isfinite(ref).any() else 0.)
 
 
 def tile_signal(ref: np.ndarray, tiles) -> np.ndarray:
@@ -116,7 +121,7 @@ def _norm(img, lo=1, hi=99.7):
 
 def save_reference_diagnostics(refseg_dir, video_fname: str, masks_fname: Optional[str] = None, n_epochs: int = 4,
                                short_window: int = 10, n_placement_volumes: int = 60, n_workers: int = 12,
-                               min_tile_quality: float = 0.7, out_dir=None, title: str = '',
+                               min_tile_quality: Optional[float] = None, out_dir=None, title: str = '',
                                min_match_ncc: float = 0.5) -> pd.DataFrame:
     """
     See the module docstring. Returns the per-epoch summary table.
@@ -133,6 +138,7 @@ def save_reference_diagnostics(refseg_dir, video_fname: str, masks_fname: Option
     out_dir = refseg_dir / 'diagnostics' if out_dir is None else Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     mm = load_motion_model(refseg_dir, min_tile_quality)
+    min_tile_quality = mm['min_tile_quality']
     s3, use, grid, active, start, end = mm['shifts'], mm['use'], mm['grid'], mm['active'], mm['start'], mm['end']
     tiles = grid.tiles
     ref_full = _fill(np.load(refseg_dir / 'ref_mean.npy'))
@@ -141,27 +147,51 @@ def save_reference_diagnostics(refseg_dir, video_fname: str, masks_fname: Option
     def ref_of(a, b, shifts=None, use_=None):
         sh = s3[a - start:b - start] if shifts is None else shifts
         u = use[a - start:b - start] if use_ is None else use_
+        if mm['motion_model'] == 'flow' and shifts is None:
+            from wbfm.utils.traces.cnmf_demixing import registered_run_volumes
+            from wbfm.utils.segmentation.util.utils_reference_segmentation_flow import _use_weight
+            from wbfm.utils.segmentation.util.utils_reference_segmentation import _tile_weight
+            w_tile = _tile_weight(tiles[0][1] - tiles[0][0], 1)[0]
+            hann_sum = np.zeros(ref_full.shape[1:], np.float32)
+            for y0, y1, x0, x1 in tiles:
+                hann_sum[y0:y1, x0:x1] += w_tile
+            acc = np.zeros_like(ref_full)
+            total = np.zeros_like(ref_full)
+            video = zarr_reader_folder_or_zipstore(video_fname)
+            for i, vol in enumerate(registered_run_volumes(refseg_dir, video, start=a, end=b)):
+                w = _use_weight(u[i], tiles, hann_sum, w_tile) * np.isfinite(vol)
+                acc += np.nan_to_num(vol) * w
+                total += w
+            return _fill(np.divide(acc, total, out=np.full_like(acc, np.nan), where=total > 0))
         return _fill(build_registered_reference(video_fname, a, b, grid, sh, u, n_workers=n_workers)[0])
 
+    n_epochs = min(max(int(n_epochs), 1), end - start)
     edges = np.linspace(start, end, n_epochs + 1).round().astype(int)
     epochs = [(int(a), int(b)) for a, b in zip(edges[:-1], edges[1:])]
     logging.info(f"Epoch references {epochs}")
     cache = out_dir / 'references.npz'
     c = np.load(cache) if cache.exists() else None
-    if c is not None and c['epochs'].tolist() == [list(e) for e in epochs] and int(c['short_window']) == short_window:
+    sources = [refseg_dir / 'motion.npz', refseg_dir / 'ref_mean.npy']
+    if mm['motion_model'] == 'flow':
+        sources.append(refseg_dir / 'flow.npz')
+    version = [f.stat().st_mtime_ns for f in sources]
+    if (c is not None and 'sources' in c and c['sources'].tolist() == version
+            and str(c['video']) == str(video_fname) and float(c['min_quality']) == min_tile_quality
+            and c['epochs'].tolist() == [list(e) for e in epochs] and int(c['short_window']) == short_window):
         refs, shorts, uncorrected = list(c['refs']), list(c['shorts']), c['uncorrected']
     else:
         refs = [ref_of(a, b) for a, b in epochs]
         # references of a few volumes (no averaging over slow model errors) in the middle of each epoch
         shorts = []
         for a, b in epochs:
-            m = (a + b) // 2 - short_window // 2
-            shorts.append(ref_of(m, m + short_window))
+            m = max(a, (a + b) // 2 - short_window // 2)
+            shorts.append(ref_of(m, min(m + short_window, b)))
         # without any correction (all tiles, zero shift)
         n_t = end - start
         uncorrected = ref_of(start, end, np.zeros_like(s3), np.broadcast_to(active, (n_t, len(tiles))).copy())
         np.savez(cache, epochs=np.array(epochs), short_window=short_window, refs=np.array(refs, dtype=np.float32),
-                 shorts=np.array(shorts, dtype=np.float32), uncorrected=uncorrected.astype(np.float32))
+                 shorts=np.array(shorts, dtype=np.float32), uncorrected=uncorrected.astype(np.float32),
+                 sources=version, video=str(video_fname), min_quality=min_tile_quality)
 
     # per-tile residuals of each epoch vs the full reference, and first vs last epoch. The summary uses only the
     # tiles with the most structure (top half of the active tiles by band-pass energy): in dim tiles the phase
@@ -201,12 +231,12 @@ def save_reference_diagnostics(refseg_dir, video_fname: str, masks_fname: Option
 
     # mask placement over time
     placement = None
-    if masks_fname is not None and Path(masks_fname).exists():
+    if masks_fname is not None and Path(masks_fname).exists() and np.any(masks_ref):
         times = np.linspace(start, end - 1, n_placement_volumes).round().astype(int)
         placement = mask_placement_contrast(video_fname, str(masks_fname), times)
         placement.to_csv(out_dir / 'mask_placement.csv', index=False)
         for k, (a, b) in enumerate(epochs):
-            sel = placement[(placement.time >= a) & (placement.time < b)]
+            sel = placement[(placement.time >= a) & (placement.time < b)] if len(placement) else placement
             summary.loc[k, 'mask_placement_median_ratio'] = sel.median_ratio.median() if len(sel) else np.nan
             summary.loc[k, 'mask_placement_q25_ratio'] = sel.q25_ratio.median() if len(sel) else np.nan
             summary.loc[k, 'masks_present'] = sel.n_masks.median() if len(sel) else np.nan
@@ -326,6 +356,10 @@ def save_reference_diagnostics(refseg_dir, video_fname: str, masks_fname: Option
         fig.tight_layout()
         fig.savefig(out_dir / 'mask_placement.png', dpi=90)
         plt.close(fig)
+    else:
+        (out_dir / 'mask_placement.png').unlink(missing_ok=True)
+        if placement is None:
+            (out_dir / 'mask_placement.csv').unlink(missing_ok=True)
     return summary
 
 
@@ -431,13 +465,16 @@ def single_volume_sharpness(video_fname: str, ref: np.ndarray, t_anchor: int, st
     # some pairs only, noise is in all (pooling all pairs overestimated the noise in moving recordings, and single
     # volumes were corrected too much: ratios of 1.1 - 1.25 in dual 4_9 worm5, 2026-12-05; the lower quartile is
     # biased low for pure noise)
+    if not mean_i or not mean_i[0].size:
+        return dict(ratio_single=np.full((ref.shape[1] // block, ref.shape[2] // block), np.nan, np.float32),
+                    single_med=np.nan, single_p10=np.nan, floor_med=np.nan, floor_p10=np.nan, single_block=block)
     mean_i = np.median(np.stack(mean_i), axis=0)
     var_n = np.median(np.stack(var_n), axis=0)
     edges = np.quantile(mean_i, np.linspace(0, 1, 21))
     ib = np.clip(np.digitize(mean_i, edges) - 1, 0, 19)
     xs = np.array([np.median(mean_i[ib == j]) for j in range(20) if np.any(ib == j)])
     ys = np.array([np.median(var_n[ib == j]) for j in range(20) if np.any(ib == j)])
-    coef = np.polyfit(xs, ys, 1)
+    coef = np.polyfit(xs, ys, 1) if len(np.unique(xs)) >= 2 else np.array([0., np.median(ys)])
     m_mid, _ = _block_stats(np.mean([vols[t] for t in vols], 0), block)
     bg = float(np.percentile(m_mid, 20))
     has = m_mid > bg + min_signal * (np.percentile(m_mid, 99.5) - bg)
@@ -472,10 +509,20 @@ def save_maxproj_diagnostic(refseg_dir, title: str = '') -> Optional[pd.DataFram
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
     refseg_dir = Path(refseg_dir)
-    files = sorted(refseg_dir.glob('segment_*/maxproj.npz')) or sorted(refseg_dir.glob('maxproj.npz'))
-    if not files:
-        return None
+    manifest = refseg_dir / 'segments.npz'
+    if manifest.exists():
+        with np.load(manifest) as s:
+            files = [refseg_dir / f'segment_{k:02d}' / 'maxproj.npz' for k in range(len(s['bounds']))]
+        files = [f for f in files if f.exists()]
+    elif (refseg_dir / 'motion.npz').exists():
+        files = list(refseg_dir.glob('maxproj.npz'))
+    else:
+        files = sorted(refseg_dir.glob('segment_*/maxproj.npz')) or list(refseg_dir.glob('maxproj.npz'))
     out = refseg_dir / 'diagnostics'
+    if not files:
+        for name in ('maxproj.png', 'maxproj_summary.csv'):
+            (out / name).unlink(missing_ok=True)
+        return None
     out.mkdir(exist_ok=True)
     runs = [dict(np.load(f)) for f in files]
     rows = [dict(run=k, start=int(r['start']), end=int(r['end']), n_blocks=int(np.isfinite(r['ratio']).sum()),
@@ -537,9 +584,24 @@ def save_reference_diagnostics_of_project(project_dir, **kwargs) -> pd.DataFrame
     cfg = ModularProjectConfig(str(Path(project_dir) / 'project_config.yaml'))
     seg = cfg.get_segmentation_config()
     pre = cfg.get_preprocessing_class()
-    video = pre.get_path_to_preprocessed_data(red_not_green=True)
+    on_green = cfg.config.get('dataset_params', {}).get('segment_and_track_on_green_channel', False)
+    video = pre.get_path_to_preprocessed_data(red_not_green=not on_green)
     video = str(Path(cfg.project_dir) / video) if not Path(video).is_absolute() else str(video)
     masks = seg.resolve_relative_path(seg.config['output_masks'], prepend_subfolder=False)
     from wbfm.utils.segmentation.util.utils_reference_segmentation import reference_segmentation_dir
     kwargs.setdefault('title', Path(project_dir).name)
-    return save_reference_diagnostics(reference_segmentation_dir(seg), video, masks, **kwargs)
+    root = reference_segmentation_dir(seg)
+    manifest = root / 'segments.npz'
+    if manifest.exists():
+        with np.load(manifest) as s:
+            run_masks = [root / str(m) for m in s['segment_masks']]
+        tables = []
+        for k, run_mask in enumerate(run_masks):
+            run_dir = run_mask.parent
+            opts = kwargs.copy()
+            if opts.get('out_dir') is not None:
+                opts['out_dir'] = Path(opts['out_dir']) / run_dir.name
+            table = save_reference_diagnostics(run_dir, video, run_mask, **opts)
+            tables.append(table.assign(run=k))
+        return pd.concat(tables, ignore_index=True)
+    return save_reference_diagnostics(root, video, masks, **kwargs)

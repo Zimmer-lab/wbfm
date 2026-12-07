@@ -46,6 +46,11 @@ Most do not matter for most people, so I will just highlight the main ones.
 Note that these yaml files are project-specific; in order to change project-wide or default parameters, see the [FAQ](docs/faq.md#changing-defaults-for-new-projects)
 
 
+For immobilized recordings using `segmentation_type: reference_propagation`, step 1 writes the identity
+tracks, tracklets, and matches by default. The `traces` target can then run step 4 directly. A step-1 rerun
+refreshes the automatic outputs and preserves selected correction files. Projects created with an older
+workflow can update their local copy with `wbfm.utils.projects.utils_project.refresh_snakemake_folder(project_dir)`.
+
 ### Important parameters to check
 
 The most important parameters are related to the tracking pipeline.

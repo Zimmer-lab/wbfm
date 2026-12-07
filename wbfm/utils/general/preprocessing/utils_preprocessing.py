@@ -506,9 +506,10 @@ class PreprocessingSettings(RawFluorescenceData):
     def write_to_yaml(self, fname):
         edit_config(fname, dataclasses.asdict(self))
 
-    def save_all_warp_matrices(self):
-        with open(self.path_to_previous_warp_matrices, 'wb') as f:
-            pickle.dump(self.all_warp_matrices, f)
+    def save_all_warp_matrices(self, save_per_volume=True):
+        if save_per_volume:
+            with open(self.path_to_previous_warp_matrices, 'wb') as f:
+                pickle.dump(self.all_warp_matrices, f)
         if self.path_to_camera_alignment_matrix is not None:
             # Not set for single-channel projects, which have no camera alignment
             with open(self.path_to_camera_alignment_matrix, 'wb') as f:
@@ -594,6 +595,10 @@ class PreprocessingSettings(RawFluorescenceData):
 
     def open_raw_data_as_4d_dask(self, red_not_green=True, DEBUG=False) -> Optional[da.Array]:
         """Opens the raw fluorescence data as a 4d dask array, with shape (time, z, y, x)"""
+        # NWB arrays have already been split and transposed to TZXY. T and Z may be singleton.
+        nwb_data = self._raw_red_data if red_not_green else self._raw_green_data
+        if nwb_data is not None:
+            return nwb_data
         dat = self._open_raw_data(red_not_green, DEBUG=DEBUG)
         if dat is None:
             return None
@@ -605,8 +610,7 @@ class PreprocessingSettings(RawFluorescenceData):
     @property
     def has_raw_data(self):
         try:
-            _ = self.open_raw_data_as_4d_dask()
-            return True
+            return self.open_raw_data_as_4d_dask() is not None
         except FileNotFoundError:
             return False
 

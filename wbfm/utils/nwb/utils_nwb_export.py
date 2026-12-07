@@ -691,6 +691,9 @@ def convert_calcium_videos_to_nwb(nwbfile, video_dict: dict, device, CalcImaging
 
 
 def build_optical_channel_objects(device, grid_spacing, video_keys: list):
+    if len(video_keys) == 1:
+        logging.warning("Single-channel NWB export assumes GFP-GCaMP optics (488 nm excitation). "
+                        "Verify the fluorophore and wavelengths against the acquisition metadata.")
     # The loop below takes the list of channels and converts it into a list of OpticalChannelPlus objects which hold the metadata
     # for the optical channels used in the experiment
     CalcChannels = []
@@ -1111,6 +1114,53 @@ def nwb_calcium_data_to_red_green(dat):
     return red, green, n_channels
 
 
+def nwb_channel_count(nwbfile):
+    """Prefer the acquisition's channel axis; use optical channels or trace interfaces for traces-only files."""
+    for name in ('CalciumImageSeries', 'RawCalciumImageSeries'):
+        if name in nwbfile.acquisition:
+            shape = nwbfile.acquisition[name].data.shape
+            if len(shape) == 5:
+                return shape[-1]
+            if len(shape) == 4:
+                return 1
+    activity = nwbfile.processing.get('CalciumActivity')
+    if activity is not None:
+        interfaces = activity.data_interfaces
+        if 'order_optical_channels' in interfaces:
+            return len(interfaces['order_optical_channels'].channels)
+        if any(name.startswith('Reference') for name in interfaces):
+            return 2
+        if any(name.startswith('Signal') for name in interfaces):
+            return 1
+    return None
+
+
+def _find_response_series(activity, channel, suffixes):
+    """Use the WBFM series name when present, or an unambiguous series from another exporter."""
+    for suffix in suffixes:
+        interface = activity.data_interfaces.get(channel + suffix)
+        if interface is None:
+            continue
+        responses = getattr(interface, 'roi_response_series', interface)
+        name = f'{channel}CalciumImResponseSeries'
+        if name in responses:
+            return responses[name]
+        if len(responses) == 1:
+            return next(iter(responses.values()))
+        logging.warning("No unique %s response series in %s", channel, channel + suffix)
+    return None
+
+
+def _response_dataframe(series):
+    """Time by WBFM neuron, using the response series' indices into its NWB ROI table."""
+    values = np.asarray(series.data[:])
+    if values.ndim == 1:
+        values = values[:, None]
+    region = getattr(series, 'rois', None)
+    indices = range(values.shape[1]) if region is None else region.data[:]
+    return pd.DataFrame(values, columns=[int2name_neuron(int(i) + 1) for i in indices])
+
+
 def convert_nwb_to_trace_dataframe(nwbfile):
     """
     Convert an NWB file to a dataframe of traces
@@ -1134,22 +1184,14 @@ def convert_nwb_to_trace_dataframe(nwbfile):
         rois = None
 
     all_dfs = {}
+    normalized = _find_response_series(activity, 'Signal', ['DFoF'])
+    if normalized is not None:
+        all_dfs['SignalDFoF'] = _response_dataframe(normalized)
     for channel in ['Signal', 'Reference']:
-        # Extract the information as long vectors
-        try:
-            if f'{channel}DFoF' in activity.data_interfaces:
-                red = activity[f'{channel}DFoF'][f'{channel}CalciumImResponseSeries'].data
-            elif f'{channel}Fluorescence' in activity.data_interfaces:
-                red = activity[f'{channel}Fluorescence'][f'{channel}CalciumImResponseSeries'].data
-            elif f'{channel}RawFluor' in activity.data_interfaces:
-                red = activity[f'{channel}RawFluor'][f'{channel}CalciumImResponseSeries'].data
-            else:
-                logging.debug(f"Failed to extract traces data for channel {channel}")
-                continue
-        except KeyError:
-            logging.debug(f"Failed to extract traces data for channel {channel}")
+        series = _find_response_series(activity, channel, ['Fluorescence', 'RawFluor'])
+        if series is None:
             continue
-
+        fluorescence = _response_dataframe(series)
         if rois is not None:
             _all_dfs = {}
             for name, r in tqdm(rois.items()):
@@ -1168,26 +1210,14 @@ def convert_nwb_to_trace_dataframe(nwbfile):
             df_traces = df_traces.unstack().swaplevel(0, 2).unstack().T.replace(0, np.nan).copy()
 
             # Add traces (column name is from opencv)
-            red = pd.DataFrame(red)
-            red = red.rename(columns=id_mapping)
-            red = pd.concat({'intensity_image': red}, axis=1).swaplevel(0, 1, axis=1)
-            df_traces = df_traces.join(red).sort_index()
-
+            df_traces = df_traces.loc[:, df_traces.columns.get_level_values(0).isin(fluorescence.columns)]
         else:
-            df_traces = pd.DataFrame(red)
-            # Make the columns into the correct format: multiindex, with the first level being the neuron name
-            # and the second being the features: ('label' for the int label, 'intensity_image' for the trace)
+            labels = [int(name.split('_')[-1]) for name in fluorescence.columns]
+            df_traces = pd.DataFrame(np.broadcast_to(labels, fluorescence.shape), index=fluorescence.index,
+                                     columns=pd.MultiIndex.from_product([fluorescence.columns, ['label']]))
 
-            # First make the labels, with the same number of rows as the traces (repeated label)
-            df_labels = pd.DataFrame(index=df_traces.index, columns=df_traces.columns)
-            df_labels.loc[:, :] = np.array(df_traces.columns.get_level_values(0)).reshape(1, -1)
-            # Build columns: strings from the first level of the original columns
-            col_names = [int2name_neuron(n+1) for n in df_traces.columns]
-            df_labels.columns = pd.MultiIndex.from_product([col_names, ['label']])
-            df_traces.columns = pd.MultiIndex.from_product([col_names, ['intensity_image']])
-            # Combine the two dataframes using a multiindex
-            df_traces = pd.concat([df_labels, df_traces], axis=1)
-
+        intensities = pd.concat({'intensity_image': fluorescence}, axis=1).swaplevel(0, 1, axis=1)
+        df_traces = df_traces.join(intensities)
         all_dfs[channel] = df_traces
 
     return all_dfs

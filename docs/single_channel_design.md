@@ -20,9 +20,8 @@ Usage: `0a-create_new_project.py` detects a raw folder with a single `*_Ch0` or 
 two-channel folder (e.g. Ch1 a copy of Ch0) as single-channel pass `dataset_params.single_channel=True`.
 
 Known pre-existing issues found on the way (not fixed, they would change two-channel outputs): background
-subtraction is switched off after the first volume (`perform_preprocessing`'s `finally:`); the last volume of every
-trace is NaN (`match_segmentation_and_tracks_using_config` stops one frame early); interpolated paper traces are not
-reproducible without a fixed `np.random` seed (PPCA).
+subtraction is switched off after the first volume (`perform_preprocessing`'s `finally:`). Interpolated paper
+traces require a fixed `np.random` seed for reproducibility (PPCA).
 
 ## Why
 
@@ -48,7 +47,10 @@ meaningless). Two channels should not be required.
     traces / summary plots use it;
   - any two-channel mode (`ratio`, `dr_over_r_*`, `*_over_*`, `linear_model*`, `*ransac`, `tmac`, ...) raises a
     clear `ValueError` on a single-channel project instead of returning ~1.
-- **NWB export**: one Signal channel, no Reference; import of such files already works (the loader duplicates).
+- **NWB export and import.** Export assumes GFP-GCaMP optics with 488 nm excitation and issues a warning so the
+  acquisition metadata can be checked. On import, `SignalFluorescence` supplies the channel intensities.
+  `ProjectData.nwb_dff_traces` holds the exported `SignalDFoF` series, including files that only contain
+  normalized traces. For a single-channel acquisition the fluorescence is accessible under both channel names.
 - **Snakemake**: targets unchanged (both trace files still exist).
 
 ## Where two channels are assumed (survey, 2026-11-30; file:line at that time)

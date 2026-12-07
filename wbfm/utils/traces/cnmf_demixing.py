@@ -242,7 +242,7 @@ def hals(Y: np.ndarray, A: np.ndarray, C: np.ndarray, B: np.ndarray, F: np.ndarr
     (V, K) and rescaled to unit norm (the scale goes into C), then the background shapes B (V, nb) whose
     update_background (bool, or one bool per component) is True.
     Returns A, C, B, F (numpy) and (residual ||Y - fit||^2 / ||Y||^2, relative change of that objective in the last
-    iteration), the objective taken after the temporal step of each iteration.
+    iteration), evaluated after both updates.
     """
     K, nb = A.shape[1], B.shape[1]
     upd_b = np.broadcast_to(np.asarray(update_background, bool), (nb,))
@@ -260,8 +260,6 @@ def hals(Y: np.ndarray, A: np.ndarray, C: np.ndarray, B: np.ndarray, F: np.ndarr
         for j in range(K + nb):
             if Vd[j] > 0:
                 Ct[j] = ops.clamp0(Ct[j] + (U[j] - V[j] @ Ct) / V[j, j])
-        C64 = ops.f64(Ct)
-        obj.append(Y2 - 2 * ops.total(C64 * ops.f64(U)) + ops.total(ops.f64(V) * (C64 @ C64.T)))
         cols = (list(range(K)) if update_footprints else []) + [K + i for i in range(nb) if upd_b[i]]
         if cols:
             W = Yg.T @ Ct.T
@@ -271,11 +269,19 @@ def hals(Y: np.ndarray, A: np.ndarray, C: np.ndarray, B: np.ndarray, F: np.ndarr
                 if Qd[j] > 0:
                     new = ops.clamp0(M[:, j] + (W[:, j] - M @ Q[:, j]) / Q[j, j])
                     M[:, j] = ops.where0(S[:, j], new) if j < K else new
+            # W and Q describe the current temporal factors. Evaluate after updating M;
+            # the subsequent rescaling preserves the fitted movie.
+            M64 = ops.f64(M)
+            loss = Y2 - 2 * ops.total(M64 * ops.f64(W)) + ops.total((M64.T @ M64) * ops.f64(Q))
             if update_footprints:
                 nrm = ops.col_norms(M[:, :K])
                 nrm[nrm == 0] = 1
                 M[:, :K] /= nrm
                 Ct[:K] *= nrm[:, None]
+        else:
+            C64 = ops.f64(Ct)
+            loss = Y2 - 2 * ops.total(C64 * ops.f64(U)) + ops.total(ops.f64(V) * (C64 @ C64.T))
+        obj.append(max(0.0, loss))
     rel = abs(obj[-1] - obj[-2]) / max(abs(obj[-1]), 1e-12) if len(obj) > 1 else np.nan
     Mn, Cn = ops.get(M), ops.get(Ct)
     del Yg, M, S, Ct
@@ -417,7 +423,8 @@ def cnmf_demix(movie, masks, reference: Optional[np.ndarray] = None, refine_foot
                       last_change=float(last_change))
 
 
-def registered_run_volumes(run_dir: Union[str, Path], video, z_interp: Optional[str] = None) -> Iterable[np.ndarray]:
+def registered_run_volumes(run_dir: Union[str, Path], video, z_interp: Optional[str] = None,
+                           start: Optional[int] = None, end: Optional[int] = None) -> Iterable[np.ndarray]:
     """
     The volumes of one reference-segmentation run (run_reference_segmentation output folder, e.g.
     1-segmentation/reference_segmentation/segment_03), warped into the run's reference frame with its saved motion
@@ -425,30 +432,36 @@ def registered_run_volumes(run_dir: Union[str, Path], video, z_interp: Optional[
     the tile z field), as the reference was built. NaN where a pixel was sampled outside the volume. One volume at a
     time (serial). video: the preprocessed video (T, Z, Y, X) the run was made from. z_interp: as the run (default:
     its run_params.json, else 'linear'). With the masks of the run (masks_ref_shared.npy) this is the input of
-    cnmf_demix.
+    cnmf_demix. start and end restrict the absolute volume indices to read.
     """
     import json
     from wbfm.utils.segmentation.util import utils_reference_segmentation_flow as F
     run_dir = Path(run_dir)
-    mo, fl = np.load(run_dir / 'motion.npz'), np.load(run_dir / 'flow.npz')
-    start, end, step = int(mo['start']), int(mo['end']), int(fl['step'])
-    flows = fl['slab_flows'] if fl['slab_flows'].size else fl['window_flows']
-    slabs = [tuple(int(v) for v in s) for s in fl['slabs']] or None
+    with np.load(run_dir / 'motion.npz') as mo, np.load(run_dir / 'flow.npz') as fl:
+        run_start, run_end, step = int(mo['start']), int(mo['end']), int(fl['step'])
+        slabs = [tuple(int(v) for v in s) for s in fl['slabs']] or None
+        flows = fl['slab_flows'] if slabs else fl['window_flows']
+        starts, window = fl['window_starts'], int(fl['window'])
+        offsets, z_shifts, centers = mo['global_offsets'], mo['z_shifts'], mo['centers']
+        if z_interp is None and 'flow_z_interp' in mo:
+            z_interp = str(mo['flow_z_interp'])
     if z_interp is None:
         z_interp = 'linear'
         if (run_dir / 'run_params.json').exists():
-            z_interp = json.load(open(run_dir / 'run_params.json'))['params'].get('flow_z_interp', "'linear'")
+            with open(run_dir / 'run_params.json') as fh:
+                z_interp = json.load(fh)['params'].get('flow_z_interp', "'linear'")
             z_interp = z_interp.strip("'") or 'linear'
     grid = None
-    for i, t in enumerate(range(start, end)):
+    for t in range(run_start if start is None else max(start, run_start), run_end if end is None else min(end, run_end)):
+        i = t - run_start
         vol = np.asarray(video[t], dtype=np.float32)
         nz, ny, nx = vol.shape
         if grid is None:
             grid = F._grid((ny, nx))
-        f = F.volume_flow(flows, fl['window_starts'], int(fl['window']), i).astype(np.float32)
+        f = F.volume_flow(flows, starts, window, i).astype(np.float32)
         f = np.stack([np.stack([F.upsample_grid(c, step, (ny, nx)) for c in s]) for s in f.reshape(-1, 2, *f.shape[-2:])])
         f = F.plane_fields(f, slabs, nz) if slabs else f[0]
-        f = f + mo['global_offsets'][i].astype(np.float32)[..., None, None]
-        zf = F.dense_z_field(mo['z_shifts'][i], mo['centers'], (ny, nx))
+        f = f + offsets[i].astype(np.float32)[..., None, None]
+        zf = F.dense_z_field(z_shifts[i], centers, (ny, nx))
         w, valid = F.warp_volume(vol, f, zf, grid, z_interp=z_interp)
         yield np.where(valid, w, np.nan)

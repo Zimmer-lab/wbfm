@@ -78,16 +78,18 @@ def _fill_exposure_time_from_raw_data_config(config, raw_data_config_fname, proj
     project_config.update_self_on_disk()
 
 
-def _nwb_physical_units_from_file(nwb_fname):
+def _nwb_acquisition_metadata(nwb_fname):
     """Read the physical units stored in an nwb file (the source of truth for nwb-based projects)"""
     from pynwb import NWBHDF5IO
 
     with NWBHDF5IO(nwb_fname, mode='r', load_namespaces=True) as io:
         nwb_obj = io.read()
-        if 'CalciumImageSeries' not in nwb_obj.acquisition:
-            raise IncompleteConfigFileError(f"NWB file has no acquisition['CalciumImageSeries'], so "
+        from wbfm.utils.nwb.utils_nwb_export import nwb_channel_count
+        channel_count = nwb_channel_count(nwb_obj)
+        series = nwb_obj.acquisition.get('CalciumImageSeries') or nwb_obj.acquisition.get('RawCalciumImageSeries')
+        if series is None:
+            raise IncompleteConfigFileError(f"NWB file has no CalciumImageSeries or RawCalciumImageSeries, so "
                                             f"volumes_per_second cannot be determined ({nwb_fname})")
-        series = nwb_obj.acquisition['CalciumImageSeries']
         rate = series.rate
         units = dict(volumes_per_second=float(rate) if rate is not None else None)
 
@@ -101,6 +103,11 @@ def _nwb_physical_units_from_file(nwb_fname):
     if units['volumes_per_second'] is None:
         raise IncompleteConfigFileError(f"exposure/rate not found for acquisition['CalciumImageSeries'], so "
                                         f"volumes_per_second cannot be determined ({nwb_fname})")
+    return units, channel_count
+
+
+def _nwb_physical_units_from_file(nwb_fname):
+    units, _ = _nwb_acquisition_metadata(nwb_fname)
     return units
 
 
@@ -109,7 +116,9 @@ def _fill_physical_units_from_nwb_file(project_config, nwb_fname, logger=None):
     if logger is None:
         logger = logging.getLogger(__name__)
 
-    new_units = _nwb_physical_units_from_file(nwb_fname)
+    new_units, channel_count = _nwb_acquisition_metadata(nwb_fname)
+    if channel_count is not None:
+        project_config.config.setdefault('dataset_params', {})['single_channel'] = channel_count == 1
     logger.info(f"Using physical units {new_units} from nwb file {nwb_fname}")
 
     physical_units = dict(project_config.config.get('physical_units', {}))
@@ -590,8 +599,14 @@ def preprocess_fluorescence_data(cfg, to_zip_zarr_using_7z, DEBUG=False):
     # Load the project, to make sure even if raw data is in a weird format it works
     from wbfm.utils.projects.finished_project_data import ProjectData
 
+    if isinstance(cfg, (str, os.PathLike)):
+        cfg = ModularProjectConfig(str(cfg))
+    configured_single_channel = cfg.is_single_channel
     project_data = ProjectData.load_final_project_data(cfg, allow_hybrid_loading=True)
     cfg = project_data.project_config
+    if cfg.is_single_channel != configured_single_channel:
+        # Keep the inferred channel count for subsequent steps that load only the preprocessed files.
+        cfg.update_self_on_disk()
 
     options = {'tiff_not_zarr': False,
                'pad_to_align_with_original': False,
@@ -608,7 +623,7 @@ def preprocess_fluorescence_data(cfg, to_zip_zarr_using_7z, DEBUG=False):
         calculate_total_number_of_frames_from_bigtiff(cfg)
     bbox_fname = preprocessing_cfg.config.get('bounding_boxes_fname', None)
     if bbox_fname is None:
-        generate_legacy_bbox_fname(project_dir)
+        bbox_fname = generate_legacy_bbox_fname(project_dir)
     single_channel = cfg.is_single_channel
     with safe_cd(project_dir):
         preprocessing_settings = cfg.get_preprocessing_class()
@@ -631,8 +646,11 @@ def preprocess_fluorescence_data(cfg, to_zip_zarr_using_7z, DEBUG=False):
         fname = red_name.parent / (red_name.stem + "_preprocessed.pickle")
         preprocessing_settings.path_to_previous_warp_matrices = fname
 
-        if Path(options['out_fname']).exists() and fname.exists():
-            logger.info("Preprocessed red already exists; skipping to green")
+        reuse_red = Path(red_output_fname).exists() and fname.exists()
+        if reuse_red:
+            logger.info("Reusing preprocessed red and its saved per-volume alignment")
+            if not single_channel:
+                preprocessing_settings.load_all_warp_matrices()
         else:
             logger.info("Preprocessing red...")
             preprocessing_settings.do_mirroring = False
@@ -655,7 +673,7 @@ def preprocess_fluorescence_data(cfg, to_zip_zarr_using_7z, DEBUG=False):
                                            which_channel='green', **options)
 
         # Save the warp matrices (camera and per-volume) to disk if needed further
-        preprocessing_settings.save_all_warp_matrices()
+        preprocessing_settings.save_all_warp_matrices(save_per_volume=not reuse_red)
 
         # Also saving bounding boxes for future segmentation (speeds up and dramatically reduces false positives)
         Path(bbox_fname).parent.mkdir(parents=True, exist_ok=True)

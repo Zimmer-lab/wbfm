@@ -208,7 +208,8 @@ def adaptive_nodes(mips: np.ndarray, max_step: float = 2.0, block: int = 5, sigm
     fl = _tree_chain(inputs, params, _grid(wm.shape[1:]), a)
     ref = wm[a]
     sig = ref > np.percentile(ref, signal_percentile)
-    step = np.array([np.percentile(np.linalg.norm(fl[k + 1] - fl[k], axis=0)[sig], 95) for k in range(len(fl) - 1)])
+    step = np.array([np.percentile(np.linalg.norm(fl[k + 1] - fl[k], axis=0)[sig], 95)
+                     if sig.any() else 0. for k in range(len(fl) - 1)])
     split = np.zeros(len(starts), bool)
     split[:-1] |= step > max_step
     split[1:] |= step > max_step
@@ -582,29 +583,30 @@ def upsample_grid(v: np.ndarray, step: int, shape_yx) -> np.ndarray:
 
 def warp_volume(vol: np.ndarray, flow_yx: np.ndarray, z_field: Optional[np.ndarray] = None, grid=None,
                 z_interp: str = 'linear'):
-    """vol(z + dz(r), r + F_z(r)) (linear in xy; in z linear or, with z_interp 'nearest', the nearest plane) and the
-    in-bounds mask of the xy sampling. flow_yx: one field (2, y, x) for all planes (mask (y, x)) or one per plane
-    (nz, 2, y, x) (mask (nz, y, x)); the xy warp is applied per plane before the z shift. Planes sampled outside the
-    volume in z take the nearest plane. 'nearest': a fractional z shift (most are 0.1 - 0.5 planes) does not mix
-    neighbouring planes, which are far apart compared with the pixels (2026-12-05, flow_tests/rebuild_ref.py)."""
+    """Sample vol(z + dz(r), r + F_z(r)), with F indexed by the reference plane, as in mask placement.
+    Returns the warped image and the in-bounds mask of its source coordinates. Axially out-of-bounds
+    values have a clamped display value but zero weight in a reference and are missing in a registered movie."""
     nz, ny, nx = vol.shape
     gy, gx = _grid((ny, nx)) if grid is None else grid
     per_plane = flow_yx.ndim == 4
-    fz = (lambda z: flow_yx[z]) if per_plane else (lambda z: flow_yx)
-    xy = np.stack([warp2d(vol[z], fz(z), cval=0.0, grid=(gy, gx)) for z in range(nz)])
     sy, sx = gy + flow_yx[..., 0, :, :], gx + flow_yx[..., 1, :, :]
     valid = (sy >= 0) & (sy <= ny - 1) & (sx >= 0) & (sx <= nx - 1)
+    if z_interp not in ('linear', 'nearest'):
+        raise ValueError(f"Unknown z interpolation {z_interp!r}")
     if z_field is None or not np.any(z_field):
-        return xy, valid
-    zz = np.arange(nz, dtype=np.float32)[:, None, None] + z_field[None]
-    zz = np.clip(zz, 0, nz - 1)
-    if z_interp == 'nearest':
-        return np.take_along_axis(xy, np.rint(zz).astype(np.int64), axis=0), valid
-    z0 = np.minimum(np.floor(zz).astype(np.int64), nz - 2)
-    f = zz - z0
-    lo = np.take_along_axis(xy, z0, axis=0)
-    hi = np.take_along_axis(xy, z0 + 1, axis=0)
-    return (1 - f) * lo + f * hi, valid
+        warped = np.stack([warp2d(vol[z], flow_yx[z] if per_plane else flow_yx, cval=0., grid=(gy, gx))
+                           for z in range(nz)])
+        return warped, valid
+    valid = np.broadcast_to(valid, vol.shape).copy()
+    warped = np.empty(vol.shape, np.float32)
+    for z in range(nz):
+        source_z = z + z_field
+        if z_interp == 'nearest':
+            source_z = np.rint(source_z)
+        valid[z] &= (source_z >= 0) & (source_z <= nz - 1)
+        coords = [np.clip(source_z, 0, nz - 1), sy[z] if per_plane else sy, sx[z] if per_plane else sx]
+        ndimage.map_coordinates(vol, coords, output=warped[z], order=1, mode='constant', cval=0.)
+    return warped, valid
 
 
 def _use_weight(use_t: np.ndarray, tiles, hann_sum: np.ndarray, w_tile: np.ndarray) -> np.ndarray:

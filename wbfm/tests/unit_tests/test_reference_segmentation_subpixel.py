@@ -347,7 +347,8 @@ def _fake_project(tmp_path, reference_traces):
     traces = SimpleNamespace(config={} if reference_traces == 'unset' else dict(reference_traces=reference_traces))
     cfg = SimpleNamespace(get_segmentation_config=lambda: seg, get_traces_config=lambda: traces,
                           logger=logging.getLogger('test'))
-    return SimpleNamespace(project_config=cfg, is_single_channel=True, red_data=None, green_data=None)
+    return SimpleNamespace(project_config=cfg, is_single_channel=True, red_data=None, green_data=None,
+                           final_tracks=None, physical_unit_conversion=SimpleNamespace(z_to_xy_ratio=1.0))
 
 
 @pytest.fixture
@@ -441,3 +442,301 @@ def test_gate_median_over_the_crossfade_only(tmp_path):
     # gated: run 0 (the larger weight) alone in the first half of the crossfade
     run0 = np.array([red[t][ref > 0].sum() for t in range(T)])
     np.testing.assert_allclose(F_new[11:15], run0[11:15], rtol=1e-10)
+
+
+def test_subpixel_per_volume_excludes_samples_beyond_lateral_edge(tmp_path):
+    ref = np.zeros(SHAPE, np.uint16)
+    ref[1, 8:10, :3] = 1
+    _write_run(tmp_path, ref, np.array([[[0.0, -0.3]]]))
+    place = RunPlacement(tmp_path, 'masks_ref_shared.npy')
+    props = place.volume_props(0, [np.full(SHAPE, 100.)], placement='subpixel', voxels='per_volume')
+    assert props['area'][1] == 4
+    assert props['red'][1] == 400
+
+
+@pytest.mark.parametrize('empty', ['disabled', 'no_overlap'])
+def test_unblended_single_channel_has_both_tables(tmp_path, empty):
+    d, red, df, _, _, _ = _two_runs(tmp_path)
+    if empty == 'disabled':
+        np.savez(d / 'segments.npz', **dict(dict(np.load(d / 'segments.npz')), blend_traces=False))
+    else:
+        df = df.iloc[:1]
+    result, green = blend_segment_traces(d, df, None, red, None, **LABEL_VIDEO_TRACES)
+    pd.testing.assert_frame_equal(result, green)
+
+
+def test_axial_disagreement_uses_project_voxel_spacing(tmp_path):
+    from wbfm.tests.unit_tests.test_reference_segmentation_segments import _blend_fixture
+    import zarr
+    d, red, df, bounds, ranges = _blend_fixture(tmp_path / 'axial')
+    w = segment_blend_weights(bounds, ranges, len(df))
+    for k in range(2):
+        m = zarr.open(str(d / f'segment_{k:02d}' / 'masks_shared.zarr'), mode='r+')
+        for t in range(m.shape[0]):
+            v = np.asarray(m[t])
+            v[v == 1] = 0
+            v[k, 2:5, 2:5] = 1
+            m[t] = v
+    out, _ = blend_segment_traces(d, df, None, red, None, z_to_xy_ratio=5., **LABEL_VIDEO_TRACES)
+    common = np.flatnonzero((w > 0).sum(0) == 2)
+    for t in common:
+        k = int(w[:, t].argmax())
+        assert out.loc[t, ('neuron_001', 'intensity_image')] == pytest.approx(red[t, k, 2:5, 2:5].sum())
+
+
+@pytest.fixture
+def edited_reference_project(tmp_path):
+    from wbfm.pipeline.traces import (extract_traces_using_config, match_segmentation_and_tracks_using_config,
+                                      reindex_segmentation_using_config)
+    from wbfm.tests.fixtures.synthetic_project import make_synthetic_project
+    from wbfm.utils.projects.finished_project_data import ProjectData
+    from wbfm.utils.projects.project_config_classes import ModularProjectConfig
+    from wbfm.utils.projects.utils_project import safe_cd
+    from wbfm.utils.segmentation.util.utils_reference_segmentation import reference_segmentation_dir
+
+    sp = make_synthetic_project(tmp_path, single_channel=True, num_frames=16, num_neurons=4, shape_xy=(30, 30))
+    cfg = ModularProjectConfig(str(sp.project_config_fname))
+    seg = cfg.get_segmentation_config()
+    seg.config['segmentation_type'] = 'reference_propagation'
+    seg.config['reference_segmentation_params'] = dict(segment_volumes=8, segment_overlap=8, n_workers=1)
+    seg.update_self_on_disk()
+    d = reference_segmentation_dir(seg)
+    b = segment_bounds(0, 16, 8, 8)
+    r = stitch_ranges(b, 'middle')
+    ref = sp.masks[0]
+    weights = segment_blend_weights(b, r, 16)
+    # Choose a volume whose stitched run is the second but both have positive weight.
+    t_extra = next(t for t in range(r[1][0], 16) if weights[0, t] > 0 and weights[1, t] > 0)
+    names = []
+    for k, (_, _, ra, rb) in enumerate(b):
+        sd = d / f'segment_{k:02d}'
+        ok = np.ones((rb - ra, 4), dtype=bool)
+        ok[:, 3] = False
+        if k == 0:
+            ok[t_extra - ra, 3] = True
+        else:
+            ok[t_extra - ra, 0] = False  # a natural gap after neuron 1 changed owner
+        _write_run(sd, ref, np.zeros((rb - ra, 4, 2)), ok=ok, start=ra)
+        names.append(f'segment_{k:02d}/masks_shared.zarr')
+    np.savez(d / 'segments.npz', bounds=b, ranges=r, n_total=16, n_global=4, global_of_00=np.arange(5),
+             global_of_01=np.arange(5), segment_masks=np.array(names), blend_traces=True)
+    fname = cfg.get_tracking_config().resolve_relative_path_from_config('final_3d_tracks_df')
+    original = pd.read_hdf(fname)
+    n1, n2, n3, n4 = sp.neuron_names
+    original.loc[:, n4] = np.nan
+    original.loc[t_extra, n1] = np.nan
+    original.to_hdf(d / 'tracks_stitched.h5', key='df_with_missing')
+    edited = original.copy()
+    edited.loc[9:, n1] = original.loc[9:, n2].values
+    edited.loc[9:, n2] = original.loc[9:, n1].values
+    edited.loc[9:, n3] = np.nan
+    edited.to_hdf(fname, key='df_with_missing', mode='w')
+    with safe_cd(sp.project_dir):
+        p = ProjectData.load_final_project_data(cfg, verbose=0)
+        match_segmentation_and_tracks_using_config(p, allow_only_global_tracker=True)
+        reindex_segmentation_using_config(p)
+        extract_traces_using_config(p)
+    return sp, ref, t_extra
+
+
+def test_saved_traces_follow_time_varying_edits_and_retain_secondary_measurements(edited_reference_project):
+    import zarr
+    sp, ref, t_extra = edited_reference_project
+    movie = zarr.open(str(sp.project_dir / 'dat/data.zarr'), mode='r')
+    red = pd.read_hdf(sp.project_dir / '4-traces/red_traces.h5')
+    green = pd.read_hdf(sp.project_dir / '4-traces/green_traces.h5')
+    pd.testing.assert_frame_equal(red, green)
+    matches = pd.read_pickle(sp.project_dir / '4-traces/all_matches.pickle')
+    assert 15 in matches
+    n1, n2, n3, n4 = sp.neuron_names
+    for t in (2, 9, t_extra, 15):
+        for name, g in ((n1, 2 if t >= 9 else 1), (n2, 1 if t >= 9 else 2)):
+            assert red.loc[t, (name, 'intensity_image')] == pytest.approx(movie[t][ref == g].sum())
+        assert red.loc[t, (n3, 'area')] == (0 if t >= 9 else (ref == 3).sum())
+    assert red.loc[t_extra, (n4, 'intensity_image')] == pytest.approx(movie[t_extra][ref == 4].sum())
+    assert red.loc[t_extra, (n4, 'label')] == 4
+
+
+def test_offset_is_applied_once_in_loaded_integration_traces(edited_reference_project):
+    from wbfm.pipeline.traces import extract_traces_using_config
+    from wbfm.utils.projects.finished_project_data import ProjectData
+    from wbfm.utils.projects.utils_project import safe_cd
+    sp, ref, _ = edited_reference_project
+    with safe_cd(sp.project_dir):
+        p = ProjectData.load_final_project_data(str(sp.project_config_fname), verbose=0)
+        cfg = p.project_config.get_traces_config()
+        cfg.config['reference_traces'] = {'offset': 75.}
+        cfg.update_self_on_disk()
+        extract_traces_using_config(p)
+        p = ProjectData.load_final_project_data(str(sp.project_config_fname), verbose=0)
+        _, integration = p.calculate_traces(channel_mode='green', calculation_mode='integration',
+                                            neuron_name=sp.neuron_names[0], bleach_correct=False)
+        expected = p.red_data[1][ref == 1].astype(float).sum() - 75 * (ref == 1).sum()
+        assert p.red_traces[(sp.neuron_names[0], 'intensity_image')].iloc[1] == pytest.approx(expected)
+        assert np.asarray(integration)[1] == pytest.approx(expected)
+        _, mean = p.calculate_traces(channel_mode='green', calculation_mode='mean',
+                                     neuron_name=sp.neuron_names[0], bleach_correct=False)
+        assert np.asarray(mean)[1] == pytest.approx(expected / (ref == 1).sum())
+        # Turning off extraction-time correction restores the configured downstream background.
+        cfg.config['reference_traces'] = {}
+        cfg.update_self_on_disk()
+        extract_traces_using_config(p)
+        reloaded = ProjectData.load_final_project_data(str(sp.project_config_fname), verbose=0)
+        assert reloaded.background_per_pixel == 75
+
+
+
+def test_missing_green_in_dual_channel_cannot_write_duplicate_traces(edited_reference_project):
+    from wbfm.pipeline.traces import extract_traces_using_config
+    from wbfm.utils.projects.finished_project_data import ProjectData
+    from wbfm.utils.projects.utils_project import safe_cd
+    sp, _, _ = edited_reference_project
+    with safe_cd(sp.project_dir):
+        p = ProjectData.load_final_project_data(str(sp.project_config_fname), verbose=0)
+        p.project_config.config['dataset_params']['single_channel'] = False
+        p.green_data = None
+        with pytest.raises(FileNotFoundError, match='green'):
+            extract_traces_using_config(p)
+
+def test_loader_preserves_zero_signal_and_coordinates_when_area_is_positive(edited_reference_project):
+    from wbfm.utils.projects.finished_project_data import ProjectData
+    sp, _, _ = edited_reference_project
+    fname = sp.project_dir / '4-traces/red_traces.h5'
+    raw = pd.read_hdf(fname)
+    name = sp.neuron_names[0]
+    raw.loc[1, (name, 'intensity_image')] = raw.loc[1, (name, 'z')] = 0.
+    raw.loc[2, name] = 0.
+    raw.to_hdf(fname, key='df_with_missing', mode='w')
+    p = ProjectData.load_final_project_data(str(sp.project_config_fname), verbose=0)
+    assert p.red_traces.loc[1, (name, 'intensity_image')] == 0.
+    assert p.red_traces.loc[1, (name, 'z')] == 0.
+    assert p.red_traces.loc[2, name].isna().all()
+
+
+def test_blend_high_raw_id_in_saved_assignment_map(edited_reference_project):
+    from wbfm.pipeline.traces import extract_traces_using_config
+    from wbfm.utils.projects.finished_project_data import ProjectData
+    from wbfm.utils.projects.utils_project import safe_cd
+    from wbfm.utils.segmentation.util.utils_reference_segmentation import reference_segmentation_dir
+    sp, ref, t = edited_reference_project
+    with safe_cd(sp.project_dir):
+        p = ProjectData.load_final_project_data(str(sp.project_config_fname), verbose=0)
+        d = reference_segmentation_dir(p.project_config.get_segmentation_config())
+        s = dict(np.load(d / 'segments.npz'))
+        s['global_of_00'][4] = s['global_of_01'][4] = 1000
+        np.savez(d / 'segments.npz', **dict(s, n_global=1000))
+        fname = sp.project_dir / '4-traces/all_matches.pickle'
+        matches = pd.read_pickle(fname)
+        matches[t] = np.vstack([matches[t], [4, 1000, 1.]])
+        pd.to_pickle(matches, fname)
+        extract_traces_using_config(p)
+        red = pd.read_hdf(sp.project_dir / '4-traces/red_traces.h5')
+        assert red.loc[t, ('neuron_004', 'intensity_image')] == pytest.approx(p.red_data[t][ref == 4].sum())
+
+
+def test_empty_stitched_track_table_is_a_valid_completed_run(tmp_path):
+    d, red, _, _, _, _ = _two_runs(tmp_path)
+    empty = pd.DataFrame(index=np.arange(len(red)))
+    empty.to_hdf(d / 'tracks_stitched.h5', key='df_with_missing')
+    result, other = blend_segment_traces(d, empty.copy(), None, red, None, assigned_sources=empty)
+    pd.testing.assert_frame_equal(result, empty)
+    pd.testing.assert_frame_equal(other, empty)
+
+
+def test_step4_empty_reference_recording(edited_reference_project, monkeypatch):
+    from wbfm.pipeline import traces
+    from wbfm.utils.projects.finished_project_data import ProjectData
+    from wbfm.utils.projects.utils_project import safe_cd
+    from wbfm.utils.segmentation.util.utils_reference_segmentation import reference_segmentation_dir
+    sp, _, _ = edited_reference_project
+    empty = pd.DataFrame(index=np.arange(len(sp.masks)))
+    with safe_cd(sp.project_dir):
+        p = ProjectData.load_final_project_data(str(sp.project_config_fname), verbose=0)
+        cfg = p.project_config
+        d = reference_segmentation_dir(cfg.get_segmentation_config())
+        empty.to_hdf(d / 'tracks_stitched.h5', key='df_with_missing', mode='w')
+        empty.to_hdf(p.final_tracks_fname, key='df_with_missing', mode='w')
+        # Reuse an existing project with stale nonempty reindexed masks, as after a rerun of step 1.
+        def check_empty_plot(*_):
+            pytest.fail("No neurons in this recording to plot")
+        monkeypatch.setattr(traces, 'make_default_summary_plots_using_config', check_empty_plot)
+        paper_path = sp.project_dir / '4-traces/paper_traces.h5'
+        pd.DataFrame({'old_neuron': [10.]}).to_hdf(paper_path, key='df_with_missing', mode='w')
+        traces.full_step_4_make_traces_from_config(cfg, allow_only_global_tracker=True)
+        p = ProjectData.load_final_project_data(str(sp.project_config_fname), verbose=0)
+        paper = pd.read_hdf(paper_path)
+        assert paper.shape == (len(sp.masks), 0)
+        np.testing.assert_allclose(paper.index, np.arange(len(sp.masks)) / p.physical_unit_conversion.volumes_per_second)
+        # Raw row labels can use absolute volume indices. Paper time starts at zero as in a nonempty run.
+        p.red_traces.index = p.red_traces.index + 10
+        traces.calc_paper_traces_using_config(p)
+        pd.testing.assert_index_equal(pd.read_hdf(paper_path).index, paper.index)
+        assert not np.asarray(p.segmentation).any()
+        for channel in ('red', 'green'):
+            df = pd.read_hdf(sp.project_dir / f'4-traces/{channel}_traces.h5')
+            assert df.shape == (len(sp.masks), 0)
+
+
+def test_run_placement_with_no_labels(tmp_path):
+    ref = np.zeros(SHAPE, np.uint16)
+    _write_run(tmp_path, ref, np.empty((1, 0, 2)))
+    pl = RunPlacement(tmp_path, 'masks_ref_shared.npy')
+    result = pl.volume_props(0, [np.ones(SHAPE), np.ones(SHAPE)])
+    for key in ('area', 'red', 'green'):
+        np.testing.assert_array_equal(result[key], [0.])
+
+
+def test_dark_channel_preserves_undefined_centroid_with_positive_mask_area(tmp_path):
+    d, red, df, _, _, _ = _two_runs(tmp_path)
+    r, g = blend_segment_traces(d, df.copy(), df.copy(), red, np.zeros_like(red), n_workers=1)
+    name = 'neuron_001'
+    present = g.loc[:, (name, 'area')] > 0
+    assert present.any() and np.isfinite(r.loc[present, (name, 'z')]).all()
+    assert (g.loc[present, (name, 'intensity_image')] == 0).all()
+    assert g.loc[present, (name, 'z')].isna().all()
+
+
+def test_centroid_matching_uses_final_ids_with_gaps(edited_reference_project):
+    from wbfm.pipeline.traces import match_segmentation_and_tracks_using_config
+    from wbfm.utils.projects.finished_project_data import ProjectData
+    from wbfm.utils.projects.utils_project import safe_cd
+    sp, _, _ = edited_reference_project
+    with safe_cd(sp.project_dir):
+        p = ProjectData.load_final_project_data(str(sp.project_config_fname), verbose=0)
+        renamed = dict(zip(sp.neuron_names, ['neuron_025', 'neuron_040', 'neuron_1000', 'neuron_1500']))
+        tracks = p.final_tracks.rename(columns=renamed, level=0)
+        tracks.to_hdf(p.final_tracks_fname, key='df_with_missing', mode='w')
+        p = ProjectData.load_final_project_data(str(sp.project_config_fname), verbose=0)
+        match_segmentation_and_tracks_using_config(p, allow_only_global_tracker=True, match_using_indices=False)
+        matches = pd.read_pickle(sp.project_dir / '4-traces/all_matches.pickle')
+        for t in (0, 15):
+            actual = {int(source): int(dest) for dest, source, _ in matches[t]}
+            assert actual == ({1: 25, 2: 40, 3: 1000} if t == 0 else {1: 40, 2: 25})
+
+
+@pytest.mark.parametrize('name_mode, expected', [('neuron', 'neuron_025'), ('tracklet', 'tracklet_0000025')])
+def test_hand_drawn_raw_mask_beyond_manifest_survives_blending(edited_reference_project, name_mode, expected):
+    from wbfm.pipeline.traces import (extract_traces_using_config, match_segmentation_and_tracks_using_config,
+                                      reindex_segmentation_using_config)
+    from wbfm.utils.projects.finished_project_data import ProjectData
+    from wbfm.utils.projects.utils_project import safe_cd
+    sp, _, _ = edited_reference_project
+    t, name = 3, 'neuron_025'
+    with safe_cd(sp.project_dir):
+        p = ProjectData.load_final_project_data(str(sp.project_config_fname), verbose=0)
+        vol = np.asarray(p.raw_segmentation[t])
+        vol[0, :2, :3] = 1001
+        p.raw_segmentation[t] = vol
+        tracks = p.final_tracks.copy()
+        for prop in tracks[sp.neuron_names[0]].columns:
+            tracks[name, prop] = np.nan
+        tracks.loc[t, (name, 'raw_segmentation_id')] = 1001.
+        tracks.to_hdf(p.final_tracks_fname, key='df_with_missing', mode='w')
+        p = ProjectData.load_final_project_data(str(sp.project_config_fname), verbose=0)
+        match_segmentation_and_tracks_using_config(p, allow_only_global_tracker=True)
+        reindex_segmentation_using_config(p)
+        extract_traces_using_config(p, name_mode=name_mode)
+        red = pd.read_hdf(sp.project_dir / '4-traces/red_traces.h5')
+        assert all(n.startswith(name_mode + '_') for n in red.columns.get_level_values(0))
+        assert red.loc[t, (expected, 'area')] == 6
+        assert red.loc[t, (expected, 'intensity_image')] == pytest.approx(p.red_data[t, 0, :2, :3].sum())

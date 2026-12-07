@@ -2,13 +2,14 @@ import os
 from collections import defaultdict
 from pathlib import Path
 from typing import Callable
-from wbfm.utils.external.utils_neuron_names import name2int_neuron_and_tracklet
 
 import numpy as np
 import pandas as pd
 import zarr
 from tqdm.auto import tqdm
 
+from wbfm.utils.external.utils_neuron_names import name2int_neuron_and_tracklet
+from wbfm.utils.general.high_performance_pandas import get_names_from_df
 from wbfm.utils.neuron_matching.utils_matching import calc_nearest_neighbor_matches
 from wbfm.utils.projects.finished_project_data import ProjectData
 from wbfm.utils.projects.project_config_classes import SubfolderConfigFile, ModularProjectConfig
@@ -98,6 +99,9 @@ def match_segmentation_and_tracks_using_centroids(_get_zxy_from_pandas: Callable
     -------
     None
     """
+    # _get_zxy_from_pandas returns rows in sorted final-name order.
+    names = get_names_from_df(project_data.final_tracks)
+    final_ids = [name2int_neuron_and_tracklet(name) for name in names]
     for i_volume in tqdm(frame_list, desc="Matching segmentation and tracks using centroids"):
         # Get tracking point cloud
         # NOTE: This dataframe starts at 0, not start_volume
@@ -117,13 +121,9 @@ def match_segmentation_and_tracks_using_centroids(_get_zxy_from_pandas: Callable
             # BUT can also skip rows and might generally be non-monotonic
             return project_data.segmentation_metadata.i_in_array_to_mask_index(i_volume, i)
 
-        def dlc_array_to_ind(i):
-            # the 0th index corresponds to neuron_001, and should finally be label 1
-            return i + 1
-
         # Save
         all_matches[i_volume] = np.array(
-            [[dlc_array_to_ind(m[0]), seg_array_to_mask_ind(m[1]), c] for m, c in zip(matches, conf)]
+            [[final_ids[m[0]], seg_array_to_mask_ind(m[1]), c] for m, c in zip(matches, conf)]
         )
 
 

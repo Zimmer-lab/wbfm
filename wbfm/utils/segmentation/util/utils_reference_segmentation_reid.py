@@ -54,8 +54,7 @@ def segment_frames(seg_dir, video, n_volumes: int = 5, step: int = 2) -> List[Tu
         mag = np.nanmedian(np.linalg.norm(shifts[:last], axis=2), axis=1)
     a0 = int(np.nanargmin(np.where(np.isfinite(mag), mag, np.inf))) if np.isfinite(mag).any() else 0
     frames = [(np.load(seg_dir / 'ref_mean.npy').astype(np.float32), cent)]
-    for j in range(n_volumes):
-        i = min(a0 + j * step, n_t - 1)
+    for i in range(a0, min(a0 + n_volumes * step, n_t), step):
         pos = cent + np.column_stack([np.nan_to_num(shifts_z[i]), np.nan_to_num(shifts[i])])
         frames.append((np.asarray(video[t0 + i]).astype(np.float32), pos))
     return frames
@@ -163,40 +162,47 @@ def combine_links(iou_links: Sequence[tuple], reid: Dict[str, Dict[tuple, int]],
     links from re-ID.
     """
     per = {}
-    for m, v in reid.items():
-        per[m] = {a: b for (a, b), n in v.items() if n >= min_votes.get(m, 1)}
+    for m, votes in reid.items():
+        by_source = {}
+        for (a, b), n in votes.items():
+            if n >= min_votes.get(m, 1):
+                by_source.setdefault(a, []).append((n, b))
+        per[m] = {}
+        for a, scored in by_source.items():
+            ranked = sorted(scored, reverse=True)
+            if len(ranked) == 1 or ranked[0][0] > ranked[1][0]:
+                per[m][a] = ranked[0][1]
     methods = list(per)
     consensus = {}
     if len(methods) >= 2:    # one method alone only flags (SuperGlue alone was often wrong where it disagreed)
         for a, b in per[methods[0]].items():
             if all(per[m].get(a) == b for m in methods[1:]):
                 consensus[a] = b
-    links = {int(a): (int(b), float(s)) for a, b, s in iou_links}
-    source = {a: 'iou' for a in links}
+    # Apply overrides simultaneously: in a cycle all the former partners must be released before setting any new
+    # ones. An ambiguous re-ID target cannot override a one-to-one assignment.
+    from collections import Counter
+    claims = Counter(consensus.values())
+    consensus = {a: b for a, b in consensus.items() if claims[b] == 1}
+    original = {int(a): (int(b), float(s)) for a, b, s in iou_links}
+    overrides = {a: b for a, b in consensus.items() if a in original and original[a][0] != b}
+    taken = set(overrides.values())
+    links = {}
+    source = {}
     flagged = {}
-    holder = {b: a for a, (b, _) in links.items()}
-    for a, b in consensus.items():
-        if a in links and links[a][0] == b:
-            continue
-        if a in links:
-            # all re-ID methods disagree with the IoU link: they win
-            if b in holder and holder[b] != a:
-                a2 = holder[b]
-                if consensus.get(a2) != b:
-                    del links[a2]
-                    source.pop(a2, None)
-                    flagged[a2] = 'partner taken by a re-ID override'
-                else:
-                    continue
-            old_b = links[a][0]
-            holder.pop(old_b, None)
-            links[a] = (b, -1.0)
-            holder[b] = a
+    for a, (old_b, score) in original.items():
+        if a in overrides:
+            links[a] = (overrides[a], -1.0)
             source[a] = 'reid_override'
             flagged[a] = f'IoU partner {old_b} replaced'
-        elif b not in holder:
+        elif old_b in taken:
+            flagged[a] = 'partner taken by a re-ID override'
+        else:
+            links[a] = (old_b, score)
+            source[a] = 'iou'
+    held = {b for b, _ in links.values()}
+    for a, b in consensus.items():
+        if a not in original and b not in held:
             links[a] = (b, -1.0)
-            holder[b] = a
             source[a] = 'reid'
     for a, (b, _) in links.items():
         if source.get(a) == 'iou' and any(a in per[m] and per[m][a] != b for m in methods):

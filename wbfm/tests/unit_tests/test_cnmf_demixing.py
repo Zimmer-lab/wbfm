@@ -174,3 +174,14 @@ def test_registered_run_volumes_undo_a_known_motion(tmp_path):
         assert np.isfinite(w[inner]).all()
     # sampled outside the volume: NaN (the field reads 2 px below the last row)
     assert np.isnan(out[0][:, -1, :]).all()
+
+
+def test_hals_reports_residual_of_returned_factors():
+    from wbfm.utils.traces.cnmf_demixing import hals
+    Y = np.array([[1., 10., 4.], [2., 20., 8.]], dtype=np.float32)
+    A = np.ones((3, 1), dtype=np.float32)
+    C = np.ones((1, 2), dtype=np.float32)
+    B = np.empty((3, 0), dtype=np.float32)
+    F = np.empty((0, 2), dtype=np.float32)
+    A, C, _, _, (objective, _) = hals(Y, A, C, B, F, np.ones_like(A, dtype=bool), n_iter=1)
+    assert objective == pytest.approx(np.sum((Y - C.T @ A.T)**2) / np.sum(Y**2), abs=1e-6)

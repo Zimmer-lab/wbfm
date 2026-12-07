@@ -1,8 +1,11 @@
 import os
+from pathlib import Path
 from collections import defaultdict
 
 import numpy as np
+import pandas as pd
 
+from wbfm.utils.external.utils_neuron_names import int2name_using_mode, name2int_neuron_and_tracklet
 from wbfm.utils.external.utils_zarr import zip_raw_data_zarr
 from wbfm.utils.general.postprocessing.utils_metadata import region_props_all_volumes, \
     _convert_nested_dict_to_dataframe
@@ -65,8 +68,7 @@ def match_segmentation_and_tracks_using_config(project_data: ProjectData,
     # Also: get connected red brightness and mask
     # Initialize multi-index dataframe for data
     all_matches = defaultdict(list)  # key = i_vol; val = [Final idx, segmentation idx, confidence]
-    # TODO: Why is this one frame too short?
-    frame_list = list(range(params_start_volume, num_frames + params_start_volume - 1))
+    frame_list = list(range(params_start_volume, num_frames + params_start_volume))
     if DEBUG:
         frame_list = frame_list[:2]  # Shorten (to avoid break)
     coords = ['z', 'x', 'y']
@@ -76,7 +78,10 @@ def match_segmentation_and_tracks_using_config(project_data: ProjectData,
             all_zxy[i, :] = np.asarray(final_tracks[name][coords].loc[t])
         return all_zxy
 
-    if match_using_indices:
+    if not final_neuron_names:
+        # Emit all volumes so reindexing also clears preexisting masks on an empty rerun.
+        all_matches.update((t, np.empty((0, 3))) for t in frame_list)
+    elif match_using_indices:
         # If present, we can just directly use the columns from the final_tracks dataframe
         if 'raw_segmentation_id' not in final_tracks.columns.get_level_values(1).unique():
             raise NotImplementedError("Matching using indices requires the 'raw_segmentation_id' column ")
@@ -111,6 +116,8 @@ def extract_traces_using_config(project_data: ProjectData,
         _unpack_configs_for_extraction(project_cfg, traces_cfg)
 
     single_channel = project_data.is_single_channel
+    if not single_channel and project_data.green_data is None:
+        raise FileNotFoundError("The green video is missing from this two-channel project")
     opt = dict(name_mode=name_mode, reindexed_masks=reindexed_masks,
                frame_list=frame_list, params_start_volume=params_start_volume,
                red_video=project_data.red_data,
@@ -129,14 +136,22 @@ def extract_traces_using_config(project_data: ProjectData,
     else:
         df_green = _convert_nested_dict_to_dataframe(coords, frame_list, green_all_neurons)
 
-    df_red, df_green = _blend_reference_segment_traces(project_data, df_red, df_green, coords, params_start_volume)
+    df_red, df_green = _blend_reference_segment_traces(project_data, df_red, df_green, coords, params_start_volume,
+                                                       name_mode=name_mode)
 
+    offsets = {channel: df.attrs['subtracted_offset'] for channel, df in (('red', df_red), ('green', df_green))
+               if 'subtracted_offset' in df.attrs}
+    if offsets:
+        traces_cfg.config['traces']['subtracted_offsets'] = offsets
+    else:
+        traces_cfg.config['traces'].pop('subtracted_offsets', None)
     final_neuron_names = get_names_from_df(df_red)
 
     _save_traces_as_hdf_and_update_configs(final_neuron_names, df_green, df_red, traces_cfg)
 
 
-def _blend_reference_segment_traces(project_data: ProjectData, df_red, df_green, coords, params_start_volume):
+def _blend_reference_segment_traces(project_data: ProjectData, df_red, df_green, coords, params_start_volume,
+                                    name_mode='neuron'):
     """
     Reference segmentation in overlapping runs (segment_volumes, the default): crossfade the traces of the
     overlapping runs instead of switching at one volume (utils_reference_segmentation_segments.blend_segment_traces).
@@ -180,6 +195,42 @@ def _blend_reference_segment_traces(project_data: ProjectData, df_red, df_green,
               n_workers=int(params.get('n_workers', 4) or 4),
               max_overlap_fraction=float(params.get('max_overlap_fraction', 0.5)),
               min_kept_fraction=float(params.get('min_kept_fraction', 0.5)))
+    kw['z_to_xy_ratio'] = project_data.physical_unit_conversion.z_to_xy_ratio
+    final_tracks = project_data.final_tracks
+    if final_tracks is not None:
+        # Use the same accepted assignments as reindex_segmentation, including centroid-based matches.
+        traces_cfg = project_cfg.get_traces_config()
+        names = get_names_from_df(final_tracks)
+        # Match the column spelling emitted by regionprops, including archives whose final tracks use
+        # more leading zeros than their raw-trace tables.
+        final_ids = [name2int_neuron_and_tracklet(name) for name in names]
+        raw_names = [int2name_using_mode(idx, name_mode) for idx in final_ids]
+        matches_file = traces_cfg.resolve_relative_path_from_config('all_matches')
+        if matches_file and Path(matches_file).is_file():
+            matches = pd.read_pickle(matches_file)
+            min_confidence = traces_cfg.config['traces']['min_confidence']
+            data = np.zeros((len(df_red), len(names)), dtype=np.int32)
+            position = {idx: j for j, idx in enumerate(final_ids)}
+            for row, t in enumerate(df_red.index):
+                pairs = np.asarray(matches.get(t, []))
+                if not pairs.size:
+                    continue
+                if min_confidence is not None and pairs.shape[1] > 2:
+                    pairs = pairs[pairs[:, 2] > min_confidence]
+                # Reindexing lets the last assignment of the same raw mask win. Preserve the stitched
+                # measurement if several raw masks were manually combined into one final neuron.
+                owners = {int(raw): int(dest) for dest, raw in pairs[:, :2]}
+                for raw, dest in owners.items():
+                    col = position.get(dest)
+                    if col is not None:
+                        data[row, col] = raw if data[row, col] == 0 else -1
+            sources = pd.DataFrame(data, index=df_red.index, columns=raw_names)
+        elif names:
+            sources = final_tracks.xs('raw_segmentation_id', axis=1, level=1).loc[:, names]
+            sources = sources.set_axis(raw_names, axis=1)
+        else:
+            sources = pd.DataFrame(index=df_red.index)
+        kw['assigned_sources'] = sources
     args = (refseg_dir, df_red, None if single_channel else df_green, project_data.red_data,
             None if single_channel else project_data.green_data)
     try:
@@ -202,7 +253,15 @@ def calc_paper_traces_using_config(project_data: ProjectData,
     """
     project_data.data_cacher.clear_disk_cache(verbose=0)
     # Also produce the paper-style "final" traces, and copy them to the final traces folder
-    project_data.calc_all_paper_traces()
+    if project_data.red_traces is not None and project_data.red_traces.shape[1] == 0:
+        # Keep the recording's time axis and replace any summaries left by a previous nonempty run.
+        seconds = np.arange(len(project_data.red_traces)) / project_data.physical_unit_conversion.volumes_per_second
+        empty = pd.DataFrame(index=seconds)
+        for fname in project_data.data_cacher.list_of_paper_trace_methods(return_filenames=True):
+            if fname is not None:
+                empty.to_hdf(fname, key='df_with_missing')
+    else:
+        project_data.calc_all_paper_traces()
     project_data.copy_paper_traces_to_main_folder()
 
 
@@ -215,11 +274,20 @@ def reindex_segmentation_using_config(project_data: ProjectData, DEBUG=False):
     raw_seg_masks = project_data.raw_segmentation
 
     all_matches, new_masks, min_confidence, out_fname = _unpack_config_reindexing(traces_cfg, raw_seg_masks, project_cfg)
+    options = {}
+    segment_cfg = project_cfg.get_segmentation_config()
+    if segment_cfg.config.get('segmentation_type') == 'reference_propagation':
+        from wbfm.utils.segmentation.util.utils_reference_segmentation import reference_segmentation_dir
+        manifest = reference_segmentation_dir(segment_cfg) / 'segments.npz'
+        if manifest.is_file():
+            with np.load(manifest) as segments:
+                # The stitched video holds global identities, including masks with no surviving final match.
+                options['lut_size'] = int(segments['n_global']) + 1
     try:
-        reindex_segmentation(DEBUG, all_matches, raw_seg_masks, new_masks, min_confidence)
+        reindex_segmentation(DEBUG, all_matches, raw_seg_masks, new_masks, min_confidence, **options)
     except OSError as e:
         project_cfg.logger.error(f"Error reindexing segmentation: {e}; retrying with no parallelization")
-        reindex_segmentation(DEBUG, all_matches, raw_seg_masks, new_masks, min_confidence, max_workers=1)
+        reindex_segmentation(DEBUG, all_matches, raw_seg_masks, new_masks, min_confidence, max_workers=1, **options)
 
     return out_fname
 
@@ -264,6 +332,9 @@ def full_step_4_make_traces_from_config(project_cfg, allow_only_global_tracker=F
         try:
             # By default make some visualizations
             project_data = ProjectData.load_final_project_data(project_cfg, **project_kwargs)
-            make_default_summary_plots_using_config(project_data)
+            if project_data.neuron_names:
+                make_default_summary_plots_using_config(project_data)
+            else:
+                project_data.logger.info("No neurons were measured; skipping trace plots")
         except Exception as e:
             project_data.logger.error(f"Encountered error while making visualizations; this step may have failed and need to be rerun, but leaving intermediate products for debugging ({e})")

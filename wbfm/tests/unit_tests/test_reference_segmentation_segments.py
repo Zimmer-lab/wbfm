@@ -53,6 +53,220 @@ def test_overlap_iou_and_links():
     assert link_masks(la, lb, iou, 0.3) == [(1, 7, 0.6)]
 
 
+def test_subthreshold_assignments_cannot_displace_a_valid_link():
+    iou = np.array([[0.4, 0.25], [0.25, 0.0]])
+    assert link_masks([1, 2], [3, 4], iou, 0.3) == [(1, 3, 0.4)]
+
+
+def test_zero_threshold_requires_some_shared_voxels():
+    iou = np.array([[0, .1], [0, 0]])
+    assert link_masks([1, 2], [3, 4], iou, 0) == [(1, 4, .1)]
+
+
+def test_crossfade_rejects_configuration_with_three_concurrent_runs(tmp_path):
+    with pytest.raises(ValueError, match='segment_overlap'):
+        run_reference_segmentation_in_segments('unused', 0, 21, tmp_path, segment_volumes=5, overlap=9)
+    assert segment_bounds(0, 3, segment_volumes=5, overlap=9) == [(0, 3, 0, 3)]
+
+
+def test_implicit_overlap_follows_configured_segment_length(tmp_path, monkeypatch):
+    from wbfm.tests.fixtures.synthetic_project import make_synthetic_project
+    from wbfm.utils.projects.project_config_classes import ModularProjectConfig
+    from wbfm.utils.segmentation.util import utils_reference_segmentation as refseg
+    from wbfm.utils.segmentation.util import utils_reference_segmentation_segments as segments
+    sp = make_synthetic_project(tmp_path, single_channel=True, num_frames=20)
+    cfg = ModularProjectConfig(str(sp.project_config_fname))
+    seg = cfg.get_segmentation_config()
+    prep = cfg.get_preprocessing_config()
+    prep.config['bounding_boxes_fname'] = None
+    seg.config['reference_segmentation_params'] = dict(segment_volumes=8)
+    class SettingsCaptured(Exception):
+        pass
+    def inspect(*args, **kwargs):
+        assert kwargs['overlap'] == 8
+        raise SettingsCaptured()
+    monkeypatch.setattr(segments, 'run_reference_segmentation_in_segments', inspect)
+    with pytest.raises(SettingsCaptured):
+        refseg.segment_video_using_reference(prep, seg, cfg)
+
+
+def test_carried_mask_needs_axial_evidence_at_its_own_location(tmp_path):
+    from wbfm.utils.segmentation.util.utils_reference_segmentation_segments import carried_mask_motion
+    centers = [[4, 4], [12, 12]]
+    np.savez(tmp_path / 'motion.npz', start=0, end=2, global_offsets=np.zeros((2, 2)),
+             centers=centers, active=[True, True], z_shifts=np.zeros((2, 2)), quality=np.ones((2, 2)),
+             residual=np.zeros((2, 2, 2)), z_support=[[False, True], [True, True]])
+    np.savez(tmp_path / 'flow.npz', slab_flows=[], slabs=[], step=4, window=2,
+             window_starts=[0], window_flows=np.zeros((1, 2, 4, 4), dtype=np.float32))
+    np.save(tmp_path / 'masks_ref.npy', np.zeros((3, 16, 16), dtype=np.uint16))
+    np.savez(tmp_path / 'mask_shifts.npz', centroids=[[12., 12.]], quality=np.ones((2, 1)))
+    result = carried_mask_motion(tmp_path, [np.array([[1, 4, 4]])])
+    np.testing.assert_equal(result['ok'][:, 0], [False, True])
+
+
+def test_cached_segment_rescue_reuses_the_configured_stardist_model(tmp_path, monkeypatch):
+    from wbfm.utils.segmentation.util import utils_pipeline, utils_reference_segmentation_segments as segments
+    store = tmp_path / 'video'
+    store.touch()
+    out = tmp_path / 'out'
+    kw = dict(stardist_model_name='custom')
+    for k, (start, end) in enumerate([(0, 7), (4, 8)]):
+        d = out / f'segment_{k:02d}'
+        d.mkdir(parents=True)
+        np.save(d / 'masks_ref.npy', np.zeros((3, 5, 5), np.uint16))
+        np.save(d / 'ref_mean.npy', np.zeros((3, 5, 5)))
+        np.savez(d / 'mask_shifts.npz', labels=np.array([], int), shifts=np.zeros((end-start, 0, 2)),
+                 ok=np.zeros((end-start, 0), bool))
+        np.savez(d / 'motion.npz', start=start)
+        np.savez(d / 'flow.npz')
+        (d / 'tracks.h5').touch()
+        np.savez(d / 'candidates.npz', prob_thresh=.2)
+        segments.write_run_provenance(d, segments.run_provenance(str(store), start, end, kw))
+    class ModelRequested(Exception):
+        pass
+    def load_model(model, verbose):
+        assert model == 'custom'
+        raise ModelRequested()
+    monkeypatch.setattr(utils_pipeline, 'initialize_stardist_model', load_model)
+    with pytest.raises(ModelRequested):
+        run_reference_segmentation_in_segments(str(store), 0, 8, out, segment_volumes=4, overlap=3, carry_runs=1,
+                                               carry_kwargs=dict(rescue_prob=.3, gap_links=False), **kw)
+
+
+@pytest.mark.parametrize('bad_neighbor_kept', [False, True])
+def test_gated_neighbor_cannot_erase_a_valid_link(tmp_path, bad_neighbor_kept):
+    from wbfm.utils.segmentation.util.utils_reference_segmentation_segments import gated_overlap_iou
+    shape = (1, 1, 6)
+    ref = np.array([[[1, 1, 0, 0, 2, 2]]], dtype=np.uint16)
+    for name in ('a', 'b'):
+        d = tmp_path / name
+        d.mkdir()
+        shifts = np.zeros((3, 2, 2))
+        ok = np.ones((3, 2), dtype=bool)
+        if name == 'a':
+            shifts[:, 1, 1] = -4
+            ok[:, 1] = bad_neighbor_kept
+        np.save(d / 'masks_ref.npy', ref)
+        np.savez(d / 'motion.npz', start=0)
+        np.savez(d / 'mask_shifts.npz', labels=np.array([1, 2]), shifts=shifts, ok=ok)
+    _, _, iou = gated_overlap_iou(tmp_path / 'a', tmp_path / 'b', range(3), shape)
+    np.testing.assert_array_equal(iou, [[1.0, 0.0], [float(bad_neighbor_kept), 0.0]])
+
+
+@pytest.mark.parametrize(('overlap', 'link_volumes'), [(2, 30), (10, 2)])
+def test_insufficient_link_evidence_reported_before_running(tmp_path, monkeypatch, overlap, link_volumes):
+    from wbfm.utils.segmentation.util import utils_reference_segmentation as refseg
+
+    def unexpected_run(*args, **kwargs):
+        pytest.fail('A segment was started before the link settings were checked')
+
+    monkeypatch.setattr(refseg, 'run_reference_segmentation', unexpected_run)
+    with pytest.raises(ValueError, match='at least 3'):
+        run_reference_segmentation_in_segments('unused', 0, 24, tmp_path, segment_volumes=8, overlap=overlap,
+                                               link_volumes=link_volumes)
+
+
+def test_global_labels_above_999_match_the_trace_and_track_names(tmp_path):
+    from wbfm.utils.external.utils_neuron_names import int2name_neuron
+    from wbfm.utils.visualization.utils_segmentation import reindex_segmentation
+    np.savez(tmp_path / 'segments.npz', ranges=[[0, 2], [2, 4]], n_global=1001, neuron_name_width=3)
+    splits = segment_split_volumes(tmp_path)
+    assert splits[int2name_neuron(1)] == splits[int2name_neuron(1001)] == [2]
+    masks = np.array([[[[1, 1000, 1001]]]], dtype=np.uint16)
+    corrected = np.zeros_like(masks)
+    matches = {0: [[1001, 1], [1, 1001]]}
+    reindex_segmentation(False, matches, masks, corrected, min_confidence=None, lut_size=1002)
+    np.testing.assert_array_equal(corrected.ravel(), [1001, 0, 1])
+    # Older stitched tables padded every name to four digits once they reached 1000 identities.
+    np.savez(tmp_path / 'segments.npz', ranges=[[0, 2], [2, 4]], n_global=1001)
+    assert segment_split_volumes(tmp_path)['neuron_0001'] == [2]
+
+
+def test_reindex_uses_manifest_and_preserves_a_new_manual_mask(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from wbfm.pipeline import traces
+    seg = SimpleNamespace(config={'segmentation_type': 'reference_propagation', 'output_folder': '.'},
+                          resolve_relative_path=lambda *a, **k: tmp_path)
+    directory = tmp_path / 'reference_segmentation'
+    directory.mkdir()
+    np.savez(directory / 'segments.npz', n_global=1001)
+    masks = np.array([[[[1000, 1001, 1002]]]], dtype=np.uint16)
+    corrected = np.zeros_like(masks)
+    matches = {0: [[4, 1000], [1, 1002]]}
+    project = SimpleNamespace(project_config=SimpleNamespace(get_segmentation_config=lambda: seg,
+                                                             get_traces_config=lambda: None),
+                              raw_segmentation=masks)
+    monkeypatch.setattr(traces, '_unpack_config_reindexing', lambda *args: (matches, corrected, None, 'test'))
+    traces.reindex_segmentation_using_config(project)
+    np.testing.assert_array_equal(corrected.ravel(), [4, 0, 1])
+
+
+def test_cache_detects_changed_video_chunks_at_the_same_path(tmp_path):
+    import zarr
+    from wbfm.utils.segmentation.util.utils_reference_segmentation_segments import (
+        run_provenance, write_run_provenance, check_cached_run)
+    path = str(tmp_path / 'movie.zarr')
+    movie = zarr.open(path, mode='w', shape=(4, 1, 2, 2), chunks=(1, 1, 2, 2), dtype='uint16')
+    movie[:] = 1
+
+    def provenance():
+        return run_provenance(path, 0, 4, {})
+
+    write_run_provenance(tmp_path, provenance())
+    check_cached_run(tmp_path, provenance())
+    movie[2] = 2
+    with pytest.raises(ValueError, match='video'):
+        check_cached_run(tmp_path, provenance())
+
+
+def test_stitch_empty_runs_and_recompute_after_input_replacement(tmp_path, monkeypatch):
+    import pandas as pd
+    import zarr
+    from concurrent.futures import ThreadPoolExecutor
+    from wbfm.utils.segmentation.util import utils_reference_segmentation as refseg
+    from wbfm.utils.segmentation.util import utils_reference_segmentation_segments as segments
+    calls = []
+
+    def empty_run(video, start, end, folder, **kwargs):
+        calls.append((start, end))
+        folder.mkdir(exist_ok=True)
+        mask = np.zeros((1, 2, 2), np.uint16)
+        np.save(folder / 'masks_ref.npy', mask)
+        np.savez(folder / 'mask_shifts.npz', labels=np.zeros(0, int), ok=np.zeros((end - start, 0), bool),
+                 shifts=np.zeros((end - start, 0, 2)))
+        np.savez(folder / 'motion.npz', start=start)
+        pd.DataFrame(index=range(end - start)).to_hdf(kwargs['tracks_out_fname'], key='df_with_missing')
+
+    def empty_propagation(folder, masks, start, end, n_total, filename, **kwargs):
+        zarr.open(filename, mode='w', shape=(n_total,) + masks.shape, chunks=(1,) + masks.shape, dtype=np.uint16)
+        return pd.DataFrame(index=range(n_total), columns=pd.MultiIndex.from_arrays([[], []]))
+
+    monkeypatch.setattr(refseg, 'run_reference_segmentation', empty_run)
+    monkeypatch.setattr(refseg, 'process_pool', ThreadPoolExecutor)
+    monkeypatch.setattr(segments, 'propagate_shared_masks', empty_propagation)
+    movie_path = str(tmp_path / 'movie.zarr')
+    movie = zarr.open(movie_path, mode='w', shape=(8, 1, 2, 2), chunks=(1, 1, 2, 2), dtype='uint16')
+    movie[:] = 1
+    args = (movie_path, 0, 8, tmp_path / 'runs')
+
+    def stitch():
+        return run_reference_segmentation_in_segments(*args, segment_volumes=4, overlap=3, n_workers=1)
+
+    mask_path, tracks = stitch()
+    assert tracks.shape == (8, 0) and tracks.columns.nlevels == 2
+    assert not np.any(zarr.open(mask_path, mode='r')[:])
+    assert calls == [(0, 7), (4, 8)]
+    stitch()
+    assert len(calls) == 2
+    movie[5] = 3
+    stitch()
+    assert calls == [(0, 7), (4, 8)] * 2
+    (args[-1] / 'segment_00' / 'mask_shifts.npz').unlink()
+    (args[-1] / 'segment_01' / 'run_params.json').write_text('{')
+    stitch()
+    assert calls == [(0, 7), (4, 8)] * 3
+
+
 @pytest.fixture
 def fake_stardist(monkeypatch):
     from scipy import ndimage
@@ -480,7 +694,7 @@ def test_blend_segment_traces_gate(tmp_path):
 
 
 def test_blend_gate_is_per_neuron_and_boundary(tmp_path):
-    """One volume where the runs disagree does not switch the blend off (no flicker in and out of the blend)."""
+    """A transient jump gates that neuron in that volume, while the other volumes still blend."""
     import zarr
     from wbfm.utils.segmentation.util.utils_reference_segmentation_segments import (blend_segment_traces,
                                                                                    segment_blend_weights)
@@ -497,7 +711,9 @@ def test_blend_gate_is_per_neuron_and_boundary(tmp_path):
     s1 = red[:, :, 2:5, 3:6].sum((1, 2, 3))
     s1[vol[1]] = red[vol[1], :, 2:5, 9:12].sum()
     got = df_red[('neuron_001', 'intensity_image')].to_numpy()
-    assert np.allclose(got[vol], (w[0] * s0 + w[1] * s1)[vol])
+    expected = w[0] * s0 + w[1] * s1
+    expected[vol[1]] = s0[vol[1]] if w[0, vol[1]] > w[1, vol[1]] else s1[vol[1]]
+    assert np.allclose(got[vol], expected[vol])
 
 
 def _flow_run(d, start, end, field, nz=4, ny=32, nx=32, window=5, offsets=None, labels=(), centroids=None,
@@ -682,25 +898,32 @@ def test_carry_through_the_segment_runner(tmp_path, fake_stardist):
 
 def test_cached_runs_are_checked(tmp_path):
     """A cached segment run is reused only with the same settings (run_params.json), not silently with others."""
+    import zarr
     from wbfm.utils.segmentation.util.utils_reference_segmentation_segments import (run_provenance, check_cached_run,
                                                                                      write_run_provenance)
     d = tmp_path / 'segment_00'
     d.mkdir()
-    check_cached_run(d, run_provenance('v.zarr', 0, 300, dict(motion_model='flow')))    # legacy: warning only
-    p = run_provenance('v.zarr', 0, 300, dict(motion_model='flow', n_workers=4, flow_chain='tree'))
+    video = str(tmp_path / 'v.zarr')
+    zarr.open(video, mode='w', shape=(1, 1, 1, 1), dtype='uint16')
+
+    def provenance(start, end, params):
+        return run_provenance(video, start, end, params)
+
+    with pytest.raises(ValueError, match='video'):
+        check_cached_run(d, provenance(0, 300, dict(motion_model='flow')))
+    p = provenance(0, 300, dict(motion_model='flow', n_workers=4, flow_chain='tree'))
     write_run_provenance(d, p)
-    check_cached_run(d, run_provenance('v.zarr', 0, 300, dict(motion_model='flow', n_workers=12, flow_chain='tree')))
+    check_cached_run(d, provenance(0, 300, dict(motion_model='flow', n_workers=12, flow_chain='tree')))
     with pytest.raises(ValueError, match='flow_chain'):
-        check_cached_run(d, run_provenance('v.zarr', 0, 300, dict(motion_model='flow', flow_chain='time')))
+        check_cached_run(d, provenance(0, 300, dict(motion_model='flow', flow_chain='time')))
     with pytest.raises(ValueError, match='end'):
-        check_cached_run(d, run_provenance('v.zarr', 0, 250, dict(motion_model='flow', flow_chain='tree')))
+        check_cached_run(d, provenance(0, 250, dict(motion_model='flow', flow_chain='tree')))
     # runs saved before an option was removed: reused where the saved value is today's behaviour
-    write_run_provenance(d, run_provenance('v.zarr', 0, 300, dict(motion_model='flow', epoch_volumes=None,
-                                                                   epoch_step=100)))
-    check_cached_run(d, run_provenance('v.zarr', 0, 300, dict(motion_model='flow')))
-    write_run_provenance(d, run_provenance('v.zarr', 0, 300, dict(motion_model='flow', epoch_volumes=200)))
+    write_run_provenance(d, provenance(0, 300, dict(motion_model='flow', epoch_volumes=None, epoch_step=100)))
+    check_cached_run(d, provenance(0, 300, dict(motion_model='flow')))
+    write_run_provenance(d, provenance(0, 300, dict(motion_model='flow', epoch_volumes=200)))
     with pytest.raises(ValueError, match='epoch_volumes'):
-        check_cached_run(d, run_provenance('v.zarr', 0, 300, dict(motion_model='flow')))
+        check_cached_run(d, provenance(0, 300, dict(motion_model='flow')))
 
 
 def test_removed_params_are_refused():

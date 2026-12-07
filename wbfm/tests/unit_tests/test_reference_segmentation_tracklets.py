@@ -268,7 +268,6 @@ def test_traces_from_propagated_masks(refseg_project):
     p = ProjectData.load_final_project_data(str(sp.project_config_fname), verbose=0)
     traces = _raw_traces(p)[sp.neuron_names]
     ok = _ok_matrix(NUM_FRAMES, len(sp.neuron_names))
-    ok[-1] = False  # Pre-existing: the last volume of every trace is NaN
     np.testing.assert_array_equal(traces.notna().to_numpy(), ok)
     # Signal follows the synthetic activity
     expected = sp.activity.to_numpy() * sp.bleach[:, None]
@@ -370,3 +369,30 @@ def test_tracklets_split_before():
     assert len(g2t['neuron_001']) == 3 and len(g2t['neuron_002']) == 3   # 0-3, 4-7, 8-11 / 0-4, 6-8, 9-11
     runs = [tuple(np.flatnonzero(tr[t]['z'].notna().to_numpy())[[0, -1]]) for t in g2t['neuron_002']]
     assert runs == [(0, 4), (6, 8), (9, 11)]
+
+
+def test_step1_rerun_preserves_selected_corrections(tmp_path, monkeypatch):
+    sp = make_synthetic_project(tmp_path, single_channel=True, num_frames=NUM_FRAMES)
+    cfg = _run_step_1(sp, monkeypatch)
+    track_cfg = cfg.get_tracking_config()
+    train_cfg = cfg.get_training_config()
+    edited = []
+    for owner, key in [(track_cfg, 'final_3d_tracks_df'), (track_cfg, 'global2tracklet_matches_fname'),
+                       (train_cfg, 'df_3d_tracklets')]:
+        auto = Path(owner.resolve_relative_path_from_config(key))
+        versioned = auto.with_name(auto.stem + '-v2' + auto.suffix)
+        # Keep valid data: project loading consults these paths during step 1.
+        if key == 'final_3d_tracks_df':
+            pd.read_hdf(auto).iloc[::-1].to_hdf(versioned, key='df_with_missing')
+        else:
+            pd.to_pickle(pd.read_pickle(auto), versioned, protocol=2)
+        owner.config[key] = str(owner.unresolve_absolute_path(versioned))
+        owner.update_self_on_disk()
+        edited.append((key, auto, versioned, versioned.read_bytes()))
+        auto.unlink()
+    refseg.segment_video_using_reference(cfg.get_preprocessing_config(), cfg.get_segmentation_config(), cfg)
+    for key, auto, versioned, saved in edited:
+        owner = cfg.get_training_config() if key == 'df_3d_tracklets' else cfg.get_tracking_config()
+        assert versioned.read_bytes() == saved, key
+        assert Path(owner.resolve_relative_path_from_config(key)) == versioned
+        assert auto.exists(), key

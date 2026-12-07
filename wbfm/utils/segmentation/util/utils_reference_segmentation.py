@@ -64,6 +64,12 @@ class TileGrid:
     size: int = 128
     stride: int = 64
 
+    def __post_init__(self):
+        self.size = min(self.size, *self.shape[1:])
+        if self.size <= 0 or self.stride <= 0:
+            raise ValueError("The tile size, stride and image dimensions must be positive")
+        self.stride = min(self.stride, self.size)
+
     @property
     def tiles(self) -> List[Tuple[int, int, int, int]]:
         _, ny, nx = self.shape
@@ -198,8 +204,7 @@ def _extract2d(img, tile, shift_yx):
 
 
 def _residual_shift(template, ext, upsample=2):
-    ret = phase_cross_correlation(template, ext, upsample_factor=upsample, normalization=None,
-                                  return_error=False)
+    ret = phase_cross_correlation(template, ext, upsample_factor=upsample, normalization=None)
     ret = ret[0] if isinstance(ret, tuple) else ret
     return -np.asarray(ret, dtype=np.float32)
 
@@ -219,6 +224,13 @@ def active_tiles_2d(mean_mip: np.ndarray, grid: TileGrid, min_peaks: int = 2, k_
     bg = np.median(mean_mip)
     raw_noise = 1.4826 * np.median(np.abs(mean_mip - bg))
     peaks = peaks[mean_mip[peaks[:, 0], peaks[:, 1]] > bg + k_raw * max(raw_noise, 1.0)]
+    if len(peaks) < min_peaks and len(grid.tiles) == 1:
+        # A crop filled by the animal has no background-dominated intensity distribution. Estimate
+        # pixel noise from high-frequency residuals and ask for resolved neuron-scale peaks above it.
+        residual = mean_mip - ndimage.gaussian_filter(mean_mip.astype(np.float32), 1)
+        pixel_noise = 1.4826 * np.median(np.abs(residual - np.median(residual)))
+        peaks = peak_local_max(d, min_distance=4, threshold_abs=k_noise * max(pixel_noise, 1.0),
+                               exclude_border=min(border, min(mean_mip.shape) // 8))
     out = []
     for y0, y1, x0, x1 in grid.tiles:
         inside = (peaks[:, 0] >= y0) & (peaks[:, 0] < y1) & (peaks[:, 1] >= x0) & (peaks[:, 1] < x1)
@@ -421,6 +433,8 @@ def refine_per_volume(mips: np.ndarray, grid: TileGrid, active: np.ndarray, wind
     quality = np.full((n_t, len(tiles)), np.nan, dtype=np.float32)
     resid = np.full((n_t, len(tiles), 2), np.nan, dtype=np.float32)
     act = np.flatnonzero(active)
+    if not len(act):
+        return shifts, quality, resid
     interp = np.stack([np.stack([np.interp(np.arange(n_t), centers_t, window_shifts[:, j, c]) for c in range(2)], -1)
                        for j in act], 1)
     for k, a in enumerate(window_starts):
@@ -484,6 +498,9 @@ def profile_z_correlations(template: np.ndarray, profiles: np.ndarray, max_shift
     nz = profiles.shape[-1]
     zs = np.arange(nz, dtype=np.float64)
     cand = np.arange(-max_shift, max_shift + step / 2, step)
+    # Keep exact plane shifts on the grid, so roundoff cannot exclude either boundary plane.
+    integers = np.rint(cand)
+    cand = np.where(np.isclose(cand, integers, rtol=0, atol=1e-12), integers, cand)
     corr = np.full(profiles.shape[:-1] + (len(cand),), np.nan)
     tmpl = np.broadcast_to(template, profiles.shape)
     for k, s in enumerate(cand):
@@ -608,20 +625,31 @@ def z_shifts_from_profiles(wprof: np.ndarray, template: np.ndarray, active: np.n
 
 
 def z_shifts_per_volume(z_window_shifts: np.ndarray, z_window_quality: np.ndarray, window_starts: np.ndarray,
-                        window: int, n_t: int, centers: np.ndarray, active: np.ndarray) -> np.ndarray:
+                        window: int, n_t: int, centers: np.ndarray, active: np.ndarray, return_support: bool = False,
+                        min_quality: float = 0.8, max_shift: float = 4.0):
     """Per-volume z shift of every tile (n_t, n_tiles): interpolated in time between window centres, and filled for
-    inactive tiles from their active neighbours."""
-    wc = window_starts + (window - 1) / 2
+    inactive tiles from their active neighbours. With return_support, also return a boolean array giving whether
+    the nearest measured window has a reliable z match inside the search range at each active tile."""
+    wc = (window_starts + np.minimum(window_starts + window, n_t) - 1) / 2
     tt = np.arange(n_t)
     out = np.full((n_t, len(centers)), np.nan, dtype=np.float32)
     for j in np.flatnonzero(active):
         v = z_window_shifts[:, j]
-        g = ~np.isnan(v)
+        g = np.isfinite(v) & (z_window_quality[:, j] >= min_quality) & (np.abs(v) < max_shift - 1e-4)
         if g.any():
             out[:, j] = np.interp(tt, wc[g], v[g])
-    q = np.where(np.isnan(out), np.nan, 1.0)
-    filled, _ = fill_tile_shifts(out[..., None], q, centers, active)
-    return np.nan_to_num(filled[..., 0]).astype(np.float32)
+    for t in range(n_t):
+        missing = ~np.isfinite(out[t])
+        if missing.any() and not missing.all():
+            out[t, missing] = interpolate_shift_at(centers[missing], centers, out[t, :, None],
+                                                    np.ones(len(centers)))[0][:, 0]
+    shifts = np.nan_to_num(out)
+    if return_support:
+        nearest = np.abs(tt[:, None] - wc).argmin(axis=1)
+        support = (np.isfinite(z_window_shifts) & (z_window_quality >= min_quality)
+                   & (np.abs(z_window_shifts) < max_shift - 1e-4))
+        return shifts, support[nearest] & active
+    return shifts
 
 
 def z_shifts_at(points_yx: np.ndarray, z_tile_shifts: np.ndarray, centers: np.ndarray) -> np.ndarray:
@@ -702,15 +730,15 @@ def _mask_boxes(centroids_yx, shape_yx, patch, offsets=None):
     """Patch boxes around each mask (moved by the integer offsets, if given), kept inside the image; returns the
     boxes and the offsets actually applied after keeping them inside."""
     ny, nx = shape_yx
-    h = patch // 2
+    height, width = min(patch, ny), min(patch, nx)
     boxes, applied = [], []
     for m, (cy, cx) in enumerate(centroids_yx):
         oy, ox = (0, 0) if offsets is None else (int(round(offsets[m][0])), int(round(offsets[m][1])))
-        y00 = int(np.clip(round(cy) - h, 0, ny - patch))
-        x00 = int(np.clip(round(cx) - h, 0, nx - patch))
-        y0 = int(np.clip(y00 + oy, 0, ny - patch))
-        x0 = int(np.clip(x00 + ox, 0, nx - patch))
-        boxes.append((y0, y0 + patch, x0, x0 + patch))
+        y00 = int(np.clip(round(cy) - height // 2, 0, ny - height))
+        x00 = int(np.clip(round(cx) - width // 2, 0, nx - width))
+        y0 = int(np.clip(y00 + oy, 0, ny - height))
+        x0 = int(np.clip(x00 + ox, 0, nx - width))
+        boxes.append((y0, y0 + height, x0, x0 + width))
         applied.append((y0 - y00, x0 - x00))
     return boxes, np.array(applied, dtype=np.float64).reshape(-1, 2)
 
@@ -818,11 +846,47 @@ def twitch_flags(centroids_yx: np.ndarray, centers: np.ndarray, active: np.ndarr
     n_t = vol_quality.shape[0]
     out = np.zeros((n_t, len(centroids_yx)), dtype=bool)
     c = centers[active]
+    if not len(c):
+        return np.ones_like(out)
     nearest = np.argmin(np.linalg.norm(centroids_yx[:, None] - c[None], axis=2), axis=1)
     q = vol_quality[:, active][:, nearest]
     r = np.linalg.norm(vol_residual[:, active][:, nearest], axis=2)
-    out |= (q < min_quality) | (r > max_residual)
+    out |= ~np.isfinite(q) | ~np.isfinite(r) | (q < min_quality) | (r > max_residual)
     return out
+
+
+def mask_depth_quality(video_fname, start, reference, centroids, shifts, shifts_z, ok):
+    """Local intensity correlation in the plane of each mask at its actual propagated position.
+
+    The full z maximum projection can be dominated by a different, brighter neuron. Sample the
+    neighbourhood of the mask centroid in its own plane in the reference and the moved volume.
+    Compare only voxels inside both images, treating a flat or missing patch as unmeasurable.
+    """
+    quality = np.full(ok.shape, np.nan, np.float32)
+    if not ok.any():
+        return quality
+    image = zarr_reader_folder_or_zipstore(video_fname)
+    yy, xx = np.mgrid[-7:8, -7:8]
+    patch = np.stack([np.zeros(yy.size), yy.ravel(), xx.ravel()]).astype(np.float32)
+    points = np.asarray(centroids, np.float32).T[:, :, None] + patch[:, None, :]
+    ref = ndimage.map_coordinates(reference, points, order=1, mode='constant', cval=np.nan, output=np.float32)
+    for i in np.flatnonzero(ok.any(1)):
+        masks = np.flatnonzero(ok[i])
+        vol, image = _read_volume(video_fname, image, start + i)
+        displacement = np.column_stack([shifts_z[i, masks], shifts[i, masks]]).T
+        coords = points[:, masks] + displacement[..., None]
+        sampled = ndimage.map_coordinates(vol, coords, order=1, mode='constant', cval=np.nan, output=np.float32)
+        template = ref[masks]
+        valid = np.isfinite(template) & np.isfinite(sampled)
+        count = valid.sum(1)
+        a = np.where(valid, template, 0)
+        b = np.where(valid, sampled, 0)
+        a = np.where(valid, a - (a.sum(1) / np.maximum(count, 1))[:, None], 0)
+        b = np.where(valid, b - (b.sum(1) / np.maximum(count, 1))[:, None], 0)
+        den = np.sqrt((a * a).sum(1) * (b * b).sum(1))
+        usable = (count >= min(100, reference.shape[1] * reference.shape[2])) & (den > 0)
+        quality[i, masks[usable]] = (a[usable] * b[usable]).sum(1) / den[usable]
+    return quality
 
 
 def _moved_voxels(c, shift_yx, dz, shape):
@@ -992,6 +1056,9 @@ def run_reference_segmentation(video_fname: str, start: int, end: int, out_dir, 
     built by warping every volume with its fields, and the mask shifts are the field averaged over each mask's voxels,
     with quality = NCC of a flow_mask_patch px patch around the mask between the warped window-mean MIP and the
     reference MIP (gate: min_mask_quality), optionally refined by a search of +-flow_mask_search px (0: no search).
+    Both motion models also compare each mask's centroid-depth patch to the corresponding raw volume at its
+    predicted position. A mask needs the configured minimum correlation in both measurements. Trustworthy local
+    axial registration is required when tracking z. One- and two-plane acquisitions use XY motion alone.
     Epoch templates are not supported with 'flow'.
     anchor ('flow' only): 'start' (default) or 'middle': the window whose frame is the reference frame; the flows are
     chained forward and backward from it and the z template is taken there, so with 'middle' no volume is more than
@@ -1030,11 +1097,19 @@ def run_reference_segmentation(video_fname: str, start: int, end: int, out_dir, 
     n_total = end if n_total is None else n_total
     n_t = end - start
 
+    nz, ny, nx = zarr_reader_folder_or_zipstore(video_fname).shape[1:]
+    if track_z and nz < 3:
+        logging.info("With fewer than three planes, axial profile motion cannot be measured; using XY motion only")
+        track_z = False
     if track_z:
+        # A tile needs at least four blocks for its axial profile. On small crops the usual
+        # block size can leave a single block that is also the entire plane's background.
+        tile_extent = min(tile_size, ny, nx)
+        if tile_extent < 2 * z_block:
+            z_block = max(1, tile_extent // 4)
         mips, blocks = compute_mips(video_fname, start, end, n_workers=n_workers, block=z_block)
     else:
         mips, blocks = compute_mips(video_fname, start, end, n_workers=n_workers), None
-    nz = zarr_reader_folder_or_zipstore(video_fname).shape[1]
     grid = TileGrid((nz,) + mips.shape[1:], size=tile_size, stride=tile_stride)
     active = active_tiles_2d(mips[:20].astype(np.float32).mean(0), grid)
     logging.info(f"{len(grid.tiles)} tiles, {active.sum()} active")
@@ -1073,7 +1148,8 @@ def run_reference_segmentation(video_fname: str, start: int, end: int, out_dir, 
                                                jump_penalty=z_jump_penalty, return_profiles=True,
                                                template_start=F.anchor_window(len(z_starts), anchor)
                                                if motion_model == 'flow' else 0)
-        z_full = z_shifts_per_volume(zws, zwq, z_starts, z_window, n_t, grid.centers, active)
+        z_full, z_support = z_shifts_per_volume(zws, zwq, z_starts, z_window, n_t, grid.centers, active,
+                                                return_support=True)
         logging.info(f"z motion per tile: median |dz| {np.nanmedian(np.abs(z_full)):.2f} planes, "
                      f"max {np.nanmax(np.abs(z_full)):.2f}")
     else:
@@ -1081,19 +1157,24 @@ def run_reference_segmentation(video_fname: str, start: int, end: int, out_dir, 
         z_starts = starts
         zprof = ztmpl = np.zeros(0, dtype=np.float32)
         z_full = np.zeros(s_full.shape[:2], dtype=np.float32)
+        z_support = np.ones(z_full.shape, dtype=bool)
+    if track_z and active.any():
+        nearest = np.argmin(np.linalg.norm(grid.centers[:, None] - grid.centers[active], axis=2), axis=1)
+        z_support = z_support[:, active][:, nearest]
     np.savez(out_dir / 'motion.npz', window_shifts=ws, window_quality=wq, window_starts=starts, shifts=vs,
              quality=vq, residual=vr, active=active, tiles=np.array(grid.tiles), centers=grid.centers,
              start=start, end=end, z_window_shifts=zws, z_window_quality=zwq, z_shifts=z_full,
              z_window_starts=z_starts, z_window=z_window if track_z else window,
              z_window_profiles=zprof, z_template=ztmpl, z_jump_penalty=z_jump_penalty, global_offsets=offsets,
-             motion_model=motion_model, anchor=anchor)
+             motion_model=motion_model, anchor=anchor, flow_z_interp=flow_z_interp,
+             z_support=z_support, min_tile_quality=min_tile_quality)
     if wflows is not None:
         # the window flows, every 4th pixel (for diagnostics; the full fields are recomputed if needed)
         np.savez_compressed(out_dir / 'flow.npz', window_flows=wflows[:, :, ::4, ::4].astype(np.float16), step=4,
                             window_starts=starts, window=window, slabs=np.array(slabs if slabs else []),
                             slab_flows=(sflows[..., ::4, ::4] if sflows is not None else np.zeros(0, np.float16)))
 
-    use = q_full >= min_tile_quality
+    use = (q_full >= min_tile_quality) & z_support
     s3 = np.concatenate([z_full[..., None], s_full], axis=2)
     chunk = 50
     if motion_model == 'flow':
@@ -1103,7 +1184,9 @@ def run_reference_segmentation(video_fname: str, start: int, end: int, out_dir, 
     else:
         res = build_registered_reference(video_fname, start, end, grid, s3, use, n_workers=n_workers, chunk=chunk)
     ref_mean, ref_wmax = res[0], res[1]
-    ref_mean = np.nan_to_num(ref_mean, nan=float(np.nanmedian(ref_mean)))
+    has_reference = np.isfinite(ref_mean).any()
+    fill_value = float(np.nanmedian(ref_mean)) if has_reference else float(np.median(mips))
+    ref_mean = np.nan_to_num(ref_mean, nan=fill_value)
     np.save(out_dir / 'ref_mean.npy', ref_mean.astype(np.float32))
     np.save(out_dir / 'ref_wmax.npy', ref_wmax.astype(np.float32))
     if motion_model == 'flow':
@@ -1127,13 +1210,18 @@ def run_reference_segmentation(video_fname: str, start: int, end: int, out_dir, 
 
     from wbfm.utils.segmentation.util.utils_pipeline import initialize_stardist_model, perform_post_processing_3d
     from wbfm.utils.segmentation.util.utils_model import segment_with_stardist_3d
-    model = initialize_stardist_model(stardist_model_name, verbose=0)
-    masks = segment_with_stardist_3d(ref_mean, model).astype(np.uint16)
-    masks = perform_post_processing_3d(masks, ref_mean, to_remove_dim_slices=True, max_number_of_objects=max_objects)
+    if has_reference:
+        model = initialize_stardist_model(stardist_model_name, verbose=0)
+        masks = segment_with_stardist_3d(ref_mean, model).astype(np.uint16)
+        masks = perform_post_processing_3d(masks, ref_mean, to_remove_dim_slices=True, max_number_of_objects=max_objects)
+    else:
+        logging.warning("No usable tiles contributed to this reference; recording an empty run")
+        masks = np.zeros(ref_mean.shape, np.uint16)
     np.save(out_dir / 'masks_ref.npy', masks)
     props = regionprops(masks)
-    labels = np.array([p.label for p in props])
-    cents = np.array([p.centroid[1:] for p in props])
+    labels = np.array([p.label for p in props], dtype=int)
+    cents_zyx = np.array([p.centroid for p in props], dtype=float).reshape(-1, 3)
+    cents = cents_zyx[:, 1:]
     logging.info(f"{len(labels)} masks in the reference")
 
     if motion_model == 'flow':
@@ -1146,11 +1234,14 @@ def run_reference_segmentation(video_fname: str, start: int, end: int, out_dir, 
         mws, mwq = mask_shifts_per_window(mips_c, starts, window, ref_mean.max(0), cents, ws, grid.centers, active)
     wc = starts + (window - 1) / 2
     tt = np.arange(n_t)
-    shifts = np.stack([np.stack([np.interp(tt, wc, mws[:, m, c]) for c in range(2)], -1)
-                       for m in range(len(labels))], 1) + offsets[:, None, :]
+    shifts = np.empty((n_t, len(labels), 2), dtype=float)
+    for m in range(len(labels)):
+        for c in range(2):
+            shifts[:, m, c] = np.interp(tt, wc, mws[:, m, c]) + offsets[:, c]
     # quality of the window whose middle is nearest (searchsorted alone took the next window for the second half)
     nearest_w = np.abs(wc[None, :] - tt[:, None]).argmin(axis=1)
-    ok = (mwq[nearest_w] >= min_mask_quality) & ~np.isnan(shifts[..., 0])
+    quality = mwq[nearest_w].copy()
+    ok = (quality >= min_mask_quality) & ~np.isnan(shifts[..., 0])
     twitch = twitch_flags(cents, grid.centers, active, vq, vr)
     logging.info(f"Twitch flags on {twitch.mean():.4f} of mask-volumes")
     ok &= ~twitch
@@ -1158,6 +1249,13 @@ def run_reference_segmentation(video_fname: str, start: int, end: int, out_dir, 
     # the per-volume quality that becomes the tracks' likelihood
     # z: from the tiles at the mask's xy position in the reference (the local z motion of that part of the worm)
     shifts_z = z_shifts_at(cents, z_full, grid.centers)
+    if track_z and len(labels) and active.any():
+        nearest_tile = np.argmin(np.linalg.norm(cents[:, None] - grid.centers[active], axis=2), axis=1)
+        ok &= z_support[:, active][:, nearest_tile]
+    if nz > 1:
+        depth_quality = mask_depth_quality(video_fname, start, ref_mean, cents_zyx, shifts, shifts_z, ok)
+        quality = np.minimum(quality, depth_quality)
+        ok &= quality >= min_mask_quality
     if masks_out_fname is None:
         masks_out_fname = str(out_dir / 'propagated_masks.zarr')
     masks_out_fname = None if masks_out_fname is False else str(masks_out_fname)
@@ -1177,14 +1275,21 @@ def run_reference_segmentation(video_fname: str, start: int, end: int, out_dir, 
     logging.info(f"Overlap / edge check: {overlap.mean():.4f} of mask-volumes left out, median voxel loss of the others "
                  f"{np.median(lost) if len(lost) else 0:.3f} (95th percentile {np.percentile(lost, 95) if len(lost) else 0:.3f})")
     np.savez(out_dir / 'mask_shifts.npz', labels=labels, centroids=cents, window_shifts=mws, window_quality=mwq,
-             shifts=shifts, ok=ok, twitch=twitch, overlap=overlap, n_voxels=n_voxels, quality=mwq[nearest_w],
+             shifts=shifts, ok=ok, twitch=twitch, overlap=overlap, n_voxels=n_voxels, quality=quality,
              window=window, shifts_z=shifts_z)
     logging.info(f"Propagated {len(labels)} masks; present in {ok.mean():.3f} of mask-volumes")
-    df_tracks = tracks_from_propagation(masks_prop, labels, shifts, ok, mwq[nearest_w], start, n_total,
+    df_tracks = tracks_from_propagation(masks_prop, labels, shifts, ok, quality, start, n_total,
                                         shifts_z=shifts_z, n_voxels=n_voxels)
     tracks_out_fname = out_dir / 'tracks_propagated.h5' if tracks_out_fname is None else Path(tracks_out_fname)
     tracks_out_fname.parent.mkdir(parents=True, exist_ok=True)
     df_tracks.to_hdf(tracks_out_fname, key='df_with_missing')
+    obsolete = ['segments.npz']
+    if not contact_gap:
+        obsolete.append('masks_ref_propagated.npy')
+    if motion_model != 'flow':
+        obsolete.extend(['flow.npz', 'maxproj.npz'])
+    for name in obsolete:
+        (out_dir / name).unlink(missing_ok=True)
     return masks_out_fname
 
 
@@ -1227,7 +1332,8 @@ def tracks_from_propagation(masks_ref: np.ndarray, labels: np.ndarray, shifts: n
         for c, v in zip(['z', 'x', 'y', 'likelihood', 'raw_segmentation_id', 'volume'], [z, x, y, lik, seg_id, vol]):
             cols.append((name, c))
             data.append(v)
-    df = pd.DataFrame(np.array(data).T, index=index, columns=pd.MultiIndex.from_tuples(cols, names=[None, 'coords']))
+    df = pd.DataFrame(np.column_stack(data) if data else None, index=index,
+                      columns=pd.MultiIndex.from_tuples(cols, names=[None, 'coords']))
     return df
 
 
@@ -1435,11 +1541,8 @@ def segment_video_using_reference(preprocessing_cfg, segment_cfg, project_cfg, c
     tracks_fname = None
     if params.get('write_identity_tracks', True):
         tracking_cfg = project_cfg.get_tracking_config()
-        if not tracking_cfg.config.get('final_3d_tracks_df', None):
-            # Fresh projects have no final tracks yet; use the same name as the usual tracking pipeline
-            tracking_cfg.config['final_3d_tracks_df'] = '3-tracking/postprocessing/combined_3d_tracks.h5'
-            tracking_cfg.update_self_on_disk()
-        tracks_fname = tracking_cfg.resolve_relative_path_from_config('final_3d_tracks_df')
+        from wbfm.utils.tracklets.utils_identity_tracklets import DEFAULT_IDENTITY_TRACKS_FNAME
+        tracks_fname = tracking_cfg.resolve_relative_path(DEFAULT_IDENTITY_TRACKS_FNAME)
     project_cfg.logger.info(f"Reference segmentation of {video_fname} (volumes 0-{num_frames}); "
                             f"intermediate results in {out_dir}")
     run_kw = dict(stardist_model_name=stardist_model_name, max_objects=max_objects,
@@ -1464,13 +1567,14 @@ def segment_video_using_reference(preprocessing_cfg, segment_cfg, project_cfg, c
                   flow_z_interp=params.get('flow_z_interp', 'linear') or 'linear',
                   flow_slab_mode=params.get('flow_slab_mode', 'residual') or 'residual',
                   masks_out_fname=abs_mask_fname, tracks_out_fname=tracks_fname)
-    if params.get('segment_volumes', DEFAULT_SEGMENT_VOLUMES):
+    segment_volumes = params.get('segment_volumes', DEFAULT_SEGMENT_VOLUMES)
+    if segment_volumes:
         # one reference per segment of the recording, linked by mask overlap (utils_reference_segmentation_segments)
         from wbfm.utils.segmentation.util.utils_reference_segmentation_segments import \
             run_reference_segmentation_in_segments
         run_reference_segmentation_in_segments(video_fname, 0, num_frames, out_dir, n_total=num_frames,
-                                               segment_volumes=int(params.get('segment_volumes', DEFAULT_SEGMENT_VOLUMES)),
-                                               overlap=int(params.get('segment_overlap', DEFAULT_SEGMENT_VOLUMES)),
+                                               segment_volumes=int(segment_volumes),
+                                               overlap=int(params.get('segment_overlap', segment_volumes)),
                                                min_iou=float(params.get('segment_min_iou', 0.3)),
                                                link_volumes=params.get('segment_link_volumes', 30),
                                                link_reid=params.get('segment_link_reid', None),
@@ -1502,6 +1606,8 @@ def segment_video_using_reference(preprocessing_cfg, segment_cfg, project_cfg, c
     # Tracklets + matches for the GUI and manual correction (they need the metadata written just above)
     if tracks_fname is not None:
         import pandas as pd
+        from wbfm.utils.tracklets.utils_identity_tracklets import select_automatic_output_if_unset
+        select_automatic_output_if_unset(tracking_cfg, 'final_3d_tracks_df', DEFAULT_IDENTITY_TRACKS_FNAME)
         write_reference_tracklets_using_config(project_cfg, df_tracks=pd.read_hdf(tracks_fname))
     project_cfg.logger.info(f"Done with reference segmentation: {abs_mask_fname}"
                             + (f"; identity tracks and tracklets: {tracks_fname}" if tracks_fname else ""))

@@ -74,7 +74,7 @@ def _close_figure_like(fig_like):
     plt.close(real_figure)
 
 def make_grid_plot_from_project(project_data: ProjectData,
-                                channel_mode: str = 'ratio',
+                                channel_mode: Optional[str] = None,
                                 calculation_mode: str = 'integration',
                                 neuron_names_to_plot: list = None,
                                 filter_mode: str = 'no_filtering',
@@ -131,6 +131,9 @@ def make_grid_plot_from_project(project_data: ProjectData,
 
     """
     _ensure_noninteractive_backend_for_batch(getattr(project_data, "logger", None))
+
+    if channel_mode is None:
+        channel_mode = channel_mode_for_project('ratio', getattr(project_data, 'is_single_channel', False))
 
     # Evaluate possible recursion
     if trace_kwargs is None:

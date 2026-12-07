@@ -225,3 +225,27 @@ def test_crop_zarr(tmp_path, fake_raw_data, warp_mat_spy, channels):
     assert (red_fname == green_fname) == (len(channels) == 1)
     assert zarr_reader_folder_or_zipstore(red_fname).shape[0] == 3
     assert zarr_reader_folder_or_zipstore(green_fname).shape[0] == 3
+
+
+def test_reuse_unzipped_video_preserves_per_volume_alignment(tmp_path, fake_raw_data, warp_mat_spy):
+    import pickle
+    cfg = run_preprocessing(create_project(tmp_path, channels=(0,)), zip_zarr=False)
+    matrices_path, = (Path(cfg.project_dir) / 'dat').glob('*_preprocessed.pickle')
+    matrices = {3: np.eye(2, 3)}
+    with matrices_path.open('wb') as f:
+        pickle.dump(matrices, f, protocol=2)
+    saved = matrices_path.read_bytes()
+    run_preprocessing(cfg, zip_zarr=False)
+    assert matrices_path.read_bytes() == saved
+    with matrices_path.open('rb') as f:
+        restored = pickle.load(f)
+    np.testing.assert_array_equal(restored[3], matrices[3])
+
+
+def test_legacy_missing_bounding_box_path(tmp_path, fake_raw_data, warp_mat_spy):
+    cfg = create_project(tmp_path, channels=(0,))
+    prep = cfg.get_preprocessing_config()
+    prep.config['bounding_boxes_fname'] = None
+    prep.update_self_on_disk()
+    cfg = run_preprocessing(cfg, zip_zarr=False)
+    assert Path(cfg.get_preprocessing_config().resolve_relative_path_from_config('bounding_boxes_fname')).is_file()

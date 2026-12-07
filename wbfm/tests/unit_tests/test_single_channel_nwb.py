@@ -25,6 +25,12 @@ NEURONS = ['neuron_001', 'neuron_002', 'neuron_003']
 SINGLE_CHANNEL_MODES = ('red', 'green', SINGLE_CHANNEL_DFF_TRACE_MODE)
 
 
+class _Activity(dict):
+    @property
+    def data_interfaces(self):
+        return self
+
+
 def _tracking_df(rng, intensity_scale):
     """Traces dataframe as in red_traces / green_traces: columns (neuron, feature), index = time."""
     cols = {}
@@ -202,10 +208,11 @@ def test_single_channel_round_trip(tmp_path, full_export):
         np.testing.assert_array_equal(np.asarray(loaded.red_data), project.green_data)
         np.testing.assert_array_equal(np.asarray(loaded.green_data), project.green_data)
 
-        # Signal traces come from SignalDFoF; red falls back to a copy of them (no Reference in the file)
+        # Fluorescence and its exported normalization remain distinct after loading.
         green = loaded.green_traces.xs('intensity_image', level=1, axis=1)[NEURONS].to_numpy()
         red = loaded.red_traces.xs('intensity_image', level=1, axis=1)[NEURONS].to_numpy()
-        np.testing.assert_allclose(green, _expected_trace_matrix(project, SINGLE_CHANNEL_DFF_TRACE_MODE))
+        np.testing.assert_allclose(green, _expected_trace_matrix(project, 'green'))
+        np.testing.assert_allclose(loaded.nwb_dff_traces[NEURONS], _expected_trace_matrix(project, SINGLE_CHANNEL_DFF_TRACE_MODE))
         np.testing.assert_allclose(red, green)
 
         assert loaded.segmentation.shape == (T, Z, X, Y)
@@ -295,14 +302,15 @@ def test_raw_only_export(tmp_path, monkeypatch, single_channel):
             np.testing.assert_array_equal(dat[..., 1], (project.green_data + 1).transpose((0, 2, 3, 1)))
         assert len(f['processing/CalciumActivity/order_optical_channels/channels']) == n_channels
 
-    if not single_channel:
-        # The current loader splits RawCalciumImageSeries with [..., 0] / [..., 1], so only C = 2 loads
-        loaded = _load(fname)
-        try:
-            raw_red = loaded.project_config.get_preprocessing_class()._raw_red_data
-            np.testing.assert_array_equal(np.asarray(raw_red), project.red_data + 1)
-        finally:
-            _close(loaded)
+    loaded = _load(fname)
+    try:
+        assert loaded.is_single_channel == single_channel
+        assert loaded.physical_unit_conversion.volumes_per_second == pytest.approx(3.5)
+        prep = loaded.project_config.get_preprocessing_class()
+        np.testing.assert_array_equal(np.asarray(prep.open_raw_data_as_4d_dask()), project.red_data + 1)
+        np.testing.assert_array_equal(np.asarray(prep.open_raw_data_as_4d_dask(False)), project.green_data + 1)
+    finally:
+        _close(loaded)
 
 
 @pytest.mark.parametrize('shape', [(T, X, Y, Z, 1), (T, X, Y, Z), (1, X, Y, 1, 1), (T, X, Y, Z, 2)])
@@ -318,3 +326,102 @@ def test_nwb_calcium_data_to_red_green(shape):
     np.testing.assert_array_equal(np.asarray(red), dat_5d[..., 0].transpose((0, 3, 1, 2)))
     green_index = 1 if n_channels > 1 else 0
     np.testing.assert_array_equal(np.asarray(green), dat_5d[..., green_index].transpose((0, 3, 1, 2)))
+
+
+def test_single_channel_export_warns_about_assumed_optics(tmp_path, full_export, caplog):
+    full_export(_FakeProjectData(single_channel=True), tmp_path)
+    assert any('assum' in record.message.lower() and '488' in record.message for record in caplog.records)
+
+
+@pytest.mark.parametrize('single_channel', [True, False])
+def test_hybrid_inherits_channel_count_from_acquisition(tmp_path, full_export, single_channel):
+    from wbfm.tests.fixtures.synthetic_project import make_synthetic_project
+    from wbfm.utils.projects.project_config_classes import ModularProjectConfig
+    from wbfm.pipeline.project_initialization import _fill_physical_units_from_nwb_file
+    fname = full_export(_FakeProjectData(single_channel=single_channel), tmp_path)
+    sp = make_synthetic_project(tmp_path, single_channel=False, num_frames=T)
+    cfg = ModularProjectConfig(str(sp.project_config_fname))
+    cfg.config['dataset_params']['single_channel'] = not single_channel
+    cfg.update_self_on_disk()
+    prep = cfg.get_preprocessing_config()
+    prep.config.update(preprocessed_red_fname=None, preprocessed_green_fname=None, do_rigid_alignment=False)
+    prep.update_self_on_disk()
+    nc = cfg.get_nwb_config()
+    nc.config['nwb_filename'] = str(fname)
+    nc.update_self_on_disk()
+    p = ProjectData.load_final_project_data(str(sp.project_config_fname), allow_hybrid_loading=True)
+    try:
+        assert p.is_single_channel == single_channel
+        assert p.project_config.get_preprocessing_class().do_rigid_alignment is False
+    finally:
+        _close(p)
+    _fill_physical_units_from_nwb_file(cfg, fname)
+    assert ModularProjectConfig(str(sp.project_config_fname)).is_single_channel == single_channel
+
+
+def test_two_channel_images_with_only_signal_traces(tmp_path, full_export):
+    fname = full_export(_FakeProjectData(single_channel=True), tmp_path)
+    # This file has a dual acquisition, but only its signal was analyzed.
+    with h5py.File(fname, 'r+') as f:
+        acquisition = f['acquisition/CalciumImageSeries']
+        old = acquisition['data']
+        values, attrs = old[:], dict(old.attrs)
+        del acquisition['data']
+        acquisition.create_dataset('data', data=np.repeat(values, 2, axis=-1)).attrs.update(attrs)
+    p = _load(fname)
+    try:
+        assert not p.is_single_channel
+        assert p.red_traces is None
+    finally:
+        _close(p)
+
+
+def test_normalized_only_nwb_keeps_signal_out_of_intensity():
+    from wbfm.utils.nwb.utils_nwb_export import convert_nwb_to_trace_dataframe
+
+    values = np.array([[-0.4, 0.1], [0.2, 0.0]])
+    activity = _Activity(SignalDFoF={'SignalCalciumImResponseSeries': SimpleNamespace(data=values)})
+    result = convert_nwb_to_trace_dataframe(SimpleNamespace(processing={'CalciumActivity': activity}))
+    assert 'Signal' not in result
+    np.testing.assert_array_equal(result['SignalDFoF'][NEURONS[:2]], values)
+
+
+@pytest.mark.parametrize('region', [[5], [5, 2]])
+def test_nwb_response_uses_roi_region_order(region):
+    from wbfm.utils.nwb.utils_nwb_export import convert_nwb_to_trace_dataframe
+
+    values = np.arange(4 * len(region)).reshape(4, len(region))
+    series = SimpleNamespace(data=values.squeeze(), rois=SimpleNamespace(data=np.array(region)))
+    activity = _Activity(SignalDFoF={'SignalCalciumImResponseSeries': series},
+                        SignalFluorescence={'SignalCalciumImResponseSeries': series})
+    result = convert_nwb_to_trace_dataframe(SimpleNamespace(processing={'CalciumActivity': activity}))
+    expected = [f'neuron_{i + 1:03d}' for i in region]
+    for df in (result['SignalDFoF'], result['Signal'].xs('intensity_image', level=1, axis=1)):
+        assert list(df.columns) == expected
+        np.testing.assert_array_equal(df, values)
+
+
+def test_nwb_raw_handle_keeps_singleton_axes():
+    from wbfm.utils.general.preprocessing.utils_preprocessing import PreprocessingSettings
+    raw = da.ones((1, 1, 8, 10))
+    prep = PreprocessingSettings()
+    prep._raw_red_data = raw
+    assert prep.open_raw_data_as_4d_dask().shape == raw.shape
+
+
+@pytest.mark.parametrize('ambiguous', [False, True])
+def test_nwb_nonstandard_response_name_preserves_fluorescence(ambiguous):
+    from wbfm.utils.nwb.utils_nwb_export import convert_nwb_to_trace_dataframe
+    values = np.arange(6).reshape(3, 2)
+    dff = {'RoiResponseSeries': SimpleNamespace(data=values / 10)}
+    if ambiguous:
+        dff['AnotherRegion'] = SimpleNamespace(data=values / 20)
+    interfaces = {'SignalDFoF': SimpleNamespace(roi_response_series=dff),
+                  'SignalFluorescence': {'SignalCalciumImResponseSeries': SimpleNamespace(data=values)}}
+
+    result = convert_nwb_to_trace_dataframe(SimpleNamespace(processing={'CalciumActivity': _Activity(interfaces)}))
+    np.testing.assert_array_equal(result['Signal'].xs('intensity_image', level=1, axis=1), values)
+    if ambiguous:
+        assert 'SignalDFoF' not in result
+    else:
+        np.testing.assert_array_equal(result['SignalDFoF'], values / 10)

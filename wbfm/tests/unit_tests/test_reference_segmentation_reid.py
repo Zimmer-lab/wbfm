@@ -38,6 +38,36 @@ def test_combine_links_overrides_a_swap():
     assert links == iou and set(source.values()) == {'iou'} and set(flagged) == {1}
 
 
+@pytest.mark.parametrize('order', [(1, 2, 3), (3, 1, 2)])
+def test_unanimous_reid_permutation_is_independent_of_vote_order(order):
+    partners = {1: 12, 2: 13, 3: 11}
+    votes = {(a, partners[a]): 5 for a in order}
+    iou = [(a, a + 10, 0.6) for a in order]
+    links, source, flagged = combine_links(iou, {'sg': votes, 'bt': votes}, {'sg': 4, 'bt': 5})
+    assert {a: b for a, b, _ in links} == partners
+    assert set(source.values()) == {'reid_override'} and set(flagged) == set(partners)
+
+
+def test_ambiguous_votes_cannot_override_a_valid_iou_partner():
+    iou = [(1, 11, 0.7)]
+    methods = {'sg': {(1, 12): 3, (1, 13): 3}, 'bt': {(1, 13): 7}}
+    links, source, _ = combine_links(iou, methods, {'sg': 3, 'bt': 4})
+    assert links == iou and source == {1: 'iou'}
+
+
+def test_short_run_does_not_duplicate_frame_votes(tmp_path):
+    shape = (3, 5, 5)
+    mask = np.ones(shape, np.uint16)
+    np.save(tmp_path / 'masks_ref.npy', mask)
+    np.save(tmp_path / 'ref_mean.npy', np.zeros(shape))
+    np.savez(tmp_path / 'motion.npz', start=0)
+    np.savez(tmp_path / 'mask_shifts.npz', labels=[1], shifts=np.zeros((3, 1, 2)))
+    movie = [np.full(shape, t) for t in (1, 2, 3)]
+    frames = segment_frames(tmp_path, movie)
+    raw = [float(vol.flat[0]) for vol, _ in frames[1:]]
+    assert len(set(raw)) == len(raw) and len(raw) <= len(movie)
+
+
 @pytest.fixture
 def fake_stardist(monkeypatch):
     from scipy import ndimage

@@ -25,6 +25,7 @@ from wbfm.utils.external.utils_neuron_names import int2name_tracklet
 from wbfm.utils.general.high_performance_pandas import get_names_from_df
 from wbfm.utils.tracklets.training_data_from_tracklets import tracklet_dataframe_column_names
 
+DEFAULT_IDENTITY_TRACKS_FNAME = '3-tracking/postprocessing/combined_3d_tracks.h5'
 DEFAULT_TRACKLETS_FNAME = '2-training_data/all_tracklets.pickle'
 DEFAULT_GLOBAL2TRACKLET_FNAME = '3-tracking/global2tracklet.pickle'
 
@@ -120,8 +121,6 @@ def tracklets_from_identity_tracks(df_tracks: pd.DataFrame, segmentation_metadat
                     full[start:end] = values[c]
                 data[(name, c)] = pd.arrays.SparseArray(full, fill_value=np.nan)
 
-    if len(data) == 0:
-        raise ValueError("No neuron is present in any volume; no tracklets can be made")
     df_tracklets = pd.DataFrame(data, index=index)
     df_tracklets.columns = pd.MultiIndex.from_tuples(df_tracklets.columns, names=['bodyparts', 'coords'])
     return df_tracklets, global2tracklet
@@ -149,32 +148,38 @@ def tracks_from_tracklets_and_matches(df_tracklets: pd.DataFrame, global2trackle
         for c in coords:
             cols.append((neuron, c))
             data.append(combined[c].to_numpy(dtype=float))
-    return pd.DataFrame(np.array(data).T, index=df_tracklets.index,
+    return pd.DataFrame(np.column_stack(data) if data else None, index=df_tracklets.index,
                         columns=pd.MultiIndex.from_tuples(cols, names=[None, 'coords']))
+
+
+def select_automatic_output_if_unset(cfg, key, automatic_path):
+    """Keep the saved project selection, including versioned files produced by manual correction."""
+    active = cfg.resolve_relative_path_from_config(key)
+    if active and active != cfg.resolve_relative_path(automatic_path) and Path(active).exists():
+        cfg.logger.info(f"Keeping selected {key} at {active}; automatic output is {automatic_path}")
+        return
+    if cfg.config.get(key) != automatic_path:
+        cfg.config[key] = automatic_path
+        cfg.update_self_on_disk()
 
 
 def save_tracklets_and_matches_using_config(project_cfg, df_tracklets: pd.DataFrame,
                                             global2tracklet: Dict[str, List[str]]) -> Tuple[str, str]:
     """
     Write tracklets and matches to the automatic slots the project loader reads (training config `df_3d_tracklets`,
-    tracking config `global2tracklet_matches_fname`; defaults as in new projects), overwriting earlier automatic
-    files, and update both configs on disk. Manual-correction files are never touched; if they exist they still take
-    precedence when loading, which is logged as a warning.
+    tracking config `global2tracklet_matches_fname`). Refresh the standard automatic files while preserving an
+    existing selection of versioned tracks or matches. Separate manual-correction slots take precedence on load.
 
     Returns the absolute filenames (tracklets, matches).
     """
     train_cfg = project_cfg.get_training_config()
     track_cfg = project_cfg.get_tracking_config()
 
-    tracklets_rel = train_cfg.config.get('df_3d_tracklets', None) or DEFAULT_TRACKLETS_FNAME
-    tracklets_fname = train_cfg.pickle_data_in_local_project(df_tracklets, tracklets_rel, custom_writer=pd.to_pickle)
-    train_cfg.config['df_3d_tracklets'] = str(train_cfg.unresolve_absolute_path(tracklets_fname))
-    train_cfg.update_self_on_disk()
-
-    matches_rel = track_cfg.config.get('global2tracklet_matches_fname', None) or DEFAULT_GLOBAL2TRACKLET_FNAME
-    matches_fname = track_cfg.pickle_data_in_local_project(global2tracklet, matches_rel)
-    track_cfg.config['global2tracklet_matches_fname'] = str(track_cfg.unresolve_absolute_path(matches_fname))
-    track_cfg.update_self_on_disk()
+    tracklets_fname = train_cfg.pickle_data_in_local_project(df_tracklets, DEFAULT_TRACKLETS_FNAME,
+                                                           custom_writer=pd.to_pickle)
+    select_automatic_output_if_unset(train_cfg, 'df_3d_tracklets', DEFAULT_TRACKLETS_FNAME)
+    matches_fname = track_cfg.pickle_data_in_local_project(global2tracklet, DEFAULT_GLOBAL2TRACKLET_FNAME)
+    select_automatic_output_if_unset(track_cfg, 'global2tracklet_matches_fname', DEFAULT_GLOBAL2TRACKLET_FNAME)
 
     for key in ['manual_correction_tracklets_df_fname', 'manual_correction_global2tracklet_fname',
                 'wiggle_split_tracklets_df_fname']:

@@ -23,17 +23,25 @@ from wbfm.utils.tracklets.training_data_from_tracklets import build_subset_df_fr
     get_or_recalculate_which_frames, _unpack_config_training_data_conversion
 
 
-def reindex_segmentation(DEBUG, all_matches, seg_masks, new_masks, min_confidence, max_workers=4):
-    all_lut = all_matches_to_lookup_tables(all_matches, min_confidence=min_confidence)
-    all_lut_keys = all_lut.keys()
+def reindex_segmentation(DEBUG, all_matches, seg_masks, new_masks, min_confidence, max_workers=4, lut_size=None):
+    """Reindex volumes. A reference run supplies its global LUT size; include any additional manually drawn labels."""
+    all_lut = (all_matches_to_lookup_tables(all_matches, min_confidence=min_confidence) if lut_size is None
+               else None)
+    all_lut_keys = all_matches.keys()
     if DEBUG:
         all_lut_keys = [0, 1]
         print("DEBUG mode: only doing first 2 volumes")
     # Apply lookup tables to each volume
-    with tqdm(total=len(all_lut), desc="Reindexing segmentation") as pbar:
+    with tqdm(total=len(all_lut_keys), desc="Reindexing segmentation") as pbar:
         def parallel_func(i):
-            lut = all_lut[i]
             seg = np.asarray(seg_masks[i, ...])
+            if all_lut is None:
+                # Materialize only the current frame's table. A long reference run can accumulate thousands of
+                # identities, and manual masks created after step 1 can extend beyond the saved manifest.
+                frame_size = max(lut_size, int(seg.max(initial=0)) + 1)
+                lut = all_matches_to_lookup_tables({i: all_matches[i]}, min_confidence, frame_size)[i]
+            else:
+                lut = all_lut[i]
             if seg.size and seg.max() >= len(lut):
                 raise ValueError(_label_too_high_message(i, int(seg.max()), len(lut), 'segmentation masks'))
             try:
@@ -195,7 +203,7 @@ def _label_too_high_message(i_volume, max_label, lut_size, where):
             f"added extra objects); relabel the segmentation so every label is below {lut_size}.")
 
 
-def all_matches_to_lookup_tables(all_matches: dict, min_confidence=None) -> dict:
+def all_matches_to_lookup_tables(all_matches: dict, min_confidence=None, lut_size=1000) -> dict:
     """
     Convert a dictionary of match arrays into a lookup table
 
@@ -210,10 +218,8 @@ def all_matches_to_lookup_tables(all_matches: dict, min_confidence=None) -> dict
     # Convert dataframe to lookup tables, per volume
     # Note: if not all neurons are in the dataframe, then they are set to 0
     all_lut = defaultdict(np.array)
-    lut_size = 1000
-    # lut_size = max([max(np.array(m)[:, 1]) for m in all_matches.values()]) + 1
     for i_volume, match in all_matches.items():
-        lut = np.zeros(lut_size, dtype=int)  # TODO: Should be more than the maximum local index
+        lut = np.zeros(lut_size, dtype=int)
         try:
             if len(match) == 0:
                 raise NoMatchesError

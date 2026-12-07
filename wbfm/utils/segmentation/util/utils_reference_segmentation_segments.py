@@ -10,11 +10,10 @@ drift off their neurons late in the recording (the worm slowly deforms, and the 
 shape). On the last quarter of two such recordings, a reference of that quarter alone placed 149 / 217 masks per volume
 well and 1 / 3 badly, against 59 / 143 well and 41 / 40 badly with the full-recording reference.
 
-Linking: in the overlap volumes both segments place all their masks (moved by their propagation shifts, also where
-the quality gate leaves a mask out of the label video: the gate decides whether a neuron is measured, not which
-neuron it is). For each pair (mask of segment k, mask of segment k + 1) the IoU of their voxels, summed over the
-overlap volumes; one-to-one assignment (Hungarian) on the IoU, pairs with IoU >= min_iou are the same neuron. A mask
-without a link starts a new neuron. Long overlaps are subsampled to at most link_volumes evenly spaced volumes.
+Linking uses the mean voxel IoU of each pair over the overlap volumes where both masks pass their gates. Each mask
+retains its own voxel footprint even if another mask moves onto it. Pairs with enough evidence and IoU >= min_iou
+participate in the one-to-one assignment (Hungarian). A mask without a link starts a new neuron. Long overlaps are
+subsampled to at most link_volumes evenly spaced volumes.
 
 Overlapping, middle-anchored segments (anchor='middle', motion_model='flow'; e.g. segment_volumes 150 and overlap
 150: runs of 300 volumes every 150): each run's reference frame is its middle window (flows chained forward and
@@ -88,7 +87,34 @@ def ungated_masks(seg_dir, volumes, shape) -> dict:
     return out
 
 
-def gated_overlap_iou(seg_dir_a, seg_dir_b, volumes, shape, min_volumes: int = 3):
+MIN_LINK_VOLUMES = 3
+
+
+def _gated_voxel_sets(seg_dir, volumes, shape):
+    """Local labels, their gates, and an iterator of per-mask flat voxel indices in each sampled volume."""
+    from skimage.measure import regionprops
+    from wbfm.utils.segmentation.util.utils_reference_segmentation import _moved_voxels
+    seg_dir = Path(seg_dir)
+    with np.load(seg_dir / 'motion.npz') as motion:
+        indices = np.asarray(volumes, dtype=int) - int(motion['start'])
+    with np.load(seg_dir / 'mask_shifts.npz') as ms:
+        labels = ms['labels'].astype(int)
+        ok = ms['ok'][indices]
+        shifts = ms['shifts'][indices]
+        dz = ms['shifts_z'][indices] if 'shifts_z' in ms else np.zeros(ok.shape)
+    props = {p.label: p.coords for p in regionprops(np.load(seg_dir / 'masks_ref.npy'))}
+    coords = [props[lab] for lab in labels]
+    empty = np.empty(0, dtype=np.intp)
+
+    def frames():
+        for i in range(len(indices)):
+            yield [_moved_voxels(c, shifts[i, m], int(round(np.nan_to_num(dz[i, m]))), shape)
+                   if ok[i, m] else empty for m, c in enumerate(coords)]
+
+    return labels, ok, frames()
+
+
+def gated_overlap_iou(seg_dir_a, seg_dir_b, volumes, shape, min_volumes: int = MIN_LINK_VOLUMES):
     """
     IoU between the masks of two segment runs (ungated_masks), per pair only over the volumes where both masks pass
     their run's gate (mask_shifts.npz 'ok'): the mean of the per-volume IoU there (0 in those
@@ -97,29 +123,26 @@ def gated_overlap_iou(seg_dir_a, seg_dir_b, volumes, shape, min_volumes: int = 3
     a pair that matches everywhere else (that boundary: 99 -> 110 links, no link changed partner).
     Returns (labels_a, labels_b, iou).
     """
-    seg_dir_a, seg_dir_b = Path(seg_dir_a), Path(seg_dir_b)
+    from scipy.sparse import csr_matrix
     volumes = list(volumes)
-    oks = []
-    for d in (seg_dir_a, seg_dir_b):
-        ms = np.load(d / 'mask_shifts.npz')
-        t0 = int(np.load(d / 'motion.npz')['start'])
-        oks.append((ms['labels'].astype(int), ms['ok'][[t - t0 for t in volumes]]))
-    (la, oka), (lb, okb) = oks
-    ia, ib = {v: i for i, v in enumerate(la)}, {v: i for i, v in enumerate(lb)}
-    A, B = ungated_masks(seg_dir_a, volumes, shape), ungated_masks(seg_dir_b, volumes, shape)
+    la, oka, frames_a = _gated_voxel_sets(seg_dir_a, volumes, shape)
+    lb, okb, frames_b = _gated_voxel_sets(seg_dir_b, volumes, shape)
     iou_sum = np.zeros((len(la), len(lb)))
-    for n, t in enumerate(volumes):
-        a = A[t].ravel().astype(np.int64)
-        b = B[t].ravel().astype(np.int64)
-        size_a = dict(zip(*np.unique(a[a > 0], return_counts=True)))
-        size_b = dict(zip(*np.unique(b[b > 0], return_counts=True)))
-        both = (a > 0) & (b > 0)
-        pairs, cnt = np.unique(a[both] * 65536 + b[both], return_counts=True)
-        for pr, c in zip(pairs, cnt):
-            x, y = int(pr // 65536), int(pr % 65536)
-            i, j = ia[x], ib[y]
-            if oka[n, i] and okb[n, j]:
-                iou_sum[i, j] += c / (size_a[x] + size_b[y] - c)
+    if not iou_sum.size:
+        return la, lb, iou_sum
+    for a, b in zip(frames_a, frames_b):
+        sizes = np.array([len(idx) for idx in a + b])
+        pointers = np.r_[0, sizes.cumsum()]
+        if pointers[len(a)] == 0 or pointers[-1] == pointers[len(a)]:
+            continue
+        # A row per mask and a column per occupied voxel. Shared voxels belong to every mask that claims them,
+        # so each intersection is independent of unrelated low-quality masks and of label/drawing order.
+        occupied, columns = np.unique(np.concatenate(a + b), return_inverse=True)
+        matrix = csr_matrix((np.ones(len(columns), dtype=np.int32), columns, pointers),
+                            shape=(len(sizes), len(occupied)))
+        counts = (matrix[:len(a)] @ matrix[len(a):].T).tocoo()
+        union = sizes[counts.row] + sizes[len(a) + counts.col] - counts.data
+        iou_sum[counts.row, counts.col] += counts.data / union
     n_both = oka.T.astype(np.int64) @ okb.astype(np.int64)
     iou = np.where(n_both >= min_volumes, iou_sum / np.maximum(n_both, 1), 0.0)
     return la, lb, iou
@@ -157,8 +180,9 @@ def link_masks(la, lb, iou, min_iou: float = 0.3):
     from scipy.optimize import linear_sum_assignment
     if iou.size == 0:
         return []
-    r, c = linear_sum_assignment(-iou)
-    return [(int(la[i]), int(lb[j]), float(iou[i, j])) for i, j in zip(r, c) if iou[i, j] >= min_iou]
+    eligible = (iou > 0) & (iou >= min_iou)
+    r, c = linear_sum_assignment(-np.where(eligible, iou, 0.0))
+    return [(int(la[i]), int(lb[j]), float(iou[i, j])) for i, j in zip(r, c) if eligible[i, j]]
 
 
 def shared_mask_shapes(refs: List[np.ndarray], labels_of: List[np.ndarray], global_of: List[np.ndarray],
@@ -370,6 +394,7 @@ class RunFlow:
         self.start, self.end = int(mo['start']), int(mo['end'])
         self.offsets = mo['global_offsets']
         self.z_tiles, self.centers, self.active = mo['z_shifts'], mo['centers'], mo['active']
+        self.z_support = mo['z_support'] if 'z_support' in mo else None
         self.vol_quality, self.vol_residual = mo['quality'], mo['residual']
         self.slab_flows = fl['slab_flows'] if fl['slab_flows'].size else None
         self.window_flows = fl['window_flows']
@@ -809,6 +834,9 @@ def carried_mask_motion(seg_dir, coords_list, min_mask_quality: float = 0.5, n_q
         np.zeros((q.shape[0], 0), dtype=np.float32)
     twitch = twitch_flags(cen, rf.centers, rf.active, rf.vol_quality, rf.vol_residual)
     ok = (quality >= min_mask_quality) & ~twitch & ~np.isnan(shifts[..., 0])
+    if rf.z_support is not None and rf.active.any():
+        nearest = np.argmin(np.linalg.norm(cen[:, None] - rf.centers[rf.active], axis=2), axis=1)
+        ok &= rf.z_support[:, rf.active][:, nearest]
     return dict(shifts=shifts, shifts_z=shifts_z.astype(np.float32), ok=ok, quality=quality)
 
 
@@ -847,33 +875,75 @@ _PROVENANCE_IGNORED = {'n_workers'}
 _PROVENANCE_REMOVED = {'epoch_volumes': 'None', 'epoch_step': None}
 
 
+def _video_fingerprint(video_fname: str) -> str:
+    """Fingerprint a Zarr store using file identities and change times, without reading image data."""
+    import hashlib
+    import os
+    path = Path(video_fname)
+    digest = hashlib.sha256()
+
+    def add(file_path):
+        stat = file_path.stat()
+        identity = (str(file_path.relative_to(path)), stat.st_dev, stat.st_ino, stat.st_size,
+                    stat.st_mtime_ns, stat.st_ctime_ns)
+        digest.update(repr(identity).encode('utf-8'))
+
+    if path.is_dir():
+        # A rewrite of an existing chunk may leave the directory's own mtime unchanged. Inspect the entries once
+        # per recording, including nested chunks and the .zarray metadata.
+        def raise_walk_error(error):
+            raise error
+        for directory, folders, files in os.walk(path, onerror=raise_walk_error):
+            folders.sort()
+            for name in sorted(files):
+                add(Path(directory) / name)
+    else:
+        add(path)   # ZipStore
+    return digest.hexdigest()
+
+
 def run_provenance(video_fname: str, start: int, end: int, kwargs: dict) -> dict:
     """What a segment run was made from: video, volume range, the run_reference_segmentation arguments (as text) and
     the code version (informational; not compared)."""
     params = {k: repr(v) for k, v in sorted(kwargs.items()) if k not in _PROVENANCE_IGNORED}
-    return dict(video=str(video_fname), start=int(start), end=int(end), params=params, code=code_version())
+    return dict(video=str(video_fname), video_fingerprint=_video_fingerprint(video_fname),
+                start=int(start), end=int(end), params=params, code=code_version())
 
 
 def write_run_provenance(seg_dir, prov: dict):
     import json
-    with open(Path(seg_dir) / 'run_params.json', 'w') as fh:
+    path = Path(seg_dir) / 'run_params.json'
+    temporary = path.with_suffix('.tmp')
+    with temporary.open('w') as fh:
         json.dump(prov, fh, indent=1, sort_keys=True)
+    temporary.replace(path)
+
+
+class _StaleInput(ValueError):
+    """An old or missing input signature requires recomputing this run."""
 
 
 def check_cached_run(seg_dir, prov: dict):
     """
     A segment run is reused only if it was made with the same video, volume range and parameters (run_params.json);
-    otherwise a ValueError (delete the segment folder to recompute). Runs from before run_params.json existed are
-    reused with a warning. Arguments that were removed since are ignored where their saved value is today's behaviour
+    otherwise a ValueError. A changed input or a legacy cache with no input fingerprint causes the segment runner
+    to recompute the run. Arguments that were removed since are ignored where their saved value is today's behaviour
     (_PROVENANCE_REMOVED). Why (2026-12-05 review): rerunning a project with another motion model in place silently
     kept the old runs.
     """
     import json
     f = Path(seg_dir) / 'run_params.json'
     if not f.exists():
-        logging.warning(f"Reusing the cached run {seg_dir} without run_params.json: its parameters cannot be checked")
-        return
-    old = json.load(open(f))
+        raise _StaleInput(f"No cached input video signature for {seg_dir}")
+    try:
+        with f.open() as stream:
+            old = json.load(stream)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise _StaleInput(f"Unreadable cached input video signature for {seg_dir}") from exc
+    if not isinstance(old, dict):
+        raise _StaleInput(f"Invalid cached input video signature for {seg_dir}")
+    if old.get('video_fingerprint') != prov['video_fingerprint']:
+        raise _StaleInput(f"The input video for {seg_dir} has changed or was not fingerprinted")
     params = dict(old.get('params') or {})
     for k, same in _PROVENANCE_REMOVED.items():
         if k in params and k not in prov['params'] and (same is None or params[k] == same):
@@ -937,17 +1007,41 @@ def run_reference_segmentation_in_segments(video_fname: str, start: int, end: in
     out_dir.mkdir(parents=True, exist_ok=True)
     n_total = end if n_total is None else n_total
     bounds = segment_bounds(start, end, segment_volumes, overlap)
+    for previous, current in zip(bounds, bounds[1:]):
+        available = previous[3] - current[2]
+        sampled = min(available, link_volumes) if link_volumes else available
+        if sampled < MIN_LINK_VOLUMES:
+            raise ValueError(f"Adjacent runs need at least {MIN_LINK_VOLUMES} sampled overlap volumes to link "
+                             f"identities. The boundary at {current[2]} has {sampled}; increase segment_overlap "
+                             "or segment_link_volumes.")
+    if len(bounds) > 1 and overlap > segment_volumes:
+        raise ValueError("segment_overlap must be at most segment_volumes for the two-run trace crossfade")
     anchor = kwargs.get('anchor', 'start')
     ranges = stitch_ranges(bounds, anchor)
     logging.info(f"Reference segmentation in {len(bounds)} segments: {[(b[0], b[1]) for b in bounds]}")
 
     seg_dirs = []
+    base_provenance = run_provenance(video_fname, start, end, kwargs)
+    required = ['tracks.h5', 'motion.npz', 'mask_shifts.npz', 'masks_ref.npy']
+    if carry_runs:
+        required.append('flow.npz')
+    if link_reid or (carry_kwargs or {}).get('rescue_prob'):
+        required.append('ref_mean.npy')
     for k, (ca, cb, ra, rb) in enumerate(bounds):
         d = out_dir / f'segment_{k:02d}'
-        prov = run_provenance(video_fname, ra, rb, kwargs)
-        if (d / 'tracks.h5').exists():
-            check_cached_run(d, prov)
-        else:
+        prov = dict(base_provenance, start=ra, end=rb)
+        reusable = all((d / artifact).is_file() for artifact in required)
+        if reusable:
+            try:
+                check_cached_run(d, prov)
+            except _StaleInput as exc:
+                logging.info(f"Recomputing segment {k}: {exc}")
+                reusable = False
+        if not reusable:
+            # Unpublish the old signature before replacing any outputs. A retry of an interrupted run must not
+            # treat a mix of old and new artifacts as a successful run. Rescues depend on the old reference too.
+            for derived in ('run_params.json', 'candidates.npz'):
+                (d / derived).unlink(missing_ok=True)
             # the run's own label video is not needed: every run is propagated again with the shared shapes
             run_reference_segmentation(video_fname, ra, rb, d, n_total=n_total, n_workers=n_workers,
                                        masks_out_fname=False, tracks_out_fname=str(d / 'tracks.h5'), **kwargs)
@@ -1024,12 +1118,13 @@ def run_reference_segmentation_in_segments(video_fname: str, start: int, end: in
             logging.info(f"Linked across runs that lack the neuron: {len(joined)} identities joined")
         rescue_prob = ck.pop('rescue_prob', None)
         if rescue_prob:
+            model_name = kwargs.get('stardist_model_name', 'students_and_lukas_3d_zarr')
             model = None
             if not all((d / 'candidates.npz').exists() for d in seg_dirs):
                 from wbfm.utils.segmentation.util.utils_pipeline import initialize_stardist_model
-                model = initialize_stardist_model(kwargs.get('stardist_model_name', 'students_and_lukas_3d_zarr'),
-                                                  verbose=0)
-            ck['candidates'] = [stardist_candidates(d, prob_thresh=float(rescue_prob), model=model)
+                model = initialize_stardist_model(model_name, verbose=0)
+            ck['candidates'] = [stardist_candidates(d, stardist_model_name=model_name,
+                                                    prob_thresh=float(rescue_prob), model=model)
                                 for d in seg_dirs]
         carried, stats = carry_unlinked_masks(seg_dirs, bounds, ranges, labels_of, global_of, shapes, new_refs,
                                               max_runs=int(carry_runs), **ck)
@@ -1065,25 +1160,24 @@ def run_reference_segmentation_in_segments(video_fname: str, start: int, end: in
     if masks_out_fname is None:
         masks_out_fname = str(out_dir / 'masks_stitched.zarr')
     shape = zarr_reader_folder_or_zipstore(seg_masks[0]).shape
+    global_dtype = np.uint16 if n_global <= np.iinfo(np.uint16).max else np.uint32
     zarr.open(masks_out_fname, mode='w', shape=(n_total,) + tuple(shape[1:]), chunks=(1,) + tuple(shape[1:]),
-              dtype=np.uint16)
+              dtype=global_dtype)
     args = []
     for k, (ca, cb) in enumerate(ranges):
-        lut = global_of[k].astype(np.uint16)
+        lut = global_of[k].astype(global_dtype)
         args += [(seg_masks[k], masks_out_fname, t, min(t + 25, cb), lut) for t in range(ca, cb, 25)]
     with process_pool(n_workers) as ex:
         list(ex.map(_relabel_chunk, args))
 
-    # Final tracks in global neurons (neuron_XXXX = global label, padded to the number of neurons)
-    width = max(3, len(str(n_global)))
-    cols, blocks = None, {}
+    # Keep the pipeline's usual names: neuron_001 remains neuron_001 when another identity reaches 1000.
     index = np.arange(n_total)
     data = {}
     for k, (ca, cb) in enumerate(ranges):
         df = seg_tracks[k]
         for m, lab in enumerate(labels_of[k]):
             g = int(global_of[k][lab])
-            name = f"neuron_{g:0{width}d}"
+            name = f"neuron_{g:03d}"
             src = df[f"neuron_{m + 1:03d}"]
             for c in src.columns:
                 key = (name, c)
@@ -1102,7 +1196,7 @@ def run_reference_segmentation_in_segments(video_fname: str, start: int, end: in
         df_tracks.to_hdf(tracks_out_fname, key='df_with_missing')
 
     np.savez(out_dir / 'segments.npz', bounds=np.array(bounds), ranges=np.array(ranges), anchor=anchor,
-             n_global=n_global, min_iou=min_iou,
+             n_global=n_global, neuron_name_width=3, min_iou=min_iou,
              **{f'global_of_{k:02d}': g for k, g in enumerate(global_of)},
              **{f'links_{k:02d}': l for k, l in enumerate(links_all, start=1)}, **reid_info, **carry_info,
              n_total=n_total, segment_masks=np.array([str(Path(m).relative_to(out_dir)) for m in seg_masks]),
@@ -1122,7 +1216,7 @@ def segment_split_volumes(refseg_dir) -> Optional[dict]:
     s = np.load(f)
     cuts = [int(r[0]) for r in (s['ranges'] if 'ranges' in s.files else s['bounds'])[1:]]
     n_global = int(s['n_global'])
-    width = max(3, len(str(n_global)))
+    width = int(s['neuron_name_width']) if 'neuron_name_width' in s else max(3, len(str(n_global)))
     return {f"neuron_{g:0{width}d}": cuts for g in range(1, n_global + 1)}
 
 
@@ -1196,7 +1290,7 @@ class RunPlacement:
         ms = np.load(seg_dir / 'mask_shifts.npz', allow_pickle=True)
         masks_ref = np.load(seg_dir / shapes_fname)
         props = regionprops(masks_ref)
-        self.labels = np.array([int(l) for l in ms['labels']])
+        self.labels = np.asarray(ms['labels'], dtype=np.int64)
         if [p.label for p in props] != list(self.labels):
             raise NotImplementedError(f"{seg_dir / shapes_fname}: its masks are not the run's labels (carried masks, or "
                              f"shared_overlap 'volume'?); sub-pixel traces need the propagated reference masks")
@@ -1283,10 +1377,8 @@ class RunPlacement:
                 pos[:, 0] = np.clip(pos[:, 0], 0, self.shape[0] - 1)
             else:
                 z_in = np.ones(len(pos), bool)
-            if voxels == 'fixed':
-                sel = kept[self.ids] & z_in & np.all((pos >= 0) & (pos <= np.array(self.shape) - 1), axis=1)
-            else:
-                sel = sel & z_in
+            in_bounds = z_in & np.all((pos >= 0) & (pos <= np.array(self.shape) - 1), axis=1)
+            sel = (kept[self.ids] if voxels == 'fixed' else own) & in_bounds
             pos = pos[sel]
             values = [ndimage.map_coordinates(v if v.dtype == np.float32 else np.asarray(v, dtype=np.float32),
                                               pos.T, order=1, mode='constant',
@@ -1323,21 +1415,78 @@ DEFAULT_REFERENCE_TRACES = dict(placement='subpixel', voxels='fixed')
 LABEL_VIDEO_TRACES = dict(placement='rounded', voxels='per_volume')
 
 
+def _blend_source_labels(refseg_dir, assigned, index, n_global):
+    """Raw mask label to measure for each final neuron and frame, including unobserved stitched masks."""
+    if assigned is None:
+        return pd.DataFrame({f'neuron_{g:03d}': g for g in range(1, n_global + 1)}, index=index)
+
+    assigned = assigned.reindex(index)
+    result = assigned.fillna(0).to_numpy(dtype=int, copy=True)
+    original_path = refseg_dir / 'tracks_stitched.h5'
+    if assigned.shape[1] == 0 or not original_path.is_file():
+        # Older outputs without the original tracks cannot distinguish an edit from a gap.
+        return pd.DataFrame(result, index=index, columns=assigned.columns)
+    original = pd.read_hdf(original_path)
+    if original.empty:
+        return pd.DataFrame(result, index=index, columns=assigned.columns)
+    original = original.xs('raw_segmentation_id', axis=1, level=1).reindex(index)
+    original_ids = {int(name.split('_')[-1]) for name in original.columns}
+
+    # -2: the stitched run lacked this mask. -1: it existed, but its assignment was removed.
+    # Nonnegative entries identify the assigned column, which may change between frames.
+    owner = np.full((len(index), n_global + 1), -2, dtype=np.int32)
+    src = original.fillna(0).to_numpy(dtype=int)
+    rows, cols = np.nonzero((src > 0) & (src <= n_global))
+    owner[rows, src[rows, cols]] = -1
+    rows, cols = np.nonzero((result > 0) & (result <= n_global))
+    owner[rows, result[rows, cols]] = cols
+
+    # Process one raw identity at a time; a long recording need not retain additional
+    # frame-by-neuron tables for the previous and following assignments.
+    column_for_id = {int(name.split('_')[-1]): j for j, name in enumerate(assigned.columns)}
+    guesses = np.zeros_like(result)
+    for g in range(1, n_global + 1):
+        history = owner[:, g]
+        missing = np.flatnonzero(history == -2)
+        if not len(missing):
+            continue
+        known = np.flatnonzero(history != -2)
+        if len(known):
+            where = np.searchsorted(known, missing)
+            before = history[known[np.maximum(where - 1, 0)]]
+            after = history[known[np.minimum(where, len(known) - 1)]]
+            # Do not infer identity through a deletion or a boundary with two different owners.
+            agreed = (before == after) & (before >= 0)
+            times, destinations = missing[agreed], before[agreed]
+        elif g in original_ids and g in column_for_id:
+            # This mask is only ever seen in a secondary run; its unedited final name still exists.
+            times, destinations = missing, np.full(len(missing), column_for_id[g])
+        else:
+            continue
+        # Around a merge, two unobserved masks could both plausibly belong to one final neuron.
+        # Mark a collision ambiguous, and always prefer any recorded assignment.
+        guesses[times, destinations] = np.where(guesses[times, destinations] == 0, g, -1)
+    take = (result == 0) & (guesses > 0)
+    result[take] = guesses[take]
+    return pd.DataFrame(result, index=index, columns=assigned.columns)
+
+
 def blend_segment_traces(refseg_dir, df_red: pd.DataFrame, df_green: Optional[pd.DataFrame], red_video, green_video,
                          coords=('z', 'x', 'y'), max_dist: float = 3.0, n_workers: int = 4,
                          placement: str = 'subpixel', voxels: str = 'fixed', subpixel_z: bool = False,
                          offset=None, max_overlap_fraction: float = 0.5, min_kept_fraction: float = 0.5,
-                         all_volumes: Optional[bool] = None):
+                         all_volumes: Optional[bool] = None, assigned_sources: Optional[pd.DataFrame] = None,
+                         z_to_xy_ratio: float = 1.0):
     """
     Crossfade the traces of overlapping segment runs instead of switching at one volume (traces step).
 
     In every volume covered by two runs (the overlaps of the middle-anchored runs), each run's masks of a neuron (its
     shared shape, moved by that run's tracking; segment_XX/masks_shared.zarr over the whole run) give an area, red and
     green sums and weighted centroids; these are averaged with the crossfade weights (segment_blend_weights;
-    renormalised where only one run has the neuron). Where two runs place a neuron more than max_dist px apart in the
-    plane (median over their overlap), they disagree on where it is (one may follow a neighbour): there only the run
-    with the larger weight is kept (middle-anchored runs: the run of the stitched output), for that neuron and
-    boundary. A gate per volume flickers in and out of the blend (worm13: large steps 1.59 instead of 1.47). The label video (reindexed masks) stays the stitched one.
+    renormalised where only one run has the neuron). Where two runs place a neuron more than max_dist lateral pixels apart
+    (median over their overlap), they disagree on where it is (one may follow a neighbour): there only the run
+    with the larger weight is kept. This also applies in individual volumes where the distance exceeds max_dist.
+    The axial distance is converted to lateral pixels with z_to_xy_ratio.
 
     Why (2026-12-05, worm13, red traces from the same masks): with one switch volume 11.8% of the neurons step > 5% at
     each switch (control volumes: 2.5%), all in the same volume; crossfaded, 0.9%. Large steps per neuron and 100
@@ -1372,7 +1521,7 @@ def blend_segment_traces(refseg_dir, df_red: pd.DataFrame, df_green: Optional[pd
     refseg_dir = Path(refseg_dir)
     s = np.load(refseg_dir / 'segments.npz')
     if not ('blend_traces' in s.files and bool(s['blend_traces'])):
-        return df_red, df_green
+        return df_red, df_red.copy() if green_video is None else df_green
     # an offset is subtracted in every volume, so all volumes must be measured here (the label-video path only
     # measures the blended ones; the others would keep their raw sums and the trace would step at each overlap edge)
     from_shifts = placement != 'rounded' or voxels != 'per_volume' or bool(all_volumes) or offset is not None
@@ -1399,7 +1548,7 @@ def blend_segment_traces(refseg_dir, df_red: pd.DataFrame, df_green: Optional[pd
     vols = np.flatnonzero(covered)
     vols = vols[np.isin(vols, df_red.index.values)]
     if len(vols) == 0:
-        return df_red, df_green
+        return df_red, df_red.copy() if single else df_green
     pos = {t: i for i, t in enumerate(vols)}
     keys = ['area', 'red', 'c', 'c_red'] + ([] if single else ['green', 'c_green'])
     # per run, global-labelled properties in its blended volumes (NaN where the run lacks the neuron)
@@ -1436,55 +1585,73 @@ def blend_segment_traces(refseg_dir, df_red: pd.DataFrame, df_green: Optional[pd
     for k in range(1, len(runs)):
         (ta, A), (tb, B) = runs[k - 1], runs[k]
         common, ia, ib = np.intersect1d(ta, tb, return_indices=True)
-        d = np.hypot(B['c'][ib, :, 1] - A['c'][ia, :, 1], B['c'][ib, :, 2] - A['c'][ia, :, 2])
+        delta = B['c'][ib] - A['c'][ia]
+        delta[..., 0] *= z_to_xy_ratio
+        d = np.linalg.norm(delta, axis=-1)
         # the median over the crossfade only (both weights > 0): measured from the shifts, the runs also share
         # volumes where one of them has weight 0, and the gate must not depend on the mode (worm10 neuron_192, 2.83
         # px over 750 - 899 but > 3 px over the crossfade 751 - 843)
         both = np.isfinite(d) & ((w[k - 1][common] > 0) & (w[k][common] > 0))[:, None]
         med = np.array([np.median(d[both[:, g], g]) if both[:, g].any() else 0.0 for g in range(d.shape[1])])
-        bad = both & (med > max_dist)[None, :]
-        n_gated += int((med > max_dist).sum())
+        bad = both & ((med > max_dist)[None, :] | (d > max_dist))
+        n_gated += int(bad.any(axis=0).sum())
         # keep the run with the larger crossfade weight (on a tie, the run of the stitched output)
         wa, wb = w[k - 1][common], w[k][common]
         keep_b = ((wb > wa) | ((wb == wa) & (hard_of[common] == k)))[:, None]
         Ws[k - 1][ia] *= ~(bad & keep_b)
         Ws[k][ib] *= ~(bad & ~keep_b)
-    den = np.zeros((len(vols), n_g + 1))
-    out = {key: np.zeros((len(vols), n_g + 1) + ((3,) if key.startswith('c') else ())) for key in keys}
-    for (ts, acc), W in zip(runs, Ws):
-        r = np.array([pos[t] for t in ts], dtype=int)
-        den[r] += W
-        for key in keys:
-            out[key][r] += np.nan_to_num(acc[key]) * (W if acc[key].ndim == 2 else W[..., None])
-    absent = den == 0
-    with np.errstate(invalid='ignore', divide='ignore'):
-        for key in keys:
-            out[key] = out[key] / (den if out[key].ndim == 2 else den[..., None])
-    if offset is not None:
-        for key, video in (('red', red_video),) + (() if single else (('green', green_video),)):
-            o = camera_offset(video) if offset == 'auto' else float(offset)
-            logging.info(f"Traces: offset {o:.1f} per voxel subtracted from the {key} sums")
-            out[key] = out[key] - o * out['area']
-
+    run_rows = [np.array([pos[t] for t in ts], dtype=int) for ts, _ in runs]
+    out = {}
+    for key in keys:
+        total = np.zeros((len(vols), n_g + 1) + ((3,) if key.startswith('c') else ()))
+        weights = np.zeros((len(vols), n_g + 1))
+        for (_, acc), W, r in zip(runs, Ws, run_rows):
+            # A present mask can have a valid area and zero signal, making its weighted
+            # centroid undefined in just one channel. Normalize each property over its valid values.
+            value = acc[key]
+            finite = np.isfinite(value)
+            usable = finite if value.ndim == 2 else finite.all(axis=2)
+            weight = usable * W
+            weights[r] += weight
+            total[r] += np.where(finite, value, 0) * (weight if value.ndim == 2 else weight[..., None])
+        with np.errstate(invalid='ignore', divide='ignore'):
+            total /= weights if total.ndim == 2 else weights[..., None]
+        out[key] = total
+    absent = ~np.isfinite(out['area'])
+    # Resolve identities before selecting the blended values. Curation can remove a raw mask,
+    # split it, swap it with a neighbour, or move it into a newly named neuron.
+    source = _blend_source_labels(refseg_dir, assigned_sources, df_red.index, n_g).loc[vols]
     rows = df_red.index.get_indexer(vols)
-    for df, sum_key, c_key in ((df_red, 'red', 'c_red'),) + (() if single else ((df_green, 'green', 'c_green'),)):
-        for name in df.columns.get_level_values(0).unique():
-            try:
-                g = int(str(name).split('_')[-1])
-            except ValueError:
+    channels = [(df_red, 'red', red_video)]
+    if not single:
+        channels.append((df_green, 'green', green_video))
+    for df, key, video in channels:
+        if not len(df.columns) and len(source.columns):
+            df.columns = pd.MultiIndex.from_tuples([], names=[None, None])
+        for name in source.columns:
+            labels = source[name].to_numpy(dtype=int)
+            # If newer hand-drawn masks have IDs beyond the runs, preserve their stitched measurement.
+            valid = (labels >= 0) & (labels <= n_g)
+            t = np.flatnonzero(valid)
+            g = labels[t]
+            present = ~absent[t, g]
+            if (name, 'area') not in df.columns and not present.any():
                 continue
-            if g < 1 or g > n_g:
-                continue
-            a = np.where(absent[:, g], 0, out['area'][:, g])
-            df.iloc[rows, df.columns.get_loc((name, 'area'))] = a
-            df.iloc[rows, df.columns.get_loc((name, 'intensity_image'))] = np.where(absent[:, g], 0, out[sum_key][:, g])
-            for j, c in enumerate(coords):
-                if (name, c) in df.columns:
-                    df.iloc[rows, df.columns.get_loc((name, c))] = np.where(absent[:, g], 0, out[c_key][:, g, j])
-            if (name, 'label') in df.columns:
-                col = df.columns.get_loc((name, 'label'))
-                lab = df.iloc[:, col].max()
-                df.iloc[rows, col] = np.where(absent[:, g], 0, lab)
+            props = {'area': out['area'][t, g], 'intensity_image': out[key][t, g],
+                     'label': int(name.split('_')[-1])}
+            for axis, coord in enumerate(coords):
+                props[coord] = out['c_' + key][t, g, axis]
+            for prop, values in props.items():
+                col = (name, prop)
+                if col not in df.columns:
+                    df[col] = 0.0
+                df.iloc[rows[t], df.columns.get_loc(col)] = np.where(present, values, 0)
+        if offset is not None:
+            o = camera_offset(video) if offset == 'auto' else float(offset)
+            for name in df.columns.get_level_values(0).unique():
+                df[name, 'intensity_image'] -= o * df[name, 'area']
+            df.attrs['subtracted_offset'] = o
+            logging.info(f"Traces: offset {o:.1f} per voxel subtracted from the {key} sums")
     if single:
         df_green = df_red.copy()
     logging.info(f"Blended the traces of {len(runs)} segment runs in {len(vols)} volumes; {n_gated} neurons x "

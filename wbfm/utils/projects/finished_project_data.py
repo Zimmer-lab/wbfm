@@ -168,6 +168,7 @@ class ProjectData:
 
     # Overrides the project config flag (see is_single_channel); set by loaders without a config file, e.g. nwb
     _is_single_channel: Optional[bool] = None
+    nwb_dff_traces: Optional[pd.DataFrame] = None  # As stored in SignalDFoF (time by neuron).
 
     # Caching
     data_cacher: PaperDataCache = None
@@ -682,10 +683,16 @@ class ProjectData:
                 raw_segmentation = ex.submit(read_if_exists, seg_fname_raw, zarr_reader_readwrite).result()
                 segmentation = ex.submit(read_if_exists, seg_fname, zarr_reader_folder_or_zipstore).result()
 
-            if red_traces is not None:
-                red_traces.replace(0, np.nan, inplace=True)
-            if green_traces is not None:
-                green_traces.replace(0, np.nan, inplace=True)
+            for traces in (red_traces, green_traces):
+                if traces is None:
+                    continue
+                if isinstance(traces.columns, pd.MultiIndex) and 'area' in traces.columns.get_level_values(1):
+                    # An empty mask marks missing data. Valid intensities and edge centroids can be exactly zero.
+                    areas = traces.xs('area', axis=1, level=1)
+                    for name in areas.columns:
+                        traces.loc[~(areas[name] > 0), name] = np.nan
+                else:
+                    traces.replace(0, np.nan, inplace=True)
 
         if cfg.is_single_channel:
             # One channel, aliased to both names (docs/single_channel_design.md); normally both config keys already
@@ -703,7 +710,8 @@ class ProjectData:
                                     seg_fname_raw, seg_fname])
         cfg.logger.debug(f"Read all data from files: {obj.all_used_fnames}")
 
-        background_per_pixel = preprocessing_settings.reset_background_per_pixel
+        background_per_pixel = (0.0 if traces_cfg.config['traces'].get('subtracted_offsets')
+                                else preprocessing_settings.reset_background_per_pixel)
         likelihood_thresh = traces_cfg.config['visualization']['likelihood_thresh']
 
         # Return a full object
@@ -779,16 +787,25 @@ class ProjectData:
                 nwb_preprocessing_class = project_data_nwb.project_config.get_preprocessing_class()
                 preprocessing_class = project_data.project_config.get_preprocessing_class()
 
+                # Older NWB-backed configs lack the channel flag. Also set it on the in-memory
+                # config consumed by preprocessing and output naming, without modifying a project on load.
+                has_local_raw = preprocessing_class.has_raw_data
+                if (not has_local_raw and project_data.red_data is None and project_data.green_data is None
+                        and project_data_nwb._is_single_channel is not None):
+                    params = project_data.project_config.config.setdefault('dataset_params', {})
+                    params['single_channel'] = project_data_nwb.is_single_channel
+                if (project_data.red_traces is None and project_data.green_traces is None
+                        and project_data_nwb.green_traces is not None):
+                    project_data.background_per_pixel = project_data_nwb.background_per_pixel
+
                 def _update_project_with_nwb_file_handles():
                     project_data._nwb_io = project_data_nwb._nwb_io
                     project_data._nwb_obj = project_data_nwb._nwb_obj
 
-                if not preprocessing_class.has_raw_data:
+                if not has_local_raw:
                     if nwb_preprocessing_class.has_raw_data:
-                        # Merge the classes (data from nwb, proper config file links from project)
-                        nwb_preprocessing_class.cfg_preprocessing = preprocessing_class.cfg_preprocessing
-                        nwb_preprocessing_class.cfg_project = preprocessing_class.cfg_project
-                        project_data.project_config._preprocessing_class = nwb_preprocessing_class
+                        preprocessing_class._raw_red_data = nwb_preprocessing_class._raw_red_data
+                        preprocessing_class._raw_green_data = nwb_preprocessing_class._raw_green_data
                         _update_project_with_nwb_file_handles()
                         project_data.logger.info(f"Successfully imported raw data from nwb file")
                     else:
@@ -800,6 +817,7 @@ class ProjectData:
                     ("green_data", True),
                     ("red_traces", True),
                     ("green_traces", True),
+                    ("nwb_dff_traces", False),
                     ("segmentation", True),
                     ("raw_segmentation", True),
                     ("final_tracks", False),
@@ -905,7 +923,10 @@ class ProjectData:
         # Fluorescence data
         preprocessing_settings = PreprocessingSettings()
         obj.project_config._preprocessing_class = preprocessing_settings
-        from wbfm.utils.nwb.utils_nwb_export import nwb_calcium_data_to_red_green
+        from wbfm.utils.nwb.utils_nwb_export import nwb_calcium_data_to_red_green, nwb_channel_count
+        count = nwb_channel_count(nwb_obj)
+        if count is not None:
+            obj._is_single_channel = count == 1
         if 'CalciumImageSeries' in nwb_obj.acquisition:
             # Transpose data from TXYZC (or TXYZ) to TZXY, splitting the channels; one channel is used for both
             red, green, n_channels = nwb_calcium_data_to_red_green(nwb_obj.acquisition['CalciumImageSeries'].data)
@@ -913,7 +934,6 @@ class ProjectData:
             # Load this into the raw data as well; needed for certain steps
             preprocessing_settings._raw_red_data, preprocessing_settings._raw_green_data = red, green
             if n_channels == 1:
-                obj._is_single_channel = True
                 obj.logger.debug("Only one video channel found; using it as both red and green (single channel)")
             elif n_channels > 2:
                 obj.logger.warning(f"Expected 1 or 2 channels in CalciumImageSeries, found {n_channels}; ignoring extras")
@@ -923,20 +943,19 @@ class ProjectData:
             # Load this, but it's not actually part of the main ProjectData class
             red, green, n_channels = nwb_calcium_data_to_red_green(nwb_obj.acquisition['RawCalciumImageSeries'].data)
             preprocessing_settings._raw_red_data, preprocessing_settings._raw_green_data = red, green
-            if n_channels == 1 and 'CalciumImageSeries' not in nwb_obj.acquisition:
-                obj._is_single_channel = True
 
         # Traces
         try:
             # Load the traces, and the tracks using the same dataframes (they should all have xyz info)
             both_df_traces = convert_nwb_to_trace_dataframe(nwb_obj)
-            # There may not be a reference, but there is always the signal
-            obj.green_traces = both_df_traces['Signal']
-            obj.red_traces = both_df_traces.get('Reference', obj.green_traces.copy())
-            if 'Reference' not in both_df_traces:
-                # No ReferenceFluorescence: single-channel recording (ratio modes would be meaningless)
-                obj._is_single_channel = True
-            obj.final_tracks = obj.red_traces.copy()
+            obj.nwb_dff_traces = both_df_traces.get('SignalDFoF')
+            obj.green_traces = both_df_traces.get('Signal')
+            obj.red_traces = both_df_traces.get('Reference')
+            if obj.is_single_channel and obj.green_traces is not None and obj.red_traces is None:
+                obj.red_traces = obj.green_traces.copy()
+            positions = obj.red_traces if obj.red_traces is not None else obj.green_traces
+            if positions is not None:
+                obj.final_tracks = positions.copy()
 
         except KeyError as e:
             obj.logger.info(f"Could not load traces from NWB file: {e}")
@@ -991,15 +1010,16 @@ class ProjectData:
                 obj.logger.info(f"Could not load raw segmentation from NWB file: {e}")
 
         # Other metadata
-        p = PhysicalUnitConversion()
-        if 'CalciumImageSeries' in nwb_obj.acquisition:
-            p.volumes_per_second = nwb_obj.acquisition['CalciumImageSeries'].rate
-            grid_spacing = nwb_obj.acquisition['CalciumImageSeries'].imaging_volume.grid_spacing
-            if len(grid_spacing) == 3 and not grid_spacing[0] == grid_spacing[1]:
-                logging.error(f"Grid should be isotropic in xy; found {grid_spacing}. Ignoring position 1, so errors in visualization may occur")
-            xy_spacing = grid_spacing[0]
-            p.zimmer_fluroscence_um_per_pixel_xy = xy_spacing
-            p.zimmer_um_per_pixel_z = grid_spacing[-1]
+        series = nwb_obj.acquisition.get('CalciumImageSeries') or nwb_obj.acquisition.get('RawCalciumImageSeries')
+        if series is not None:
+            p = PhysicalUnitConversion()
+            p.volumes_per_second = series.rate
+            grid_spacing = getattr(getattr(series, 'imaging_volume', None), 'grid_spacing', None)
+            if grid_spacing is not None and len(grid_spacing) == 3:
+                if grid_spacing[0] != grid_spacing[1]:
+                    obj.logger.warning(f"Unequal xy grid spacing {grid_spacing}; using the first value for xy")
+                p.zimmer_fluroscence_um_per_pixel_xy = grid_spacing[0]
+                p.zimmer_um_per_pixel_z = grid_spacing[-1]
             obj.physical_unit_conversion = p
 
         # Save the raw object
