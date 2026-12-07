@@ -78,7 +78,9 @@ def test_masks_and_tracks_move_in_z(tmp_path):
     shifts_z = np.array([[0.0], [0.4], [1.6], [-2.0]], np.float32)
     ok = np.ones((n_t, 1), bool)
     out = str(tmp_path / 'm.zarr')
-    z = propagate_masks_to_zarr(masks, shifts, ok, out, 0, n_t, n_workers=1, shifts_z=shifts_z)
+    propagate_masks_to_zarr(masks, shifts, ok, out, 0, n_t, n_workers=1, shifts_z=shifts_z)
+    import zarr
+    z = zarr.open(out, mode='r')
     planes = [sorted(set(np.nonzero(np.asarray(z[t]))[0])) for t in range(n_t)]
     assert planes == [[8, 9], [8, 9], [10, 11], [6, 7]]
     df = tracks_from_propagation(masks, np.array([1]), shifts, ok, np.ones((n_t, 1)), 0, n_t, shifts_z=shifts_z)

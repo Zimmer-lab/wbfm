@@ -201,13 +201,15 @@ def full_lm_with_windowed_regression_vol(project_data, neuron, window_size=5):
     return res
 
 
-def bleach_correct_gaussian_moving_average(y: pd.Series, std=300, subtract=True) -> pd.Series:
+def bleach_correct_gaussian_moving_average(y: pd.Series, std=300, subtract=True, window=800) -> pd.Series:
     """
     Subtracts or divides traces from a gaussian filtered version of the trace
 
+    window: number of samples of the gaussian kernel (the old default, 800, truncates it when std > 200)
+
     See filter_gaussian_moving_average
     """
-    y_filt = y.rolling(center=True, window=800, win_type='gaussian', min_periods=1).mean(std=std)
+    y_filt = y.rolling(center=True, window=window, win_type='gaussian', min_periods=1).mean(std=std)
     if subtract:
         return y - y_filt + y_filt.mean()
     else:

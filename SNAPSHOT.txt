@@ -1,0 +1,20 @@
+098d900b + working tree of /home/charles/Current_work/repos/dlc_for_wbfm copied 2026-12-03 18:29
+ M docs/plan_immobilized_segmentation.md
+ M wbfm/pipeline/traces.py
+ M wbfm/tests/unit_tests/test_reference_segmentation_z.py
+ M wbfm/tests/unit_tests/test_single_channel_traces.py
+ M wbfm/utils/external/bleach_correction.py
+ M wbfm/utils/general/utils_paper.py
+ M wbfm/utils/projects/finished_project_data.py
+ M wbfm/utils/projects/plotting_classes.py
+ M wbfm/utils/segmentation/util/utils_reference_segmentation.py
+ M wbfm/utils/tracklets/utils_identity_tracklets.py
+?? wbfm/tests/unit_tests/test_high_pass_fixed_seconds.py
+?? wbfm/tests/unit_tests/test_laser_metadata.py
+?? wbfm/tests/unit_tests/test_reference_segmentation_diagnostics.py
+?? wbfm/tests/unit_tests/test_reference_segmentation_epochs.py
+?? wbfm/tests/unit_tests/test_reference_segmentation_overlap.py
+?? wbfm/tests/unit_tests/test_slice_time_method_cache.py
+?? wbfm/utils/general/utils_laser_metadata.py
+?? wbfm/utils/segmentation/util/reference_segmentation_diagnostics.py
+2026-12-04 ~01:00: utils_reference_segmentation.py updated from the main tree (track_tiles searches the global step per tile; fixes cmos_dual worm5); batch-7 version kept in segmentation_for_immob/batch_scripts/logs_batch7/utils_reference_segmentation.py.batch7

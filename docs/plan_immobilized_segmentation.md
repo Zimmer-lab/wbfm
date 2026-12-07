@@ -171,8 +171,11 @@ Code: `wbfm/utils/segmentation/util/utils_reference_segmentation.py` (`run_refer
    whole-tile phase correlation failed (shifts up to ~50 px, i.e. half a tile; fixed-pattern noise locks it at 0).
 3. **Per-volume refinement** of the tile shifts against the window mean: gives twitch detection.
 4. **Motion-corrected reference**: every tile of every volume is read at its shifted position and blended
-   (piecewise rigid, z untouched). Removes the streaks of the unregistered pooled images.
-5. **StarDist once** on the registered mean (thresholds unchanged, brightest 220 kept).
+   (piecewise rigid; since 2026-12-02 also shifted in z per tile, see "State of the algorithm" below). Removes the
+   streaks of the unregistered pooled images.
+5. **StarDist once** on the registered mean (thresholds unchanged, brightest 220 kept; since 2026-12-03 set by
+   `reference_segmentation_params.max_number_of_objects` [220], not the generic postprocessing setting, whose new
+   project default of 180 is meant for moving recordings).
 6. **Per-mask refinement**, sequential in time: prediction = previous shift + local tile motion; search only
    +-4 px around it with normalized template matching against the fixed reference patch. The small radius stops
    masks hopping to the next neuron in periodic structures (worm9 ventral cord: steps > 4 px dropped from 0.5% to
@@ -274,7 +277,9 @@ Problems found and fixed on the way:
   search range at once, and tile tracking never re-locked (tile quality ~0 for the rest of the recording; masks
   survived only through the per-mask search; 149 masks >= 50% valid, 218 after the fix). `track_tiles` now registers consecutive window means rigidly first
   and adds a large jump that clearly improves the match to every tile's prediction (`_global_step`); unit test
-  `test_reference_segmentation_tracking.py`.
+  `test_reference_segmentation_tracking.py`. Since 2026-12-03 whole-field jumps are first removed per volume
+  (`global_offsets_per_volume`, before the window tracking), so jumps inside a 5-volume window are followed too; the
+  window-level step still runs on the jump-corrected projections.
 - **Transient CIFS read errors** (`OSError: [Errno 5]` reading the zipped zarr under parallel load; the file was
   fine when re-read): volume reads now retry with a reopened store.
 - **Raw data config only inside the channel folders** (20261126/emccd): 0a now falls back to `*_Ch0/config.yaml`
@@ -294,8 +299,80 @@ Known limitations / next steps:
   pairs > 0.7). Possible fix: NaN volumes where a mask's local speed is high (extend `twitch_flags`).
 - Masks are ~25% larger than the per-volume baseline (StarDist on a smoother image); check whether eroding them
   improves noise without losing signal.
-- z motion is not corrected (2D tile shifts); neurons leaving the imaged volume fade instead of being flagged.
+- ~~z motion is not corrected~~ Corrected since 2026-12-02 (per-tile z path, masks moved in z); neurons leaving the
+  imaged volume still fade instead of being flagged.
 - `refine_per_volume` is single-threaded and takes 5-8 min; easy to parallelize over windows.
+
+### State of the algorithm (2026-12-03, checked against the code)
+
+`run_reference_segmentation`, in order (a full diagram with parameters and line numbers was made from the code on
+2026-12-03):
+1. z max projections (and per-plane 16 px block maxima for z) of every volume.
+2. 128 px tiles at a 64 px stride; active = >= 2 DoG peaks in the mean of the first 20 projections.
+3. **Whole-field jumps per volume** (`global_offsets_per_volume`): a consecutive-volume step counts if it is >= 8 px,
+   improves the NCC by > 0.2, is better in >= 80% of the signal blocks, and the next 2 volumes agree (2 px); a single
+   odd volume is skipped once. Result G[t], removed from the projections before step 4.
+4. **Window tile tracking** (`track_tiles`, 5-volume windows, from window 0 as the frame): window-level
+   `_global_step`, residual search capped at 32 px, neighbour regularization (> 8 px off and q < 0.3 -> neighbour
+   median), template update (alpha 0.1, q >= 0.5).
+5. **Per-volume refinement** (`refine_per_volume`): residual against the window mean (capped at 12 px); per-volume
+   tile shifts = interpolated window shift + residual + G[t]; gives the per-volume quality and residual.
+6. Inactive tiles filled from the 4 nearest active ones.
+7. **z per tile**: z profiles of the window means against a template from the first 2 windows, correlations over
+   +-4 planes, one continuous path over all windows (Viterbi, 0.15 per plane of change), neighbour check.
+8. **Registered reference** from all volumes at the rounded (z, y, x) tile shifts (tiles with quality < 0.7 skipped),
+   **StarDist once**, brightest 220 kept.
+9. **Per-mask window shifts** (`mask_shifts_per_window`, jump-corrected frame): prediction from the tiles and the
+   previous shift, +-4 px search against the reference patch, keeps the prediction below a match of 0.3.
+10. **Per volume**: mask xy = window shifts interpolated in time + G[t]; z = the tile z path at the mask's reference
+    centroid; left out where the window match < 0.5 or the nearest tile twitches (quality < 0.9 or residual > 1.5 px).
+11. **Propagation with an overlap check** (since 2026-12-03, `place_masks_without_overlap`): voxels claimed by two
+    moved masks belong to neither; a mask losing > 50% of its voxels to overlaps is left out of that volume (and the
+    overlaps recomputed without it). A mask that keeps < 50% of its voxels in the end (e.g. moved mostly out of
+    the volume) is left out as well (`min_kept_fraction`). The tracks' `volume` is the number of voxels kept.
+12. Final tracks (likelihood = mask quality, raw_segmentation_id = label); tracklets split where a mask is left out.
+
+Differences from the earlier description above, and open issues:
+- There is **no second pass** (re-estimating the shifts against the corrected reference); the module docstring said
+  so and has been corrected. The reference is only used as the template of the per-mask search.
+- **Per-volume refinement does not move the masks**: mask xy comes only from interpolated window shifts plus G[t]. The
+  per-volume tile shifts feed the reference, the z profiles and the twitch gate. So motion inside a window is followed
+  for whole-field jumps only.
+- **Quality gate half a window late (fixed 2026-12-03)**: the per-volume gate used `searchsorted(window centres, t)`,
+  i.e. the first window centre at or after t, so the last two volumes of each window were gated by the next window's
+  match; it now uses the window whose centre is nearest.
+- Twitch and z lookups use the reference centroid, not the moved position; a tile with NaN quality never twitches.
+- No volume is ever marked invalid as a whole; all gates are per mask and volume.
+- Not on the pipeline path: `ref_wmax` (saved, not segmented), `write_motion_corrected_video`, `dense_shift_field`,
+  `active_tiles_from_reference`.
+
+### Reference diagnostics and epoch templates (2026-12-03)
+
+`reference_segmentation_diagnostics.save_reference_diagnostics_of_project(project_dir)` builds references of 4 epochs
+from the saved motion model and writes, to `<refseg>/diagnostics/`: epoch MIPs + RGB overlay (first/middle/last),
+uncorrected mean, x-z / y-z views, per-tile residual shift of each epoch vs the full reference (tiles with structure;
+tiles whose content does not match, DoG NCC < 0.5, are counted as "no match" instead of shifted), and the placement of
+the propagated masks over time (mask / 2 px shell intensity, background-subtracted). Results:
+
+| recording | epoch vs full residual (matched tiles) | tiles not matching, first vs last epoch | placement median (on reference) |
+|---|---|---|---|
+| emccd 2026-11-27 worm12 | 0-0.5 px | 5% | 2.63 -> 2.52 (2.62) |
+| cmos_dual worm5 | 0-0.6 px | 50% | 1.96 -> 1.87 (1.70) |
+| cmos_dual worm6 | 0.3-0.65 px | 50% | 1.94 -> 1.75 (2.06) |
+| emccd 2026-11-26 worm1 | 0.3-1.1 px | 100% | 1.70 -> 1.49 (1.85) |
+
+The correction is sub-pixel where the tissue keeps its shape, but over 15-20 min three of four worms slowly deform.
+
+**Epoch templates** (`epoch_volumes`, off by default): the per-mask window search against references of overlapping
+200-volume epochs (same corrected frame, one reference pass), each mask's place per epoch chained from its neighbour
+(`mask_offsets_per_epoch`), tracklets split at uncertain epoch links (`epoch_split_volumes`). Compared with the full
+reference on the same masks and motion (2D placement on the window MIPs, worm1 and worm6): where the two differ by
+>= 1 px, the full reference places the mask better in 57-59% of the mask-windows (median ratio 1.55 vs 1.43; 2.25 vs
+2.15), with or without chaining. The epoch templates mostly loosen the quality gate (more masks pass, good and bad).
+So slow deformation is not what limits the placement. Instead, the poorly placed masks are mostly the same masks:
+in worm1 39 of 173 masks are well placed (ratio >= 1.2) in < 20% of the windows, 61 in > 80% (worm6: 16 / 145 of
+220); they look like neurons on the reference (ratio 1.69 vs 2.52) and the gate (64 px neighbourhood NCC) barely
+separates them (pass rate 0.56 vs 0.62).
 
 ### Tracklets, GUI and manual correction (2026-12-01)
 

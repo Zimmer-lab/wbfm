@@ -927,6 +927,9 @@ class PaperDataCache:
         """
         Deletes all cached files generated using the cache_to_disk_class decorator
 
+        Both the ratio (r20) and dF/F (f20) variants are deleted, whichever applies now: a project converted between
+        two-channel and single-channel would otherwise keep the other one, from before the conversion.
+
         Returns
         -------
 
@@ -934,6 +937,8 @@ class PaperDataCache:
         possible_fnames = []
         if delete_traces:
             possible_fnames.extend(self.list_of_paper_trace_methods(return_filenames=True))
+            possible_fnames.extend([self.paper_traces_cache_fname_r20(), self.paper_traces_cache_fname_f20()])
+        possible_fnames = list(dict.fromkeys(possible_fnames))
         if delete_invalid_indices:
             possible_fnames.append(self.invalid_indices_cache_fname())
         for fname in possible_fnames:

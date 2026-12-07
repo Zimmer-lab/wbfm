@@ -138,7 +138,12 @@ def calc_paper_traces_using_config(project_data: ProjectData,
                                    DEBUG=False):
     """
     Calculate paper traces using the traces config
+
+    The traces were just (re)extracted, so any cached paper traces are outdated: they are deleted first. Otherwise a
+    rerun of step 4 (e.g. after rerunning segmentation, or converting a project to single-channel) silently reuses the
+    paper traces of the previous run.
     """
+    project_data.data_cacher.clear_disk_cache(verbose=0)
     # Also produce the paper-style "final" traces, and copy them to the final traces folder
     project_data.calc_all_paper_traces()
     project_data.copy_paper_traces_to_main_folder()

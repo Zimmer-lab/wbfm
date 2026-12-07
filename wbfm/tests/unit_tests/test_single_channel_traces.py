@@ -309,3 +309,27 @@ def test_is_single_channel_without_config_file():
     p._is_single_channel = True
     assert p.is_single_channel is True
     assert p.default_channel_mode == 'df_over_f_50'
+
+
+def test_rerun_of_step_4_recalculates_cached_paper_traces(tmp_path):
+    """
+    A rerun of step 4 must not reuse paper traces cached by an earlier run. Reproduces the case of a project that was
+    two-channel with identical channels (dR/R == 0 everywhere, plus the r20 ratio cache) and was then converted to
+    single-channel and rerun: the cache must be rebuilt from the new traces, and the ratio-only file removed.
+    """
+    sp = _run_step_4(make_synthetic_project(tmp_path, single_channel=True))
+    cache_dir = sp.project_dir / '.cache'
+    fresh = pd.read_hdf(cache_dir / 'paper_traces.h5')
+    for fname in ['paper_traces.h5', 'paper_traces_no_interpolation.h5', 'paper_traces_r20.h5']:
+        (fresh * 0).to_hdf(cache_dir / fname, key='df_with_missing')
+
+    _run_step_4(sp)
+
+    for folder in [cache_dir, sp.project_dir / '4-traces']:
+        df = pd.read_hdf(folder / 'paper_traces.h5')
+        assert np.nanstd(df.values) > 0, f"stale all-zero paper traces kept in {folder}"
+        assert list(df.columns) == list(fresh.columns)
+        for name in df.columns:
+            assert np.corrcoef(df[name].values, fresh[name].values)[0, 1] > 0.99
+    assert np.nanstd(pd.read_hdf(cache_dir / 'paper_traces_no_interpolation.h5').values) > 0
+    assert not (cache_dir / 'paper_traces_r20.h5').exists()
