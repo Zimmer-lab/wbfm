@@ -9,6 +9,7 @@ from dask import compute, delayed
 import dask.array as da
 import numpy as np
 import scipy
+from scipy import ndimage as ndi
 # from hdmf_zarr import NWBZarrIO
 from matplotlib import pyplot as plt
 from pynwb import NWBFile, NWBHDF5IO, TimeSeries
@@ -1821,6 +1822,7 @@ def segment_from_centroids_using_watershed(centroids, video, compactness=0.5, dt
         video = video[..., 0]  # Just take the red channel
     T, X, Y, Z = video.shape
 
+    from dask.distributed import get_client  # needs a running dask client (the converters create one)
     client = get_client()
     video_future = client.scatter(video, broadcast=True)
     
@@ -1832,7 +1834,9 @@ def segment_from_centroids_using_watershed(centroids, video, compactness=0.5, dt
 @delayed
 def _iter_segment_video(video, frame_centroids, t, noise_threshold, dtype, compactness):
     """Segment a single timepoint using watershed"""
-    video_frame = video[t]
+    # A copy: the dim-centroid fix below raises voxels of this frame, and `video` is the array that is also written
+    # as the image data (in eager mode the raised voxels ended up in the exported video)
+    video_frame = np.array(video[t], copy=True)
     X, Y, Z = video_frame.shape
     
     # Create markers as a full-size volume from centroids
