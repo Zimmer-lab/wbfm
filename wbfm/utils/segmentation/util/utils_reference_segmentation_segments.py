@@ -929,6 +929,9 @@ def code_version() -> str:
 _PROVENANCE_IGNORED = {'n_workers'}
 # arguments that were removed, with the value (as saved) that equals today's behaviour (None: any value)
 _PROVENANCE_REMOVED = {'epoch_volumes': 'None', 'epoch_step': None}
+# arguments that were added after runs were cached, with the value (as saved) that equals the behaviour before them:
+# a cached run without the argument is reused if it is set to that value
+_PROVENANCE_ADDED = {'mask_depth_min_expected_corr': 'None'}
 
 
 def _video_fingerprint(video_fname: str) -> str:
@@ -984,7 +987,8 @@ def check_cached_run(seg_dir, prov: dict):
     A segment run is reused only if it was made with the same video, volume range and parameters (run_params.json);
     otherwise a ValueError. A changed input or a legacy cache with no input fingerprint causes the segment runner
     to recompute the run. Arguments that were removed since are ignored where their saved value is today's behaviour
-    (_PROVENANCE_REMOVED). Why (2026-12-05 review): rerunning a project with another motion model in place silently
+    (_PROVENANCE_REMOVED); arguments added since are ignored where their value gives the old behaviour
+    (_PROVENANCE_ADDED). Why (2026-12-05 review): rerunning a project with another motion model in place silently
     kept the old runs.
     """
     import json
@@ -1004,6 +1008,9 @@ def check_cached_run(seg_dir, prov: dict):
     for k, same in _PROVENANCE_REMOVED.items():
         if k in params and k not in prov['params'] and (same is None or params[k] == same):
             del params[k]
+    for k, same in _PROVENANCE_ADDED.items():
+        if k not in params and prov['params'].get(k) == same:
+            params[k] = same
     old['params'] = params
     diff = {k: (old.get(k), prov[k]) for k in ('video', 'start', 'end', 'params') if old.get(k) != prov[k]}
     if diff:

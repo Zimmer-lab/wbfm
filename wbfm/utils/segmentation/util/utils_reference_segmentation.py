@@ -43,6 +43,10 @@ Alternatives kept as options (reference_segmentation_params; see segment_video_u
       matches leave tiles out of the reference and masks out of volumes) and mask_depth_min_corr (each mask's patch
       in its own plane vs the moved volume); flow_z_edge 'drop' (no weight for z samples outside the volume); see
       run_reference_segmentation. Step 4: traces config reference_traces blend_gate (blend_segment_traces).
+    - Added 2026-12-08, off by default: mask_depth_min_expected_corr (with mask_depth_min_corr: the depth cut only
+      where a per-run noise fit says a correct placement would correlate well, so dim masks are not removed for
+      their noise; mask_depth_expected_corr); step 4: reference_traces blend_weight 'patch_quality' (the crossfade
+      favours the run whose mask patch matches the volume; blend_segment_traces).
 
 Shift convention: s[t, tile] (z, y, x) such that volume_t(r + s) ~ reference(r) for r in the tile (fields likewise).
 
@@ -51,6 +55,7 @@ experiments/immobilized_segmentation/ (commit ea3edca3, removed again in the nex
 """
 import logging
 import time
+import warnings
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from typing import List, Optional, Tuple
@@ -878,13 +883,27 @@ def mask_depth_quality(video_fname, start, reference, centroids, shifts, shifts_
     Near the xy border the patch is moved inwards (the same amount in the reference and the volume), so that it lies
     inside both images whenever the image is large enough; the z coordinate is clamped to the volume. Without this a
     mask within ~1 px of the border, or in the top / bottom plane with a z shift outwards, lacked a full patch and
-    always failed (2026-12-07).
+    always failed (2026-12-07). One volume: patch_correlation_one_volume.
     """
     quality = np.full(ok.shape, np.nan, np.float32)
     if not ok.any():
         return quality
-    nz, ny, nx = reference.shape
     image = zarr_reader_folder_or_zipstore(video_fname)
+    centroids = np.asarray(centroids, np.float64).reshape(-1, 3)
+    for i in np.flatnonzero(ok.any(1)):
+        masks = np.flatnonzero(ok[i])
+        vol, image = _read_volume(video_fname, image, start + i)
+        quality[i, masks] = patch_correlation_one_volume(reference, vol, centroids[masks], shifts[i, masks],
+                                                         shifts_z[i, masks], half_patch=half_patch)
+    return quality
+
+
+def patch_correlation_one_volume(reference, vol, centroids, shifts_yx, shifts_z, half_patch: int = 7) -> np.ndarray:
+    """mask_depth_quality in one volume for the given masks: centroids (n, 3) in the reference, their shifts (n, 2)
+    (y, x) and z shifts (n,) into vol. Returns (n,) float32 (NaN where a patch is flat or has fewer than 100 px).
+    Also the patch quality of the step-4 crossfade (blend_segment_traces blend_weight 'patch_quality')."""
+    from scipy import ndimage
+    nz, ny, nx = reference.shape
     hy, hx = min(half_patch, (ny - 1) // 2), min(half_patch, (nx - 1) // 2)
     yy, xx = np.mgrid[-hy:hy + 1, -hx:hx + 1]
     offsets_yx = np.stack([yy.ravel(), xx.ravel()]).astype(np.float32)          # (2, n_px)
@@ -898,31 +917,138 @@ def mask_depth_quality(video_fname, start, reference, centroids, shifts, shifts_
         lo, hi = np.maximum(a, a - d_yx), np.minimum(b, b - d_yx)
         return np.where(lo <= hi, np.clip(c_yx, lo, hi), np.clip(c_yx, a, b))
 
-    n_px = offsets_yx.shape[1]
-    for i in np.flatnonzero(ok.any(1)):
-        masks = np.flatnonzero(ok[i])
-        vol, image = _read_volume(video_fname, image, start + i)
-        d_yx = np.asarray(shifts[i, masks], np.float64).T                      # (2, n)
-        p_yx = patch_centres(centroids[masks, 1:].T, d_yx)
-        ref_pts = np.empty((3, len(masks), n_px), np.float32)
-        ref_pts[0] = centroids[masks, 0][:, None]
-        ref_pts[1:] = p_yx[:, :, None] + offsets_yx[:, None, :]
-        vol_pts = ref_pts.copy()
-        vol_pts[0] = np.clip(ref_pts[0] + np.asarray(shifts_z[i, masks], np.float32)[:, None], 0, nz - 1)
-        vol_pts[1:] += d_yx[:, :, None].astype(np.float32)
-        template = ndimage.map_coordinates(reference, ref_pts, order=1, mode='constant', cval=np.nan,
-                                           output=np.float32)
-        sampled = ndimage.map_coordinates(vol, vol_pts, order=1, mode='constant', cval=np.nan, output=np.float32)
-        valid = np.isfinite(template) & np.isfinite(sampled)
-        count = valid.sum(1)
-        a = np.where(valid, template, 0)
-        b = np.where(valid, sampled, 0)
-        a = np.where(valid, a - (a.sum(1) / np.maximum(count, 1))[:, None], 0)
-        b = np.where(valid, b - (b.sum(1) / np.maximum(count, 1))[:, None], 0)
-        den = np.sqrt((a * a).sum(1) * (b * b).sum(1))
-        usable = (count >= min(100, n_px)) & (den > 0)
-        quality[i, masks[usable]] = (a[usable] * b[usable]).sum(1) / den[usable]
-    return quality
+    n, n_px = len(centroids), offsets_yx.shape[1]
+    d_yx = np.asarray(shifts_yx, np.float64).reshape(n, 2).T                    # (2, n)
+    p_yx = patch_centres(centroids[:, 1:].T, d_yx)
+    ref_pts = np.empty((3, n, n_px), np.float32)
+    ref_pts[0] = centroids[:, 0][:, None]
+    ref_pts[1:] = p_yx[:, :, None] + offsets_yx[:, None, :]
+    vol_pts = ref_pts.copy()
+    vol_pts[0] = np.clip(ref_pts[0] + np.asarray(shifts_z, np.float32).reshape(n)[:, None], 0, nz - 1)
+    vol_pts[1:] += d_yx[:, :, None].astype(np.float32)
+    template = ndimage.map_coordinates(reference, ref_pts, order=1, mode='constant', cval=np.nan, output=np.float32)
+    sampled = ndimage.map_coordinates(vol, vol_pts, order=1, mode='constant', cval=np.nan, output=np.float32)
+    valid = np.isfinite(template) & np.isfinite(sampled)
+    count = valid.sum(1)
+    a = np.where(valid, template, 0)
+    b = np.where(valid, sampled, 0)
+    a = np.where(valid, a - (a.sum(1) / np.maximum(count, 1))[:, None], 0)
+    b = np.where(valid, b - (b.sum(1) / np.maximum(count, 1))[:, None], 0)
+    den = np.sqrt((a * a).sum(1) * (b * b).sum(1))
+    usable = (count >= min(100, n_px)) & (den > 0)
+    out = np.full(n, np.nan, np.float32)
+    out[usable] = (a[usable] * b[usable]).sum(1) / den[usable]
+    return out
+
+
+def mask_patch_contrast(reference: np.ndarray, centroids_zyx: np.ndarray, half_patch: int = 7):
+    """
+    Per mask, in its own plane of the reference at the rounded centroid: brightness b (mean of the 3 x 3 px around
+    the centroid) and contrast c (standard deviation of the (2 * half_patch + 1)^2 px patch, the depth gate's patch);
+    both are cut at the image border. Inputs of the noise-aware depth gate (mask_depth_expected_corr).
+    """
+    ref = np.asarray(reference, np.float32)
+    nz = ref.shape[0]
+    h = int(half_patch)
+    centroids_zyx = np.asarray(centroids_zyx, float).reshape(-1, 3)
+    bright = np.full(len(centroids_zyx), np.nan)
+    contrast = np.full(len(centroids_zyx), np.nan)
+    for m, (z, y, x) in enumerate(centroids_zyx):
+        z, y, x = min(max(int(round(z)), 0), nz - 1), int(round(y)), int(round(x))
+        bright[m] = ref[z, max(0, y - 1):y + 2, max(0, x - 1):x + 2].mean()
+        contrast[m] = ref[z, max(0, y - h):y + h + 1, max(0, x - h):x + h + 1].astype(float).std()
+    return bright, contrast
+
+
+# Noise fit of the depth gate (fit_depth_noise): masks whose median correlation lies in this range enter the fit;
+# fewer than DEPTH_NOISE_MIN_MASKS of them: no fit
+DEPTH_NOISE_CORR_RANGE = (0.05, 0.999)
+DEPTH_NOISE_MIN_MASKS = 20
+
+
+def fit_depth_noise(median_corr, bright, contrast, trim: Optional[float] = 2.0, n_iter: int = 5) -> Optional[np.ndarray]:
+    """
+    Noise model of the depth gate: log sigma^2 = a log b + c, fitted over the masks of a run (least squares).
+    A mask with patch contrast c (standard deviation) and median depth correlation r over the volumes implies a noise
+    variance sigma^2 = c^2 (1 / r^2 - 1) per pixel in single volumes (r = c / sqrt(c^2 + sigma^2) for a correct
+    placement); its brightness b is mask_patch_contrast's. Only masks with r in DEPTH_NOISE_CORR_RANGE are used.
+    trim (None: plain least squares, as the 2026-12-08 prototype on all runs of a recording): refit up to n_iter
+    times without the masks whose residual lies more than trim robust standard deviations (1.4826 MAD) above the
+    fit. Misplaced masks have a low r for another reason than noise and only ever raise the implied sigma^2; within
+    one run they can pull the fit up (dual_E40_L27 worm5 run 0: slope 1.50 instead of 2.15 with plain least squares;
+    trimmed 2.15, as all 6 runs of the recording together).
+    Returns (a, c), or None with fewer than DEPTH_NOISE_MIN_MASKS usable masks.
+    """
+    r = np.asarray(median_corr, float)
+    b, c = np.asarray(bright, float), np.asarray(contrast, float)
+    use = np.isfinite(r) & (r > DEPTH_NOISE_CORR_RANGE[0]) & (r < DEPTH_NOISE_CORR_RANGE[1]) & \
+        np.isfinite(b) & (b > 0) & np.isfinite(c) & (c > 0)
+    if use.sum() < DEPTH_NOISE_MIN_MASKS:
+        return None
+    x = np.log(b[use])
+    y = np.log(c[use] ** 2 * (1 / r[use] ** 2 - 1))
+    keep = np.ones(len(x), dtype=bool)
+    for _ in range(n_iter if trim is not None else 1):
+        A = np.vstack([x[keep], np.ones(keep.sum())]).T
+        coef, *_ = np.linalg.lstsq(A, y[keep], rcond=None)
+        if trim is None:
+            break
+        res = y - (coef[0] * x + coef[1])
+        sd = 1.4826 * np.median(np.abs(res[keep] - np.median(res[keep])))
+        new = res <= trim * sd
+        if new.sum() < DEPTH_NOISE_MIN_MASKS or np.array_equal(new, keep):
+            break
+        keep = new
+    return coef
+
+
+def expected_depth_corr(coef, bright, contrast) -> np.ndarray:
+    """The correlation a correctly placed mask would have, given the noise model (fit_depth_noise):
+    sqrt(c^2 / (c^2 + sigma^2(b))). NaN where b <= 0 or not finite."""
+    b, c = np.asarray(bright, float), np.asarray(contrast, float)
+    with np.errstate(invalid='ignore', divide='ignore'):
+        sigma2 = np.exp(coef[0] * np.log(np.where(b > 0, b, np.nan)) + coef[1])
+        return np.sqrt(c ** 2 / (c ** 2 + sigma2))
+
+
+def mask_depth_expected_corr(reference, centroids_zyx, depth_quality, half_patch: int = 7):
+    """Per mask of a run: the expected depth correlation (expected_depth_corr) from the run's own noise fit
+    (fit_depth_noise over its masks' median depth_quality), and the fit; (None, None) without a fit."""
+    bright, contrast = mask_patch_contrast(reference, centroids_zyx, half_patch=half_patch)
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore', RuntimeWarning)      # all-NaN columns (masks never measured)
+        median = np.nanmedian(depth_quality, axis=0) if depth_quality.shape[0] else np.full(len(bright), np.nan)
+    coef = fit_depth_noise(median, bright, contrast)
+    if coef is None:
+        return None, None
+    return expected_depth_corr(coef, bright, contrast), coef
+
+
+def depth_gate(depth_quality, ok, min_corr: float, min_expected_corr: Optional[float] = None, reference=None,
+               centroids_zyx=None):
+    """
+    The depth gate of run_reference_segmentation: (n_t, n_masks) True where a mask passes (depth_quality >= min_corr),
+    and the extra outputs for mask_shifts.npz. With min_expected_corr (the noise-aware gate), masks whose expected
+    correlation (mask_depth_expected_corr: the run's noise fit on its masks' median depth_quality where ok, and each
+    mask's brightness / contrast in the reference) is below min_expected_corr pass in every volume; NaN (no
+    brightness) counts as below. Without a fit: the plain cut, with a warning.
+    """
+    depth_ok = depth_quality >= float(min_corr)
+    if min_expected_corr is None:
+        return depth_ok, {}
+    n_plain = int((ok & ~depth_ok).sum())
+    expected, coef = mask_depth_expected_corr(reference, centroids_zyx, np.where(ok, depth_quality, np.nan))
+    if expected is None:
+        logging.warning(f"Noise-aware depth gate: too few masks with a usable depth correlation for the noise fit; the "
+                        f"plain depth cut ({min_corr}) is applied to all masks")
+        return depth_ok, {}
+    with np.errstate(invalid='ignore'):
+        trusted = expected >= float(min_expected_corr)
+    depth_ok = depth_ok | ~trusted[None, :]
+    logging.info(f"Noise-aware depth gate: noise fit log sigma^2 = {coef[0]:.2f} log b + {coef[1]:.2f}; cut on "
+                 f"{int(trusted.sum())} of {len(trusted)} masks (expected correlation >= {min_expected_corr}); "
+                 f"{n_plain - int((ok & ~depth_ok).sum())} of the {n_plain} mask-volumes below {min_corr} kept")
+    return depth_ok, dict(depth_expected_corr=expected.astype(np.float32), depth_noise_coef=np.asarray(coef, np.float64))
 
 
 def _moved_voxels(c, shift_yx, dz, shape):
@@ -1074,7 +1200,8 @@ def run_reference_segmentation(video_fname: str, start: int, end: int, out_dir, 
                                flow_adaptive_step: Optional[float] = None, flow_z_interp: str = 'linear',
                                flow_slab_mode: str = 'chain', flow_z_edge: str = 'clamp',
                                z_support_min_quality: Optional[float] = None,
-                               mask_depth_min_corr: Optional[float] = None):
+                               mask_depth_min_corr: Optional[float] = None,
+                               mask_depth_min_expected_corr: Optional[float] = None):
     """
     Full segmentation-only pipeline (no tracking): motion map -> motion-corrected reference -> StarDist once ->
     per-mask refinement -> propagated label video (labels identical in all volumes, so it doubles as a tracking)
@@ -1104,6 +1231,20 @@ def run_reference_segmentation(video_fname: str, start: int, end: int, out_dir, 
     centroid, in its own plane, correlates less than this with the moved volume (mask_depth_quality; the window-mean
     MIP patch can be dominated by a brighter neuron at another depth); saved as mask_shifts.npz depth_quality, the
     tracks' likelihood stays the flow / tile quality.
+    mask_depth_min_expected_corr (e.g. 0.9; only with mask_depth_min_corr, off by default): the noise-aware depth
+    gate. A dim or flat patch correlates poorly even where the mask is placed right, so the depth cut is applied
+    only to masks whose expected correlation is at least this; the others keep all their volumes. The expected
+    correlation is sqrt(c^2 / (c^2 + sigma^2(b))) with c the patch contrast and b the brightness of the mask in the
+    reference (mask_patch_contrast), and sigma^2(b) the single-volume noise variance from a log-log fit of the
+    run's masks (fit_depth_noise on their median depth correlation; per run, so a run's result does not depend on
+    the other runs or on the recording's length). Without a fit (fewer than DEPTH_NOISE_MIN_MASKS usable masks) the
+    plain cut is applied, with a warning. Saved as mask_shifts.npz depth_expected_corr (per mask) and
+    depth_noise_coef. Why (2026-12-08, depth correlations of the final runs of two noisy recordings, prototype with
+    one fit per recording; cut 0.5, expected 0.9): of the mask-volumes the plain cut removes whose trace deviates
+    > 10% from its neighbourhood (true depth mistakes) it still removes 195 of 196 in L24 worm6 and 46 of 51 in
+    dual_E40_L27 worm5, while it keeps 71% of all the mask-volumes the plain cut removes in worm5 (mostly dim masks
+    that are placed right). Per-run trimmed fits on the same data: 99.4% (worm6) / 98.1% (worm5) of the masks get
+    the same decision as with one fit per recording (worm5: 33 instead of 46 of the 51 removed, from one mask).
     flow_z_edge ('flow' only): 'clamp' (default) or 'drop': z samples outside the volume (see warp_volume).
     Epoch templates are not supported with 'flow'.
     anchor ('flow' only): 'start' (default) or 'middle': the window whose frame is the reference frame; the flows are
@@ -1306,9 +1447,11 @@ def run_reference_segmentation(video_fname: str, start: int, end: int, out_dir, 
         logging.info(f"z-support gate (z match quality >= {z_support_min_quality}): {(~z_support[:, active]).mean():.4f} "
                      f"of the active tile-volumes unsupported")
     depth_quality = np.full(ok.shape, np.nan, np.float32)
+    depth_extra = {}   # the noise-aware gate's outputs (mask_shifts.npz), only when it is on
     if mask_depth_min_corr is not None and nz > 1:
         depth_quality = mask_depth_quality(video_fname, start, ref_mean, cents_zyx, shifts, shifts_z, ok)
-        depth_ok = depth_quality >= float(mask_depth_min_corr)
+        depth_ok, depth_extra = depth_gate(depth_quality, ok, mask_depth_min_corr, mask_depth_min_expected_corr,
+                                           ref_mean, cents_zyx)
         logging.info(f"Depth gate (patch correlation >= {mask_depth_min_corr}): {(ok & ~depth_ok).mean():.4f} of "
                      f"mask-volumes left out")
         ok &= depth_ok
@@ -1332,7 +1475,7 @@ def run_reference_segmentation(video_fname: str, start: int, end: int, out_dir, 
                  f"{np.median(lost) if len(lost) else 0:.3f} (95th percentile {np.percentile(lost, 95) if len(lost) else 0:.3f})")
     np.savez(out_dir / 'mask_shifts.npz', labels=labels, centroids=cents, window_shifts=mws, window_quality=mwq,
              shifts=shifts, ok=ok, twitch=twitch, overlap=overlap, n_voxels=n_voxels, quality=quality,
-             window=window, shifts_z=shifts_z, depth_quality=depth_quality)
+             window=window, shifts_z=shifts_z, depth_quality=depth_quality, **depth_extra)
     logging.info(f"Propagated {len(labels)} masks; present in {ok.mean():.3f} of mask-volumes")
     df_tracks = tracks_from_propagation(masks_prop, labels, shifts, ok, quality, start, n_total,
                                         shifts_z=shifts_z, n_voxels=n_voxels)
@@ -1555,6 +1698,9 @@ def segment_video_using_reference(preprocessing_cfg, segment_cfg, project_cfg, c
         they get no weight, which can leave parts of the top / bottom planes without any volume; see warp_volume),
         z_support_min_quality [null] (off; e.g. 0.8: the z-support gate, see run_reference_segmentation),
         mask_depth_min_corr [null] (off; e.g. 0.5: the depth gate per mask and volume, see mask_depth_quality),
+        mask_depth_min_expected_corr [null] (off; e.g. 0.9, only with mask_depth_min_corr: the noise-aware depth
+        gate, the cut only for masks whose expected correlation from a per-run noise fit is at least this; see
+        run_reference_segmentation),
         segment_volumes [150] (one reference per run of that many volumes, linked; null: one reference for the whole
         recording; see utils_reference_segmentation_segments), segment_overlap [150] (= segment_volumes: every volume
         is in two runs, which the traces step crossfades), segment_min_iou [0.3],
@@ -1596,6 +1742,9 @@ def segment_video_using_reference(preprocessing_cfg, segment_cfg, project_cfg, c
     params = segment_cfg.config.get('reference_segmentation_params', None) or {}
     check_removed_params(params)
     max_objects = params.get('max_number_of_objects', 220) or 220
+    if params.get('mask_depth_min_expected_corr', None) is not None and params.get('mask_depth_min_corr', None) is None:
+        project_cfg.logger.warning("reference_segmentation_params mask_depth_min_expected_corr has no effect without "
+                                   "mask_depth_min_corr")
 
     preprocessing = project_cfg.get_preprocessing_class()
     video_fname = preprocessing.get_path_to_preprocessed_data(red_not_green=not segment_on_green)
@@ -1641,6 +1790,8 @@ def segment_video_using_reference(preprocessing_cfg, segment_cfg, project_cfg, c
                   flow_z_edge=params.get('flow_z_edge', 'clamp') or 'clamp',
                   z_support_min_quality=_optional_float(params.get('z_support_min_quality', None)),
                   mask_depth_min_corr=_optional_float(params.get('mask_depth_min_corr', None)),
+                  mask_depth_min_expected_corr=(_optional_float(params.get('mask_depth_min_expected_corr', None))
+                                                if params.get('mask_depth_min_corr', None) is not None else None),
                   masks_out_fname=abs_mask_fname, tracks_out_fname=tracks_fname)
     segment_volumes = params.get('segment_volumes', DEFAULT_SEGMENT_VOLUMES)
     if segment_volumes:

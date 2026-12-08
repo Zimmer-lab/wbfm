@@ -1,6 +1,7 @@
 """Options that keep the behaviour of the final pipeline (d1155635) by default, with the variants of 901122dc as
 alternatives: flow_z_edge, z_support_min_quality, mask_depth_min_corr (step 1), reference_traces blend_gate (step 4),
-and the warning for a kept curated selection after a step-1 rerun."""
+and the warning for a kept curated selection after a step-1 rerun; the options of 2026-12-08 (off by default): the
+noise-aware depth gate mask_depth_min_expected_corr (step 1) and reference_traces blend_weight (step 4)."""
 import logging
 import os
 from types import SimpleNamespace
@@ -176,15 +177,19 @@ def test_new_step1_options_reach_the_runs_and_their_cache_key(tmp_path, monkeypa
         raise SettingsCaptured()
     monkeypatch.setattr(segments, 'run_reference_segmentation_in_segments', inspect)
     for params in (dict(segment_volumes=8),
-                   dict(segment_volumes=8, flow_z_edge='drop', z_support_min_quality=0.8, mask_depth_min_corr=0.5)):
+                   dict(segment_volumes=8, flow_z_edge='drop', z_support_min_quality=0.8, mask_depth_min_corr=0.5,
+                        mask_depth_min_expected_corr=0.9),
+                   dict(segment_volumes=8, mask_depth_min_expected_corr=0.9)):
         seg.config['reference_segmentation_params'] = params
         with pytest.raises(SettingsCaptured):
             R.segment_video_using_reference(prep, seg, cfg)
-    default, changed = captured
-    assert (default['flow_z_edge'], default['z_support_min_quality'], default['mask_depth_min_corr']) == \
-           ('clamp', None, None)
-    assert (changed['flow_z_edge'], changed['z_support_min_quality'], changed['mask_depth_min_corr']) == \
-           ('drop', 0.8, 0.5)
+    default, changed, alone = captured
+    assert (default['flow_z_edge'], default['z_support_min_quality'], default['mask_depth_min_corr'],
+            default['mask_depth_min_expected_corr']) == ('clamp', None, None, None)
+    assert (changed['flow_z_edge'], changed['z_support_min_quality'], changed['mask_depth_min_corr'],
+            changed['mask_depth_min_expected_corr']) == ('drop', 0.8, 0.5, 0.9)
+    # without mask_depth_min_corr it has no effect, so it does not change the runs' cache key either
+    assert alone['mask_depth_min_expected_corr'] is None and alone == default
     # the cache key: run_provenance of the run kwargs (as run_reference_segmentation_in_segments makes it)
     video = tmp_path / 'video_store'
     video.write_bytes(b'0')
@@ -200,10 +205,18 @@ def test_new_step1_options_reach_the_runs_and_their_cache_key(tmp_path, monkeypa
     run.mkdir()
     segments.write_run_provenance(run, prov)
     segments.check_cached_run(run, prov)
-    for key, value in (('flow_z_edge', 'drop'), ('z_support_min_quality', 0.8), ('mask_depth_min_corr', 0.5)):
+    for key, value in (('flow_z_edge', 'drop'), ('z_support_min_quality', 0.8), ('mask_depth_min_corr', 0.5),
+                       ('mask_depth_min_expected_corr', 0.9)):
         with pytest.raises(ValueError, match=key):
             segments.check_cached_run(run, segments.run_provenance(str(video), 0, 8,
                                                                    {**run_kw(default), key: value}))
+    # a run cached before mask_depth_min_expected_corr existed is reused with it off, and only then
+    old = dict(prov, params={k: v for k, v in prov['params'].items() if k != 'mask_depth_min_expected_corr'})
+    segments.write_run_provenance(run, old)
+    segments.check_cached_run(run, prov)
+    with pytest.raises(ValueError, match='mask_depth_min_expected_corr'):
+        segments.check_cached_run(run, segments.run_provenance(
+            str(video), 0, 8, {**run_kw(default), 'mask_depth_min_expected_corr': 0.9}))
 
 
 def test_motion_records_the_z_options(tmp_path, monkeypatch):
@@ -315,3 +328,192 @@ def test_unknown_blend_gate_is_refused(tmp_path, monkeypatch):
         _blend_reference_segment_traces(_fake_project(tmp_path, dict(gate='3d')), 'r', 'g', None, 0)
     with pytest.raises(ValueError, match='blend_gate'):
         blend_segment_traces(tmp_path, None, None, None, None, blend_gate='3d')
+
+
+# --- noise-aware depth gate (mask_depth_min_expected_corr) -------------------------------------------------------
+
+def _parent_mask_depth_quality(video_fname, start, reference, centroids, shifts, shifts_z, ok, half_patch: int = 7):
+    """mask_depth_quality of 47e72acf (before patch_correlation_one_volume), verbatim apart from this docstring."""
+    from scipy import ndimage
+    from wbfm.utils.external.utils_zarr import zarr_reader_folder_or_zipstore
+    quality = np.full(ok.shape, np.nan, np.float32)
+    if not ok.any():
+        return quality
+    nz, ny, nx = reference.shape
+    image = zarr_reader_folder_or_zipstore(video_fname)
+    hy, hx = min(half_patch, (ny - 1) // 2), min(half_patch, (nx - 1) // 2)
+    yy, xx = np.mgrid[-hy:hy + 1, -hx:hx + 1]
+    offsets_yx = np.stack([yy.ravel(), xx.ravel()]).astype(np.float32)          # (2, n_px)
+    centroids = np.asarray(centroids, np.float64).reshape(-1, 3)
+    lim = np.array([[hy, ny - 1 - hy], [hx, nx - 1 - hx]], dtype=np.float64)    # allowed patch centres per axis
+
+    def patch_centres(c_yx, d_yx):
+        a, b = lim[:, :1], lim[:, 1:]
+        lo, hi = np.maximum(a, a - d_yx), np.minimum(b, b - d_yx)
+        return np.where(lo <= hi, np.clip(c_yx, lo, hi), np.clip(c_yx, a, b))
+
+    n_px = offsets_yx.shape[1]
+    for i in np.flatnonzero(ok.any(1)):
+        masks = np.flatnonzero(ok[i])
+        vol, image = R._read_volume(video_fname, image, start + i)
+        d_yx = np.asarray(shifts[i, masks], np.float64).T                      # (2, n)
+        p_yx = patch_centres(centroids[masks, 1:].T, d_yx)
+        ref_pts = np.empty((3, len(masks), n_px), np.float32)
+        ref_pts[0] = centroids[masks, 0][:, None]
+        ref_pts[1:] = p_yx[:, :, None] + offsets_yx[:, None, :]
+        vol_pts = ref_pts.copy()
+        vol_pts[0] = np.clip(ref_pts[0] + np.asarray(shifts_z[i, masks], np.float32)[:, None], 0, nz - 1)
+        vol_pts[1:] += d_yx[:, :, None].astype(np.float32)
+        template = ndimage.map_coordinates(reference, ref_pts, order=1, mode='constant', cval=np.nan,
+                                           output=np.float32)
+        sampled = ndimage.map_coordinates(vol, vol_pts, order=1, mode='constant', cval=np.nan, output=np.float32)
+        valid = np.isfinite(template) & np.isfinite(sampled)
+        count = valid.sum(1)
+        a = np.where(valid, template, 0)
+        b = np.where(valid, sampled, 0)
+        a = np.where(valid, a - (a.sum(1) / np.maximum(count, 1))[:, None], 0)
+        b = np.where(valid, b - (b.sum(1) / np.maximum(count, 1))[:, None], 0)
+        den = np.sqrt((a * a).sum(1) * (b * b).sum(1))
+        usable = (count >= min(100, n_px)) & (den > 0)
+        quality[i, masks[usable]] = (a[usable] * b[usable]).sum(1) / den[usable]
+    return quality
+
+
+@pytest.mark.parametrize('dtype', [np.uint16, np.float32])
+def test_depth_quality_is_the_parents_bit_for_bit(tmp_path, dtype):
+    """mask_depth_quality now runs through patch_correlation_one_volume (shared with the step-4 patch quality); its
+    output is the one of 47e72acf exactly, including masks at the border, flat patches and masks not ok."""
+    from scipy import ndimage
+    rng = np.random.default_rng(5)
+    ref = ndimage.gaussian_filter(rng.uniform(0, 1000, (6, 40, 48)), (0, 1.5, 1.5)).astype(np.float32)
+    ref[4, :20, :20] = 300                                          # a flat patch
+    movie = np.stack([np.roll(ref, (t % 3 - 1, t % 2), axis=(1, 2)) + rng.normal(0, 30, ref.shape)
+                      for t in range(5)]).clip(0).astype(dtype)
+    video = _depth_video(tmp_path, movie)
+    n = 30
+    cents = np.column_stack([rng.uniform(0, 5.4, n), rng.uniform(-1, 40, n), rng.uniform(-1, 48, n)])
+    cents[0] = (4, 8, 8)
+    shifts = rng.uniform(-3, 3, (5, n, 2))
+    shifts_z = rng.uniform(-1, 1, (5, n))
+    ok = rng.random((5, n)) < 0.8
+    ok[2] = False
+    new = R.mask_depth_quality(video, 0, ref, cents, shifts, shifts_z, ok)
+    old = _parent_mask_depth_quality(video, 0, ref, cents, shifts, shifts_z, ok)
+    np.testing.assert_array_equal(new, old)
+    assert np.isfinite(new).sum() > 50 and np.isnan(new[:, 0]).all() and np.isnan(new[2]).all()
+
+
+def _noise_masks(rng, n, a=2.0, c=-7.0, n_misplaced=0):
+    """Masks with brightness b, contrast ct and the median depth correlation of a correct placement under the
+    noise law sigma^2 = exp(a log b + c) (with a little scatter); n_misplaced of them correlate poorly anyway."""
+    b = np.exp(rng.uniform(np.log(100), np.log(600), n))
+    ct = rng.uniform(5, 60, n)
+    sigma2 = np.exp(a * np.log(b) + c + rng.normal(0, 0.3, n))
+    r = np.sqrt(ct ** 2 / (ct ** 2 + sigma2))
+    r[:n_misplaced] = rng.uniform(0.1, 0.4, n_misplaced)
+    return r, b, ct
+
+
+def test_noise_fit_recovers_the_noise_law():
+    rng = np.random.default_rng(6)
+    r, b, ct = _noise_masks(rng, 200)
+    np.testing.assert_allclose(R.fit_depth_noise(r, b, ct, trim=None), [2.0, -7.0], atol=0.25)
+    np.testing.assert_allclose(R.fit_depth_noise(r, b, ct), [2.0, -7.0], atol=0.25)
+    # plain least squares (trim None) is the prototype's fit: log(c^2 (1 / r^2 - 1)) against log b
+    use = (r > .05) & (r < .999)
+    expected = np.polyfit(np.log(b[use]), np.log(ct[use] ** 2 * (1 / r[use] ** 2 - 1)), 1)
+    np.testing.assert_allclose(R.fit_depth_noise(r, b, ct, trim=None), expected, rtol=1e-8)
+    # misplaced masks (low correlation for another reason) pull plain least squares up, not the trimmed fit
+    r, b, ct = _noise_masks(rng, 200, n_misplaced=30)
+    true_sigma2 = np.exp(2.0 * np.log(b) - 7.0)
+    err = lambda coef: np.median(np.abs(coef[0] * np.log(b) + coef[1] - np.log(true_sigma2)))
+    assert err(R.fit_depth_noise(r, b, ct)) < 0.2 < err(R.fit_depth_noise(r, b, ct, trim=None))
+    # the expected correlation of a correct placement
+    coef = R.fit_depth_noise(r, b, ct)
+    re = R.expected_depth_corr(coef, b, ct)
+    assert np.median(np.abs(re[30:] - r[30:])) < 0.03
+    assert np.isnan(R.expected_depth_corr(coef, [0.0, -1.0], [10.0, 10.0])).all()
+    # too few usable masks: no fit
+    assert R.fit_depth_noise(r[:R.DEPTH_NOISE_MIN_MASKS - 1], b[:19], ct[:19]) is None
+    assert R.fit_depth_noise(np.full(50, np.nan), b[:50], ct[:50]) is None
+
+
+def test_mask_patch_contrast_definitions():
+    """b: mean of the 3 x 3 px at the rounded centroid in its plane; c: standard deviation of the 15 x 15 px patch;
+    both cut at the image border (the prototype's definitions)."""
+    rng = np.random.default_rng(7)
+    ref = rng.uniform(0, 100, (4, 30, 30)).astype(np.float32)
+    b, c = R.mask_patch_contrast(ref, np.array([[1.4, 10.6, 12.5], [3.0, 0.2, 29.0]]))
+    assert b[0] == pytest.approx(ref[1, 10:13, 11:14].mean()) and c[0] == pytest.approx(ref[1, 4:19, 5:20].std())
+    assert b[1] == pytest.approx(ref[3, 0:2, 28:30].mean()) and c[1] == pytest.approx(ref[3, 0:8, 22:30].std())
+
+
+def test_noise_aware_depth_gate_spares_dim_masks_only(tmp_path, caplog):
+    """The plain cut leaves out every mask-volume below min_corr; the noise-aware gate only those of masks whose
+    expected correlation is high (bright, contrasted), so a dim mask with a low correlation keeps its volumes."""
+    rng = np.random.default_rng(8)
+    n_m, n_t = 60, 10
+    nz, ny, nx = 3, 40, 16 * n_m
+    ref = np.full((nz, ny, nx), 100, np.float32)
+    cents = np.array([[1, 20, 8 + 16 * m] for m in range(n_m)], float)
+    r, b, ct = _noise_masks(rng, n_m)
+    for m in range(n_m):        # a patch with the drawn brightness and contrast (a checkerboard)
+        patch = np.where((np.indices((15, 15)).sum(0) % 2) == 0, 1.0, -1.0) * ct[m]
+        ref[1, 13:28, 16 * m + 1:16 * m + 16] = b[m] + patch
+    b_ref, c_ref = R.mask_patch_contrast(ref, cents)
+    # depth correlations around the expected ones; mask 0 bright but misplaced, the dimmest mask below 0.5 anyway
+    dq = np.clip(np.sqrt(c_ref ** 2 / (c_ref ** 2 + np.exp(2.0 * np.log(b_ref) - 7.0)))[None]
+                 + rng.normal(0, 0.03, (n_t, n_m)), -1, 1).astype(np.float32)
+    bright = int(np.argmax(c_ref ** 2 / np.exp(2.0 * np.log(b_ref) - 7.0)))
+    dim = int(np.argmin(c_ref ** 2 / np.exp(2.0 * np.log(b_ref) - 7.0)))
+    dq[:5, bright] = 0.2
+    dq[:, dim] = 0.3
+    ok = np.ones((n_t, n_m), bool)
+    plain, extra = R.depth_gate(dq, ok, 0.5)
+    assert extra == {} and not plain[:5, bright].any() and not plain[:, dim].any()
+    gated, extra = R.depth_gate(dq, ok, 0.5, 0.9, ref, cents)
+    assert not gated[:5, bright].any() and gated[:, dim].all()
+    assert np.all(gated >= plain)                                    # it only ever keeps more
+    assert extra['depth_expected_corr'].shape == (n_m,) and extra['depth_noise_coef'].shape == (2,)
+    np.testing.assert_array_equal(gated, plain | (extra['depth_expected_corr'] < 0.9)[None])
+    # no fit possible: the plain cut, with a warning
+    with caplog.at_level(logging.WARNING):
+        fallback, extra = R.depth_gate(dq[:, :5], ok[:, :5], 0.5, 0.9, ref, cents[:5])
+    np.testing.assert_array_equal(fallback, plain[:, :5])
+    assert extra == {} and any('too few masks' in rec.getMessage() for rec in caplog.records)
+
+
+def test_noise_aware_depth_gate_in_a_run(tmp_path, monkeypatch, caplog):
+    """In a run: off by default (mask_shifts.npz as before, no new keys); with too few masks for a fit the plain
+    cut, with a warning; on its own (without mask_depth_min_corr) nothing."""
+    import zarr
+    from concurrent.futures import ThreadPoolExecutor
+    from scipy import ndimage
+    from wbfm.utils.segmentation.util import utils_model, utils_pipeline
+    monkeypatch.setattr(R, 'process_pool', lambda *args, **kw: ThreadPoolExecutor(1))
+    monkeypatch.setattr(utils_pipeline, 'initialize_stardist_model', lambda *args, **kwargs: None)
+    vol = np.zeros((8, 64, 64), np.float32)
+    for y, x in [(18, 19), (28, 27), (32, 32), (41, 47), (48, 41)]:
+        vol[1, y, x] = 10000
+    vol[6, 32, 32] = 300
+    vol = ndimage.gaussian_filter(vol, (.5, 1., 1.))
+    masks = np.zeros(vol.shape, np.uint16)
+    masks[1, 31:34, 31:34] = 1
+    masks[6, 31:34, 31:34] = 2
+    monkeypatch.setattr(utils_model, 'segment_with_stardist_3d', lambda v, model: masks.copy())
+    movie = np.stack([vol] * 6)
+    movie[-1, 5:] = np.roll(movie[-1, 5:], 9, axis=-1)
+    video = str(tmp_path / 'movie.zarr')
+    zarr.save(video, movie)
+    run = lambda name, **kw: (R.run_reference_segmentation(video, 0, 6, tmp_path / name, motion_model='tiles',
+                                                           track_z=False, n_workers=1, **kw),
+                              dict(np.load(tmp_path / name / 'mask_shifts.npz')))[1]
+    default, alone = run('default'), run('alone', mask_depth_min_expected_corr=0.9)
+    assert set(default) == set(alone) and 'depth_expected_corr' not in default
+    assert all(np.array_equal(default[k], alone[k], equal_nan=True) for k in default)
+    plain = run('plain', mask_depth_min_corr=0.5)
+    with caplog.at_level(logging.WARNING):
+        noisy = run('noisy', mask_depth_min_corr=0.5, mask_depth_min_expected_corr=0.9)
+    assert any('too few masks' in rec.getMessage() for rec in caplog.records)
+    np.testing.assert_array_equal(noisy['ok'], plain['ok'])
+    assert not plain['ok'][-1, 1] and 'depth_expected_corr' not in noisy
