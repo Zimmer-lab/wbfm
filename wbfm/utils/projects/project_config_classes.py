@@ -1022,7 +1022,7 @@ def rename_variable_in_config(project_path: str, vars_to_rename: dict):
         else:
             # Note: this creates coupling with the naming convention...
             load_function_name = f'get_{file_key}_config'
-            loaded_cfg = getattr(cfg, load_function_name)
+            loaded_cfg = getattr(cfg, load_function_name)()
 
         for old_name0, new_name0 in vars_dict.items():
             _cfg_to_update = loaded_cfg.config
@@ -1060,7 +1060,7 @@ def update_variable_in_config(project_path: str, vars_to_update: dict):
         else:
             # Note: this creates coupling with the naming convention...
             load_function_name = f'get_{file_key}_config'
-            loaded_cfg = getattr(cfg, load_function_name)
+            loaded_cfg = getattr(cfg, load_function_name)()
 
         for key, val in vars_dict.items():
             _cfg_to_update = loaded_cfg.config
