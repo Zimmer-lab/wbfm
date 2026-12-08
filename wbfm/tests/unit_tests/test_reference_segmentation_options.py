@@ -206,18 +206,41 @@ def test_new_step1_options_reach_the_runs_and_their_cache_key(tmp_path, monkeypa
     run.mkdir()
     segments.write_run_provenance(run, prov)
     segments.check_cached_run(run, prov)
-    for key, value in (('flow_z_edge', 'drop'), ('z_support_min_quality', 0.8), ('mask_depth_min_corr', 0.5),
-                       ('mask_depth_min_expected_corr', 0.9), ('mask_depth_noise_coef', (1.6, -3.7))):
+    for key, value in (('flow_z_edge', 'drop'), ('z_support_min_quality', 0.8), ('mask_depth_min_corr', 0.5)):
         with pytest.raises(ValueError, match=key):
             segments.check_cached_run(run, segments.run_provenance(str(video), 0, 8,
                                                                    {**run_kw(default), key: value}))
-    # a run cached before mask_depth_min_expected_corr existed is reused with it off, and only then
+    # A run cached before mask_depth_min_expected_corr existed is reused when the option has no effect.
     old = dict(prov, params={k: v for k, v in prov['params'].items() if k != 'mask_depth_min_expected_corr'})
     segments.write_run_provenance(run, old)
     segments.check_cached_run(run, prov)
-    with pytest.raises(ValueError, match='mask_depth_min_expected_corr'):
-        segments.check_cached_run(run, segments.run_provenance(
-            str(video), 0, 8, {**run_kw(default), 'mask_depth_min_expected_corr': 0.9}))
+    segments.check_cached_run(run, segments.run_provenance(
+        str(video), 0, 8, {**run_kw(default), 'mask_depth_min_expected_corr': 0.9}))
+
+
+def test_noise_cache_compares_effective_settings_on_both_sides(tmp_path):
+    from wbfm.utils.segmentation.util import utils_reference_segmentation_segments as segments
+    video = tmp_path / 'video'
+    video.touch()
+
+    def provenance(**options):
+        return segments.run_provenance(str(video), 0, 8, options)
+
+    active = dict(mask_depth_min_corr=0.5, mask_depth_min_expected_corr=0.9)
+    for a, b in [({}, dict(mask_depth_min_expected_corr=0.9, mask_depth_noise_coef=[1, 2])),
+                 (dict(mask_depth_min_corr=0.5), dict(mask_depth_min_corr=0.5, mask_depth_noise_coef=[1, 2])),
+                 (active, dict(active, mask_depth_noise_coef=None))]:
+        for saved, current in ((a, b), (b, a)):
+            segments.write_run_provenance(tmp_path, provenance(**saved))
+            segments.check_cached_run(tmp_path, provenance(**current))
+    for key, value in [('mask_depth_min_expected_corr', 0.8), ('mask_depth_noise_coef', (1.6, -3.7))]:
+        with pytest.raises(ValueError, match=key):
+            segments.check_cached_run(tmp_path, provenance(**dict(active, **{key: value})))
+    old_auto = provenance(**active)
+    del old_auto['depth_noise_calibration']
+    segments.write_run_provenance(tmp_path, old_auto)
+    with pytest.raises(segments._StaleInput, match='calibration'):
+        segments.check_cached_run(tmp_path, provenance(**active))
 
 
 def test_motion_records_the_z_options(tmp_path, monkeypatch):
@@ -415,6 +438,28 @@ def _noise_masks(rng, n, a=2.0, c=-7.0, n_misplaced=0):
     return r, b, ct
 
 
+@pytest.mark.parametrize('flat_reference', [True, False])
+def test_constant_float32_valid_patch_has_neutral_weight(flat_reference):
+    from wbfm.utils.segmentation.util.utils_reference_segmentation_segments import patch_quality_factor
+    flat = np.full((1, 20, 20), np.float32(100.1))
+    texture = np.random.default_rng(42).normal(size=flat.shape).astype(np.float32)
+    texture[:, :, :6] = np.nan  # only the paired finite samples enter the constancy check
+    a, b = (flat, texture) if flat_reference else (texture, flat)
+    q = R.patch_correlation_one_volume(a, b, [[0, 10, 10]], [[0, 0]], [0])
+    assert np.isnan(q[0])
+    assert patch_quality_factor(q[:, None])[0, 0] == 1
+
+
+@pytest.mark.parametrize('threshold', [float('nan'), float('inf'), -0.1, 1.1])
+def test_invalid_active_noise_threshold_rejected_before_run(tmp_path, threshold):
+    from wbfm.utils.segmentation.util import utils_reference_segmentation_segments as segments
+    for runner in (R.run_reference_segmentation, segments.run_reference_segmentation_in_segments):
+        with pytest.raises(ValueError, match='mask_depth_min_expected_corr'):
+            runner('unopened-video', 0, 8, tmp_path / 'out', mask_depth_min_corr=0.5,
+                   mask_depth_min_expected_corr=threshold)
+    assert not (tmp_path / 'out').exists()
+
+
 def test_noise_fit_recovers_the_noise_law():
     rng = np.random.default_rng(6)
     r, b, ct = _noise_masks(rng, 200)
@@ -472,7 +517,8 @@ def test_noise_aware_depth_gate_spares_dim_masks_only(tmp_path, caplog):
     ok = np.ones((n_t, n_m), bool)
     plain, extra = R.depth_gate(dq, ok, 0.5)
     assert extra == {} and not plain[:5, bright].any() and not plain[:, dim].any()
-    gated, extra = R.depth_gate(dq, ok, 0.5, 0.9, ref, cents)
+    _, coef = R.mask_depth_expected_corr(ref, cents, dq)
+    gated, extra = R.depth_gate(dq, ok, 0.5, 0.9, ref, cents, noise_coef=coef)
     assert not gated[:5, bright].any() and gated[:, dim].all()
     assert np.all(gated >= plain)                                    # it only ever keeps more
     assert extra['depth_expected_corr'].shape == (n_m,) and extra['depth_noise_coef'].shape == (2,)
@@ -481,7 +527,7 @@ def test_noise_aware_depth_gate_spares_dim_masks_only(tmp_path, caplog):
     with caplog.at_level(logging.WARNING):
         fallback, extra = R.depth_gate(dq[:, :5], ok[:, :5], 0.5, 0.9, ref, cents[:5])
     np.testing.assert_array_equal(fallback, plain[:, :5])
-    assert extra == {} and any('too few masks' in rec.getMessage() for rec in caplog.records)
+    assert extra == {} and 'insufficient calibration' in caplog.text
     # A recording calibration gives the same decisions on a short crop, including runs too small to fit.
     coef = (2.0, -7.0)
     calibrated, extra = R.depth_gate(dq, ok, 0.5, 0.9, ref, cents, noise_coef=coef)
@@ -495,7 +541,7 @@ def test_noise_aware_depth_gate_spares_dim_masks_only(tmp_path, caplog):
 
 
 def test_noise_aware_depth_gate_in_a_run(tmp_path, monkeypatch, caplog):
-    """In a run: off by default (mask_shifts.npz as before, no new keys); with too few masks for a fit the plain
+    """In a run: off by default (mask_shifts.npz as before, no new keys); with too few calibration patches the plain
     cut, with a warning; on its own (without mask_depth_min_corr) nothing."""
     import zarr
     from concurrent.futures import ThreadPoolExecutor
@@ -525,9 +571,87 @@ def test_noise_aware_depth_gate_in_a_run(tmp_path, monkeypatch, caplog):
     plain = run('plain', mask_depth_min_corr=0.5)
     with caplog.at_level(logging.WARNING):
         noisy = run('noisy', mask_depth_min_corr=0.5, mask_depth_min_expected_corr=0.9)
-    assert any('too few masks' in rec.getMessage() for rec in caplog.records)
+    assert 'insufficient calibration' in caplog.text
     np.testing.assert_array_equal(noisy['ok'], plain['ok'])
     assert not plain['ok'][-1, 1] and 'depth_expected_corr' not in noisy
+
+
+def test_automatic_noise_calibration_is_shared_across_runs_and_crops(tmp_path, monkeypatch):
+    """Keep the reference and masks fixed while extending the run with very different NCCs."""
+    import json
+    from concurrent.futures import ThreadPoolExecutor
+    from wbfm.utils.segmentation.util import utils_model, utils_pipeline
+    from wbfm.utils.segmentation.util.utils_reference_segmentation_segments import run_reference_segmentation_in_segments
+
+    rng = np.random.default_rng(42)
+    levels = np.geomspace(30, 600, 32).reshape(4, 8)
+    mean = np.repeat(np.repeat(levels, 16, axis=0), 16, axis=1)
+    raw = rng.normal(mean, np.sqrt(mean), (3, *mean.shape)).astype(np.float32)
+    ref = np.broadcast_to(mean, raw.shape).astype(np.float32).copy()
+    masks = np.zeros_like(ref, np.uint16)
+    for i, (y, x) in enumerate(np.ndindex(levels.shape)):
+        y, x = 16 * y + 8, 16 * x + 8
+        ref[1, y - 2:y + 3, x - 2:x + 3] += 500 if i % 2 else 1
+        masks[1, y - 1:y + 2, x - 1:x + 2] = i + 1
+    movie = np.stack([raw] + [ref] * 11)
+    video = _depth_video(tmp_path, movie)
+    monkeypatch.setattr(R, 'process_pool', ThreadPoolExecutor)
+    monkeypatch.setattr(R, 'build_registered_reference', lambda *args, **kw: (ref, ref))
+    monkeypatch.setattr(utils_pipeline, 'initialize_stardist_model', lambda *args, **kw: None)
+    monkeypatch.setattr(utils_model, 'segment_with_stardist_3d', lambda *args: masks)
+    monkeypatch.setattr(utils_pipeline, 'perform_post_processing_3d', lambda masks, *args, **kw: masks)
+    monkeypatch.setattr(R, 'twitch_flags', lambda cents, centers, active, vq, vr: np.zeros((len(vq), 32), bool))
+    monkeypatch.setattr(R, 'mask_shifts_per_window', lambda mips, starts, *args:
+                        (np.zeros((len(starts), 32, 2)), np.ones((len(starts), 32))))
+    correlations = np.full((len(movie), 32), 0.97, np.float32)
+    correlations[1:4] = 0.2
+    monkeypatch.setattr(R, 'mask_depth_quality', lambda video, start, ref, cents, shifts, dz, ok:
+                        correlations[start:start + len(ok)])
+    kwargs = dict(track_z=False, n_workers=1, mask_depth_min_corr=0.5, mask_depth_min_expected_corr=0.9)
+    short = tmp_path / 'short'
+    R.run_reference_segmentation(video, 1, 4, short, **kwargs)
+    saved = dict(np.load(short / 'mask_shifts.npz'))
+    assert 0.8 < saved['depth_noise_coef'][0] < 1.2  # synthetic variance equals brightness
+    assert saved['ok'].any() and not saved['ok'].all()
+
+    out = tmp_path / 'segmented'
+    fitted = []
+    fit = R._fit_volume_noise
+
+    def fit_once(volume):
+        np.testing.assert_array_equal(volume, raw)  # volume 0 lies outside both requested ranges
+        fitted.append(1)
+        return fit(volume)
+
+    monkeypatch.setattr(R, '_fit_volume_noise', fit_once)
+    run_reference_segmentation_in_segments(video, 1, 12, out, segment_volumes=6, overlap=4, **kwargs)
+    assert fitted == [1]
+    np.testing.assert_equal(json.loads((out / 'depth_noise_calibration.json').read_text())['coef'],
+                            saved['depth_noise_coef'])
+    for k in (0, 1):
+        with np.load(out / f'segment_{k:02d}' / 'mask_shifts.npz') as run:
+            for key in ('depth_noise_coef', 'depth_expected_corr'):
+                np.testing.assert_array_equal(run[key], saved[key])
+            if k == 0:
+                np.testing.assert_array_equal(run['ok'][:3], saved['ok'])
+    # The direct segmented API must reuse those same runs with an explicit null coefficient.
+    monkeypatch.setattr(R, 'run_reference_segmentation', lambda *args, **kw: pytest.fail('expected a cached run'))
+    run_reference_segmentation_in_segments(video, 1, 12, out, segment_volumes=6, overlap=4,
+                                           mask_depth_noise_coef=None, **kwargs)
+
+
+def test_recording_calibration_tracks_only_its_source_volume(tmp_path):
+    rng = np.random.default_rng(16)
+    levels = np.repeat(np.geomspace(30, 600, 8), 16)
+    first = rng.normal(levels, np.sqrt(levels), (3, 64, len(levels))).astype(np.float32)
+    movie = np.stack([first, first * 2])
+    coef = R._recording_depth_noise('movie', movie[:1], tmp_path)
+    assert coef is not None
+    assert R._recording_depth_noise('movie', movie, tmp_path) == coef
+    (tmp_path / 'depth_noise_calibration.json').write_text('{')
+    assert R._recording_depth_noise('movie', movie, tmp_path) == coef
+    movie[0] = 100.1
+    assert R._recording_depth_noise('movie', movie, tmp_path) is None
 
 
 @pytest.mark.parametrize('blend_weight', ['plain', 'patch_quality'])

@@ -840,12 +840,81 @@ def test_blend_weight_plain_is_the_default_and_never_measures_the_patches(tmp_pa
 
     def no_patches(*args, **kwargs):
         raise AssertionError("'plain' must not measure the patches")
-    default, _ = blend_segment_traces(d, df.copy(), None, red, None, n_workers=2)
     monkeypatch.setattr(refseg, 'patch_correlation_one_volume', no_patches)
+    default, _ = blend_segment_traces(d, df.copy(), None, red, None, n_workers=2)
     plain, _ = blend_segment_traces(d, df.copy(), None, red, None, n_workers=2, blend_weight='plain')
     pd.testing.assert_frame_equal(default, plain, check_exact=True)
     with pytest.raises(ValueError, match='blend_weight'):
         blend_segment_traces(d, df.copy(), None, red, None, blend_weight='quality')
+
+
+def test_patch_quality_uses_the_configured_segmentation_channel(tmp_path, monkeypatch):
+    from wbfm.pipeline.traces import _blend_reference_segment_traces
+    from wbfm.utils.segmentation.util import utils_reference_segmentation as refseg
+    d, green, df, *_ = _quality_runs(tmp_path)
+    project = _fake_project(tmp_path, {'blend_weight': 'patch_quality'})
+    project.is_single_channel = False
+    project.red_data, project.green_data = np.full_like(green, 100.1), green
+    project.project_config.config = {'dataset_params': {'segment_and_track_on_green_channel': True}}
+    monkeypatch.setattr(refseg, 'reference_segmentation_dir', lambda cfg: d)
+    _, got = _blend_reference_segment_traces(project, df.copy(), df.copy(), ('z', 'x', 'y'), 0)
+    expected, _ = blend_segment_traces(d, df.copy(), None, green, None, blend_weight='patch_quality')
+    plain, _ = blend_segment_traces(d, df.copy(), None, green, None)
+    assert not expected.equals(plain)
+    pd.testing.assert_frame_equal(got, expected, check_exact=True)
+
+
+def test_missing_shifts_leave_the_quality_window_unmeasured(tmp_path):
+    from wbfm.utils.segmentation.util import utils_reference_segmentation_segments as segments
+    from wbfm.utils.segmentation.util.utils_reference_segmentation import patch_correlation_one_volume
+    d, red, df, bounds, _, n = _quality_runs(tmp_path, bad=(42, 43))
+    start = bounds[1][2]
+    path = d / 'segment_01' / 'mask_shifts.npz'
+    saved = dict(np.load(path))
+    # Eight unknown positions around one measured, displaced mask. Exercise both XY components and axial shifts.
+    for j, t in enumerate([38, 39, 40, 41, 43, 44, 45, 46]):
+        if j % 3 == 2:
+            saved['shifts_z'][t - start, 0] = np.nan
+        else:
+            saved['shifts'][t - start, 0, j % 3] = np.nan
+    np.savez(path, **saved)
+    with np.load(d / 'segments.npz') as manifest:
+        runs = segments._run_props_from_shifts(d, manifest, bounds, np.arange(38, 47), ['area'], n,
+                                               red, None, patch_quality=True)
+    q = runs[1][1]['pncc'][38 - start:47 - start, 1]
+    assert np.isfinite(q).tolist() == [False] * 4 + [True] + [False] * 4
+    assert q[4] < 0.5 and segments.patch_quality_factor(q[:, None])[4, 0] == 0.02
+    # An infinite axial shift must also remain unmeasured, even though finite shifts are clamped to the volume.
+    assert np.isnan(patch_correlation_one_volume(red[0], red[0], [[0, 8, 8]], [[0, 0]], [np.inf])[0])
+
+
+def test_sparse_quality_rows_use_the_same_run_windows(tmp_path):
+    d, red, df, *_ = _quality_runs(tmp_path, bad=(42, 43))
+    full, _ = blend_segment_traces(d, df.copy(), None, red, None, blend_weight='patch_quality')
+
+    class VideoReads:
+        def __init__(self):
+            self.frames = []
+
+        def __getitem__(self, t):
+            self.frames.append(t)
+            return red[t]
+
+    for rows in ([42], [59, 42, 31, 0]):
+        video = VideoReads()
+        sparse, _ = blend_segment_traces(d, df.loc[rows].copy(), None, video, None, blend_weight='patch_quality')
+        pd.testing.assert_frame_equal(sparse, full.loc[rows], check_exact=True)
+        needed = {t for r in rows for t in range(max(0, r - 4), min(len(df), r + 5))}
+        assert sorted(video.frames) == sorted(needed)
+
+
+def test_legacy_manifest_warns_when_returning_stitched_traces(tmp_path, caplog):
+    np.savez(tmp_path / 'segments.npz', n_total=3)
+    red = pd.DataFrame({'trace': [11, 12, 13]})
+    green = red + 2
+    got = blend_segment_traces(tmp_path, red, green, object(), object(), blend_weight='patch_quality')
+    assert got[0] is red and got[1] is green
+    assert 'patch_quality' in caplog.text and 'stitched traces' in caplog.text
 
 
 def test_patch_quality_without_its_inputs_is_plain_with_a_warning(tmp_path, caplog, monkeypatch):

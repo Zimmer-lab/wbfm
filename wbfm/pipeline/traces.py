@@ -200,6 +200,8 @@ def _blend_reference_segment_traces(project_data: ProjectData, df_red, df_green,
               n_workers=int(params.get('n_workers', 4) or 4),
               max_overlap_fraction=float(params.get('max_overlap_fraction', 0.5)),
               min_kept_fraction=float(params.get('min_kept_fraction', 0.5)))
+    if opts['blend_weight'] == 'patch_quality' and not single_channel:
+        kw['reference_on_green'] = project_cfg.config['dataset_params'].get('segment_and_track_on_green_channel', False)
     kw['z_to_xy_ratio'] = project_data.physical_unit_conversion.z_to_xy_ratio
     final_tracks = project_data.final_tracks
     if final_tracks is not None:
