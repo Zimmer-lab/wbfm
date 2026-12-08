@@ -104,6 +104,36 @@ def test_chain_tight_respects_its_tolerance(seed, tol):
                 assert abs(off[k][int(lab)][0]) <= tol + 1e-9
                 assert np.all(np.abs(moved[1:]) <= 1 + 1e-9)
     assert 0 < n_differ <= n_chained
+    # every chained candidate (the previous run's actual placement moved by the switch shifts) is taken if it is
+    # within the tolerances, else the 'own' placement; some are refused, and a run after a refusal chains from the
+    # 'own' placement of the refusing run
+    own_c = [{int(p.label): np.asarray(p.centroid) for p in regionprops(ref)} for ref in refs]
+    mean = lambda sh, k, lab: sh[k][lab].mean(axis=0)
+    n_fallback, n_chain_after_fallback = 0, 0
+    fell_back = set()
+    for k in range(1, len(refs)):
+        prev_lab = {int(global_of[k - 1][lab]): int(lab) for lab in labels_of[k - 1]}
+        fell_back_k = set()
+        for lab in map(int, labels_of[k]):
+            g = int(global_of[k][lab])
+            s_prev = switch[k][0].get(prev_lab.get(g, -1))
+            s_cur = switch[k][1].get(lab)
+            if g not in prev_lab or s_prev is None or s_cur is None:
+                continue
+            cand = mean(shapes, k - 1, prev_lab[g]) + np.asarray(s_prev) - np.asarray(s_cur)
+            own = mean(own_shapes, k, lab)
+            dz = abs(cand[0] - own_c[k][lab][0])
+            if abs(dz - tol) < 1e-6:
+                continue        # at the tolerance: decided by rounding errors of the centroids
+            ok = dz <= tol and np.all(np.abs(cand[1:] - own[1:]) <= 1 + 1e-9)
+            np.testing.assert_allclose(mean(shapes, k, lab), cand if ok else own, atol=1e-9)
+            if not ok:
+                n_fallback += 1
+                fell_back_k.add(g)
+            elif g in fell_back:
+                n_chain_after_fallback += 1
+        fell_back = fell_back_k
+    assert n_fallback > 0 and n_chain_after_fallback > 0
 
 
 @pytest.mark.parametrize('seed', [0, 1, 2])
@@ -120,7 +150,7 @@ def test_a_drifting_chain(seed):
     assert max_dz(centre='chain_tight', centre_tol=0.75) <= 0.75 + 1e-9
 
 
-def test_unknown_centre_is_refused(monkeypatch):
+def test_unknown_centre_is_refused(tmp_path, monkeypatch):
     refs, labels_of, global_of, switch = _segments(0, n_seg=2)
     with pytest.raises(ValueError, match='centre'):
         shared_mask_shapes(refs, labels_of, global_of, switch_shifts=switch, centre='middle')
@@ -129,9 +159,15 @@ def test_unknown_centre_is_refused(monkeypatch):
     def no_run(*args, **kwargs):
         raise AssertionError('must be refused before any run')
     monkeypatch.setattr(R, 'run_reference_segmentation', no_run)
+    out = tmp_path / 'refseg'
     with pytest.raises(ValueError, match='segment_shared_centre'):
-        S.run_reference_segmentation_in_segments('unused', 0, 40, 'unused', segment_volumes=20, overlap=10,
+        S.run_reference_segmentation_in_segments('unused', 0, 40, out, segment_volumes=20, overlap=10,
                                                  shared_centre='middle')
+    for tol in (-0.1, float('nan'), float('inf')):
+        with pytest.raises(ValueError, match='segment_shared_centre_tol'):
+            S.run_reference_segmentation_in_segments('unused', 0, 40, out, segment_volumes=20, overlap=10,
+                                                     shared_centre='chain_tight', shared_centre_tol=tol)
+    assert not out.exists()      # refused before anything is written
 
 
 def test_option_reaches_the_runner_outside_the_runs_cache_key(tmp_path, monkeypatch):

@@ -32,9 +32,11 @@ previous run at the switch volume, accepted within (1, 1, 1) of the run's own ma
 offsets random-walk from run to run, so the two runs of a crossfade can put a neuron ~1 plane apart (all 40 final
 projects, 2026-12-07: 6.5% of the neuron x boundary pairs >= 1 plane apart, more the later the boundary; against the
 image, the shared placement was the wrong one). 'own' centres the shape on each run's own
-mask (its centroid within half a plane / pixel of the own mask centroid; 4 recordings: placement >= 1 plane from the
-consensus of both runs' own masks 17.3% -> 4.0%), 'chain_tight' chains only within 0.75 planes of the own mask
-(4.8%). The linking is computed before and does not depend on it.
+mask (its centroid within half a plane / pixel of the own mask centroid), 'chain_tight' chains only within 0.75
+planes of the own mask. Steps 1 + 4 on 4 final projects (2026-12-08): placement >= 1 plane from the consensus of both
+runs' own masks (a different measure from the between-run 6.5% above) 18.4% ('chain') / 2.5% ('own') / 3.2%
+('chain_tight') of the neuron x boundary pairs; see shared_mask_shapes. The linking is computed before and does not
+depend on it.
 
 Saved in out_dir: segment_XX/ (the outputs of run_reference_segmentation for each segment, without its own label
 video; masks_shared.zarr: the run's label video with the shared shapes), segments.npz (bounds, links, global neuron
@@ -225,14 +227,17 @@ def shared_mask_shapes(refs: List[np.ndarray], labels_of: List[np.ndarray], glob
       image the shared placement was the wrong one (median 1.14 planes from the best-matching plane, patch
       correlation 0.87 against 0.96 there).
     - 'own': no chaining; every segment places the shape so that its centroid (incl. the sub-plane offset) is
-      nearest the segment's own mask centroid (within 0.5 px / plane on every axis). 4 recordings: placement >= 1
-      plane from the consensus of both runs' own masks 17.3% ('chain') -> 4.0%. Cost: about 1 in 3 neuron x
+      nearest the segment's own mask centroid (within 0.5 px / plane on every axis, for the placed shape before
+      cut_overlaps_all_segments cuts voxels from it, which can move its centroid). Offline prototype on 4
+      recordings: placement >= 1 plane from the consensus of both runs' own masks 17.3% ('chain') -> 4.0%; end to
+      end see below. Cost: about 1 in 3 neuron x
       boundary pairs sits on neighbouring planes in the two runs (the rounding; each within ~0.5 plane of the
       neuron), which the traces' crossfade turns into a ramp, and the stitched label video switches plane there.
     - 'chain_tight': the chained placement is accepted only if the chained shape centroid (incl. its sub-plane
       offset) is within centre_tol planes in z of the own mask centroid (and within max_dev in y, x of the 'own'
-      placement), otherwise the 'own' placement; 4 recordings, centre_tol 0.75: 4.8%.
-    Steps 1 + 4 on 4 final projects (2026-12-08, flow_tests/shared_centre; chain / own / chain_tight): placement
+      placement; the z component of max_dev is not used, centre_tol replaces it), otherwise the 'own' placement
+      (offline prototype, 4 recordings, centre_tol 0.75: 4.8%).
+    End to end, steps 1 + 4 on 4 final projects (2026-12-08, flow_tests/shared_centre; chain / own / chain_tight): placement
     >= 1 plane from the consensus of both runs' own masks 18.4 / 2.5 / 3.2% of the neuron x boundary pairs, image
     patch correlation at the placement 0.911 / 0.950 / 0.935; red steps > 5% unchanged (0.78%); the two runs in
     neighbouring planes (step 4's rounded z) 14.7 / 31.2 / 25.8%, and their red sums > 5% apart in the crossfade
@@ -1059,6 +1064,10 @@ def run_reference_segmentation_in_segments(video_fname: str, start: int, end: in
     import zarr
     from wbfm.utils.segmentation.util.utils_reference_segmentation import process_pool
     from wbfm.utils.segmentation.util.utils_reference_segmentation import run_reference_segmentation
+    if shared_centre not in SHARED_CENTRE_MODES:
+        raise ValueError(f"segment_shared_centre {shared_centre!r}: one of {SHARED_CENTRE_MODES}")
+    if not (np.isfinite(float(shared_centre_tol)) and float(shared_centre_tol) >= 0):
+        raise ValueError(f"segment_shared_centre_tol must be a finite number >= 0, not {shared_centre_tol!r}")
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     n_total = end if n_total is None else n_total
@@ -1072,8 +1081,6 @@ def run_reference_segmentation_in_segments(video_fname: str, start: int, end: in
                              "or segment_link_volumes.")
     if len(bounds) > 1 and overlap > segment_volumes:
         raise ValueError("segment_overlap must be at most segment_volumes for the two-run trace crossfade")
-    if shared_centre not in SHARED_CENTRE_MODES:
-        raise ValueError(f"segment_shared_centre {shared_centre!r}: one of {SHARED_CENTRE_MODES}")
     anchor = kwargs.get('anchor', 'start')
     ranges = stitch_ranges(bounds, anchor)
     logging.info(f"Reference segmentation in {len(bounds)} segments: {[(b[0], b[1]) for b in bounds]}")

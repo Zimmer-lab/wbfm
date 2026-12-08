@@ -1565,9 +1565,10 @@ def segment_video_using_reference(preprocessing_cfg, segment_cfg, project_cfg, c
         segment_shared_centre ['chain'] (how each run places a neuron's shared shape: 'chain' chains the placement
         from the previous run, which lets it drift by up to ~1 plane over the runs (6.5% of the neuron x boundary
         pairs of the 40 final projects differ by >= 1 plane between neighbouring runs); 'own': every run centres
-        the shape on its own mask (sub-plane centroid; 4 recordings: placement >= 1 plane off 17.3% -> 4.0%);
-        'chain_tight': chained only within segment_shared_centre_tol [0.75] planes of the own mask, else 'own'
-        (4.8%); see shared_mask_shapes. Changing them reuses the cached runs (only the shared shapes, their
+        the shape on its own mask (sub-plane centroid); 'chain_tight': chained only within
+        segment_shared_centre_tol [0.75] planes of the own mask, else 'own'. Steps 1 + 4 on 4 recordings, placement
+        >= 1 plane from the consensus of both runs' own masks: 18.4% ('chain') / 2.5% ('own') / 3.2%
+        ('chain_tight'); see shared_mask_shapes. Changing them reuses the cached runs (only the shared shapes, their
         propagation and the stitching are recomputed)),
         segment_link_reid [None] (e.g. ['superglue', 'barlow']: re-ID check of the links, see
         utils_reference_segmentation_reid), segment_link_reid_barlow_networks [None] (paths of the Barlow networks'
