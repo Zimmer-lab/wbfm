@@ -25,7 +25,7 @@ traces:
 
 # Reference segmentation in overlapping runs only (segmentation_type reference_propagation, segment_volumes): how each
 # run's masks are measured and blended (utils_reference_segmentation_segments.blend_segment_traces). Missing / empty: subpixel,
-# fixed, xy_median, plain (utils_reference_segmentation_segments.DEFAULT_REFERENCE_TRACES); given keys override these one by one. placement: rounded (the label videos' voxels) | subpixel (mask
+# fixed, xy_median (utils_reference_segmentation_segments.DEFAULT_REFERENCE_TRACES); given keys override these one by one. placement: rounded (the label videos' voxels) | subpixel (mask
 # voxels sampled at the continuous shift); voxels: per_volume (voxels a neighbour's moved mask also claims are dropped
 # in that volume) | fixed (every mask voxel in every volume); subpixel_z: false (z shift rounded); offset: null | auto |
 # a number (subtracted per voxel; measures every volume from the saved shifts). The traces before 2026-12-06: {placement: rounded, voxels: per_volume}
@@ -33,9 +33,6 @@ traces:
 # median over the crossfade, is taken from one run only at that boundary) | xy_median_and_z (also where the median
 # |dz| is >= 1 plane) | 3d_per_volume (3D distance with z scaled by z_to_xy_ratio, and also gated in single volumes;
 # turns crossfades into one-volume switches, see blend_segment_traces)
-# blend_weight: plain (default: the crossfade weights alone) | patch_quality (each run's weight also times
-# clip((q - 0.5) / 0.4, 0.02, 1), q the patch correlation of its mask in the volume, running median over 9 volumes:
-# the trace follows the run whose mask still sits on the neuron; needs the traces from the saved shifts)
 reference_traces: {}
 
 #########################

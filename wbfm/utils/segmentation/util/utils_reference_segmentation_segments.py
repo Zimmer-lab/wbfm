@@ -26,8 +26,7 @@ Shared mask shapes: after linking, every global neuron gets one mask shape (the 
 in all segments, centred on each segment's own mask, and every run is propagated again with these shapes over its
 whole run (shared_mask_shapes, propagate_shared_masks). Each segment's StarDist masks differ in size and shape (the
 references differ in activity and deformation), and the traces stepped where the output switched segments. The traces
-step crossfades the two runs that cover a volume (blend_segment_traces; optionally weighted by how well each run's mask
-patch matches the volume, reference_traces blend_weight 'patch_quality', off by default).
+step crossfades the two runs that cover a volume (blend_segment_traces).
 Where a run places a neuron's shape (segment_shared_centre): 'chain' (default) carries the placement over from the
 previous run at the switch volume, accepted within (1, 1, 1) of the run's own mask on integer centres; sub-plane
 offsets random-walk from run to run, so the two runs of a crossfade can put a neuron ~1 plane apart (all 40 final
@@ -932,20 +931,6 @@ _PROVENANCE_IGNORED = {'n_workers'}
 _PROVENANCE_REMOVED = {'epoch_volumes': 'None', 'epoch_step': None}
 
 
-def _effective_run_params(params):
-    """Compare saved repr strings by their effect, including older manifests with explicit inactive options."""
-    params = dict(params)
-    if params.get('mask_depth_min_corr') in (None, 'None'):
-        params.pop('mask_depth_min_corr', None)
-        params.pop('mask_depth_min_expected_corr', None)
-    if params.get('mask_depth_min_expected_corr') in (None, 'None'):
-        params.pop('mask_depth_min_expected_corr', None)
-        params.pop('mask_depth_noise_coef', None)
-    elif params.get('mask_depth_noise_coef') in (None, 'None'):
-        params.pop('mask_depth_noise_coef', None)
-    return params
-
-
 def _video_fingerprint(video_fname: str) -> str:
     """Fingerprint a Zarr store using file identities and change times, without reading image data."""
     import hashlib
@@ -973,26 +958,12 @@ def _video_fingerprint(video_fname: str) -> str:
     return digest.hexdigest()
 
 
-def run_provenance(video_fname: str, start: int, end: int, kwargs: dict, *, auto_noise_coef=None) -> dict:
-    """Record the source video, bounds, requested settings and effective automatic noise fit (None for the plain
-    fallback). The code version is informational."""
-    from wbfm.utils.segmentation.util.utils_reference_segmentation import DEPTH_NOISE_CALIBRATION, _depth_noise_options
-    threshold, coef = _depth_noise_options(kwargs.get('mask_depth_min_corr'), kwargs.get('mask_depth_min_expected_corr'),
-                                          kwargs.get('mask_depth_noise_coef'))
-    if threshold is not None:
-        kwargs = dict(kwargs, mask_depth_min_expected_corr=threshold)
-        if coef is not None:
-            kwargs['mask_depth_noise_coef'] = coef
+def run_provenance(video_fname: str, start: int, end: int, kwargs: dict) -> dict:
+    """What a segment run was made from: video, volume range, the run_reference_segmentation arguments (as text) and
+    the code version (informational; not compared)."""
     params = {k: repr(v) for k, v in sorted(kwargs.items()) if k not in _PROVENANCE_IGNORED}
-    prov = dict(video=str(video_fname), video_fingerprint=_video_fingerprint(video_fname),
+    return dict(video=str(video_fname), video_fingerprint=_video_fingerprint(video_fname),
                 start=int(start), end=int(end), params=params, code=code_version())
-    if threshold is not None:
-        if coef is None:
-            prov['depth_noise_calibration'] = dict(method=DEPTH_NOISE_CALIBRATION,
-                                                   coef=None if auto_noise_coef is None else list(auto_noise_coef))
-        else:
-            prov['depth_noise_calibration'] = 'provided-float64-pair-v1'
-    return prov
 
 
 def write_run_provenance(seg_dir, prov: dict):
@@ -1013,8 +984,7 @@ def check_cached_run(seg_dir, prov: dict):
     A segment run is reused only if it was made with the same video, volume range and parameters (run_params.json);
     otherwise a ValueError. A changed input or a legacy cache with no input fingerprint causes the segment runner
     to recompute the run. Arguments that were removed since are ignored where their saved value is today's behaviour
-    (_PROVENANCE_REMOVED). Inactive noise options are ignored in both signatures. Why (2026-12-05 review):
-    rerunning a project with another motion model in place silently
+    (_PROVENANCE_REMOVED). Why (2026-12-05 review): rerunning a project with another motion model in place silently
     kept the old runs.
     """
     import json
@@ -1030,15 +1000,7 @@ def check_cached_run(seg_dir, prov: dict):
         raise _StaleInput(f"Invalid cached input video signature for {seg_dir}")
     if old.get('video_fingerprint') != prov['video_fingerprint']:
         raise _StaleInput(f"The input video for {seg_dir} has changed or was not fingerprinted")
-    params = _effective_run_params(old.get('params') or {})
-    prov = dict(prov, params=_effective_run_params(prov['params']))
-    # Old automatic fits used a different sample. Old supplied coefficients (even tuples of NumPy scalars)
-    # could lose precision in repr(). A run from the old format must be recomputed even if its printed key agrees.
-    new_params = prov['params']
-    if ('mask_depth_min_expected_corr' in params and 'mask_depth_min_expected_corr' in new_params
-            and ('mask_depth_noise_coef' in params) == ('mask_depth_noise_coef' in new_params)
-            and old.get('depth_noise_calibration') != prov.get('depth_noise_calibration')):
-        raise _StaleInput(f"The depth noise calibration or its cache format for {seg_dir} has changed")
+    params = dict(old.get('params') or {})
     for k, same in _PROVENANCE_REMOVED.items():
         if k in params and k not in prov['params'] and (same is None or params[k] == same):
             del params[k]
@@ -1062,8 +1024,7 @@ def run_reference_segmentation_in_segments(video_fname: str, start: int, end: in
                                            reid_kwargs: Optional[dict] = None, shared_max_dev=(1, 1, 1),
                                            shared_cut_overlaps: bool = True, carry_runs: int = 0,
                                            carry_kwargs: Optional[dict] = None, shared_centre: str = 'chain',
-                                           shared_centre_tol: float = 0.75, reference_on_green: Optional[bool] = None,
-                                           **kwargs):
+                                           shared_centre_tol: float = 0.75, **kwargs):
     """
     See the module docstring. kwargs go to run_reference_segmentation (e.g. max_objects, track_z, motion_model,
     anchor). link_volumes: at most this many (evenly spaced) overlap volumes are used for the IoU.
@@ -1101,13 +1062,14 @@ def run_reference_segmentation_in_segments(video_fname: str, start: int, end: in
     Returns (masks_out_fname, tracks DataFrame).
     """
     import zarr
-    from wbfm.utils.segmentation.util.utils_reference_segmentation import (
-        _depth_noise_options, _recording_depth_noise, process_pool, run_reference_segmentation)
+    from wbfm.utils.segmentation.util.utils_reference_segmentation import process_pool
+    from wbfm.utils.segmentation.util.utils_reference_segmentation import run_reference_segmentation
     if shared_centre not in SHARED_CENTRE_MODES:
         raise ValueError(f"segment_shared_centre {shared_centre!r}: one of {SHARED_CENTRE_MODES}")
     if not (np.isfinite(float(shared_centre_tol)) and float(shared_centre_tol) >= 0):
         raise ValueError(f"segment_shared_centre_tol must be a finite number >= 0, not {shared_centre_tol!r}")
     out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
     n_total = end if n_total is None else n_total
     bounds = segment_bounds(start, end, segment_volumes, overlap)
     for previous, current in zip(bounds, bounds[1:]):
@@ -1124,21 +1086,7 @@ def run_reference_segmentation_in_segments(video_fname: str, start: int, end: in
     logging.info(f"Reference segmentation in {len(bounds)} segments: {[(b[0], b[1]) for b in bounds]}")
 
     seg_dirs = []
-    threshold, coef = _depth_noise_options(kwargs.get('mask_depth_min_corr'), kwargs.get('mask_depth_min_expected_corr'),
-                                          kwargs.get('mask_depth_noise_coef'))
-    run_kwargs = kwargs
-    auto_coef = None
-    if threshold is not None and coef is None:
-        video = zarr_reader_folder_or_zipstore(video_fname)
-        if video.shape[1] > 1:
-            auto_coef = _recording_depth_noise(video_fname, video, out_dir)
-            if auto_coef is None:
-                logging.warning("No usable depth noise calibration. Applying the plain depth cut to all segments")
-        # A failed calibration is also final for this invocation. Keep the requested settings in provenance.
-        run_kwargs = dict(kwargs, mask_depth_noise_coef=auto_coef,
-                          mask_depth_min_expected_corr=threshold if auto_coef is not None else None)
-    base_provenance = run_provenance(video_fname, start, end, kwargs, auto_noise_coef=auto_coef)
-    out_dir.mkdir(parents=True, exist_ok=True)
+    base_provenance = run_provenance(video_fname, start, end, kwargs)
     required = ['tracks.h5', 'motion.npz', 'mask_shifts.npz', 'masks_ref.npy']
     if carry_runs:
         required.append('flow.npz')
@@ -1161,7 +1109,7 @@ def run_reference_segmentation_in_segments(video_fname: str, start: int, end: in
                 (d / derived).unlink(missing_ok=True)
             # the run's own label video is not needed: every run is propagated again with the shared shapes
             run_reference_segmentation(video_fname, ra, rb, d, n_total=n_total, n_workers=n_workers,
-                                       masks_out_fname=False, tracks_out_fname=str(d / 'tracks.h5'), **run_kwargs)
+                                       masks_out_fname=False, tracks_out_fname=str(d / 'tracks.h5'), **kwargs)
             write_run_provenance(d, prov)
         seg_dirs.append(d)
 
@@ -1314,9 +1262,7 @@ def run_reference_segmentation_in_segments(video_fname: str, start: int, end: in
         Path(tracks_out_fname).parent.mkdir(parents=True, exist_ok=True)
         df_tracks.to_hdf(tracks_out_fname, key='df_with_missing')
 
-    channel = {} if reference_on_green is None else {'reference_channel': 'green' if reference_on_green else 'red'}
     np.savez(out_dir / 'segments.npz', bounds=np.array(bounds), ranges=np.array(ranges), anchor=anchor,
-             reference_video=str(video_fname), **channel,
              n_global=n_global, neuron_name_width=3, min_iou=min_iou,
              **{f'global_of_{k:02d}': g for k, g in enumerate(global_of)},
              **{f'links_{k:02d}': l for k, l in enumerate(links_all, start=1)}, **reid_info, **carry_info,
@@ -1532,105 +1478,10 @@ def camera_offset(video, n_samples: int = 20, percentile: float = 10) -> float:
 BLEND_GATES = ('xy_median', 'xy_median_and_z', '3d_per_volume')
 # xy_median_and_z: the runs also disagree where their median z distance over the crossfade is at least this (planes)
 BLEND_GATE_MAX_DZ = 1.0
-# How the crossfade weighs the two runs of a volume (blend_segment_traces blend_weight)
-BLEND_WEIGHTS = ('plain', 'patch_quality')
-# blend_weight 'patch_quality': each run's weight times clip((q - lo) / (hi - lo), floor, 1), q its mask's patch
-# correlation in the volume (running median over PATCH_QUALITY_SMOOTH volumes; patch_quality_factor)
-PATCH_QUALITY_RANGE = (0.5, 0.9)
-PATCH_QUALITY_FLOOR = 0.02
-PATCH_QUALITY_SMOOTH = 9
 # How the traces step measures and blends the runs' masks (traces config reference_traces overrides these key by key)
-DEFAULT_REFERENCE_TRACES = dict(placement='subpixel', voxels='fixed', blend_gate='xy_median', blend_weight='plain')
+DEFAULT_REFERENCE_TRACES = dict(placement='subpixel', voxels='fixed', blend_gate='xy_median')
 # The label videos' voxels (the traces before 2026-12-06; the only mode for carried masks)
 LABEL_VIDEO_TRACES = dict(placement='rounded', voxels='per_volume')
-
-
-def patch_quality_factor(pncc: np.ndarray, size: int = PATCH_QUALITY_SMOOTH, value_range=PATCH_QUALITY_RANGE,
-                         floor: float = PATCH_QUALITY_FLOOR) -> np.ndarray:
-    """
-    Crossfade factor of a run (blend_weight 'patch_quality') from its masks' patch correlation pncc (n_volumes,
-    n_neurons): take the median of the finite values within the centred window, repeating the end volumes at the run
-    edges. An entirely unmeasured window gets factor 1. Only the local window affects the weight.
-    """
-    lo, hi = value_range
-    x = np.asarray(pncc, dtype=float)
-    if size < 1 or size % 2 != 1:
-        raise ValueError("The patch quality median needs a positive odd window size")
-    if x.shape[0] == 0:
-        return np.ones(x.shape)
-    radius = size // 2
-    padded = np.pad(x, ((radius, radius), (0, 0)), mode='edge')
-    q = pd.DataFrame(padded).rolling(size, min_periods=1).median().to_numpy()[size - 1:]
-    return np.where(np.isfinite(q), np.clip((q - lo) / (hi - lo), floor, 1.0), 1.0)
-
-
-class _NoPatchQuality(Exception):
-    """A run lacks what the patch quality needs (blend_weight 'patch_quality' falls back to 'plain')."""
-
-
-def _patch_reference_on_green(refseg_dir, manifest, red_video, green_video, fallback):
-    """Resolve the Step 1 channel, including older manifests whose source is in the first run's provenance."""
-    import json
-    if green_video is None:
-        return False
-    if 'reference_channel' in manifest:
-        return str(manifest['reference_channel']) == 'green'
-    if 'reference_video' in manifest:
-        source = str(manifest['reference_video'])
-    else:
-        path = refseg_dir / Path(str(manifest['segment_masks'][0])).parent / 'run_params.json'
-        if not path.is_file():
-            return fallback
-        try:
-            with path.open() as stream:
-                source = json.load(stream)['video']
-        except (OSError, ValueError, KeyError, TypeError) as exc:
-            raise _NoPatchQuality(f"cannot read the saved reference video in {path}: {exc}") from exc
-    if source:
-        def store_path(path):
-            path = Path(path).resolve()
-            return path.with_suffix('') if path.name.endswith('.zarr.zip') else path
-
-        source = store_path(source)
-        paths = {i: store_path(v.store.path) for i, v in enumerate((red_video, green_video))
-                 if getattr(getattr(v, 'store', None), 'path', None)}
-        if paths:
-            matches = [i for i, path in paths.items() if path == source]
-            if not matches:  # A project may have moved.
-                matches = [i for i, path in paths.items() if path.name == source.name]
-            if len(matches) == 1:
-                return bool(matches[0])
-            raise _NoPatchQuality(f"cannot uniquely match the saved reference video {source} to a trace channel")
-    return fallback  # in-memory arrays use the caller's channel
-
-
-def _patch_quality_inputs(seg_dir, place: 'RunPlacement'):
-    """The run's reference (ref_mean.npy) and its own masks' centroids (masks_ref.npy, in mask_shifts.npz label order),
-    as step 1 saved them for every run."""
-    from skimage.measure import regionprops
-    seg_dir = Path(seg_dir)
-
-    def load_volume(name):
-        path = seg_dir / name
-        try:
-            volume = np.lib.format.open_memmap(path, mode='r')
-        except Exception as exc:  # NPY header parsing and mapping truncated data can raise different exceptions.
-            raise _NoPatchQuality(f"cannot read {path}: {exc}") from exc
-        if volume.shape != place.shape:
-            raise _NoPatchQuality(f"{path}: its shape differs from the shared masks")
-        return volume
-
-    reference = load_volume('ref_mean.npy')
-    if reference.dtype.kind not in 'iu' and reference.dtype.type not in (np.float32, np.float64):
-        raise _NoPatchQuality(f"{seg_dir / 'ref_mean.npy'}: unsupported image dtype {reference.dtype}")
-    masks = load_volume('masks_ref.npy')
-    if masks.dtype.kind not in 'iu':
-        raise _NoPatchQuality(f"{seg_dir / 'masks_ref.npy'}: label images require an integer dtype")
-    props = regionprops(masks)
-    if [p.label for p in props] != list(place.labels):
-        raise _NoPatchQuality(f"{seg_dir / 'masks_ref.npy'}: its masks are not the run's labels")
-    centroids = np.array([p.centroid for p in props], dtype=float).reshape(-1, 3)
-    return reference, centroids
 
 
 def _blend_source_labels(refseg_dir, assigned, index, n_global):
@@ -1694,19 +1545,18 @@ def blend_segment_traces(refseg_dir, df_red: pd.DataFrame, df_green: Optional[pd
                          placement: str = 'subpixel', voxels: str = 'fixed', subpixel_z: bool = False,
                          offset=None, max_overlap_fraction: float = 0.5, min_kept_fraction: float = 0.5,
                          all_volumes: Optional[bool] = None, assigned_sources: Optional[pd.DataFrame] = None,
-                         z_to_xy_ratio: float = 1.0, blend_gate: str = 'xy_median', blend_weight: str = 'plain',
-                         reference_on_green: bool = False):
+                         z_to_xy_ratio: float = 1.0, blend_gate: str = 'xy_median'):
     """
     Crossfade the traces of overlapping segment runs instead of switching at one volume (traces step).
+    Sparse requests match full ones using the full overlap for each gate and the full assignment history for ownership.
 
     In every volume covered by two runs (the overlaps of the middle-anchored runs), each run's masks of a neuron (its
     shared shape, moved by that run's tracking; segment_XX/masks_shared.zarr over the whole run) give an area, red and
     green sums and weighted centroids; these are averaged with the crossfade weights (segment_blend_weights;
     renormalised where only one run has the neuron). Where two runs place a neuron more than max_dist px apart in the
     plane (median over their crossfade), they disagree on where it is (one may follow a neighbour): there only the run
-    with the larger plain crossfade weight is kept for that neuron and boundary, even with patch quality weighting.
-    A tie follows the stitched output. A gate per volume flickers in and out of the blend (worm13: large steps 1.59
-    instead of 1.47).
+    with the larger weight is kept (middle-anchored runs: the run of the stitched output), for that neuron and
+    boundary. A gate per volume flickers in and out of the blend (worm13: large steps 1.59 instead of 1.47).
     The label video (reindexed masks) stays the stitched one.
     blend_gate (traces config reference_traces; BLEND_GATES): 'xy_median' (default; the gate above), 'xy_median_and_z'
     (also gated where the median |dz| over the crossfade is >= BLEND_GATE_MAX_DZ planes, i.e. the runs place the
@@ -1715,18 +1565,6 @@ def blend_segment_traces(refseg_dir, df_red: pd.DataFrame, df_green: Optional[pd
     volume where it exceeds max_dist; on two 450-volume test crops this gated 26 instead of 4 / 13 instead of 0
     neuron x boundary pairs and turned smooth crossfades into one-volume switches: Leifer crop red steps > 5% 3 -> 12,
     7 neurons stepping together at one volume).
-    blend_weight (traces config reference_traces; BLEND_WEIGHTS): 'plain' (default: the crossfade weights alone) or
-    'patch_quality' (off by default until tested more widely): each run's weight of a neuron in a volume is also
-    multiplied by patch_quality_factor of its patch correlation there (patch_correlation_one_volume: the run's own
-    mask, at its saved shift, in its plane of the run's reference vs the saved segmentation channel;
-    running median over 9 volumes, factor clip((q - 0.5) / 0.4, 0.02, 1)), and the weights are renormalised as
-    before. Where one run's mask has slipped off its neuron in some volumes (a twitch, a posture change the other run
-    follows better), the trace follows the other run. Computed here from step 1's saved outputs (ref_mean.npy,
-    masks_ref.npy, mask_shifts.npz), including up to four neighbouring volumes on each side of a requested row.
-    Only requested crossfade rows need patch measurements. If any run lacks the saved inputs, or the label videos
-    supply the traces (placement 'rounded' and voxels 'per_volume', e.g. carried masks), the recording uses plain
-    weights with a warning. Why (2026-12-08, prototype on the
-    saved runs of 11 final recordings): red spikes > 10% about -1.5% (L24 worm6 141 -> 126), calm recordings unchanged.
 
     Why (2026-12-05, worm13, red traces from the same masks): with one switch volume 11.8% of the neurons step > 5% at
     each switch (control volumes: 2.5%), all in the same volume; crossfaded, 0.9%. Large steps per neuron and 100
@@ -1760,14 +1598,9 @@ def blend_segment_traces(refseg_dir, df_red: pd.DataFrame, df_green: Optional[pd
     import concurrent.futures
     if blend_gate not in BLEND_GATES:
         raise ValueError(f"blend_gate must be one of {BLEND_GATES}, not {blend_gate!r}")
-    if blend_weight not in BLEND_WEIGHTS:
-        raise ValueError(f"blend_weight must be one of {BLEND_WEIGHTS}, not {blend_weight!r}")
     refseg_dir = Path(refseg_dir)
     s = np.load(refseg_dir / 'segments.npz')
     if not ('blend_traces' in s.files and bool(s['blend_traces'])):
-        if blend_weight == 'patch_quality':
-            logging.warning("blend_weight 'patch_quality' requires blending enabled in segments.npz. "
-                            "Returning the stitched traces.")
         return df_red, df_red.copy() if green_video is None else df_green
     # an offset is subtracted in every volume, so all volumes must be measured here (the label-video path only
     # measures the blended ones; the others would keep their raw sums and the trace would step at each overlap edge)
@@ -1796,8 +1629,7 @@ def blend_segment_traces(refseg_dir, df_red: pd.DataFrame, df_green: Optional[pd
     vols = vols[np.isin(vols, df_red.index.values)]
     if len(vols) == 0:
         return df_red, df_red.copy() if single else df_green
-    # Measure geometry across the entire positive-weight overlap of each requested boundary. Signal measurements
-    # and output rows stay restricted to the request.
+    # Measure geometry across the entire positive-weight overlap of each requested boundary.
     geometry = np.zeros(n_total, dtype=bool)
     geometry[vols] = True
     for left, right in zip(w, w[1:]):
@@ -1809,19 +1641,12 @@ def blend_segment_traces(refseg_dir, df_red: pd.DataFrame, df_green: Optional[pd
     keys = ['area', 'red', 'c', 'c_red'] + ([] if single else ['green', 'c_green'])
     # per run, global-labelled properties in its blended volumes (NaN where the run lacks the neuron)
     runs = []
-    patch_quality = blend_weight == 'patch_quality'
-    if patch_quality and not from_shifts:
-        logging.warning("blend_weight 'patch_quality' needs the traces measured from the saved shifts, not the label "
-                        "videos; crossfading with blend_weight 'plain'")
-        patch_quality = False
     if from_shifts:
-        crossfade_vols = vols[(w[:, vols] > 0).sum(axis=0) >= 2]
         runs = _run_props_from_shifts(refseg_dir, s, bounds, measure_vols, keys, n_g, red_video, green_video,
-                                      n_workers, requested=requested, quality_vols=crossfade_vols,
-                                      patch_quality=patch_quality, reference_on_green=reference_on_green,
+                                      n_workers, requested=requested,
                                       placement=placement, voxels=voxels, subpixel_z=subpixel_z,
-                                      max_overlap_fraction=max_overlap_fraction, min_kept_fraction=min_kept_fraction)
-        patch_quality = 'pncc' in runs[0][1]
+                                      max_overlap_fraction=max_overlap_fraction,
+                                      min_kept_fraction=min_kept_fraction)
     for k, b in enumerate(bounds if not from_shifts else []):
         lut = s[f'global_of_{k:02d}'].astype(np.int64)
         masks = zarr_reader_folder_or_zipstore(str(refseg_dir / str(s['segment_masks'][k])))
@@ -1846,18 +1671,6 @@ def blend_segment_traces(refseg_dir, df_red: pd.DataFrame, df_green: Optional[pd
     # place the neuron more than max_dist px apart in the plane (median over the overlap), only one of them counts
     # (blend_gate: see the docstring)
     Ws = [w[k][ts][:, None] * np.isfinite(acc['area']) for k, (ts, acc) in enumerate(runs)]
-    if patch_quality:
-        # blend_weight 'patch_quality': each run's weight also times its patch quality factor (renormalised below)
-        n_down, n_both = 0, 0
-        for k, (ts, acc) in enumerate(runs):
-            start = bounds[k][2]
-            factor = patch_quality_factor(acc['pncc'])[ts - start]
-            shared = np.isin(ts, crossfade_vols)[:, None] & (Ws[k] > 0)
-            n_down += int((shared & (factor < 1)).sum())
-            n_both += int(shared.sum())
-            Ws[k] *= np.where(shared, factor, 1.0)
-        logging.info(f"Crossfade weighted by patch quality: {n_down} of {n_both} run x neuron x volume weights in the "
-                     f"crossfades lowered")
     n_gated = 0
     for k in range(1, len(runs)):
         (ta, A), (tb, B) = runs[k - 1], runs[k]
@@ -1913,7 +1726,6 @@ def blend_segment_traces(refseg_dir, df_red: pd.DataFrame, df_green: Optional[pd
     absent = ~np.isfinite(out['area'])
     # Resolve identities before selecting the blended values. Curation can remove a raw mask,
     # split it, swap it with a neighbour, or move it into a newly named neuron.
-    # Resolve gaps against chronological assignments on both sides, even for one requested frame.
     history = pd.RangeIndex(n_total) if assigned_sources is not None else vols
     source = _blend_source_labels(refseg_dir, assigned_sources, history, n_g).loc[vols]
     rows = df_red.index.get_indexer(vols)
@@ -1950,20 +1762,16 @@ def blend_segment_traces(refseg_dir, df_red: pd.DataFrame, df_green: Optional[pd
     if single:
         df_green = df_red.copy()
     logging.info(f"Blended the traces of {len(runs)} segment runs in {len(vols)} volumes; {n_gated} neurons x "
-                 f"boundaries not blended (runs > {max_dist} px apart; blend_gate {blend_gate!r}); blend_weight "
-                 f"{'patch_quality' if patch_quality else 'plain'!r}")
+                 f"boundaries not blended (runs > {max_dist} px apart; blend_gate {blend_gate!r})")
     return df_red, df_green
 
 
 def _run_props_from_shifts(refseg_dir, s, bounds, vols, keys, n_g, red_video, green_video, n_workers: int = 4,
-                           patch_quality: bool = False, reference_on_green: bool = False, requested=None,
-                           quality_vols=None, **kwargs):
+                           requested=None, **kwargs):
     """For blend_segment_traces: per run, global-labelled properties (NaN where the run lacks the neuron) in the
-    volumes of vols it covers, measured with RunPlacement.volume_props (kwargs go there); each volume is read once.
-    patch_quality adds 'pncc', indexed from the run start. Each requested volume and its median window are measured
-    in the segmentation channel at finite saved shifts, including masks left out by the gate."""
+    volumes of vols it covers, measured with RunPlacement.volume_props (kwargs go there). Read signal only for
+    requested volumes, once per frame."""
     import concurrent.futures
-    from wbfm.utils.segmentation.util.utils_reference_segmentation import patch_correlation_one_volume
     single = green_video is None
     places, luts, accs, local = [], [], [], []
     for k, b in enumerate(bounds):
@@ -1971,78 +1779,33 @@ def _run_props_from_shifts(refseg_dir, s, bounds, vols, keys, n_g, red_video, gr
         if not Path(name).name.startswith('masks_shared'):
             # per-segment shapes: the run's own propagation may have cut a contact gap after masks_ref.npy was saved
             raise NotImplementedError(f"Traces from the saved shifts need shared mask shapes, not {name}")
-        seg_dir = refseg_dir / Path(name).parent
-        try:
-            places.append(RunPlacement(seg_dir, 'masks_ref_shared.npy'))
-        except FileNotFoundError as e:
-            if patch_quality:
-                # The pipeline can still use the legacy label videos when placement was implicit.
-                raise NotImplementedError(f"blend_weight 'patch_quality' lacks saved placement: {e.filename}") from e
-            raise
+        places.append(RunPlacement(refseg_dir / Path(name).parent, 'masks_ref_shared.npy'))
         luts.append(s[f'global_of_{k:02d}'].astype(np.int64))
         ts = vols[(vols >= b[2]) & (vols < b[3])]
         local.append({t: i for i, t in enumerate(ts)})
         accs.append((ts, {key: np.full((len(ts), n_g + 1) + ((3,) if key.startswith('c') else ()), np.nan)
                           for key in keys}))
-    measure_frames = set(vols)
-    requested = measure_frames if requested is None else requested
-    read_frames = measure_frames.copy()
-    quality_vols = vols if quality_vols is None else quality_vols
-    patch_quality = patch_quality and len(quality_vols) > 0
-    if patch_quality:
-        try:
-            reference_on_green = _patch_reference_on_green(refseg_dir, s, red_video, green_video, reference_on_green)
-            patch_inputs = [_patch_quality_inputs(refseg_dir / Path(str(name)).parent, place)
-                            for name, place in zip(s['segment_masks'], places)]
-        except _NoPatchQuality as e:
-            logging.warning(f"blend_weight 'patch_quality': {e}; crossfading with blend_weight 'plain'")
-            patch_quality = False
-    if patch_quality:
-        channel = 1 if reference_on_green and not single else 0
-        quality_video = green_video if channel else red_video
-        radius = PATCH_QUALITY_SMOOTH // 2
-        offsets = np.arange(-radius, radius + 1)
-        quality_frames = []
-        for b, (ts, acc) in zip(bounds, accs):
-            start, end = b[2:]
-            centers = np.intersect1d(ts, quality_vols)
-            needed = set(np.clip(centers[:, None] + offsets, start, end - 1).ravel())
-            read_frames.update(needed)
-            quality_frames.append(needed)
-            acc['pncc'] = np.full((end - start, n_g + 1), np.nan, np.float32)
 
     def one(t):
         vv = []
-        if t in requested:
+        if requested is None or t in requested:
             vv = [np.asarray(red_video[t])] + ([] if single else [np.asarray(green_video[t])])
-            if kwargs.get('placement') == 'subpixel':
+            if kwargs.get('placement') == 'subpixel':   # one float copy per volume, shared by the runs covering it
                 vv = [v.astype(np.float32) for v in vv]
-        if patch_quality and any(t in frames for frames in quality_frames):
-            quality_vol = np.asarray(vv[channel] if vv else quality_video[t], dtype=np.float32)
         for k, b in enumerate(bounds):
             if not (b[2] <= t < b[3]):
                 continue
             pl, lut = places[k], luts[k]
+            p = pl.volume_props(int(t) - pl.t0, vv, **kwargs)
+            m = min(len(lut), len(p['area']))
+            present = np.zeros(len(lut), dtype=bool)
+            present[:m] = (p['area'][:m] > 0) & (lut[:m] > 0)
+            present[0] = False
             acc = accs[k][1]
-            i = int(t) - pl.t0
-            if t in measure_frames:
-                p = pl.volume_props(i, vv, **kwargs)
-                m = min(len(lut), len(p['area']))
-                present = np.zeros(len(lut), dtype=bool)
-                present[:m] = (p['area'][:m] > 0) & (lut[:m] > 0)
-                present[0] = False
-                for key in acc.keys() & p.keys():
-                    acc[key][local[k][t], lut[present]] = p[key][:len(lut)][present]
-            if patch_quality and t in quality_frames[k]:
-                reference, centroids = patch_inputs[k]
-                dz = np.zeros(len(pl.labels)) if pl.shifts_z is None else pl.shifts_z[i]
-                q = patch_correlation_one_volume(reference, quality_vol, centroids, pl.shifts[i], dz)
-                matched = np.flatnonzero(pl.labels < len(lut))
-                global_ids = lut[pl.labels[matched]]
-                mapped = global_ids > 0
-                acc['pncc'][t - b[2], global_ids[mapped]] = q[matched[mapped]]
+            for key in acc.keys() & p.keys():
+                acc[key][local[k][t], lut[present]] = p[key][:len(lut)][present]
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=n_workers) as ex:
-        list(ex.map(one, sorted(read_frames)))
+        list(ex.map(one, vols))
     logging.info(f"Traces from the saved shifts ({kwargs}): {len(vols)} volumes, {len(bounds)} runs")
     return accs
