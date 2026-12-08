@@ -774,7 +774,7 @@ def test_patch_quality_factor():
         assert patch_quality_factor(extended)[4, 0] == pytest.approx(0.25)
 
 
-def _quality_runs(tmp_path, T=60, bad=(38, 51), offset=2.5):
+def _quality_runs(tmp_path, T=60, bad=(38, 51), offset=2.5, segment_volumes=30):
     """Two middle-anchored runs of a static textured volume (bounds 0-60 / 30-60; crossfade 30 - 45); the masks of
     run 1 are placed `offset` px off their neurons in the volumes bad[0] .. bad[1] - 1 (its patch correlation drops
     there, its sums change). Step-1 outputs as saved: masks_ref(_shared).npy, ref_mean.npy, mask_shifts.npz."""
@@ -786,7 +786,7 @@ def _quality_runs(tmp_path, T=60, bad=(38, 51), offset=2.5):
     for i, (y, x) in enumerate([(8, 8), (8, 22), (22, 8), (22, 22), (15, 15)]):
         ref[1:3, y - 2:y + 2, x - 2:x + 2] = i + 1
     n = int(ref.max())
-    b = segment_bounds(0, T, T // 2, T // 2)
+    b = segment_bounds(0, T, segment_volumes, segment_volumes)
     r = stitch_ranges(b, 'middle')
     d = tmp_path / 'refseg'
     names = []
@@ -848,14 +848,28 @@ def test_blend_weight_plain_is_the_default_and_never_measures_the_patches(tmp_pa
         blend_segment_traces(d, df.copy(), None, red, None, blend_weight='quality')
 
 
-def test_patch_quality_uses_the_configured_segmentation_channel(tmp_path, monkeypatch):
+@pytest.mark.parametrize('metadata', ['config_only', 'manifest', 'run_params'])
+def test_patch_quality_uses_step1_segmentation_channel(tmp_path, monkeypatch, metadata):
+    import json
+    import zarr
     from wbfm.pipeline.traces import _blend_reference_segment_traces
     from wbfm.utils.segmentation.util import utils_reference_segmentation as refseg
     d, green, df, *_ = _quality_runs(tmp_path)
     project = _fake_project(tmp_path, {'blend_weight': 'patch_quality'})
     project.is_single_channel = False
     project.red_data, project.green_data = np.full_like(green, 100.1), green
-    project.project_config.config = {'dataset_params': {'segment_and_track_on_green_channel': True}}
+    project.project_config.config = {'dataset_params': {'segment_and_track_on_green_channel': metadata == 'config_only'}}
+    if metadata == 'manifest':
+        with np.load(d / 'segments.npz') as s:
+            manifest = dict(s, reference_channel='green')
+        np.savez(d / 'segments.npz', **manifest)
+    elif metadata == 'run_params':
+        for channel in ('red', 'green'):
+            path = str(tmp_path / f'{channel}.zarr')
+            zarr.save(path, getattr(project, channel + '_data'))
+            setattr(project, channel + '_data', zarr.open(path, mode='r'))
+        for segment in d.glob('segment_*'):
+            (segment / 'run_params.json').write_text(json.dumps({'video': str(tmp_path / 'green.zarr')}))
     monkeypatch.setattr(refseg, 'reference_segmentation_dir', lambda cfg: d)
     _, got = _blend_reference_segment_traces(project, df.copy(), df.copy(), ('z', 'x', 'y'), 0)
     expected, _ = blend_segment_traces(d, df.copy(), None, green, None, blend_weight='patch_quality')
@@ -888,9 +902,11 @@ def test_missing_shifts_leave_the_quality_window_unmeasured(tmp_path):
     assert np.isnan(patch_correlation_one_volume(red[0], red[0], [[0, 8, 8]], [[0, 0]], [np.inf])[0])
 
 
-def test_sparse_quality_rows_use_the_same_run_windows(tmp_path):
-    d, red, df, *_ = _quality_runs(tmp_path, bad=(42, 43))
-    full, _ = blend_segment_traces(d, df.copy(), None, red, None, blend_weight='patch_quality')
+@pytest.mark.parametrize('blend_weight', ['plain', 'patch_quality'])
+def test_sparse_rows_use_full_distance_gate_and_local_quality_windows(tmp_path, blend_weight):
+    d, red, df, b, ranges, _ = _quality_runs(tmp_path, bad=(42, 43))
+    kw = dict(blend_weight=blend_weight, max_dist=2)
+    full, _ = blend_segment_traces(d, df.copy(), None, red, None, **kw)
 
     class VideoReads:
         def __init__(self):
@@ -902,10 +918,60 @@ def test_sparse_quality_rows_use_the_same_run_windows(tmp_path):
 
     for rows in ([42], [59, 42, 31, 0]):
         video = VideoReads()
-        sparse, _ = blend_segment_traces(d, df.loc[rows].copy(), None, video, None, blend_weight='patch_quality')
+        sparse, _ = blend_segment_traces(d, df.loc[rows].copy(), None, video, None, **kw)
         pd.testing.assert_frame_equal(sparse, full.loc[rows], check_exact=True)
-        needed = {t for r in rows for t in range(max(0, r - 4), min(len(df), r + 5))}
+        needed = set(rows)
+        w = segment_blend_weights(b, ranges, len(df))
+        if blend_weight == 'patch_quality':
+            for row in rows:
+                if (w[:, row] > 0).sum() == 2:
+                    needed.update(range(row - 4, row + 5))
         assert sorted(video.frames) == sorted(needed)
+
+
+def test_sparse_label_video_distance_gate_uses_full_overlap(tmp_path):
+    d, red, df, bounds, _, _ = _quality_runs(tmp_path, bad=(42, 43), offset=3)
+    for k, (_, _, start, end) in enumerate(bounds):
+        run = d / f'segment_{k:02d}'
+        propagate_shared_masks(run, np.load(run / 'masks_ref_shared.npy'), start, end, len(df),
+                               str(run / 'masks_shared.zarr'), n_workers=1)
+    kw = dict(max_dist=2, **LABEL_VIDEO_TRACES)
+    full, _ = blend_segment_traces(d, df.copy(), None, red, None, **kw)
+    sparse, _ = blend_segment_traces(d, df.loc[[42]].copy(), None, red, None, **kw)
+    pd.testing.assert_frame_equal(sparse, full.loc[[42]], check_exact=True)
+
+
+def test_missing_third_reference_gives_consistent_recording_fallback(tmp_path, caplog):
+    d, red, df, *_ = _quality_runs(tmp_path, T=90)
+    def blend(rows, weight):
+        return blend_segment_traces(d, df.loc[rows].copy(), None, red, None, blend_weight=weight)[0]
+    plain = blend([42, 70], 'plain')
+    assert not blend([42], 'patch_quality').equals(plain.loc[[42]])
+    (d / 'segment_02/ref_mean.npy').unlink()
+    for rows in ([42], [42, 70]):
+        pd.testing.assert_frame_equal(blend(rows, 'patch_quality'), plain.loc[rows], check_exact=True)
+    assert 'segment_02/ref_mean.npy' in caplog.text
+
+
+def test_single_run_skips_patch_measurements(tmp_path, monkeypatch):
+    from wbfm.utils.segmentation.util import utils_reference_segmentation as refseg
+    d, red, df, *_ = _quality_runs(tmp_path, T=6)
+    monkeypatch.setattr(refseg, 'patch_correlation_one_volume', lambda *args: pytest.fail('one contributing run'))
+    plain, _ = blend_segment_traces(d, df.copy(), None, red, None)
+    weighted, _ = blend_segment_traces(d, df.copy(), None, red, None, blend_weight='patch_quality')
+    pd.testing.assert_frame_equal(weighted, plain, check_exact=True)
+
+
+@pytest.mark.parametrize('weight', ['plain', 'patch_quality'])
+def test_missing_segment_manifest_warns_for_requested_quality(tmp_path, monkeypatch, caplog, weight):
+    from wbfm.pipeline.traces import _blend_reference_segment_traces
+    from wbfm.utils.segmentation.util import utils_reference_segmentation as refseg
+    project = _fake_project(tmp_path, {'blend_weight': weight})
+    (tmp_path / 'segments.npz').unlink()
+    monkeypatch.setattr(refseg, 'reference_segmentation_dir', lambda cfg: tmp_path)
+    assert _blend_reference_segment_traces(project, 'red', 'green', None, 0) == ('red', 'green')
+    assert any(r.levelname == 'WARNING' and 'segments.npz' in r.message and 'patch_quality' in r.message
+               for r in caplog.records) == (weight == 'patch_quality')
 
 
 def test_legacy_manifest_warns_when_returning_stitched_traces(tmp_path, caplog):

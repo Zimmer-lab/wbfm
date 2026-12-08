@@ -170,7 +170,11 @@ def _blend_reference_segment_traces(project_data: ProjectData, df_red, df_green,
     from wbfm.utils.segmentation.util.utils_reference_segmentation_segments import (
         blend_segment_traces, DEFAULT_REFERENCE_TRACES, LABEL_VIDEO_TRACES)
     refseg_dir = reference_segmentation_dir(segment_cfg)
+    given = project_cfg.get_traces_config().config.get('reference_traces', None)
     if not (refseg_dir / 'segments.npz').exists():
+        if isinstance(given, dict) and given.get('blend_weight') == 'patch_quality':
+            project_cfg.logger.warning(f"blend_weight 'patch_quality' requires {refseg_dir / 'segments.npz'}. "
+                                       "Returning the stitched traces.")
         return df_red, df_green
     if params_start_volume != 0:
         project_cfg.logger.warning("Not blending the segment traces: start_volume is not 0")
@@ -185,7 +189,6 @@ def _blend_reference_segment_traces(project_data: ProjectData, df_red, df_green,
     # blend_segment_traces); it applies to the label-video fallback as well. blend_weight: 'plain' (default) or
     # 'patch_quality' (each run's crossfade weight also by its mask's patch correlation; 'plain' with a warning in the
     # label-video fallback)
-    given = project_cfg.get_traces_config().config.get('reference_traces', None)
     if given is not None and not isinstance(given, dict):
         raise ValueError(f"reference_traces in the traces config must be a mapping (e.g. {{placement: subpixel}}), "
                          f"not {given!r}")
@@ -201,6 +204,7 @@ def _blend_reference_segment_traces(project_data: ProjectData, df_red, df_green,
               max_overlap_fraction=float(params.get('max_overlap_fraction', 0.5)),
               min_kept_fraction=float(params.get('min_kept_fraction', 0.5)))
     if opts['blend_weight'] == 'patch_quality' and not single_channel:
+        # Fallback for old recordings with neither a saved channel nor a source video.
         kw['reference_on_green'] = project_cfg.config['dataset_params'].get('segment_and_track_on_green_channel', False)
     kw['z_to_xy_ratio'] = project_data.physical_unit_conversion.z_to_xy_ratio
     final_tracks = project_data.final_tracks

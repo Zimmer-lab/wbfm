@@ -21,8 +21,9 @@ segmentation_type: 3d # '3d', '2d', or 'reference_propagation' (immobilized reco
 #   mask_depth_min_expected_corr: null  # off; e.g. 0.9 (with mask_depth_min_corr): the depth cut only for masks whose
 #                                 # expected correlation is at least this (contrast vs calibrated recording noise)
 #   mask_depth_noise_coef: null   # optional [slope, intercept] from this recording's log variance vs log brightness
-#                                 # calibration. With null, fit spatial noise on absolute volume 0 of the segmentation
-#                                 # channel and reuse depth_noise_calibration.json for all runs and time crops.
+#                                 # calibration. With null, use absolute segmentation-channel volumes 0–9 (all available
+#                                 # for shorter stores). Unreadable samples or insufficient brightness range give the
+#                                 # plain depth cut with a warning. All runs and time crops share the calibration.
 #   segment_shared_centre: chain  # shared shapes chained from run to run (can drift by ~1 plane: the two runs of 6.5%
 #                                 # of the neuron x boundary pairs >= 1 plane apart); 'own': centred on each run's own
 #                                 # mask; 'chain_tight': chained only within ...
