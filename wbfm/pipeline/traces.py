@@ -220,10 +220,10 @@ def _blend_reference_segment_traces(project_data: ProjectData, df_red, df_green,
         if matches_file and Path(matches_file).is_file():
             matches = pd.read_pickle(matches_file)
             min_confidence = traces_cfg.config['traces']['min_confidence']
-            data = np.zeros((len(df_red), len(names)), dtype=np.int32)
+            data = np.zeros((len(matches), len(names)), dtype=np.int32)
             position = {idx: j for j, idx in enumerate(final_ids)}
-            for row, t in enumerate(df_red.index):
-                pairs = np.asarray(matches.get(t, []))
+            for row, pairs in enumerate(matches.values()):
+                pairs = np.asarray(pairs)
                 if not pairs.size:
                     continue
                 if min_confidence is not None and pairs.shape[1] > 2:
@@ -235,7 +235,7 @@ def _blend_reference_segment_traces(project_data: ProjectData, df_red, df_green,
                     col = position.get(dest)
                     if col is not None:
                         data[row, col] = raw if data[row, col] == 0 else -1
-            sources = pd.DataFrame(data, index=df_red.index, columns=raw_names)
+            sources = pd.DataFrame(data, index=list(matches), columns=raw_names)
         elif names:
             sources = final_tracks.xs('raw_segmentation_id', axis=1, level=1).loc[:, names]
             sources = sources.set_axis(raw_names, axis=1)

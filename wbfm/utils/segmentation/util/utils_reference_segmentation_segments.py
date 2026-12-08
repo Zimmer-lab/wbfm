@@ -973,9 +973,9 @@ def _video_fingerprint(video_fname: str) -> str:
     return digest.hexdigest()
 
 
-def run_provenance(video_fname: str, start: int, end: int, kwargs: dict) -> dict:
-    """What a segment run was made from: video, volume range, the run_reference_segmentation arguments (as text) and
-    the code version (informational; not compared)."""
+def run_provenance(video_fname: str, start: int, end: int, kwargs: dict, *, auto_noise_coef=None) -> dict:
+    """Record the source video, bounds, requested settings and effective automatic noise fit (None for the plain
+    fallback). The code version is informational."""
     from wbfm.utils.segmentation.util.utils_reference_segmentation import DEPTH_NOISE_CALIBRATION, _depth_noise_options
     threshold, coef = _depth_noise_options(kwargs.get('mask_depth_min_corr'), kwargs.get('mask_depth_min_expected_corr'),
                                           kwargs.get('mask_depth_noise_coef'))
@@ -987,7 +987,11 @@ def run_provenance(video_fname: str, start: int, end: int, kwargs: dict) -> dict
     prov = dict(video=str(video_fname), video_fingerprint=_video_fingerprint(video_fname),
                 start=int(start), end=int(end), params=params, code=code_version())
     if threshold is not None:
-        prov['depth_noise_calibration'] = DEPTH_NOISE_CALIBRATION if coef is None else 'provided-float64-pair-v1'
+        if coef is None:
+            prov['depth_noise_calibration'] = dict(method=DEPTH_NOISE_CALIBRATION,
+                                                   coef=None if auto_noise_coef is None else list(auto_noise_coef))
+        else:
+            prov['depth_noise_calibration'] = 'provided-float64-pair-v1'
     return prov
 
 
@@ -1097,7 +1101,8 @@ def run_reference_segmentation_in_segments(video_fname: str, start: int, end: in
     Returns (masks_out_fname, tracks DataFrame).
     """
     import zarr
-    from wbfm.utils.segmentation.util.utils_reference_segmentation import process_pool, run_reference_segmentation
+    from wbfm.utils.segmentation.util.utils_reference_segmentation import (
+        _depth_noise_options, _recording_depth_noise, process_pool, run_reference_segmentation)
     if shared_centre not in SHARED_CENTRE_MODES:
         raise ValueError(f"segment_shared_centre {shared_centre!r}: one of {SHARED_CENTRE_MODES}")
     if not (np.isfinite(float(shared_centre_tol)) and float(shared_centre_tol) >= 0):
@@ -1119,10 +1124,21 @@ def run_reference_segmentation_in_segments(video_fname: str, start: int, end: in
     logging.info(f"Reference segmentation in {len(bounds)} segments: {[(b[0], b[1]) for b in bounds]}")
 
     seg_dirs = []
-    base_provenance = run_provenance(video_fname, start, end, kwargs)
+    threshold, coef = _depth_noise_options(kwargs.get('mask_depth_min_corr'), kwargs.get('mask_depth_min_expected_corr'),
+                                          kwargs.get('mask_depth_noise_coef'))
+    run_kwargs = kwargs
+    auto_coef = None
+    if threshold is not None and coef is None:
+        video = zarr_reader_folder_or_zipstore(video_fname)
+        if video.shape[1] > 1:
+            auto_coef = _recording_depth_noise(video_fname, video, out_dir)
+            if auto_coef is None:
+                logging.warning("No usable depth noise calibration. Applying the plain depth cut to all segments")
+        # A failed calibration is also final for this invocation. Keep the requested settings in provenance.
+        run_kwargs = dict(kwargs, mask_depth_noise_coef=auto_coef,
+                          mask_depth_min_expected_corr=threshold if auto_coef is not None else None)
+    base_provenance = run_provenance(video_fname, start, end, kwargs, auto_noise_coef=auto_coef)
     out_dir.mkdir(parents=True, exist_ok=True)
-    if 'depth_noise_calibration' in base_provenance and kwargs.get('mask_depth_noise_coef') is None:
-        kwargs['_depth_noise_calibration_dir'] = out_dir
     required = ['tracks.h5', 'motion.npz', 'mask_shifts.npz', 'masks_ref.npy']
     if carry_runs:
         required.append('flow.npz')
@@ -1145,7 +1161,7 @@ def run_reference_segmentation_in_segments(video_fname: str, start: int, end: in
                 (d / derived).unlink(missing_ok=True)
             # the run's own label video is not needed: every run is propagated again with the shared shapes
             run_reference_segmentation(video_fname, ra, rb, d, n_total=n_total, n_workers=n_workers,
-                                       masks_out_fname=False, tracks_out_fname=str(d / 'tracks.h5'), **kwargs)
+                                       masks_out_fname=False, tracks_out_fname=str(d / 'tracks.h5'), **run_kwargs)
             write_run_provenance(d, prov)
         seg_dirs.append(d)
 
@@ -1571,16 +1587,20 @@ def _patch_reference_on_green(refseg_dir, manifest, red_video, green_video, fall
         except (OSError, ValueError, KeyError, TypeError) as exc:
             raise _NoPatchQuality(f"cannot read the saved reference video in {path}: {exc}") from exc
     if source:
-        paths = [getattr(getattr(v, 'store', None), 'path', None) for v in (red_video, green_video)]
-        for i, path in enumerate(paths):
-            if path and Path(path).resolve() == Path(source).resolve():
-                return bool(i)
-        if any(paths):
-            # A project may have moved. A unique store basename still identifies its channel.
-            matches = [i for i, p in enumerate(paths) if p and Path(p).name == Path(source).name]
+        def store_path(path):
+            path = Path(path).resolve()
+            return path.with_suffix('') if path.name.endswith('.zarr.zip') else path
+
+        source = store_path(source)
+        paths = {i: store_path(v.store.path) for i, v in enumerate((red_video, green_video))
+                 if getattr(getattr(v, 'store', None), 'path', None)}
+        if paths:
+            matches = [i for i, path in paths.items() if path == source]
+            if not matches:  # A project may have moved.
+                matches = [i for i, path in paths.items() if path.name == source.name]
             if len(matches) == 1:
                 return bool(matches[0])
-            raise _NoPatchQuality(f"cannot match the saved reference video {source} to either trace channel")
+            raise _NoPatchQuality(f"cannot uniquely match the saved reference video {source} to a trace channel")
     return fallback  # in-memory arrays use the caller's channel
 
 
@@ -1589,15 +1609,26 @@ def _patch_quality_inputs(seg_dir, place: 'RunPlacement'):
     as step 1 saved them for every run."""
     from skimage.measure import regionprops
     seg_dir = Path(seg_dir)
-    for name in ('ref_mean.npy', 'masks_ref.npy'):
-        if not (seg_dir / name).is_file():
-            raise _NoPatchQuality(f"{seg_dir / name} is missing")
-    props = regionprops(np.load(seg_dir / 'masks_ref.npy'))
+
+    def load_volume(name):
+        path = seg_dir / name
+        try:
+            volume = np.lib.format.open_memmap(path, mode='r')
+        except Exception as exc:  # NPY header parsing and mapping truncated data can raise different exceptions.
+            raise _NoPatchQuality(f"cannot read {path}: {exc}") from exc
+        if volume.shape != place.shape:
+            raise _NoPatchQuality(f"{path}: its shape differs from the shared masks")
+        return volume
+
+    reference = load_volume('ref_mean.npy')
+    if reference.dtype.kind not in 'iu' and reference.dtype.type not in (np.float32, np.float64):
+        raise _NoPatchQuality(f"{seg_dir / 'ref_mean.npy'}: unsupported image dtype {reference.dtype}")
+    masks = load_volume('masks_ref.npy')
+    if masks.dtype.kind not in 'iu':
+        raise _NoPatchQuality(f"{seg_dir / 'masks_ref.npy'}: label images require an integer dtype")
+    props = regionprops(masks)
     if [p.label for p in props] != list(place.labels):
         raise _NoPatchQuality(f"{seg_dir / 'masks_ref.npy'}: its masks are not the run's labels")
-    reference = np.load(seg_dir / 'ref_mean.npy', mmap_mode='r')
-    if reference.shape != place.shape:
-        raise _NoPatchQuality(f"{seg_dir / 'ref_mean.npy'}: its shape differs from the masks")
     centroids = np.array([p.centroid for p in props], dtype=float).reshape(-1, 3)
     return reference, centroids
 
@@ -1882,7 +1913,9 @@ def blend_segment_traces(refseg_dir, df_red: pd.DataFrame, df_green: Optional[pd
     absent = ~np.isfinite(out['area'])
     # Resolve identities before selecting the blended values. Curation can remove a raw mask,
     # split it, swap it with a neighbour, or move it into a newly named neuron.
-    source = _blend_source_labels(refseg_dir, assigned_sources, df_red.index, n_g).loc[vols]
+    # Resolve gaps against chronological assignments on both sides, even for one requested frame.
+    history = pd.RangeIndex(n_total) if assigned_sources is not None else vols
+    source = _blend_source_labels(refseg_dir, assigned_sources, history, n_g).loc[vols]
     rows = df_red.index.get_indexer(vols)
     channels = [(df_red, 'red', red_video)]
     if not single:

@@ -159,12 +159,13 @@ def _read_volume(video_fname, video, t, n_retries: int = 5, wait_s: float = 5.0)
     """
     for attempt in range(n_retries + 1):
         try:
+            if attempt:
+                video = zarr_reader_folder_or_zipstore(video_fname)
             return np.asarray(video[t]), video
         except OSError:
             if attempt == n_retries:
                 raise
             time.sleep(wait_s * (attempt + 1))
-            video = zarr_reader_folder_or_zipstore(video_fname)
 
 
 def block_max(vol: np.ndarray, block: int) -> np.ndarray:
@@ -1058,7 +1059,7 @@ def _depth_noise_options(min_corr, min_expected_corr, coef):
     return threshold, None if coef is None else _depth_noise_coef(coef)
 
 
-DEPTH_NOISE_CALIBRATION = 'first-10-volumes-spatial-binned-v2'
+DEPTH_NOISE_CALIBRATION = 'first-10-volumes-spatial-binned-v3'
 DEPTH_NOISE_SAMPLE_VOLUMES = 10
 DEPTH_NOISE_PATCH_SIZE = 16
 
@@ -1085,15 +1086,19 @@ def _volume_noise_patches(volume):
 
 def _fit_recording_noise(samples):
     """Fit one median log variance per populated log-brightness bin across the absolute calibration volumes."""
-    # Repeated views of a few usable patches do not establish spatial brightness support.
-    samples = [(b, sd) for b, sd in samples if len(b) >= DEPTH_NOISE_MIN_MASKS]
+    # A background drift between blank volumes can create a brightness range only after pooling.
+    # Each contributing volume must span six typical standard errors of a 16 x 16 patch mean.
+    def supported(bright, sd):
+        if len(bright) < DEPTH_NOISE_MIN_MASKS:
+            return False
+        lo, hi = np.percentile(bright, [5, 95])
+        return hi - lo > 6 * np.median(sd) / DEPTH_NOISE_PATCH_SIZE
+
+    samples = [(b, sd) for b, sd in samples if supported(b, sd)]
     if len(samples) < 2:
         return None
     bright, sd = (np.concatenate(values) for values in zip(*samples))
-    # A blank, noisy field has a spread of patch means even with no brightness-dependent signal.
-    # The central 90% must span six typical standard errors of a 16 x 16 patch mean.
-    lo, hi = np.percentile(bright, [5, 95])
-    if hi - lo <= 6 * np.median(sd) / DEPTH_NOISE_PATCH_SIZE:
+    if not supported(bright, sd):
         return None
     x, y = np.log(bright), 2 * np.log(sd)
     bins = np.digitize(x, np.linspace(x.min(), x.max(), 17)[1:-1])
@@ -1134,7 +1139,7 @@ def _recording_depth_noise(video_fname, video, directory):
         store = video
         for t in indices:
             try:
-                volume, store = _read_volume(video_fname, store, t, n_retries=0)
+                volume, store = _read_volume(video_fname, store, t, n_retries=3, wait_s=1.0)
             except Exception as exc:  # Zarr codecs raise backend-specific exceptions on damaged chunks
                 logging.warning(f"Cannot read depth calibration volume {t} of {video_fname}: {exc}. "
                                 "Applying the plain depth cut")
@@ -1157,6 +1162,7 @@ def _recording_depth_noise(video_fname, video, directory):
     coef = _fit_recording_noise(samples)
     coef = None if coef is None else _depth_noise_coef(coef)
     # Exclusive creation uses the same umask/default ACL as run_params.json, also when replacing an old 0600 file.
+    path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(f'.{uuid4().hex}.tmp')
     stream = temporary.open('x')
     try:
@@ -1383,8 +1389,8 @@ def run_reference_segmentation(video_fname: str, start: int, end: int, out_dir, 
     correlation is sqrt(c^2 / (c^2 + sigma^2(b))) with c the patch contrast and b the brightness of the mask in the
     reference (mask_patch_contrast). The automatic fit pools spatial noise estimates from absolute source volumes
     0 through 9 of the segmentation channel (all available in a shorter store). At least two volumes must each
-    contribute 20 usable patches.
-    The 5th to 95th percentile of patch brightness must span more than six typical standard errors of the patch mean.
+    contribute 20 usable patches whose 5th to 95th percentile brightness spans more than six typical standard
+    errors of the patch mean. Only volumes with this spatial support enter the fit.
     depth_noise_calibration.json records the coefficients and a fingerprint of all sampled pixels for reuse across
     runs and crops. An unreadable sample or insufficient brightness support gives the plain cut with a warning.
     Supply mask_depth_noise_coef=[slope, intercept] to use an external calibration. For the prototype fit,

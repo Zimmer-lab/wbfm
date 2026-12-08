@@ -633,12 +633,11 @@ def test_noise_aware_depth_gate_in_a_run(tmp_path, monkeypatch, caplog):
     assert not plain['ok'][-1, 1] and 'depth_expected_corr' not in noisy
 
 
-def test_automatic_noise_calibration_is_shared_across_runs_and_crops(tmp_path, monkeypatch):
-    """Keep the reference and masks fixed while extending the run with very different NCCs."""
-    import json
+@pytest.fixture
+def noise_gated_recording(tmp_path, monkeypatch):
+    """Fixed reference and masks with both trusted and untrusted depth correlations."""
     from concurrent.futures import ThreadPoolExecutor
     from wbfm.utils.segmentation.util import utils_model, utils_pipeline
-    from wbfm.utils.segmentation.util.utils_reference_segmentation_segments import run_reference_segmentation_in_segments
 
     rng = np.random.default_rng(42)
     levels = np.geomspace(30, 600, 32).reshape(4, 8)
@@ -665,6 +664,13 @@ def test_automatic_noise_calibration_is_shared_across_runs_and_crops(tmp_path, m
     monkeypatch.setattr(R, 'mask_depth_quality', lambda video, start, ref, cents, shifts, dz, ok, **kw:
                         correlations[start:start + len(ok)])
     kwargs = dict(track_z=False, n_workers=1, mask_depth_min_corr=0.5, mask_depth_min_expected_corr=0.9)
+    return video, kwargs
+
+
+def test_automatic_noise_calibration_is_shared_across_runs_and_crops(tmp_path, monkeypatch, noise_gated_recording):
+    import json
+    from wbfm.utils.segmentation.util.utils_reference_segmentation_segments import run_reference_segmentation_in_segments
+    video, kwargs = noise_gated_recording
     short = tmp_path / 'short'
     R.run_reference_segmentation(video, 1, 4, short, **kwargs)
     saved = dict(np.load(short / 'mask_shifts.npz'))
@@ -700,6 +706,58 @@ def test_automatic_noise_calibration_is_shared_across_runs_and_crops(tmp_path, m
                                            mask_depth_noise_coef=None, **kwargs)
 
 
+def test_segment_calibration_retries_and_replaces_stale_runs(tmp_path, monkeypatch, noise_gated_recording):
+    import json
+    import zarr
+    from wbfm.utils.segmentation.util.utils_reference_segmentation_segments import (
+        _StaleInput, check_cached_run, run_reference_segmentation_in_segments)
+    video, kwargs = noise_gated_recording
+    out = tmp_path / 'segments'
+    attempts = []
+    getitem = zarr.Array.__getitem__
+
+    def read(array, key):
+        if array.store.path == video and key == 0:
+            attempts.append(key)
+            if len(attempts) <= failures:
+                raise OSError('transient calibration read')
+        return getitem(array, key)
+
+    monkeypatch.setattr(zarr.Array, '__getitem__', read)
+    monkeypatch.setattr(R.time, 'sleep', lambda delay: None)
+    runs = [out / f'segment_{k:02d}' for k in range(2)]
+
+    def segment():
+        run_reference_segmentation_in_segments(video, 1, 12, out, segment_volumes=6, overlap=4, **kwargs)
+        return [json.loads((d / 'run_params.json').read_text())['depth_noise_calibration'] for d in runs]
+
+    failures = 4  # exhaust the three retries; subsequent reads would succeed
+    first = segment()
+    assert len(attempts) == 4 and first[0] == first[1] and first[0]['coef'] is None
+    for d in runs:
+        with np.load(d / 'mask_shifts.npz') as run:
+            assert 'depth_noise_coef' not in run
+    with np.load(runs[0] / 'mask_shifts.npz') as run:
+        plain = run['ok']
+
+    attempts.clear()
+    failures = 1  # recover on retry and recompute both fallback runs
+    second = segment()
+    assert len(attempts) == 2 and second[0] == second[1] and second[0]['coef'] is not None
+    for d in runs:
+        with np.load(d / 'mask_shifts.npz') as run:
+            np.testing.assert_array_equal(run['depth_noise_coef'], second[0]['coef'])
+    with np.load(runs[0] / 'mask_shifts.npz') as run:
+        assert np.any(run['ok'] & ~plain)
+
+    # A changed fitted coefficient also invalidates the run when both calibrations succeeded.
+    prov = json.loads((runs[0] / 'run_params.json').read_text())
+    coef = prov['depth_noise_calibration']['coef']
+    coef[0] = np.nextafter(coef[0], np.inf)
+    with pytest.raises(_StaleInput, match='calibration'):
+        check_cached_run(runs[0], prov)
+
+
 def test_recording_calibration_tracks_only_its_absolute_sample(tmp_path):
     rng = np.random.default_rng(16)
     levels = np.repeat(np.geomspace(30, 600, 8), 16)
@@ -726,6 +784,22 @@ def test_noisy_blank_calibration_applies_plain_cut(tmp_path, caplog):
     ok, extra = R.depth_gate(dq, np.ones_like(dq, bool), 0.5, 0.9, noise_coef=coef)
     np.testing.assert_array_equal(ok, dq >= 0.5)
     assert not extra and any(r.levelno == logging.WARNING and 'plain depth cut' in r.message for r in caplog.records)
+
+
+def test_drifting_background_requires_two_spatially_supported_volumes(tmp_path):
+    rng = np.random.default_rng(108)
+    movie = np.rint(rng.normal(103, 3, (10, 3, 64, 128))).astype(np.uint16)
+    movie[0] = np.rint(rng.normal(100, 2, movie.shape[1:]))
+    assert R._recording_depth_noise('movie', movie, tmp_path) is None
+
+    # One spatially structured volume cannot establish the fit. Two suffice, and the blank volumes have no vote.
+    levels = np.repeat(np.geomspace(30, 600, 8), 16)
+    movie[1] = np.rint(rng.normal(levels, np.sqrt(levels), movie.shape[1:]))
+    assert R._recording_depth_noise('movie', movie, tmp_path) is None
+    movie[2] = np.rint(rng.normal(levels, np.sqrt(levels), movie.shape[1:]))
+    expected = R._fit_recording_noise([R._volume_noise_patches(v) for v in movie[1:3]])
+    assert expected is not None
+    np.testing.assert_array_equal(R._recording_depth_noise('movie', movie, tmp_path), expected)
 
 
 @pytest.mark.parametrize('cached', [False, True])
