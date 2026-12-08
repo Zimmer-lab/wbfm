@@ -478,6 +478,21 @@ def test_sparse_distance_gate_uses_full_overlap(crossfade_gate_runs, options):
                 assert sorted(video.frames) == sorted(rows)  # one read shared by all runs
 
 
+def test_sparse_request_outside_the_runs_still_subtracts_the_offset(crossfade_gate_runs):
+    """A request with no volume covered by the runs (e.g. a hand-drawn mask past the last run) skips the blending
+    but, as in a full request, still has the offset subtracted."""
+    d, red, df, _, _ = crossfade_gate_runs
+    outside = len(red) + 5
+    df = pd.concat([df, pd.DataFrame(0.0, index=[outside], columns=df.columns)])
+    df.loc[outside, ('neuron_001', 'area')] = 4.0
+    df.loc[outside, ('neuron_001', 'intensity_image')] = 400.0
+    full, _ = blend_segment_traces(d, df.copy(), None, red, None, n_workers=1, offset=75.0)
+    sparse, _ = blend_segment_traces(d, df.loc[[outside]].copy(), None, red, None, n_workers=1, offset=75.0)
+    assert full.loc[outside, ('neuron_001', 'intensity_image')] == 100.0
+    pd.testing.assert_frame_equal(sparse, full.loc[[outside]], check_exact=True)
+    assert sparse.attrs['subtracted_offset'] == full.attrs['subtracted_offset'] == 75.0
+
+
 def test_subpixel_per_volume_excludes_samples_beyond_lateral_edge(tmp_path):
     ref = np.zeros(SHAPE, np.uint16)
     ref[1, 8:10, :3] = 1

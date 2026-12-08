@@ -1549,6 +1549,9 @@ def blend_segment_traces(refseg_dir, df_red: pd.DataFrame, df_green: Optional[pd
     """
     Crossfade the traces of overlapping segment runs instead of switching at one volume (traces step).
     Sparse requests match full ones using the full overlap for each gate and the full assignment history for ownership.
+    Limits of a sparse request: a neuron gets new columns only if it is present in a requested volume (a full
+    request also adds them, with area 0, for a neuron present only elsewhere), and df_green must list the volumes
+    in the order of df_red (as step 4 builds them).
 
     In every volume covered by two runs (the overlaps of the middle-anchored runs), each run's masks of a neuron (its
     shared shape, moved by that run's tracking; segment_XX/masks_shared.zarr over the whole run) give an area, red and
@@ -1628,6 +1631,10 @@ def blend_segment_traces(refseg_dir, df_red: pd.DataFrame, df_green: Optional[pd
     vols = np.flatnonzero(covered)
     vols = vols[np.isin(vols, df_red.index.values)]
     if len(vols) == 0:
+        # nothing to blend in the requested volumes, but the offset still applies to them (as in a full request)
+        _subtract_offset(df_red, red_video, offset, 'red')
+        if not single:
+            _subtract_offset(df_green, green_video, offset, 'green')
         return df_red, df_red.copy() if single else df_green
     # Measure geometry across the entire positive-weight overlap of each requested boundary.
     geometry = np.zeros(n_total, dtype=bool)
@@ -1753,17 +1760,24 @@ def blend_segment_traces(refseg_dir, df_red: pd.DataFrame, df_green: Optional[pd
                 if col not in df.columns:
                     df[col] = 0.0
                 df.iloc[rows[t], df.columns.get_loc(col)] = np.where(present, values, 0)
-        if offset is not None:
-            o = camera_offset(video) if offset == 'auto' else float(offset)
-            for name in df.columns.get_level_values(0).unique():
-                df[name, 'intensity_image'] -= o * df[name, 'area']
-            df.attrs['subtracted_offset'] = o
-            logging.info(f"Traces: offset {o:.1f} per voxel subtracted from the {key} sums")
+        _subtract_offset(df, video, offset, key)
     if single:
         df_green = df_red.copy()
     logging.info(f"Blended the traces of {len(runs)} segment runs in {len(vols)} volumes; {n_gated} neurons x "
                  f"boundaries not blended (runs > {max_dist} px apart; blend_gate {blend_gate!r})")
     return df_red, df_green
+
+
+def _subtract_offset(df, video, offset, key):
+    """blend_segment_traces: subtract a constant offset per voxel (offset 'auto': camera_offset of the video) from
+    every neuron's intensity sum in df, in place."""
+    if offset is None:
+        return
+    o = camera_offset(video) if offset == 'auto' else float(offset)
+    for name in df.columns.get_level_values(0).unique():
+        df[name, 'intensity_image'] -= o * df[name, 'area']
+    df.attrs['subtracted_offset'] = o
+    logging.info(f"Traces: offset {o:.1f} per voxel subtracted from the {key} sums")
 
 
 def _run_props_from_shifts(refseg_dir, s, bounds, vols, keys, n_g, red_video, green_video, n_workers: int = 4,
