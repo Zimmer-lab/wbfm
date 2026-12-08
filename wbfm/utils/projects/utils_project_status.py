@@ -183,7 +183,7 @@ def check_traces_and_segmentation_sanity(project_data, max_frames_to_sample: int
     - No objects found in segmentation metadata
     - Too many objects per frame (segmentation likely failed, e.g. unsuited dataset or
       parameters): object count saturates the configured max_number_of_objects, or is
-      implausibly high even when no cap is configured
+      implausibly high (> 500) when no cap is configured or for reference segmentation (its cap is per run reference)
     - Most frames have zero detected objects (nearly-empty segmentation)
     """
     import numpy as np
@@ -244,12 +244,15 @@ def check_traces_and_segmentation_sanity(project_data, max_frames_to_sample: int
     max_count = int(max(counts))
     median_count = float(np.median(counts))
 
-    # Configured cap, if available
+    # Configured cap, if available. Reference segmentation (reference_propagation) caps each run's reference, not each
+    # frame: a frame holds the masks of the runs covering it plus carried masks, so it can exceed the cap without any
+    # failure (muscle beads, cap 300: up to 325 per frame); only the implausibility fallback applies there.
     max_allowed = None
     try:
         cfg = getattr(project_data, 'project_config', None)
         seg_cfg = cfg.get_segmentation_config()
-        max_allowed = seg_cfg.config.get('postprocessing_params', {}).get('max_number_of_objects')
+        if seg_cfg.config.get('segmentation_type') != 'reference_propagation':
+            max_allowed = seg_cfg.config.get('postprocessing_params', {}).get('max_number_of_objects')
     except Exception:
         max_allowed = None
 
