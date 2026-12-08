@@ -44,7 +44,8 @@ Alternatives kept as options (reference_segmentation_params; see segment_video_u
       in its own plane vs the moved volume); flow_z_edge 'drop' (no weight for z samples outside the volume); see
       run_reference_segmentation. Step 4: traces config reference_traces blend_gate (blend_segment_traces).
     - Added 2026-12-08, off by default: mask_depth_min_expected_corr (with mask_depth_min_corr: the depth cut only
-      where a per-run noise fit says a correct placement would correlate well, so dim masks are not removed for
+      where a noise fit (per run, or a recording calibration in mask_depth_noise_coef) predicts a high correlation
+      for a correctly placed mask, so dim masks are not removed for
       their noise; mask_depth_expected_corr); step 4: reference_traces blend_weight 'patch_quality' (the crossfade
       favours the run whose mask patch matches the volume; blend_segment_traces).
 
@@ -1024,20 +1025,32 @@ def mask_depth_expected_corr(reference, centroids_zyx, depth_quality, half_patch
     return expected_depth_corr(coef, bright, contrast), coef
 
 
+def _depth_noise_coef(value):
+    coef = np.asarray(value, dtype=float)
+    if coef.shape != (2,) or not np.isfinite(coef).all():
+        raise ValueError("mask_depth_noise_coef requires two finite numbers [slope, intercept]")
+    return tuple(coef.tolist())
+
+
 def depth_gate(depth_quality, ok, min_corr: float, min_expected_corr: Optional[float] = None, reference=None,
-               centroids_zyx=None):
+               centroids_zyx=None, noise_coef=None):
     """
     The depth gate of run_reference_segmentation: (n_t, n_masks) True where a mask passes (depth_quality >= min_corr),
     and the extra outputs for mask_shifts.npz. With min_expected_corr (the noise-aware gate), masks whose expected
     correlation (mask_depth_expected_corr: the run's noise fit on its masks' median depth_quality where ok, and each
     mask's brightness / contrast in the reference) is below min_expected_corr pass in every volume; NaN (no
-    brightness) counts as below. Without a fit: the plain cut, with a warning.
+    brightness) counts as below. A supplied recording calibration (noise_coef) replaces the run fit.
+    Without either fit: the plain cut, with a warning.
     """
     depth_ok = depth_quality >= float(min_corr)
     if min_expected_corr is None:
         return depth_ok, {}
     n_plain = int((ok & ~depth_ok).sum())
-    expected, coef = mask_depth_expected_corr(reference, centroids_zyx, np.where(ok, depth_quality, np.nan))
+    if noise_coef is None:
+        expected, coef = mask_depth_expected_corr(reference, centroids_zyx, np.where(ok, depth_quality, np.nan))
+    else:
+        coef = _depth_noise_coef(noise_coef)
+        expected = expected_depth_corr(coef, *mask_patch_contrast(reference, centroids_zyx))
     if expected is None:
         logging.warning(f"Noise-aware depth gate: too few masks with a usable depth correlation for the noise fit; the "
                         f"plain depth cut ({min_corr}) is applied to all masks")
@@ -1201,7 +1214,7 @@ def run_reference_segmentation(video_fname: str, start: int, end: int, out_dir, 
                                flow_slab_mode: str = 'chain', flow_z_edge: str = 'clamp',
                                z_support_min_quality: Optional[float] = None,
                                mask_depth_min_corr: Optional[float] = None,
-                               mask_depth_min_expected_corr: Optional[float] = None):
+                               mask_depth_min_expected_corr: Optional[float] = None, mask_depth_noise_coef=None):
     """
     Full segmentation-only pipeline (no tracking): motion map -> motion-corrected reference -> StarDist once ->
     per-mask refinement -> propagated label video (labels identical in all volumes, so it doubles as a tracking)
@@ -1238,7 +1251,10 @@ def run_reference_segmentation(video_fname: str, start: int, end: int, out_dir, 
     reference (mask_patch_contrast), and sigma^2(b) the single-volume noise variance from a log-log fit of the
     run's masks (fit_depth_noise on their median depth correlation; per run, so a run's result does not depend on
     the other runs or on the recording's length). Without a fit (fewer than DEPTH_NOISE_MIN_MASKS usable masks) the
-    plain cut is applied, with a warning. Saved as mask_shifts.npz depth_expected_corr (per mask) and
+    plain cut is applied, with a warning. Supply mask_depth_noise_coef=[slope, intercept] from a calibration
+    of this recording to use the same log-log noise model for every run and crop length. For the prototype fit,
+    pool one row per (run, mask) and use fit_depth_noise(median_corr, bright, contrast, trim=None).
+    Saved as mask_shifts.npz depth_expected_corr (per mask) and
     depth_noise_coef. Why (2026-12-08, depth correlations of the final runs of two noisy recordings, prototype with
     one fit per recording; cut 0.5, expected 0.9): of the mask-volumes the plain cut removes whose trace deviates
     > 10% from its neighbourhood (true depth mistakes) it still removes 195 of 196 in L24 worm6 and 46 of 51 in
@@ -1273,6 +1289,8 @@ def run_reference_segmentation(video_fname: str, start: int, end: int, out_dir, 
     """
     from pathlib import Path
     from skimage.measure import regionprops
+    if mask_depth_min_expected_corr is not None and mask_depth_min_corr is not None and mask_depth_noise_coef is not None:
+        mask_depth_noise_coef = _depth_noise_coef(mask_depth_noise_coef)
     if motion_model not in ('tiles', 'flow'):
         raise ValueError(f"motion_model must be 'tiles' or 'flow', not {motion_model}")
     from wbfm.utils.segmentation.util.utils_reference_segmentation_flow import FLOW_Z_EDGES
@@ -1451,7 +1469,7 @@ def run_reference_segmentation(video_fname: str, start: int, end: int, out_dir, 
     if mask_depth_min_corr is not None and nz > 1:
         depth_quality = mask_depth_quality(video_fname, start, ref_mean, cents_zyx, shifts, shifts_z, ok)
         depth_ok, depth_extra = depth_gate(depth_quality, ok, mask_depth_min_corr, mask_depth_min_expected_corr,
-                                           ref_mean, cents_zyx)
+                                           ref_mean, cents_zyx, noise_coef=mask_depth_noise_coef)
         logging.info(f"Depth gate (patch correlation >= {mask_depth_min_corr}): {(ok & ~depth_ok).mean():.4f} of "
                      f"mask-volumes left out")
         ok &= depth_ok
@@ -1700,7 +1718,8 @@ def segment_video_using_reference(preprocessing_cfg, segment_cfg, project_cfg, c
         mask_depth_min_corr [null] (off; e.g. 0.5: the depth gate per mask and volume, see mask_depth_quality),
         mask_depth_min_expected_corr [null] (off; e.g. 0.9, only with mask_depth_min_corr: the noise-aware depth
         gate, the cut only for masks whose expected correlation from a per-run noise fit is at least this; see
-        run_reference_segmentation),
+        run_reference_segmentation), mask_depth_noise_coef [null] (optional recording calibration [slope, intercept]
+        for log noise variance against log brightness; shared by every run of the recording),
         segment_volumes [150] (one reference per run of that many volumes, linked; null: one reference for the whole
         recording; see utils_reference_segmentation_segments), segment_overlap [150] (= segment_volumes: every volume
         is in two runs, which the traces step crossfades), segment_min_iou [0.3],
@@ -1793,6 +1812,8 @@ def segment_video_using_reference(preprocessing_cfg, segment_cfg, project_cfg, c
                   mask_depth_min_expected_corr=(_optional_float(params.get('mask_depth_min_expected_corr', None))
                                                 if params.get('mask_depth_min_corr', None) is not None else None),
                   masks_out_fname=abs_mask_fname, tracks_out_fname=tracks_fname)
+    if run_kw['mask_depth_min_expected_corr'] is not None and params.get('mask_depth_noise_coef') is not None:
+        run_kw['mask_depth_noise_coef'] = _depth_noise_coef(params['mask_depth_noise_coef'])
     segment_volumes = params.get('segment_volumes', DEFAULT_SEGMENT_VOLUMES)
     if segment_volumes:
         # one reference per segment of the recording, linked by mask overlap (utils_reference_segmentation_segments)

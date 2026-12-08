@@ -745,3 +745,136 @@ def test_hand_drawn_raw_mask_beyond_manifest_survives_blending(edited_reference_
         assert all(n.startswith(name_mode + '_') for n in red.columns.get_level_values(0))
         assert red.loc[t, (expected, 'area')] == 6
         assert red.loc[t, (expected, 'intensity_image')] == pytest.approx(p.red_data[t, 0, :2, :3].sum())
+
+
+# --- quality-weighted crossfade (reference_traces blend_weight) -------------------------------------------------
+
+def test_patch_quality_factor():
+    from wbfm.utils.segmentation.util.utils_reference_segmentation_segments import patch_quality_factor
+    q = np.full((30, 4), 0.95)
+    q[10, 0] = 0.1                       # one bad volume: removed by the running median
+    q[10:20, 1] = 0.7                    # a bad stretch: (0.7 - 0.5) / 0.4
+    q[:, 2] = np.nan                     # never measured: no information
+    q[5:25, 3] = 0.2                     # far below: the floor
+    q[12, 3] = np.nan                    # a gap does not lift the median
+    f = patch_quality_factor(q)
+    assert f.shape == q.shape
+    np.testing.assert_array_equal(f[:, 0], 1.0)
+    np.testing.assert_allclose(f[12:18, 1], 0.5)
+    assert np.all(f[:6, 1] == 1) and np.all(f[24:, 1] == 1)
+    np.testing.assert_array_equal(f[:, 2], 1.0)
+    np.testing.assert_allclose(f[10:20, 3], 0.02)
+    # without smoothing the single bad volume counts
+    assert patch_quality_factor(q, size=1)[10, 0] == pytest.approx(0.02)
+    assert patch_quality_factor(np.zeros((0, 3))).shape == (0, 3)
+    # A distant stretch of good or bad measurements must not change the weight across a local gap.
+    gap = np.array([0.6, np.nan, np.nan, np.nan, np.nan, 0.6, 0.6, 0.6, 0.6])[:, None]
+    for distant in (0.1, 0.99):
+        extended = np.concatenate([gap, np.full((80, 1), distant)])
+        assert patch_quality_factor(extended)[4, 0] == pytest.approx(0.25)
+
+
+def _quality_runs(tmp_path, T=60, bad=(38, 51), offset=2.5):
+    """Two middle-anchored runs of a static textured volume (bounds 0-60 / 30-60; crossfade 30 - 45); the masks of
+    run 1 are placed `offset` px off their neurons in the volumes bad[0] .. bad[1] - 1 (its patch correlation drops
+    there, its sums change). Step-1 outputs as saved: masks_ref(_shared).npy, ref_mean.npy, mask_shifts.npz."""
+    from scipy import ndimage
+    rng = np.random.default_rng(11)
+    shape = (4, 32, 32)
+    image = ndimage.gaussian_filter(rng.uniform(0, 1000, shape), (0, 1.2, 1.2)) * 4 + 200
+    ref = np.zeros(shape, np.uint16)
+    for i, (y, x) in enumerate([(8, 8), (8, 22), (22, 8), (22, 22), (15, 15)]):
+        ref[1:3, y - 2:y + 2, x - 2:x + 2] = i + 1
+    n = int(ref.max())
+    b = segment_bounds(0, T, T // 2, T // 2)
+    r = stitch_ranges(b, 'middle')
+    d = tmp_path / 'refseg'
+    names = []
+    for k, (_, _, ra, rb) in enumerate(b):
+        sd = d / f'segment_{k:02d}'
+        shifts = np.zeros((rb - ra, n, 2))
+        if k == 1:
+            shifts[bad[0] - ra:bad[1] - ra, :, 1] = offset
+        _write_run(sd, ref, shifts, start=ra)
+        np.save(sd / 'masks_ref.npy', ref)
+        np.save(sd / 'ref_mean.npy', image.astype(np.float32))
+        names.append(f'segment_{k:02d}/masks_shared.zarr')
+    np.savez(d / 'segments.npz', bounds=np.array(b), ranges=np.array(r), n_total=T, n_global=n,
+             **{f'global_of_{k:02d}': np.arange(n + 1) for k in range(len(b))}, segment_masks=np.array(names),
+             blend_traces=True)
+    red = (image[None] + rng.normal(0, 5, (T,) + shape)).astype(np.float32)
+    cols = pd.MultiIndex.from_product([[f'neuron_{g:03d}' for g in range(1, n + 1)],
+                                       ['area', 'z', 'x', 'y', 'intensity_image', 'label']])
+    df = pd.DataFrame(0.0, index=np.arange(T), columns=cols)
+    return d, red, df, b, r, n
+
+
+def test_patch_quality_crossfade_follows_the_run_that_matches(tmp_path):
+    d, red, df, b, r, n = _quality_runs(tmp_path)
+    plain, _ = blend_segment_traces(d, df.copy(), None, red, None, n_workers=2)
+    quality, _ = blend_segment_traces(d, df.copy(), None, red, None, n_workers=2, blend_weight='patch_quality')
+    run0 = np.stack([RunPlacement(d / 'segment_00', 'masks_ref_shared.npy').volume_props(t, [red[t]])['red'][1:]
+                     for t in range(60)])
+    I = lambda x: x.xs('intensity_image', axis=1, level=1).to_numpy()
+    w = segment_blend_weights(b, r, 60)
+    both = (w > 0).sum(0) >= 2
+    run1 = np.full_like(run0, np.nan)
+    run1[30:] = np.stack([RunPlacement(d / 'segment_01', 'masks_ref_shared.npy').volume_props(t, [red[30 + t]])['red'][1:]
+                          for t in range(30)])
+    # where run 1 is off its neurons inside the crossfade (after the running median over 9 volumes): its weight is
+    # down to the floor (0.02) and the trace close to run 0's
+    off = np.zeros(60, bool)
+    off[42:45] = True
+    assert both[off].all()
+    w0, w1 = w[0][off][:, None], 0.02 * w[1][off][:, None]
+    np.testing.assert_allclose(I(quality)[off], (w0 * run0[off] + w1 * run1[off]) / (w0 + w1), rtol=1e-9)
+    assert np.all(np.abs(I(quality)[off] - run0[off]) < 0.3 * np.abs(I(plain)[off] - run0[off]))
+    # elsewhere (both runs on their neurons, or one run alone) the same as 'plain'
+    calm = ~both | (np.arange(60) < 34)
+    np.testing.assert_allclose(I(quality)[calm], I(plain)[calm], rtol=1e-12)
+
+
+def test_blend_weight_plain_is_the_default_and_never_measures_the_patches(tmp_path, monkeypatch):
+    from wbfm.utils.segmentation.util import utils_reference_segmentation as refseg
+    d, red, df, b, r, n = _quality_runs(tmp_path)
+
+    def no_patches(*args, **kwargs):
+        raise AssertionError("'plain' must not measure the patches")
+    default, _ = blend_segment_traces(d, df.copy(), None, red, None, n_workers=2)
+    monkeypatch.setattr(refseg, 'patch_correlation_one_volume', no_patches)
+    plain, _ = blend_segment_traces(d, df.copy(), None, red, None, n_workers=2, blend_weight='plain')
+    pd.testing.assert_frame_equal(default, plain, check_exact=True)
+    with pytest.raises(ValueError, match='blend_weight'):
+        blend_segment_traces(d, df.copy(), None, red, None, blend_weight='quality')
+
+
+def test_patch_quality_without_its_inputs_is_plain_with_a_warning(tmp_path, caplog, monkeypatch):
+    import logging
+    d, red, df, b, r, n = _quality_runs(tmp_path)
+    plain, _ = blend_segment_traces(d, df.copy(), None, red, None, n_workers=2)
+    (d / 'segment_01' / 'ref_mean.npy').unlink()            # e.g. outputs of an older step 1
+    with caplog.at_level(logging.WARNING):
+        out, _ = blend_segment_traces(d, df.copy(), None, red, None, n_workers=2, blend_weight='patch_quality')
+    pd.testing.assert_frame_equal(out, plain)
+    assert any("'patch_quality'" in rec.getMessage() and 'ref_mean.npy' in rec.getMessage() for rec in caplog.records)
+    # the label videos (rounded / per volume): no saved placement to measure, so 'plain' with a warning
+    d, red, df, b, r, n = _two_runs(tmp_path / 'labels')
+    plain, _ = blend_segment_traces(d, df.copy(), None, red, None, n_workers=2, **LABEL_VIDEO_TRACES)
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        out, _ = blend_segment_traces(d, df.copy(), None, red, None, n_workers=2, blend_weight='patch_quality',
+                                      **LABEL_VIDEO_TRACES)
+    pd.testing.assert_frame_equal(out, plain)
+    assert any('label videos' in rec.getMessage() for rec in caplog.records)
+    # When even the shifts are missing, the config entry point uses those same label videos.
+    from wbfm.pipeline.traces import _blend_reference_segment_traces
+    from wbfm.utils.segmentation.util import utils_reference_segmentation as refseg
+    (d / 'segment_01' / 'mask_shifts.npz').unlink()
+    project = _fake_project(tmp_path, {'blend_weight': 'patch_quality'})
+    project.red_data = red
+    monkeypatch.setattr(refseg, 'reference_segmentation_dir', lambda cfg: d)
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        out, _ = _blend_reference_segment_traces(project, df.copy(), None, ('z', 'x', 'y'), 0)
+    pd.testing.assert_frame_equal(out, plain, check_exact=True)
+    assert any('mask_shifts.npz' in rec.getMessage() for rec in caplog.records)

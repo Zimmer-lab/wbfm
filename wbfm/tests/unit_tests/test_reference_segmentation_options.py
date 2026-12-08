@@ -178,8 +178,8 @@ def test_new_step1_options_reach_the_runs_and_their_cache_key(tmp_path, monkeypa
     monkeypatch.setattr(segments, 'run_reference_segmentation_in_segments', inspect)
     for params in (dict(segment_volumes=8),
                    dict(segment_volumes=8, flow_z_edge='drop', z_support_min_quality=0.8, mask_depth_min_corr=0.5,
-                        mask_depth_min_expected_corr=0.9),
-                   dict(segment_volumes=8, mask_depth_min_expected_corr=0.9)):
+                        mask_depth_min_expected_corr=0.9, mask_depth_noise_coef=[1.6, -3.7]),
+                   dict(segment_volumes=8, mask_depth_min_expected_corr=0.9, mask_depth_noise_coef=[1.6, -3.7])):
         seg.config['reference_segmentation_params'] = params
         with pytest.raises(SettingsCaptured):
             R.segment_video_using_reference(prep, seg, cfg)
@@ -190,6 +190,7 @@ def test_new_step1_options_reach_the_runs_and_their_cache_key(tmp_path, monkeypa
             changed['mask_depth_min_expected_corr']) == ('drop', 0.8, 0.5, 0.9)
     # without mask_depth_min_corr it has no effect, so it does not change the runs' cache key either
     assert alone['mask_depth_min_expected_corr'] is None and alone == default
+    assert 'mask_depth_noise_coef' not in default and changed['mask_depth_noise_coef'] == (1.6, -3.7)
     # the cache key: run_provenance of the run kwargs (as run_reference_segmentation_in_segments makes it)
     video = tmp_path / 'video_store'
     video.write_bytes(b'0')
@@ -206,7 +207,7 @@ def test_new_step1_options_reach_the_runs_and_their_cache_key(tmp_path, monkeypa
     segments.write_run_provenance(run, prov)
     segments.check_cached_run(run, prov)
     for key, value in (('flow_z_edge', 'drop'), ('z_support_min_quality', 0.8), ('mask_depth_min_corr', 0.5),
-                       ('mask_depth_min_expected_corr', 0.9)):
+                       ('mask_depth_min_expected_corr', 0.9), ('mask_depth_noise_coef', (1.6, -3.7))):
         with pytest.raises(ValueError, match=key):
             segments.check_cached_run(run, segments.run_provenance(str(video), 0, 8,
                                                                    {**run_kw(default), key: value}))
@@ -481,6 +482,16 @@ def test_noise_aware_depth_gate_spares_dim_masks_only(tmp_path, caplog):
         fallback, extra = R.depth_gate(dq[:, :5], ok[:, :5], 0.5, 0.9, ref, cents[:5])
     np.testing.assert_array_equal(fallback, plain[:, :5])
     assert extra == {} and any('too few masks' in rec.getMessage() for rec in caplog.records)
+    # A recording calibration gives the same decisions on a short crop, including runs too small to fit.
+    coef = (2.0, -7.0)
+    calibrated, extra = R.depth_gate(dq, ok, 0.5, 0.9, ref, cents, noise_coef=coef)
+    np.testing.assert_array_equal(extra['depth_noise_coef'], coef)
+    expected = R.expected_depth_corr(coef, b_ref, c_ref)
+    np.testing.assert_array_equal(calibrated, plain | (expected < 0.9))
+    cropped, _ = R.depth_gate(dq[:2, :5], ok[:2, :5], 0.5, 0.9, ref, cents[:5], noise_coef=coef)
+    np.testing.assert_array_equal(cropped, calibrated[:2, :5])
+    with pytest.raises(ValueError, match='mask_depth_noise_coef'):
+        R.depth_gate(dq, ok, 0.5, 0.9, ref, cents, noise_coef=[np.nan, 0])
 
 
 def test_noise_aware_depth_gate_in_a_run(tmp_path, monkeypatch, caplog):
@@ -517,3 +528,28 @@ def test_noise_aware_depth_gate_in_a_run(tmp_path, monkeypatch, caplog):
     assert any('too few masks' in rec.getMessage() for rec in caplog.records)
     np.testing.assert_array_equal(noisy['ok'], plain['ok'])
     assert not plain['ok'][-1, 1] and 'depth_expected_corr' not in noisy
+
+
+@pytest.mark.parametrize('blend_weight', ['plain', 'patch_quality'])
+def test_blend_weight_reaches_blend_segment_traces(tmp_path, monkeypatch, blend_weight):
+    """reference_traces blend_weight (default 'plain') is passed on, also to the label-video fallback; setting only it
+    does not make the measurement explicit."""
+    from wbfm.tests.unit_tests.test_reference_segmentation_subpixel import _fake_project
+    from wbfm.pipeline.traces import _blend_reference_segment_traces
+    from wbfm.utils.segmentation.util import utils_reference_segmentation_segments as segs
+    calls, fail = [], {}
+
+    def fake(*args, **kw):
+        calls.append(kw)
+        if fail and kw['placement'] != 'rounded':
+            raise NotImplementedError('carried masks')
+        return 'red', 'green'
+    monkeypatch.setattr(segs, 'blend_segment_traces', fake)
+    monkeypatch.setattr(R, 'reference_segmentation_dir', lambda cfg: tmp_path)
+    given = {} if blend_weight == 'plain' else dict(blend_weight=blend_weight)
+    _blend_reference_segment_traces(_fake_project(tmp_path, given), 'r', 'g', None, 0)
+    assert calls[-1]['blend_weight'] == blend_weight and calls[-1]['blend_gate'] == 'xy_median'
+    fail['on'] = True
+    calls.clear()
+    _blend_reference_segment_traces(_fake_project(tmp_path, given), 'r', 'g', None, 0)
+    assert len(calls) == 2 and calls[1]['placement'] == 'rounded' and calls[1]['blend_weight'] == blend_weight
