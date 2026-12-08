@@ -232,6 +232,14 @@ def shared_mask_shapes(refs: List[np.ndarray], labels_of: List[np.ndarray], glob
     - 'chain_tight': the chained placement is accepted only if the chained shape centroid (incl. its sub-plane
       offset) is within centre_tol planes in z of the own mask centroid (and within max_dev in y, x of the 'own'
       placement), otherwise the 'own' placement; 4 recordings, centre_tol 0.75: 4.8%.
+    Steps 1 + 4 on 4 final projects (2026-12-08, flow_tests/shared_centre; chain / own / chain_tight): placement
+    >= 1 plane from the consensus of both runs' own masks 18.4 / 2.5 / 3.2% of the neuron x boundary pairs, image
+    patch correlation at the placement 0.911 / 0.950 / 0.935; red steps > 5% unchanged (0.78%); the two runs in
+    neighbouring planes (step 4's rounded z) 14.7 / 31.2 / 25.8%, and their red sums > 5% apart in the crossfade
+    13.5 / 18.5 / 16.2% (slow ramps instead of hidden misplacements). Where the runs' own masks disagree by >= 1
+    plane, the level difference moves to another boundary rather than going away. Traces vs 'chain': high-passed
+    green correlation median 0.977 / 0.982; changed neurons were mostly dimmer under 'chain' (off the neuron).
+    Step 4's subpixel_z with 'own' made the crossfade agreement worse (22.5% > 5% apart).
     switch_shifts[k] (k >= 1): (shifts of segment k - 1, shifts of segment k) at the switch volume, each a dict
     label -> (dz, dy, dx) rounded as in the propagation (labels absent: no shift there); switch_shifts[0] unused.
 
