@@ -315,3 +315,91 @@ def test_unknown_blend_gate_is_refused(tmp_path, monkeypatch):
         _blend_reference_segment_traces(_fake_project(tmp_path, dict(gate='3d')), 'r', 'g', None, 0)
     with pytest.raises(ValueError, match='blend_gate'):
         blend_segment_traces(tmp_path, None, None, None, None, blend_gate='3d')
+
+
+def test_summed_source_reaches_flow_and_stardist(tmp_path, monkeypatch):
+    """Check the actual motion projections and the registered volume sent to StarDist on a static movie."""
+    from concurrent.futures import ThreadPoolExecutor
+    import zarr
+    from wbfm.utils.external.utils_zarr import SummedZarrVideos
+    from wbfm.utils.segmentation.util import utils_model, utils_pipeline
+
+    red = np.full((5, 64, 64), 100, np.uint16)
+    green = np.full_like(red, 70)
+    for z, y, x in [(1, 21, 21), (2, 24, 41), (3, 37, 29)]:
+        red[z, y-2:y+2, x-2:x+2] += 2000
+        green[z, y-1:y+3, x:x+4] += 1000
+    source = SummedZarrVideos(str(tmp_path / 'red.zarr'), str(tmp_path / 'green.zarr'))
+    for path, channel in [(source.red, red), (source.green, green)]:
+        zarr.save(path, np.stack([channel] * 10))
+
+    expected = red + green
+    motion = F.estimate_flow_motion
+
+    def check_motion(mips, *args, **kwargs):
+        np.testing.assert_array_equal(mips, np.stack([expected.max(axis=0)] * 10))
+        return motion(mips, *args, **kwargs)
+
+    class Segmented(Exception):
+        pass
+
+    def check_reference(volume, model):
+        np.testing.assert_allclose(volume[:, 16:-16, 16:-16], expected[:, 16:-16, 16:-16], atol=0.01)
+        raise Segmented
+
+    monkeypatch.setattr(R, 'process_pool', lambda *args, **kwargs: ThreadPoolExecutor(1))
+    monkeypatch.setattr(F, 'estimate_flow_motion', check_motion)
+    monkeypatch.setattr(utils_pipeline, 'initialize_stardist_model', lambda *args, **kwargs: object())
+    monkeypatch.setattr(utils_model, 'segment_with_stardist_3d', check_reference)
+    with pytest.raises(Segmented):
+        R.run_reference_segmentation(source, 0, 10, tmp_path / 'run', n_workers=1, track_z=False,
+                                     motion_model='flow', flow_slabs=0)
+
+
+def test_reference_channel_config_and_cache(tmp_path, monkeypatch):
+    from pathlib import Path
+    from wbfm.tests.fixtures.synthetic_project import make_synthetic_project
+    from wbfm.utils.external.utils_zarr import SummedZarrVideos
+    from wbfm.utils.projects.project_config_classes import ModularProjectConfig
+    from wbfm.utils.segmentation.util import utils_reference_segmentation_segments as segments
+
+    sp = make_synthetic_project(tmp_path, num_frames=10)
+    cfg = ModularProjectConfig(str(sp.project_config_fname))
+    seg, prep = cfg.get_segmentation_config(), cfg.get_preprocessing_config()
+    prep.config['bounding_boxes_fname'] = None
+    red, green = (str(sp.project_dir / 'dat' / f'{ch}.zarr') for ch in ('red', 'green'))
+    red += os.sep  # the exact absolute string belongs to the legacy cache key
+    prep.config['preprocessed_red_fname'] = red
+    prep.update_self_on_disk()
+
+    class Captured(Exception):
+        pass
+
+    def check(video, *args, **kwargs):
+        assert kwargs['max_objects'] == 220
+        raise Captured(video)
+
+    monkeypatch.setattr(segments, 'run_reference_segmentation_in_segments', check)
+    for summed, green_only, expected in [(False, False, red), (True, False, SummedZarrVideos(red, green)),
+                                         (True, True, green)]:
+        seg.config['segmentation_params']['sum_red_and_green_channels'] = summed
+        cfg.config['dataset_params']['segment_and_track_on_green_channel'] = green_only
+        with pytest.raises(Captured) as result:
+            R.segment_video_using_reference(prep, seg, cfg)
+        assert result.value.args == (expected,)
+
+    source = SummedZarrVideos(red, green)
+    single = segments.run_provenance(red, 0, 10, {})
+    summed = segments.run_provenance(source, 0, 10, {})
+    assert single['video'] == red and single['params'] == {}
+    assert summed['params']['sum_red_and_green_channels'] == 'True'
+    segments.write_run_provenance(tmp_path, summed)
+    segments.check_cached_run(tmp_path, summed)
+    with pytest.raises(ValueError, match='input video'):
+        segments.check_cached_run(tmp_path, single)
+    for path in (red, green):
+        (Path(path) / '.zarray').touch()
+        changed = segments.run_provenance(source, 0, 10, {})
+        with pytest.raises(ValueError, match='input video'):
+            segments.check_cached_run(tmp_path, changed)
+        segments.write_run_provenance(tmp_path, changed)

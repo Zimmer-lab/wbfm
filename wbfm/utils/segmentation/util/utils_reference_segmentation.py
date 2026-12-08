@@ -3,6 +3,9 @@ Reference segmentation of (nearly) immobilized recordings without a static refer
 registered to a motion-corrected reference image, StarDist segments that reference once, and the masks are moved into
 every volume. Labels are identical in all volumes, so the result is also a tracking (no tracklets / matching needed).
 
+With segmentation_params.sum_red_and_green_channels enabled, motion is estimated on the voxel-wise sum of the two
+preprocessed channels and StarDist segments the registered mean of that sum. Step 4 measures each channel separately.
+
 The pipeline step (segment_video_using_reference; its defaults are what all final 561 and 488 / 505 projects ran with):
     1. The recording is cut into overlapping runs (segment_volumes 150, overlap 150: runs of 300 volumes every 150),
        each processed by run_reference_segmentation with its reference frame in its middle (anchor 'middle'), so no
@@ -59,7 +62,7 @@ import numpy as np
 from scipy import ndimage
 from skimage.registration import phase_cross_correlation
 
-from wbfm.utils.external.utils_zarr import zarr_reader_folder_or_zipstore
+from wbfm.utils.external.utils_zarr import SummedZarrVideos, zarr_reader_folder_or_zipstore
 
 
 @dataclass
@@ -1529,6 +1532,9 @@ def segment_video_using_reference(preprocessing_cfg, segment_cfg, project_cfg, c
     tracklet matches are written as well (`write_reference_tracklets_using_config`), for the GUI and manual
     correction.
 
+    segmentation_params.sum_red_and_green_channels [False] uses the unscaled red + green sum for motion and
+    StarDist. As for 3d segmentation, dataset_params.segment_and_track_on_green_channel takes precedence.
+
     Optional settings in segment_config, under `reference_segmentation_params` (defaults in brackets). The defaults are
     the final pipeline (2026-12-06, all 561 and 488 / 505 recordings): flow motion model, middle-anchored runs of 150
     volumes overlapping by 150, adaptive time resolution, residual slab fields, contact gap. See the module docstring
@@ -1591,16 +1597,22 @@ def segment_video_using_reference(preprocessing_cfg, segment_cfg, project_cfg, c
         raise NotImplementedError("continue_from_frame is not supported for reference_propagation")
     (mask_fname, metadata_fname, stardist_model_name, verbose, video_path, _, _, sum_red_and_green,
      segment_on_green) = _unpack_config_file(preprocessing_cfg, segment_cfg, project_cfg, DEBUG)
-    if sum_red_and_green:
-        raise NotImplementedError("sum_red_and_green_channels is not supported for reference_propagation")
     params = segment_cfg.config.get('reference_segmentation_params', None) or {}
     check_removed_params(params)
     max_objects = params.get('max_number_of_objects', 220) or 220
 
     preprocessing = project_cfg.get_preprocessing_class()
-    video_fname = preprocessing.get_path_to_preprocessed_data(red_not_green=not segment_on_green)
-    video_fname = str(Path(project_cfg.project_dir) / video_fname) if not Path(video_fname).is_absolute() \
-        else str(video_fname)
+
+    def channel_path(red):
+        path = preprocessing.get_path_to_preprocessed_data(red_not_green=red)
+        if path is None:
+            raise FileNotFoundError(f"Missing preprocessed {'red' if red else 'green'} channel")
+        # Absolute paths are part of existing run cache keys. Preserve their original spelling.
+        return str(path) if Path(path).is_absolute() else str(Path(project_cfg.project_dir) / path)
+
+    video_fname = channel_path(not segment_on_green)
+    if sum_red_and_green:
+        video_fname = SummedZarrVideos(video_fname, channel_path(False))
     num_frames = zarr_reader_folder_or_zipstore(video_fname).shape[0]
     if project_cfg.num_frames is not None:
         num_frames = min(num_frames, int(project_cfg.num_frames))

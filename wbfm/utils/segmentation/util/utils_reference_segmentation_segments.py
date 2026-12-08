@@ -52,7 +52,7 @@ from typing import List, Optional, Tuple
 import numpy as np
 import pandas as pd
 
-from wbfm.utils.external.utils_zarr import zarr_reader_folder_or_zipstore
+from wbfm.utils.external.utils_zarr import SummedZarrVideos, zarr_reader_folder_or_zipstore
 
 
 def segment_bounds(start: int, end: int, segment_volumes: int = 300, overlap: int = 10) -> List[Tuple[int, int, int, int]]:
@@ -962,7 +962,13 @@ def run_provenance(video_fname: str, start: int, end: int, kwargs: dict) -> dict
     """What a segment run was made from: video, volume range, the run_reference_segmentation arguments (as text) and
     the code version (informational; not compared)."""
     params = {k: repr(v) for k, v in sorted(kwargs.items()) if k not in _PROVENANCE_IGNORED}
-    return dict(video=str(video_fname), video_fingerprint=_video_fingerprint(video_fname),
+    if isinstance(video_fname, SummedZarrVideos):
+        params['sum_red_and_green_channels'] = 'True'
+        video = [video_fname.red, video_fname.green]
+        fingerprint = [_video_fingerprint(path) for path in video]
+    else:
+        video, fingerprint = str(video_fname), _video_fingerprint(video_fname)
+    return dict(video=video, video_fingerprint=fingerprint,
                 start=int(start), end=int(end), params=params, code=code_version())
 
 
