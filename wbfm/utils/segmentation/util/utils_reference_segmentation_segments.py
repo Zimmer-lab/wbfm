@@ -1733,7 +1733,8 @@ def blend_segment_traces(refseg_dir, df_red: pd.DataFrame, df_green: Optional[pd
     absent = ~np.isfinite(out['area'])
     # Resolve identities before selecting the blended values. Curation can remove a raw mask,
     # split it, swap it with a neighbour, or move it into a newly named neuron.
-    history = pd.RangeIndex(n_total) if assigned_sources is not None else vols
+    # (all volumes of the runs and of the saved assignments, which may extend past the runs)
+    history = (pd.RangeIndex(n_total).union(assigned_sources.index) if assigned_sources is not None else vols)
     source = _blend_source_labels(refseg_dir, assigned_sources, history, n_g).loc[vols]
     rows = df_red.index.get_indexer(vols)
     channels = [(df_red, 'red', red_video)]

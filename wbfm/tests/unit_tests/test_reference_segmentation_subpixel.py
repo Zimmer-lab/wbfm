@@ -493,6 +493,23 @@ def test_sparse_request_outside_the_runs_still_subtracts_the_offset(crossfade_ga
     assert sparse.attrs['subtracted_offset'] == full.attrs['subtracted_offset'] == 75.0
 
 
+def test_ownership_history_includes_assignments_past_the_runs(crossfade_gate_runs, monkeypatch):
+    """Curated ownership is resolved over the runs' volumes and every saved assignment, including assignments after
+    the last run (a later owner can make an unobserved gap ambiguous)."""
+    from wbfm.utils.segmentation.util import utils_reference_segmentation_segments as segments
+    d, red, df, _, _ = crossfade_gate_runs
+    seen, original = {}, segments._blend_source_labels
+
+    def spy(refseg_dir, assigned, index, n_global):
+        seen['index'] = list(index)
+        return original(refseg_dir, assigned, index, n_global)
+
+    monkeypatch.setattr(segments, '_blend_source_labels', spy)
+    assigned = pd.DataFrame({'neuron_001': 1}, index=np.arange(len(red) + 5))
+    segments.blend_segment_traces(d, df.loc[[12]].copy(), None, red, None, n_workers=1, assigned_sources=assigned)
+    assert seen['index'] == list(range(len(red) + 5))
+
+
 def test_subpixel_per_volume_excludes_samples_beyond_lateral_edge(tmp_path):
     ref = np.zeros(SHAPE, np.uint16)
     ref[1, 8:10, :3] = 1
