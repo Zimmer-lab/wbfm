@@ -1,10 +1,10 @@
 import logging
 import os
+import shutil
 
 from ruamel.yaml import YAML
 from wbfm.utils.external.custom_errors import NoBehaviorDataError, RawDataFormatError
 from wbfm.utils.projects.project_config_classes import ModularProjectConfig
-from wbfm.utils.segmentation.util.utils_paths import optional_segmentation_inputs
 import snakemake
 
 from wbfm.utils.general.utils_hardcoded import load_hardcoded_neural_network_paths
@@ -64,19 +64,13 @@ config = _config
 print(f"Loaded snakemake config file with parameters: {config}")
 
 
-onstart:
-    # Snakemake removes a scheduled job's outputs before entering its run block.
-    if any(job.name in ('segmentation', 'alt_segmentation') for job in workflow.persistence.dag.needrun_jobs()):
-        segmentation_outputs.validate_existing_masks()
-
-
 def _run_helper(script_name, project_path, **kwargs):
     """Runs a script with a given name that can't be imported directly (e.g. because it starts with a number)"""
     import importlib
     print("Running script: ", script_name)
     if script_name == "1-segment_video":
         # Note: done here instead of in the rule, so that the rule's code (which snakemake tracks) is unchanged
-        segmentation_outputs.remove_leftovers()
+        _remove_raw_masks_folder()
     _module = importlib.import_module(f"wbfm.scripts.{script_name}")
     config_updates = dict(project_path=project_path)
     config_updates.update(kwargs)
@@ -91,7 +85,34 @@ def _cleanup_helper(output_path):
         return output_path
 
 
-segmentation_outputs, masks_input, metadata_input = optional_segmentation_inputs(project_config, validate_existing=False)
+# Raw segmentation masks: written as a zarr folder during segmentation, which is zipped once segmentation finishes
+# Older projects may only have the (finished) unzipped folder, which is also accepted as a finished segmentation
+raw_masks_zip = os.path.join(project_dir, "1-segmentation/masks.zarr.zip")
+raw_masks_folder = os.path.join(project_dir, "1-segmentation/masks.zarr")
+raw_masks_metadata = os.path.join(project_dir, "1-segmentation/metadata.pickle")
+
+
+def _raw_segmentation_masks():
+    """A finished legacy folder is covered by the metadata input, which survives a rebuild as a ZIP."""
+    if not os.path.exists(raw_masks_zip) and os.path.isdir(raw_masks_folder) and os.path.exists(raw_masks_metadata):
+        return []
+    return raw_masks_zip
+
+
+def _remove_raw_masks_folder():
+    """Snakemake only removes the declared output (the zip) before rerunning, so also remove any leftovers"""
+    if os.path.isdir(raw_masks_folder):
+        logging.warning(f"Removing previous unzipped segmentation at {raw_masks_folder} before re-running segmentation. "
+                        f"Note: if this was a finished segmentation from an older version of wbfm, the next snakemake "
+                        f"run may re-run the steps after segmentation once more, because masks.zarr.zip becomes "
+                        f"an input; to avoid that, run snakemake with: "
+                        f"--rerun-triggers mtime params software-env code")
+        shutil.rmtree(raw_masks_folder)
+    # Unfinished zip or unzip from a killed job
+    if os.path.exists(raw_masks_zip + ".partial"):
+        os.remove(raw_masks_zip + ".partial")
+    if os.path.isdir(raw_masks_folder + ".partial"):
+        shutil.rmtree(raw_masks_folder + ".partial")
 
 # See this for branching function: https://snakemake.readthedocs.io/en/stable/snakefiles/rules.html#snakefiles-branch-function
 # Note that branch was only added in version 8+ of snakemake, which requires python 3.9 for 8.0 and 3.11 for others :(
@@ -144,20 +165,16 @@ rule preprocessing:
 #
 # Segmentation
 #
-if segmentation_outputs is None:
-    rule segmentation:
-        input: metadata_input
-elif segmentation_outputs.local:
-    rule segmentation:
-        input:
-            cfg=project_cfg_fname,
-            files=os.path.join(project_dir, "dat/bounding_boxes.pickle")
-        output:
-            metadata=segmentation_outputs.metadata,
-            masks=segmentation_outputs.archive
-        threads: 56
-        run:
-            _run_helper("1-segment_video", str(input.cfg))
+rule segmentation:
+    input:
+        cfg=project_cfg_fname,
+        files=os.path.join(project_dir, "dat/bounding_boxes.pickle")
+    output:
+        metadata=os.path.join(project_dir, "1-segmentation/metadata.pickle"),
+        masks=raw_masks_zip
+    threads: 56
+    run:
+        _run_helper("1-segment_video", str(input.cfg))
 
 
 #
@@ -166,8 +183,8 @@ elif segmentation_outputs.local:
 rule build_frame_objects:
     input:
         cfg=project_cfg_fname,
-        masks=masks_input,
-        metadata=metadata_input
+        masks=_raw_segmentation_masks(),
+        metadata=os.path.join(project_dir, "1-segmentation/metadata.pickle")
     output:
         os.path.join(project_dir, "2-training_data/raw/frame_dat.pickle")
     threads: 56
@@ -178,8 +195,8 @@ rule build_frame_objects:
 rule match_frame_pairs:
     input:
         cfg=project_cfg_fname,
-        masks=ancient(masks_input),
-        metadata=metadata_input,
+        masks=ancient(_raw_segmentation_masks()),
+        metadata=os.path.join(project_dir, "1-segmentation/metadata.pickle"),
         frames=os.path.join(project_dir, "2-training_data/raw/frame_dat.pickle")
     output:
         matches=os.path.join(project_dir, "2-training_data/raw/match_dat.pickle")
@@ -206,7 +223,7 @@ rule postprocess_matches_to_tracklets:
 rule tracking:
     input:
         cfg=project_cfg_fname,
-        metadata=metadata_input,
+        metadata=os.path.join(project_dir, "1-segmentation/metadata.pickle"),
         frames=os.path.join(project_dir, "2-training_data/raw/frame_dat.pickle"),
     output:
         tracks_global=os.path.join(project_dir, "3-tracking/postprocessing/df_tracks_superglue.h5"),
@@ -230,7 +247,7 @@ rule combine_tracking_and_tracklets:
 rule barlow_tracking:
     input:
         cfg=project_cfg_fname,
-        metadata=metadata_input,
+        metadata=os.path.join(project_dir, "1-segmentation/metadata.pickle"),
         # frames=os.path.join(project_dir, "2-training_data/raw/frame_dat.pickle"),
     output:
         tracks_global=os.path.join(project_dir, "3-tracking/barlow_tracker/df_barlow_tracks.h5"),
@@ -247,7 +264,7 @@ rule extract_full_traces:
     input:
         cfg=project_cfg_fname,
         tracks_combined=_choose_tracker(),
-        metadata=metadata_input,
+        metadata=os.path.join(project_dir, "1-segmentation/metadata.pickle"),
     output:
         os.path.join(project_dir, "4-traces/all_matches.pickle"),
         os.path.join(project_dir, "4-traces/red_traces.h5"),

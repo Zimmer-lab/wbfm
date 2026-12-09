@@ -54,41 +54,28 @@ def get_raw_masks_folders_expected_by_snakefile(snakefile: str, snakemake_config
 _ZIP_SCRIPT_MODULE = 'wbfm.scripts.hardcoded_protocols.fix_old_projects.zip_raw_segmentation'
 
 
-def get_local_segmentation_paths(project_dir: str):
-    """Folder, archive and metadata to check when refreshing an existing project's workflow."""
-    from wbfm.utils.projects.project_config_classes import ModularProjectConfig
-    from wbfm.utils.segmentation.util.utils_paths import SegmentationOutputs
-
-    try:
-        project = ModularProjectConfig(str(project_dir))
-        outputs = SegmentationOutputs(project, validate_existing=False)
-    except FileNotFoundError:
-        pass
-    else:
-        if outputs.local:
-            return outputs.folder, outputs.archive, outputs.metadata
-        return None
-    # Older projects without a segmentation config can still contain the original default outputs.
-    segmentation_dir = os.path.join(str(project_dir), '1-segmentation')
-    folder = os.path.join(segmentation_dir, 'masks.zarr')
-    return folder, folder + '.zip', os.path.join(segmentation_dir, 'metadata.pickle')
-
-
 def get_unfinished_zip_conversion(project_dir: str) -> Optional[str]:
-    """Why the configured segmentation needs conversion before refresh, or None if it is ready."""
-    from wbfm.utils.projects.utils_snakemake_records import segmentation_records_need_zip_conversion
+    """
+    Why the project's raw segmentation must be converted (by zip_raw_segmentation.py) before its snakefile is
+    refreshed, or None if it need not be
 
-    paths = get_local_segmentation_paths(project_dir)
-    if paths is None:
-        return None
-    raw_masks_folder, raw_masks_zip, metadata = paths
+    The current snakefiles declare 1-segmentation/masks.zarr.zip as an output of segmentation. If snakemake has no
+    record of it (the script copies the record of the masks.zarr folder), snakemake re-runs segmentation whenever e.g.
+    project_config.yaml was touched, deleting the masks; if the later steps record the folder as their input, they are
+    re-run. This is the case for a finished but unzipped segmentation, and for a zip whose records were not updated
+    (e.g. zipped via another project that uses this segmentation, or an interrupted conversion)
+    """
+    from wbfm.utils.projects.utils_snakemake_records import segmentation_records_need_zip_conversion
+    segmentation_dir = os.path.join(str(project_dir), '1-segmentation')
+    raw_masks_folder = os.path.join(segmentation_dir, 'masks.zarr')
+    raw_masks_zip = raw_masks_folder + '.zip'
     if not os.path.exists(raw_masks_zip):
-        if os.path.isdir(raw_masks_folder) and os.path.isfile(metadata):
+        if os.path.isdir(raw_masks_folder) and os.path.isfile(os.path.join(segmentation_dir, 'metadata.pickle')):
             return f"found an unzipped segmentation: {raw_masks_folder}"
         # Not finished; segmentation is re-run anyway
         return None
     try:
-        if segmentation_records_need_zip_conversion(str(project_dir), raw_masks_folder, metadata):
+        if segmentation_records_need_zip_conversion(str(project_dir), raw_masks_folder):
             return f"snakemake's records were not updated for {raw_masks_zip}"
     except OSError as e:
         return f"could not check snakemake's records ({e})"

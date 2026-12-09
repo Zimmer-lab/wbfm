@@ -128,8 +128,7 @@ def match_segmentation_and_tracks_using_centroids(_get_zxy_from_pandas: Callable
 def _unpack_configs_for_traces(project_cfg, track_cfg, num_frames):
     max_dist = track_cfg.config['final_3d_tracks']['max_dist_to_segmentation']
     start = project_cfg.start_volume
-    frame_list = list(range(start, start + num_frames - 1))
-    return max_dist, frame_list
+    return max_dist, list(range(start, start + num_frames - 1))
 
 
 def _unpack_configs_for_extraction(project_cfg: ModularProjectConfig, traces_cfg):

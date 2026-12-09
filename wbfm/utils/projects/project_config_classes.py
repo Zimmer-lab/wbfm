@@ -5,7 +5,7 @@ import os
 import pickle
 import shutil
 from dataclasses import dataclass
-from pathlib import Path, PureWindowsPath
+from pathlib import Path
 from typing import Dict, Tuple, Optional, List
 
 import numpy as np
@@ -121,24 +121,6 @@ class ConfigFileWithProjectContext:
     def resolve_relative_path_from_config(self, key) -> str:
         val = self.config.get(key, None)
         return self.resolve_relative_path(val)
-
-    def resolve_output_path(self, raw_path: Optional[str]) -> Optional[str]:
-        """Join relative outputs to the project as spelled by the workflow (also through symlinks)."""
-        if raw_path is None:
-            return None
-        # Configs on either OS can use Windows separators and mounted drives.
-        path = PureWindowsPath(raw_path)
-        root = Path(os.path.abspath(self.project_dir))
-        if not is_absolute_in_any_os(path.as_posix()):
-            return str(root / path.as_posix())
-        output = Path(resolve_mounted_path_in_current_os(path.parent.as_posix())) / path.name
-        if root not in output.parents:
-            # An absolute config entry may use a different mount spelling of this project.
-            real_root = root.resolve()
-            for parent in output.parents:
-                if parent.resolve() == real_root:
-                    return str(root / output.relative_to(parent))
-        return str(output)
 
     def resolve_relative_path(self, val: str) -> Optional[str]:
         if val is None:
@@ -326,21 +308,8 @@ class ModularProjectConfig(ConfigFileWithProjectContext):
         return remote_project_dir
 
     def get_segmentation_config(self) -> SubfolderConfigFile:
-        fname = (self.config.get('subfolder_configs') or {}).get('segmentation')
-        if not fname:
-            raise FileNotFoundError(f"No subfolder_configs.segmentation in {self.absolute_self_path}")
-        fname = Path(str(fname).replace('\\', '/'))
-        if not is_absolute_in_any_os(fname):
-            # A reference project can also be linked by a relative path. Load its config
-            # in the same project context as the equivalent absolute path.
-            resolved = Path(self.resolve_relative_path(str(fname)))
-            owner = resolved.parent.parent
-            if owner != Path(self.project_dir).resolve() and (owner / 'project_config.yaml').is_file():
-                fname = resolved
-        seg = SubfolderConfigFile(**self._check_path_and_load_config(fname))
-        if is_absolute_in_any_os(fname) and Path(seg.project_dir).resolve() == Path(self.project_dir).resolve():
-            seg.project_dir = self.project_dir
-        return seg
+        fname = Path(self.config['subfolder_configs']['segmentation'])
+        return SubfolderConfigFile(**self._check_path_and_load_config(fname))
 
     def get_training_config(self) -> SubfolderConfigFile:
         fname = Path(self.config['subfolder_configs']['training_data'])

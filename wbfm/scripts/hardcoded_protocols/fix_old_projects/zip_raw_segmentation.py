@@ -51,14 +51,12 @@ from wbfm.utils.projects.project_config_classes import ModularProjectConfig
 from wbfm.utils.projects.utils_project import iter_project_configs
 from wbfm.utils.projects.utils_snakemake_records import _get_snakemake_mtime, _set_mtime, _get_record_fname, \
     update_snakemake_input_records, copy_snakemake_output_record, _check_snakemake_records, \
-    _get_snakemake_lock_files, ConflictingMaskRecord
-from wbfm.utils.segmentation.util.utils_paths import check_preprocessed_paths, is_project_output, \
-    resolve_segmentation_output_paths
+    _get_snakemake_lock_files
 from wbfm.utils.segmentation.util.utils_pipeline import zip_mask_folder_and_update_config, \
     update_output_masks_in_config
 
 
-def _update_snakemake_state(project_dir: str, mask_dir: str, metadata_fname: str, zip_mtime: Optional[float],
+def _update_snakemake_state(project_dir: str, mask_dir: str, mask_zip: str, zip_mtime: Optional[float],
                             dryrun: bool) -> List[str]:
     """
     So that snakemake (with a refreshed snakefile) does not re-run the later steps, which now use the zip instead of
@@ -66,7 +64,6 @@ def _update_snakemake_state(project_dir: str, mask_dir: str, metadata_fname: str
     dryrun, would be) changed
     """
     changes = []
-    mask_zip = get_zipped_zarr_path(mask_dir)
     if zip_mtime is not None and os.stat(mask_zip).st_mtime != zip_mtime:
         changes.append("time of the zip")
         if not dryrun:
@@ -74,29 +71,33 @@ def _update_snakemake_state(project_dir: str, mask_dir: str, metadata_fname: str
     num_copied = len(copy_snakemake_output_record(project_dir, mask_dir, dryrun=dryrun))
     if num_copied:
         changes.append(f"snakemake output records: {num_copied}")
-    num_updated = len(update_snakemake_input_records(project_dir, mask_dir, dryrun=dryrun,
-                                                     metadata_fname=metadata_fname))
+    num_updated = len(update_snakemake_input_records(project_dir, mask_dir, dryrun=dryrun))
     if num_updated:
         changes.append(f"snakemake input records: {num_updated}")
     return changes
 
 
-def _finish_converted_project(project_dir: str, mask_dir: str, mask_zip: str, metadata_fname: str,
-                              dryrun: bool) -> List[str]:
+def _finish_converted_project(project_dir: str, mask_dir: str, mask_zip: str, metadata_fname: Optional[str],
+                              dryrun: bool, interrupted: bool) -> List[str]:
     """
     For a project whose masks are already zipped: finishes the conversion if it was interrupted (e.g. a leftover
     folder), or if snakemake's records were not updated. Finished conversions, and projects segmented by the new
     pipeline, are not changed. Note: projects without snakemake records that were zipped in another way can't be
     detected; their zip may look newer than the later steps to snakemake
     """
+    needs_records = copy_snakemake_output_record(project_dir, mask_dir, dryrun=True) or \
+        update_snakemake_input_records(project_dir, mask_dir, dryrun=True)
+    if not interrupted and not needs_records:
+        return []
+    _check_snakemake_records(project_dir, mask_dir)
     # The zip must not look newer than the outputs of the later steps. The folder (if it is complete), and
     # metadata.pickle (an input of all later steps that use the masks) are safe; never make the zip newer
     candidate_mtimes = [os.stat(mask_zip).st_mtime]
     if os.path.isdir(mask_dir):
         candidate_mtimes.append(_get_snakemake_mtime(mask_dir))
-    elif os.path.isfile(metadata_fname):
+    elif metadata_fname is not None and os.path.isfile(metadata_fname):
         candidate_mtimes.append(os.stat(metadata_fname).st_mtime)
-    return _update_snakemake_state(project_dir, mask_dir, metadata_fname, min(candidate_mtimes), dryrun)
+    return _update_snakemake_state(project_dir, mask_dir, mask_zip, min(candidate_mtimes), dryrun)
 
 
 def _describe(changes: List[str], dryrun: bool) -> str:
@@ -111,10 +112,18 @@ def zip_raw_segmentation_of_project(project_config_fname, dryrun=False) -> str:
     # The project that runs snakemake, and so has the snakemake records
     project_dir = os.path.dirname(os.path.abspath(str(project_config_fname)))
     segment_cfg = cfg.get_segmentation_config()
-    mask_fname, metadata_fname = resolve_segmentation_output_paths(segment_cfg)
-    if os.path.islink(mask_fname):
-        return f"skipped, PROBLEM: configured masks are a symlink ({mask_fname} -> {os.path.realpath(mask_fname)})"
+    configured_masks = segment_cfg.config.get('output_masks')
+    if configured_masks is None:
+        return "skipped: no output_masks in segmentation config"
+    # Check the entry itself before resolving a relative path, which follows symlinks.
+    configured_masks = configured_masks.replace('\\', '/')
+    entry = Path(segment_cfg.project_dir) / configured_masks
+    if entry.is_symlink():
+        return f"skipped, PROBLEM: masks path is a symlink ({entry} -> {os.readlink(entry)})"
+    mask_fname = os.path.normpath(segment_cfg.resolve_relative_path(configured_masks).replace('\\', '/'))
+    metadata_fname = segment_cfg.resolve_relative_path_from_config('output_metadata')
     mask_dir, mask_zip = get_unzipped_zarr_path(mask_fname), get_zipped_zarr_path(mask_fname)
+
     # Note: for remote segmentation (config in another project), the masks belong to the other project
     owner_dir = os.path.realpath(segment_cfg.project_dir)
     # Also check the project that owns the masks: its jobs may be reading the masks folder
@@ -129,63 +138,43 @@ def zip_raw_segmentation_of_project(project_config_fname, dryrun=False) -> str:
     else:
         owner_note = ""
     # The masks must belong to the project of the segmentation config
-    if not all(is_project_output(p, Path(owner_dir)) for p in (mask_dir, mask_zip, metadata_fname)):
-        return f"skipped, PROBLEM: segmentation outputs do not belong to {owner_dir}"
+    if os.path.commonpath([os.path.realpath(mask_fname), owner_dir]) != owner_dir:
+        return f"skipped, PROBLEM: masks are outside of the project ({os.path.realpath(mask_fname)} is not in " \
+               f"{owner_dir}); zip them via the project that owns them"
 
     if mask_fname.endswith('.zip'):
-        if not os.path.isfile(mask_zip):
+        if not os.path.isfile(mask_fname):
             return f"skipped, PROBLEM: config points to a zip that does not exist ({mask_fname})"
-    elif os.path.isdir(mask_fname):
-        if not is_zarr_folder(mask_fname):
-            return f"skipped, PROBLEM: not a zarr folder ({mask_fname})"
-        if not os.path.isfile(metadata_fname):
-            return f"skipped: segmentation may be unfinished (no metadata at {metadata_fname})"
-    elif not os.path.isfile(mask_zip):
-        return f"skipped: no segmentation found ({mask_fname})"
-
-    try:
-        if os.path.realpath(project_dir) != owner_dir:
-            # Publishing through a project copy also changes its owner's config and masks.
-            update_snakemake_input_records(owner_dir, mask_dir, dryrun=True, metadata_fname=metadata_fname)
-        records_need_update = _check_snakemake_records(project_dir, mask_dir, metadata_fname)
-    except ConflictingMaskRecord as exc:
-        return f"skipped, PROBLEM: {exc}"
-
-    repair_metadata = not segment_cfg.config.get('output_metadata') and os.path.isfile(metadata_fname)
-    if repair_metadata:
-        segment_cfg.config['output_metadata'] = segment_cfg.unresolve_absolute_path(metadata_fname)
-    if mask_fname.endswith('.zip'):
         has_leftover_folder = os.path.exists(mask_dir)
-        updates = []
-        if repair_metadata:
-            if not dryrun:
-                segment_cfg.update_self_on_disk(raise_error_if_failed=True)
-                if cfg.get_segmentation_config().config.get('output_metadata') != segment_cfg.config['output_metadata']:
-                    raise IOError(f"output_metadata was not saved to {segment_cfg.absolute_self_path}")
-            updates.append('output_metadata')
-        if has_leftover_folder or records_need_update:
-            updates.extend(_finish_converted_project(project_dir, mask_dir, mask_zip, metadata_fname, dryrun))
-        changes = _describe(updates, dryrun)
+        changes = _describe(_finish_converted_project(project_dir, mask_dir, mask_zip, metadata_fname, dryrun,
+                                                      interrupted=has_leftover_folder), dryrun)
         if has_leftover_folder:
-            return f"skipped, PROBLEM: already zipped, but a leftover folder exists " \
+            return f"skipped, PROBLEM: already zipped, but a leftover folder exists and can be deleted " \
                    f"({mask_dir}){changes}"
         if changes:
             return f"{'DRYRUN: would finish' if dryrun else 'finished'} conversion: {mask_fname}{changes}"
         return f"skipped: already zipped ({mask_fname})"
 
     if not os.path.isdir(mask_fname):
-        # Already zipped, but the config was not updated.
-        if not dryrun:
-            update_output_masks_in_config(segment_cfg, mask_zip)
-        changes = _describe(_finish_converted_project(project_dir, mask_dir, mask_zip, metadata_fname, dryrun), dryrun)
-        return f"{'DRYRUN: would update' if dryrun else 'updated'} config: {mask_zip} (the folder no longer " \
-               f"exists){changes}{owner_note}"
+        if os.path.isfile(mask_zip):
+            # Already zipped, but the config was not updated. Check the records before changing it
+            _check_snakemake_records(project_dir, mask_dir)
+            if not dryrun:
+                update_output_masks_in_config(segment_cfg, mask_zip)
+            changes = _describe(_finish_converted_project(project_dir, mask_dir, mask_zip, metadata_fname, dryrun,
+                                                          interrupted=True), dryrun)
+            return f"{'DRYRUN: would update' if dryrun else 'updated'} config: {mask_zip} (the folder no longer " \
+                   f"exists){changes}{owner_note}"
+        return f"skipped: no segmentation found ({mask_fname})"
+    if not is_zarr_folder(mask_fname):
+        return f"skipped, PROBLEM: not a zarr folder ({mask_fname})"
+    if metadata_fname is None or not os.path.exists(metadata_fname):
+        return f"skipped: segmentation may be unfinished (no metadata at {metadata_fname})"
 
     # Before changing anything
-    owner = cfg if os.path.realpath(project_dir) == owner_dir else ModularProjectConfig(owner_dir)
-    check_preprocessed_paths(owner, mask_fname, metadata_fname)
+    _check_snakemake_records(project_dir, mask_dir)
     if dryrun:
-        changes = _update_snakemake_state(project_dir, mask_dir, metadata_fname, None, dryrun=True)
+        changes = _update_snakemake_state(project_dir, mask_dir, mask_zip, None, dryrun=True)
         return f"DRYRUN: would zip {mask_fname} -> {mask_zip}{_describe(changes, True)}{owner_note}"
     folder_mtime = _get_snakemake_mtime(mask_fname)
     all_changes = []
@@ -194,7 +183,7 @@ def zip_raw_segmentation_of_project(project_config_fname, dryrun=False) -> str:
         # Before deleting the folder, so that running this again after a crash finishes it
         # Readable by the same users as the rest of the project
         shutil.copymode(metadata_fname, zip_fname)
-        all_changes.extend(_update_snakemake_state(project_dir, mask_dir, metadata_fname, folder_mtime, dryrun=False))
+        all_changes.extend(_update_snakemake_state(project_dir, mask_dir, zip_fname, folder_mtime, dryrun=False))
     zip_mask_folder_and_update_config(segment_cfg, mask_fname, before_deleting_folder=_before_deleting_folder)
     return f"zipped: {mask_zip}{_describe(all_changes, False)}{owner_note}"
 

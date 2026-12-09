@@ -1,9 +1,7 @@
 import logging
 import os
 import shutil
-import tempfile
 import zipfile
-from contextlib import contextmanager
 from pathlib import Path
 from typing import Union
 
@@ -25,39 +23,17 @@ def get_zipped_zarr_path(fname: Union[str, Path]) -> str:
 
 
 def resolve_zarr_path(fname: Union[str, Path]) -> Path:
-    """
-    Find a finished mask store given its configured path (folder or ZIP).
-
-    If only one of the folder and its sibling .zarr.zip exists, use it. If both exist, use the newer one, judged by
-    the folder's .zarray/.zgroup (written when the folder is created): a ZIP made from the folder is newer than it
-    (and the folder may be partly deleted), while a folder written after an older ZIP of the same name (e.g. a reused
-    postprocessing suffix) is newer than that ZIP.
-    """
+    """Use the configured path if it exists, falling back to an existing folder/ZIP sibling."""
     path = Path(fname)
-    if not path.name.endswith(('.zarr', '.zarr.zip')):
+    if path.exists():
         return path
-    archive = Path(get_zipped_zarr_path(path))
-    folder = Path(get_unzipped_zarr_path(path))
-    if archive.is_file():
-        header = next((folder / name for name in ('.zarray', '.zgroup') if (folder / name).is_file()), None)
-        if header is not None and header.stat().st_mtime > archive.stat().st_mtime:
-            return folder
-        return archive
-    if folder.is_dir():
-        return folder
-    return path
+    sibling = path.with_suffix('') if path.suffix == '.zip' else Path(get_zipped_zarr_path(path))
+    return sibling if sibling.exists() else path
 
 
 def is_zarr_folder(fname: Union[str, Path]) -> bool:
     """True if fname is a zarr folder (DirectoryStore) containing an array or a group at its root"""
     return os.path.isfile(os.path.join(fname, '.zarray')) or os.path.isfile(os.path.join(fname, '.zgroup'))
-
-
-@contextmanager
-def _staging_folder(parent, prefix):
-    # The prefix names the archive, so cleanup after an interrupted job only reclaims this archive's staging
-    with tempfile.TemporaryDirectory(dir=parent, prefix=prefix) as stage:
-        yield Path(stage)
 
 
 def zip_raw_data_zarr(raw_fname, delete_original=True, verbose=1):
@@ -72,8 +48,8 @@ def zip_raw_data_zarr(raw_fname, delete_original=True, verbose=1):
     if verbose >= 1:
         print(f"Zipping zarr file {raw_fname} to {out_fname_zip}")
 
-    with _staging_folder(out_fname_zip.parent, f'.wbfm-zip-{out_fname_zip.name}-') as stage:
-        tmp_fname_zip = stage / out_fname_zip.name
+    tmp_fname_zip = out_fname_zip.with_name(out_fname_zip.name + '.partial')
+    try:
         raw_data_store = zarr.DirectoryStore(str(raw_fname))
         with zarr.ZipStore(str(tmp_fname_zip), mode='w') as target_data_store:
             # Copy the data to the zip store
@@ -89,6 +65,9 @@ def zip_raw_data_zarr(raw_fname, delete_original=True, verbose=1):
         if first_bad_file is not None:
             raise IOError(f"Zipping {raw_fname} failed: {first_bad_file} is corrupted in the zip (CRC check)")
         os.replace(tmp_fname_zip, out_fname_zip)
+    finally:
+        if tmp_fname_zip.exists():
+            tmp_fname_zip.unlink()
 
     if delete_original:
         if verbose >= 1:
@@ -111,14 +90,16 @@ def unzip_zarr(zip_fname, out_fname=None, verbose=1) -> str:
     if verbose >= 1:
         print(f"Unzipping zarr file {zip_fname} to {out_fname}")
 
-    parent = Path(out_fname).parent
-    parent.mkdir(parents=True, exist_ok=True)
-    store_name = Path(get_unzipped_zarr_path(zip_fname)).name
-    with _staging_folder(parent, f'.wbfm-unzip-{store_name}-') as stage:
-        tmp_fname = os.path.join(stage, 'store')
+    tmp_fname = str(out_fname) + '.partial'
+    if os.path.exists(tmp_fname):
+        shutil.rmtree(tmp_fname)
+    try:
         with zarr.ZipStore(str(zip_fname), mode='r') as source_store:
             zarr.copy_store(source_store, zarr.DirectoryStore(tmp_fname))
         os.replace(tmp_fname, out_fname)
+    finally:
+        if os.path.exists(tmp_fname):
+            shutil.rmtree(tmp_fname)
 
     return str(out_fname)
 

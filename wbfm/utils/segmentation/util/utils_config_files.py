@@ -1,5 +1,9 @@
+import logging
+import pickle
+
 from wbfm.utils.general.utils_filenames import pickle_load_binary
-from wbfm.utils.segmentation.util.utils_paths import check_preprocessed_paths, resolve_segmentation_output_paths
+
+from wbfm.utils.segmentation.util.utils_paths import get_output_fnames
 
 
 def _unpack_config_file(preprocessing_cfg, segment_cfg, project_cfg, DEBUG):
@@ -7,10 +11,16 @@ def _unpack_config_file(preprocessing_cfg, segment_cfg, project_cfg, DEBUG):
     if DEBUG:
         num_frames = 1
     video_path = project_cfg.get_preprocessing_class().get_path_to_preprocessed_data(red_not_green=True)
-    mask_fname, metadata_fname = resolve_segmentation_output_paths(segment_cfg)
-    check_preprocessed_paths(project_cfg, mask_fname, metadata_fname, preprocessing_cfg)
-    segment_cfg.config['output_masks'] = segment_cfg.unresolve_absolute_path(mask_fname)
-    segment_cfg.config['output_metadata'] = segment_cfg.unresolve_absolute_path(metadata_fname)
+    # Generate new filenames if they are not set
+    mask_fname = segment_cfg.config['output_masks']
+    metadata_fname = segment_cfg.config['output_metadata']
+    output_dir = segment_cfg.config['output_folder']
+    mask_fname, metadata_fname = get_output_fnames(video_path, output_dir, mask_fname, metadata_fname)
+    metadata_fname = segment_cfg.unresolve_absolute_path(metadata_fname)
+    mask_fname = segment_cfg.unresolve_absolute_path(mask_fname)
+    # Save settings
+    segment_cfg.config['output_masks'] = mask_fname
+    segment_cfg.config['output_metadata'] = metadata_fname
     verbose = project_cfg.config['verbose']
     stardist_model_name = segment_cfg.config['segmentation_params']['stardist_model_name']
     zero_out_borders = segment_cfg.config['segmentation_params']['zero_out_borders']

@@ -162,17 +162,17 @@ def full_step_4_make_traces_from_config(project_cfg, allow_only_global_tracker=F
     os.environ["BLOSC_NOLOCK"] = "1"
     os.environ["BLOSC_NTHREADS"] = "1"
     with safe_cd(project_dir):
-        # Overwrites matching pickle object; nothing needs to be reloaded
-        match_segmentation_and_tracks_using_config(project_data,
-                                                   allow_only_global_tracker=allow_only_global_tracker,
-                                                   match_using_indices=match_using_indices,
-                                                   DEBUG=DEBUG)
+        try:
+            match_segmentation_and_tracks_using_config(project_data,
+                                                       allow_only_global_tracker=allow_only_global_tracker,
+                                                       match_using_indices=match_using_indices,
+                                                       DEBUG=DEBUG)
+            # Reindexing reads the new matches from disk.
+            new_mask_fname = reindex_segmentation_using_config(project_data)
+        finally:
+            # Windows requires the previous archive to be closed before replacement.
+            project_data.close_zip_stores()
 
-        # Reindexing reads the new matches from disk and uses the raw segmentation from this project.
-        new_mask_fname = reindex_segmentation_using_config(project_data)
-
-        # On Windows the previous step-4 archive must be closed before its replacement is published.
-        project_data.close_zip_stores()
         # Zips the reindexed segmentations to shrink requirements
         out_fname_zip = str(zip_raw_data_zarr(new_mask_fname))
         traces_cfg = project_data.project_config.get_traces_config()

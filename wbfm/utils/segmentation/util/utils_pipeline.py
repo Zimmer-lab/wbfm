@@ -26,8 +26,6 @@ from wbfm.utils.projects.project_config_classes import ModularProjectConfig, Con
 from wbfm.utils.general.preprocessing.utils_preprocessing import perform_preprocessing
 # metadata
 from wbfm.utils.segmentation.util.utils_config_files import _unpack_config_file
-from wbfm.utils.segmentation.util.utils_paths import require_archived_mask_leftover, require_configured_mask_folder, \
-    require_mask_store
 from wbfm.utils.segmentation.util.utils_metadata import get_metadata_dictionary, calc_metadata_full_video
 import zarr
 import concurrent.futures
@@ -216,22 +214,13 @@ def _prepare_unzipped_mask_folder(segment_cfg: ConfigFileWithProjectContext, mas
     'mask_fname' may be either the folder or the zip, depending on whether segmentation was previously finished.
     """
     raise_if_project_snakefile_is_outdated(segment_cfg.project_dir)
-    mask_dir = get_unzipped_zarr_path(segment_cfg.resolve_output_path(mask_fname))
+    mask_dir = get_unzipped_zarr_path(segment_cfg.resolve_relative_path(mask_fname))
     mask_zip = get_zipped_zarr_path(mask_dir)
     if continue_from_frame is None:
         if os.path.exists(mask_zip):
             raise FileExistsError(f"Finished segmentation already exists at {mask_zip}; "
                                   f"delete it to re-run segmentation, or pass continue_from_frame")
-    resume_zip = continue_from_frame is not None and os.path.exists(mask_zip)
-    if resume_zip:
-        require_mask_store(mask_zip)
-    if os.path.lexists(mask_dir):
-        configured_mask = segment_cfg.resolve_output_path(segment_cfg.config.get('output_masks') or mask_fname)
-        if resume_zip and os.path.normpath(configured_mask) == mask_zip:
-            require_archived_mask_leftover(mask_dir, mask_zip)
-        else:
-            require_configured_mask_folder(configured_mask, mask_dir)
-    if resume_zip:
+    elif os.path.exists(mask_zip):
         # Continuing a finished (zipped) segmentation: it needs to be writable again
         # The zip is always complete, but a folder next to it may be partially deleted (crash while cleaning up)
         if os.path.exists(mask_dir):
@@ -241,7 +230,7 @@ def _prepare_unzipped_mask_folder(segment_cfg: ConfigFileWithProjectContext, mas
         unzip_zarr(mask_zip, mask_dir)
     # Point the config at the folder before removing any zip, so that the config on disk always points to a file
     update_output_masks_in_config(segment_cfg, mask_dir)
-    if resume_zip:
+    if continue_from_frame is not None and os.path.exists(mask_zip):
         # The folder becomes the only copy, so that a crash does not leave an outdated zip that looks finished
         os.remove(mask_zip)
     return mask_dir
@@ -300,10 +289,6 @@ def zip_mask_folder_and_update_config(segment_cfg: ConfigFileWithProjectContext,
     before_deleting_folder, if passed, is called with the path of the zip after the config was saved; if it raises,
     the folder is kept (next to the zip, which the config points to)
     """
-    require_mask_store(mask_dir)
-    existing_zip = get_zipped_zarr_path(mask_dir)
-    if os.path.lexists(existing_zip):
-        require_mask_store(existing_zip)
     try:
         mask_zip = str(zip_raw_data_zarr(mask_dir, delete_original=False))
     except Exception as e:

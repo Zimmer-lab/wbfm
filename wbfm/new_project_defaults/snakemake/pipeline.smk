@@ -1,10 +1,10 @@
 import logging
 import os
+import shutil
 
 from ruamel.yaml import YAML
 from wbfm.utils.external.custom_errors import NoBehaviorDataError, RawDataFormatError
 from wbfm.utils.projects.finished_project_data import ProjectData
-from wbfm.utils.segmentation.util.utils_paths import SegmentationOutputs
 import snakemake
 
 from wbfm.utils.general.utils_hardcoded import load_hardcoded_neural_network_paths
@@ -23,16 +23,7 @@ if not snakemake.__version__.startswith("7.32"):
 
 # Load the folders needed for the behavioral part of the pipeline
 project_data = ProjectData.load_final_project_data(project_cfg_fname, allow_hybrid_loading=True)
-try:
-    project_config = project_data.project_config
-    segmentation_outputs = SegmentationOutputs(project_config, validate_existing=False)
-    has_segmentation = project_data.check_segmentation()
-    has_preprocessing = project_data.check_preprocessed_data()
-    use_alt_segmentation = (segmentation_outputs.local and has_preprocessing
-                            and project_data.check_segmentation_metadata())
-finally:
-    project_data.close_zip_stores()
-del project_data
+project_config = project_data.project_config
 output_visualization_directory = project_config.get_visualization_config().absolute_subfolder
 
 try:
@@ -82,19 +73,13 @@ config = _config
 print(f"Loaded snakemake config file with parameters: {config}")
 
 
-onstart:
-    # Snakemake removes a scheduled job's outputs before entering its run block.
-    if any(job.name in ('segmentation', 'alt_segmentation') for job in workflow.persistence.dag.needrun_jobs()):
-        segmentation_outputs.validate_existing_masks()
-
-
 def _run_helper(script_name, project_path, **kwargs):
     """Runs a script with a given name that can't be imported directly (e.g. because it starts with a number)"""
     import importlib
     print("Running script: ", script_name)
     if script_name == "1-segment_video":
         # Note: done here instead of in the rule, so that the rule's code (which snakemake tracks) is unchanged
-        segmentation_outputs.remove_leftovers()
+        _remove_raw_masks_folder()
     _module = importlib.import_module(f"wbfm.scripts.{script_name}")
     config_updates = dict(project_path=project_path)
     config_updates.update(kwargs)
@@ -109,6 +94,35 @@ def _cleanup_helper(output_path):
         return output_path
 
 
+# Raw segmentation masks: written as a zarr folder during segmentation, which is zipped once segmentation finishes
+# Older projects may only have the (finished) unzipped folder, which is also accepted as a finished segmentation
+raw_masks_zip = os.path.join(project_dir, "1-segmentation/masks.zarr.zip")
+raw_masks_folder = os.path.join(project_dir, "1-segmentation/masks.zarr")
+raw_masks_metadata = os.path.join(project_dir, "1-segmentation/metadata.pickle")
+
+
+def _raw_segmentation_masks():
+    """A finished legacy folder is covered by the metadata input, which survives a rebuild as a ZIP."""
+    if not os.path.exists(raw_masks_zip) and os.path.isdir(raw_masks_folder) and os.path.exists(raw_masks_metadata):
+        return []
+    return raw_masks_zip
+
+
+def _remove_raw_masks_folder():
+    """Snakemake only removes the declared output (the zip) before rerunning, so also remove any leftovers"""
+    if os.path.isdir(raw_masks_folder):
+        logging.warning(f"Removing previous unzipped segmentation at {raw_masks_folder} before re-running segmentation. "
+                        f"Note: if this was a finished segmentation from an older version of wbfm, the next snakemake "
+                        f"run may re-run the steps after segmentation once more, because masks.zarr.zip becomes "
+                        f"an input; to avoid that, run snakemake with: "
+                        f"--rerun-triggers mtime params software-env code")
+        shutil.rmtree(raw_masks_folder)
+    # Unfinished zip or unzip from a killed job
+    if os.path.exists(raw_masks_zip + ".partial"):
+        os.remove(raw_masks_zip + ".partial")
+    if os.path.isdir(raw_masks_folder + ".partial"):
+        shutil.rmtree(raw_masks_folder + ".partial")
+
 # See this for branching function: https://snakemake.readthedocs.io/en/stable/snakefiles/rules.html#snakefiles-branch-function
 # Note that branch was only added in version 8+ of snakemake, which requires python 3.9 for 8.0 and 3.11 for others :(
 
@@ -122,7 +136,7 @@ def _choose_tracker():
         return os.path.join(project_dir, "3-tracking/postprocessing/combined_3d_tracks.h5")
 
 # For skipping some steps, use ruleorder
-if has_segmentation:
+if project_data.check_segmentation():
     print("Detected completed segmentation; allowing rules that skip segmentation")
     ruleorder: alt_build_frame_objects > build_frame_objects
     ruleorder: alt_barlow_embedding > barlow_embedding
@@ -130,17 +144,17 @@ else:
     ruleorder: build_frame_objects > alt_build_frame_objects
     ruleorder: barlow_embedding > alt_barlow_embedding
 
-if has_preprocessing:
+if project_data.check_preprocessed_data():
     print("Detected completed preprocessing; allowing rules that skip preprocessing")
     ruleorder: alt_preprocessing > preprocessing
-else:
-    ruleorder: preprocessing > alt_preprocessing
-
-if segmentation_outputs.local:
-    if use_alt_segmentation:
+    # Further check that metadata exists
+    if project_data.check_segmentation_metadata():
         ruleorder: alt_segmentation > segmentation
     else:
         ruleorder: segmentation > alt_segmentation
+else:
+    ruleorder: preprocessing > alt_preprocessing
+    ruleorder: segmentation > alt_segmentation
 
 #
 # Snakemake for overall targets (either with or without behavior)
@@ -195,28 +209,27 @@ rule alt_preprocessing:
 #
 # Segmentation
 #
-if segmentation_outputs.local:
-    rule segmentation:
-        input:
-            cfg=project_cfg_fname,
-            files=os.path.join(project_dir, "dat/bounding_boxes.pickle")
-        output:
-            metadata=segmentation_outputs.metadata,
-            masks=segmentation_outputs.archive
-        threads: 56
-        run:
-            _run_helper("1-segment_video", str(input.cfg))
+rule segmentation:
+    input:
+        cfg=project_cfg_fname,
+        files=os.path.join(project_dir, "dat/bounding_boxes.pickle")
+    output:
+        metadata=os.path.join(project_dir, "1-segmentation/metadata.pickle"),
+        masks=raw_masks_zip
+    threads: 56
+    run:
+        _run_helper("1-segment_video", str(input.cfg))
 
-    # No input version, i.e. remote preprocessing
-    rule alt_segmentation:
-        input: cfg=project_cfg_fname
-        output:
-            metadata=segmentation_outputs.metadata,
-            masks=segmentation_outputs.archive
-        threads: 56
-        run:
-            _run_helper("1-segment_video", str(input.cfg))
-
+# No input version, i.e. remote preprocessing
+rule alt_segmentation:
+    input: cfg=project_cfg_fname
+    output:
+        metadata=os.path.join(project_dir, "1-segmentation/metadata.pickle"),
+        masks=raw_masks_zip
+    threads: 56
+    run:
+        _run_helper("1-segment_video", str(input.cfg))
+    
 
 #
 # Tracklets
@@ -224,8 +237,8 @@ if segmentation_outputs.local:
 rule build_frame_objects:
     input:
         cfg=project_cfg_fname,
-        masks=segmentation_outputs.masks_input(),
-        metadata=segmentation_outputs.metadata
+        masks=_raw_segmentation_masks(),
+        metadata=os.path.join(project_dir, "1-segmentation/metadata.pickle")
     output:
         os.path.join(project_dir, "2-training_data/raw/frame_dat.pickle")
     threads: 56
@@ -296,7 +309,7 @@ rule combine_tracking_and_tracklets:
 rule barlow_embedding:
     input:
         cfg=project_cfg_fname,
-        metadata=segmentation_outputs.metadata,
+        metadata=os.path.join(project_dir, "1-segmentation/metadata.pickle"),
     output:
         embedding=os.path.join(project_dir, "3-tracking/barlow_tracker/worm_tracker_barlow.pickle"),
     threads: 48

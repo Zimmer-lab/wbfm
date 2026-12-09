@@ -142,7 +142,7 @@ class DetectedNeurons:
         -------
 
         """
-        if self.detection_fname is None or not Path(self.detection_fname).exists():
+        if not Path(self.detection_fname).exists():
             raise FileNotFoundError(f"{self.detection_fname} doesn't exist!")
         
         if self._segmentation_metadata is None:

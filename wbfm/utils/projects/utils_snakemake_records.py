@@ -12,14 +12,6 @@ from base64 import urlsafe_b64decode, urlsafe_b64encode
 from typing import List, Optional
 
 
-class ConflictingMaskRecord(OSError):
-    """The workflow tracked a different raw mask store from the one configured now."""
-
-
-def _snakemake_path(path: str) -> str:
-    return os.path.normpath(path).replace(os.sep, '/')
-
-
 def _get_snakemake_mtime(fname: str) -> float:
     """The modification time that snakemake (7.32) uses for a file, or for a directory() output folder"""
     timestamp_fname = os.path.join(fname, '.snakemake_timestamp')
@@ -102,10 +94,9 @@ def _write_atomically(fname: str, write_func, like_fname: str) -> None:
     os.replace(tmp_fname, fname)
 
 
-def update_snakemake_input_records(project_dir: str, mask_dir: str, dryrun: bool = False,
-                                   metadata_fname: Optional[str] = None) -> List[str]:
+def update_snakemake_input_records(project_dir: str, mask_dir: str, dryrun: bool = False) -> List[str]:
     """
-    Replaces folder inputs with the ZIP and fills in mask inputs previously represented by metadata alone.
+    Replaces the masks folder by the zip in snakemake's records of the input files of each job
 
     Snakemake (7.32, default --rerun-triggers) re-runs a job if its input files differ from the recorded ones, e.g.
     tracking after its input changed from masks.zarr to masks.zarr.zip.
@@ -120,35 +111,11 @@ def update_snakemake_input_records(project_dir: str, mask_dir: str, dryrun: bool
         except (OSError, ValueError) as e:
             raise IOError(f"Could not read the snakemake record {record_fname}: {e}. If it is corrupt (e.g. empty after "
                           f"a crash), delete it; snakemake does the same") from e
-        if not isinstance(record, dict):
-            continue
-        inputs = record.get('input')
-        # Older templates hardcoded the pre-postprocessing masks as an output and/or input.
-        rule = record.get('rule')
-        if rule in ('segmentation', 'alt_segmentation'):
-            mask_paths = [_get_record_output(project_dir, record_fname)]
-        elif rule in ('build_frame_objects', 'match_frame_pairs') and isinstance(inputs, list):
-            mask_paths = inputs
-        else:
-            mask_paths = []
-        for path in mask_paths:
-            if isinstance(path, str) and os.path.normpath(path).endswith(('.zarr', '.zarr.zip')):
-                if not (_is_same_path(path, mask_dir) or _is_same_path(path, mask_dir + '.zip')):
-                    raise ConflictingMaskRecord(f"{rule} recorded {path}, but the configured masks are {mask_dir}")
+        inputs = record.get('input') if isinstance(record, dict) else None
         if not isinstance(inputs, list):
             continue
-        new_inputs = [_snakemake_path(x) + '.zip' if isinstance(x, str) and _is_same_path(x, mask_dir) else x
+        new_inputs = [os.path.normpath(x) + '.zip' if isinstance(x, str) and _is_same_path(x, mask_dir) else x
                       for x in inputs]
-        # A finished local folder could be represented by metadata alone. Only the frame and
-        # match rules that consume that metadata acquire the ZIP as an additional input.
-        if (metadata_fname and record.get('rule') in ('build_frame_objects', 'match_frame_pairs')
-                and not any(isinstance(x, str) and _is_same_path(x, mask_dir + '.zip') for x in new_inputs)):
-            for path in inputs:
-                if isinstance(path, str) and _is_same_path(path, metadata_fname):
-                    # Preserve the mount spelling used by this workflow's records.
-                    relative_zip = os.path.relpath(mask_dir + '.zip', os.path.dirname(metadata_fname))
-                    new_inputs.append(_snakemake_path(os.path.join(os.path.dirname(path), relative_zip)))
-                    break
         if new_inputs == inputs:
             continue
         changed.append(record_fname)
@@ -178,7 +145,7 @@ def copy_snakemake_output_record(project_dir: str, mask_dir: str, dryrun: bool =
         if output_fname is None or not _is_same_path(output_fname, mask_dir):
             continue
         # The same spelling of the path as snakemake uses
-        zip_record_fname = _get_record_fname(project_dir, _snakemake_path(output_fname) + '.zip')
+        zip_record_fname = _get_record_fname(project_dir, os.path.normpath(output_fname) + '.zip')
         if os.path.exists(zip_record_fname):
             continue
         created.append(zip_record_fname)
@@ -189,9 +156,9 @@ def copy_snakemake_output_record(project_dir: str, mask_dir: str, dryrun: bool =
     return created
 
 
-def _check_snakemake_records(project_dir: str, mask_dir: str, metadata_fname: str) -> bool:
-    """Check all records before migration and return whether any need to change."""
-    to_write = update_snakemake_input_records(project_dir, mask_dir, dryrun=True, metadata_fname=metadata_fname) + \
+def _check_snakemake_records(project_dir: str, mask_dir: str) -> None:
+    """Raises before anything is changed if the records can't be read, or the needed ones can't be written"""
+    to_write = update_snakemake_input_records(project_dir, mask_dir, dryrun=True) + \
         copy_snakemake_output_record(project_dir, mask_dir, dryrun=True)
     for record_fname in to_write:
         # The first existing folder (new records may need new subfolders)
@@ -201,7 +168,6 @@ def _check_snakemake_records(project_dir: str, mask_dir: str, metadata_fname: st
         if not os.access(folder, os.W_OK):
             raise PermissionError(f"Can't write snakemake records in {folder} (e.g. snakemake was run by another "
                                   f"user)")
-    return bool(to_write)
 
 
 def _get_snakemake_lock_files(project_dir: str) -> list:
@@ -209,18 +175,13 @@ def _get_snakemake_lock_files(project_dir: str) -> list:
     return sorted(os.listdir(lock_dir)) if os.path.isdir(lock_dir) else []
 
 
-def segmentation_records_need_zip_conversion(project_dir: str, mask_dir: Optional[str] = None,
-                                            metadata_fname: Optional[str] = None) -> bool:
+def segmentation_records_need_zip_conversion(project_dir: str, mask_dir: Optional[str] = None) -> bool:
     """
     True if snakemake's records of the project still refer to the (zipped) masks folder: the zip has no record of its
     own, or later steps record the folder as their input. A refreshed snakefile would then re-run these steps, and
     segmentation (deleting the masks) e.g. after project_config.yaml was touched. Raises if a record can't be read
     """
     if mask_dir is None:
-        from wbfm.utils.projects.utils_snakemake_compatibility import get_local_segmentation_paths
-        paths = get_local_segmentation_paths(project_dir)
-        if paths is None:
-            return False
-        mask_dir, _, metadata_fname = paths
+        mask_dir = os.path.join(str(project_dir), '1-segmentation', 'masks.zarr')
     return bool(copy_snakemake_output_record(str(project_dir), mask_dir, dryrun=True) or
-                update_snakemake_input_records(str(project_dir), mask_dir, dryrun=True, metadata_fname=metadata_fname))
+                update_snakemake_input_records(str(project_dir), mask_dir, dryrun=True))
