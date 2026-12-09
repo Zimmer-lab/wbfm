@@ -121,16 +121,17 @@ def zip_raw_segmentation_of_project(project_config_fname, dryrun=False) -> str:
     # E.g. a trailing slash would make the symlink check below follow the link; also configs written on Windows
     mask_fname = os.path.normpath(mask_fname.replace('\\', '/'))
     # resolve_relative_path follows symlinks for relative paths, so also check the configured entry itself
-    # Classify and join the value as written, like the config resolver (on Windows a rooted path without a drive is
-    # joined to the project's drive); elsewhere Windows separators are converted first.
-    # (Path() strips a trailing separator but keeps '..', so the entry is looked up as the filesystem does)
+    # Classify and join the value as written, like the config resolver (join first, then convert separators). Only
+    # the joined entry is checked, without resolving '..' or its last component, and conversion below requires it to
+    # be the same directory as the resolved path
     configured_masks = str(segment_cfg.config['output_masks'])
-    if os.name != 'nt':
-        configured_masks_local = configured_masks.replace('\\', '/')
+    if is_absolute_in_any_os(configured_masks):
+        configured_entry = mask_fname
     else:
-        configured_masks_local = configured_masks
-    configured_entry = mask_fname if is_absolute_in_any_os(configured_masks) else \
-        str(Path(segment_cfg.project_dir) / configured_masks_local)
+        configured_entry = os.path.join(str(segment_cfg.project_dir), configured_masks)
+        if os.name != 'nt':
+            configured_entry = configured_entry.replace('\\', '/')
+        configured_entry = configured_entry.rstrip('/\\')
     mask_dir, mask_zip = get_unzipped_zarr_path(mask_fname), get_zipped_zarr_path(mask_fname)
 
     # Note: for remote segmentation (config in another project), the masks belong to the other project
@@ -177,9 +178,9 @@ def zip_raw_segmentation_of_project(project_config_fname, dryrun=False) -> str:
         return f"skipped: no segmentation found ({mask_fname})"
     if os.path.islink(mask_fname) or os.path.islink(configured_entry):
         return f"skipped, PROBLEM: masks folder is a symlink ({configured_entry} -> {os.path.realpath(mask_fname)})"
-    if not os.path.lexists(configured_entry):
-        # E.g. a path through a removed folder and '..': the entry cannot be checked for a symlink
-        return f"skipped, PROBLEM: the configured masks path {configured_entry} cannot be inspected " \
+    if not os.path.lexists(configured_entry) or not os.path.samefile(configured_entry, mask_fname):
+        # E.g. a path through a removed folder and '..': the checked entry is not the folder that would be converted
+        return f"skipped, PROBLEM: the configured masks path {configured_entry} cannot be checked " \
                f"(it resolves to {mask_fname}); set output_masks to the folder's direct path"
     if not is_zarr_folder(mask_fname):
         return f"skipped, PROBLEM: not a zarr folder ({mask_fname})"

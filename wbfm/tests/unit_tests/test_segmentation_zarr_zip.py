@@ -713,7 +713,7 @@ def test_migration_skips_relative_masks_symlink(tmp_path, spelling):
 
     status = _load_zip_script().zip_raw_segmentation_of_project(tmp_path / 'project_config.yaml')
     assert status.startswith('skipped, PROBLEM'), status
-    assert ('cannot be inspected' if spelling == 'missing-dotdot' else 'symlink') in status
+    assert ('cannot be checked' if spelling == 'missing-dotdot' else 'symlink') in status
     assert _load_yaml(seg.absolute_self_path)['output_masks'] == seg.config['output_masks']
     np.testing.assert_array_equal(zarr.open(str(link), mode='r')[:], expected)
     assert not Path(get_zipped_zarr_path(folder)).exists()
@@ -972,3 +972,12 @@ def test_snakemake_records_behind_dangling_link_are_not_treated_as_missing(tmp_p
     os.replace(tmp_path / 'other_project_snakemake', tmp_path / 'other' / 'snakemake')
     with pytest.raises(IOError, match='Could not list'):
         segmentation_records_need_zip_conversion(str(tmp_path / 'other'))
+
+
+def test_migration_accepts_leading_backslash_relative_path(tmp_path):
+    """dev resolves '\\1-segmentation\\masks.zarr' inside the project on Linux; the symlink guard must agree"""
+    seg, folder, _, _ = _make_old_project_with_snakemake_records(tmp_path)
+    seg.config['output_masks'] = '\\' + str(folder.relative_to(tmp_path)).replace('/', '\\')
+    seg.update_self_on_disk()
+    status = _load_zip_script().zip_raw_segmentation_of_project(tmp_path / 'project_config.yaml', dryrun=True)
+    assert 'PROBLEM' not in status, status
