@@ -709,6 +709,9 @@ class ProjectData:
                     if not red_traces.index.equals(green_traces.index):
                         raise ValueError(f"Different volume indices in step-4 raw traces at "
                                          f"{red_traces_fname} and {green_traces_fname}")
+                    if set(red_traces.columns) != set(green_traces.columns):
+                        raise ValueError(f"Different neuron or measurement columns in step-4 raw traces at "
+                                         f"{red_traces_fname} and {green_traces_fname}")
                 else:
                     red_traces = ex.submit(read_if_exists, red_traces_fname).result()
                     green_traces = ex.submit(read_if_exists, green_traces_fname).result()

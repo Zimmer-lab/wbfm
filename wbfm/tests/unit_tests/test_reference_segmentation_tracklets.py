@@ -477,6 +477,8 @@ def test_step1_writes_only_owned_tracking_products(direct_reference_project, tmp
         refseg.segment_video_using_reference(prep, seg, cfg)
     assert all(file.read_bytes() == original for file, original in originals.items())
     assert all(file.is_file() for file in local)
+    refseg.write_reference_tracklets_using_config(cfg)
+    assert all(file.read_bytes() == original for file, original in originals.items())
 
 
 def test_single_reference_zip_failure_blocks_step4_until_retry(direct_reference_project, monkeypatch):
@@ -528,3 +530,22 @@ def test_step1_one_available_channel_for_reference_and_metadata(direct_reference
     metadata.unlink()
     refseg.segment_video_using_reference(prep, seg, cfg)
     assert len(pd.read_pickle(metadata)) == NUM_FRAMES
+
+
+def test_reference_metadata_respects_one_core(direct_reference_project, monkeypatch):
+    import concurrent.futures
+    from wbfm.utils.segmentation.util import utils_metadata
+    cfg, seg, prep = direct_reference_project
+    calculate = utils_metadata.calc_metadata_full_video
+    pools = []
+    def record(*args, **kwargs):
+        executor = concurrent.futures.ThreadPoolExecutor
+        def pool(*args, **kwargs):
+            pools.append(kwargs['max_workers'])
+            return executor(*args, **kwargs)
+        with monkeypatch.context() as patch:
+            patch.setattr(concurrent.futures, 'ThreadPoolExecutor', pool)
+            return calculate(*args, **kwargs)
+    monkeypatch.setattr(utils_metadata, 'calc_metadata_full_video', record)
+    refseg.segment_video_using_reference(prep, seg, cfg, cpu_limit=1)
+    assert pools == [1]

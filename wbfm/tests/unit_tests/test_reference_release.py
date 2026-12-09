@@ -280,19 +280,26 @@ def test_paper_cleanup_preserves_user_saved_traces(tmp_path, monkeypatch, fail_c
             return
         (folder / 'paper_traces.h5').write_bytes(b'interrupted copy')
         raise RuntimeError('paper cache unavailable')
+    cached = sp.project_dir / '.cache/paper_traces.h5'
+    cached.parent.mkdir(exist_ok=True)
+    cached.touch()
     mark_complete = traces._mark_raw_traces_complete
-    def check_publication(marker):
+    def check_publication(marker, single_channel):
+        assert set(folder.glob('paper_traces*.h5')) == {saved}
+        assert not cached.exists()
         # A kill here used to leave all the targets present while raw publication was still in progress.
         assert not (folder / 'green_traces.h5').exists()
         pd.testing.assert_frame_equal(pd.read_hdf(folder / 'red_traces.h5'),
                                       pd.read_hdf(folder / 'green_traces.partial.h5'))
-        mark_complete(marker)
+        mark_complete(marker, single_channel)
     monkeypatch.setattr(traces, '_mark_raw_traces_complete', check_publication)
     monkeypatch.setattr(traces, 'calc_paper_traces_using_config', copy)
     monkeypatch.setattr(traces, 'make_default_summary_plots_using_config', lambda _: None)
     traces.full_step_4_make_traces_from_config(cfg, allow_only_global_tracker=True)
     assert set(folder.glob('paper_traces*.h5')) == {saved}
     assert saved.read_bytes() == b'curated'
+    with np.load(folder / 'raw_traces_complete.npz') as marker:
+        assert marker['single_channel'].item() is True
     assert len(pd.read_hdf(folder / 'red_traces.h5')) == 5
     log = next(h for h in logger.handlers if isinstance(h, logging.FileHandler) and str(sp.project_dir) in h.baseFilename)
     message = Path(log.baseFilename).read_text()
@@ -374,7 +381,7 @@ def test_paper_retry_requires_both_configured_tables(tmp_path, marker, channel, 
             pd.DataFrame({'wrong': [1]}).to_hdf(path, key='df')
     tc.update_self_on_disk()
     if marker:
-        traces._mark_raw_traces_complete(folder / 'raw_traces_complete.npz')
+        traces._mark_raw_traces_complete(folder / 'raw_traces_complete.npz', cfg.is_single_channel)
     paper = folder / 'paper_traces.h5'
     paper.write_bytes(b'published')
     with pytest.raises(ValueError, match=f'step-4 {channel}.*custom_{channel}'):
@@ -430,3 +437,85 @@ def test_paper_retry_uses_configured_step4_measurements(tmp_path, monkeypatch):
         assert (p.green_traces['neuron_001', 'intensity_image'] == 34.).all()
     monkeypatch.setattr(traces, 'calc_paper_traces_using_config', check)
     traces.finish_step_4_paper_traces(cfg, allow_hybrid_loading=True)
+
+
+def test_step4_refuses_xyz_only_before_invalidating_traces(tmp_path):
+    from wbfm.pipeline import traces
+    from wbfm.tests.fixtures.synthetic_project import make_synthetic_project
+    from wbfm.utils.projects.project_config_classes import ModularProjectConfig
+    sp = make_synthetic_project(tmp_path, num_frames=3)
+    cfg = ModularProjectConfig(str(sp.project_config_fname))
+    path = cfg.get_tracking_config().resolve_relative_path_from_config('final_3d_tracks_df')
+    df = pd.read_hdf(path).drop('raw_segmentation_id', axis=1, level=1)
+    df.to_hdf(path, key='df_with_missing', mode='w')
+    folder = sp.project_dir / '4-traces'
+    green = folder / 'green_traces.h5'
+    df.to_hdf(green, key='df')
+    paper = folder / 'paper_traces.h5'
+    paper.touch()
+    with pytest.raises((NotImplementedError, ValueError), match='raw_segmentation_id'):
+        traces.full_step_4_make_traces_from_config(cfg, allow_only_global_tracker=True)
+    assert green.is_file() and paper.is_file()
+    assert not (folder / 'raw_traces_complete.partial.npz').exists()
+
+
+@pytest.mark.parametrize('bad_columns', [[], [('other', 'intensity_image')],
+                                         [('neuron_001', 'intensity_image'), ('neuron_001', 'area')]])
+def test_paper_retry_refuses_different_measurements(tmp_path, bad_columns):
+    from wbfm.pipeline import traces
+    from wbfm.tests.fixtures.synthetic_project import make_synthetic_project
+    from wbfm.utils.projects.project_config_classes import ModularProjectConfig
+    sp = make_synthetic_project(tmp_path, num_frames=3)
+    cfg = ModularProjectConfig(str(sp.project_config_fname))
+    tc = cfg.get_traces_config()
+    for channel, columns in [('red', bad_columns), ('green', [('neuron_001', 'intensity_image')])]:
+        relative = f'4-traces/{channel}_traces.h5'
+        df = pd.DataFrame({col: [12.] * 3 for col in columns}, index=range(3))
+        df.to_hdf(sp.project_dir / relative, key='df')
+        tc.config['traces'][channel] = relative
+    tc.update_self_on_disk()
+    paper = sp.project_dir / '4-traces/paper_traces.h5'
+    paper.write_bytes(b'published')
+    with pytest.raises(ValueError, match='columns'):
+        traces.finish_step_4_paper_traces(cfg)
+    assert paper.read_bytes() == b'published'
+
+
+def test_cache_invalidation_failure_preserves_green(tmp_path, monkeypatch):
+    from wbfm.pipeline import traces
+    from wbfm.tests.fixtures.synthetic_project import make_synthetic_project
+    from wbfm.utils.general.utils_paper import PaperDataCache
+    from wbfm.utils.projects.project_config_classes import ModularProjectConfig
+    sp = make_synthetic_project(tmp_path, num_frames=3)
+    cfg = ModularProjectConfig(str(sp.project_config_fname))
+    green = sp.project_dir / '4-traces/green_traces.h5'
+    pd.DataFrame(index=range(3)).to_hdf(green, key='df')
+    before = green.read_bytes()
+    monkeypatch.setattr(PaperDataCache, 'clear_disk_cache', Mock(side_effect=OSError('cache unavailable')))
+    with pytest.raises(OSError, match='cache unavailable'):
+        traces.full_step_4_make_traces_from_config(cfg, allow_only_global_tracker=True, make_paper_traces=False)
+    assert green.read_bytes() == before
+
+
+def test_unsearchable_paper_cache_refuses_raw_publication(tmp_path):
+    import os
+    from wbfm.pipeline import traces
+    from wbfm.tests.fixtures.synthetic_project import make_synthetic_project
+    from wbfm.utils.projects.project_config_classes import ModularProjectConfig
+    sp = make_synthetic_project(tmp_path, num_frames=3)
+    cfg = ModularProjectConfig(str(sp.project_config_fname))
+    cache = sp.project_dir / '.cache'
+    cache.mkdir(exist_ok=True)
+    (cache / 'paper_traces.h5').touch()
+    green = sp.project_dir / '4-traces/green_traces.h5'
+    pd.DataFrame(index=range(3)).to_hdf(green, key='df')
+    before = green.read_bytes()
+    cache.chmod(0)
+    try:
+        if os.access(cache, os.X_OK):
+            pytest.skip('current account bypasses directory search permissions')
+        with pytest.raises(PermissionError):
+            traces.full_step_4_make_traces_from_config(cfg, allow_only_global_tracker=True, make_paper_traces=False)
+        assert green.read_bytes() == before
+    finally:
+        cache.chmod(0o700)

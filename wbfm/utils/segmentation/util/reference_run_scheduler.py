@@ -5,6 +5,7 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager, suppress
@@ -98,14 +99,97 @@ def limit_native_threads(workers):
                 os.environ[key] = value
 
 
-def _isolated_run(job, logger):
+def _kill_run_group(proc):
+    if os.name == 'posix':
+        with suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGKILL)
+    else:
+        # Windows retains the creating parent's pid on orphaned processes.
+        import psutil
+        children = {}
+        for child in psutil.process_iter(['ppid']):
+            children.setdefault(child.info['ppid'], []).append(child)
+        proc.kill()
+        pending = children.get(proc.pid, [])
+        while pending:
+            child = pending.pop()
+            with suppress(psutil.NoSuchProcess):
+                child.kill()
+            pending.extend(children.pop(child.pid, []))
+
+
+class _ActiveRuns:
+    """Serialize starting a session with shutdown, including jobs already dequeued by the executor."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.processes = set()
+        self.stopping = False
+
+    @contextmanager
+    def open(self, *args, **kwargs):
+        with self.lock:
+            if self.stopping:
+                raise RuntimeError("Reference run controller is stopping")
+            proc = subprocess.Popen(*args, **kwargs)
+            self.processes.add(proc)
+        try:
+            with proc:
+                yield proc
+        finally:
+            with self.lock:
+                self.processes.discard(proc)
+
+    def stop(self):
+        with self.lock:
+            self.stopping = True
+            active = list(self.processes)
+        for proc in active:
+            _kill_run_group(proc)
+        for proc in active:
+            proc.wait()
+
+
+@contextmanager
+def _controller_signals():
+    def terminate(signum, frame):
+        raise SystemExit(128 + signum)
+
+    previous = signal.signal(signal.SIGTERM, terminate)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
+def _threaded_controller(jobs, parallel, workers, logger):
+    # Snakemake runs rule bodies in a thread. Give the scheduler a main thread for its signal handlers.
+    # This process shares the foreground process group so it also receives terminal interrupts.
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join(os.path.abspath(path) for path in sys.path))
+    cmd = [sys.executable, '-u', '-m', __spec__.name, '--controller']
+    payload = json.dumps([jobs, parallel, workers], default=_json_argument)
+    with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          text=True, errors='replace', env=env) as proc:
+        try:
+            proc.stdin.write(payload + '\n')
+            proc.stdin.flush()
+            for line in proc.stdout:
+                logger.info(line.rstrip())
+            if proc.wait():
+                raise RuntimeError(f"Reference run controller exited with status {proc.returncode}")
+        finally:
+            # EOF also tells the controller to shut down if this interpreter exits.
+            proc.stdin.close()
+
+
+def _isolated_run(job, logger, active):
     # A fresh interpreter per run keeps TensorFlow out of forked processes and releases its model between runs.
     env = dict(os.environ, **_thread_environment(job['workers']))
     env['PYTHONPATH'] = os.pathsep.join(os.path.abspath(path) for path in sys.path)
     payload = json.dumps(job, default=_json_argument)
-    with subprocess.Popen([sys.executable, '-u', '-m', __name__], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                          stderr=subprocess.STDOUT, text=True, errors='replace', env=env,
-                          start_new_session=os.name == 'posix') as proc:
+    with active.open([sys.executable, '-u', '-m', __spec__.name], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                     stderr=subprocess.STDOUT, text=True, errors='replace', env=env,
+                     start_new_session=os.name == 'posix') as proc:
         def drain_log():
             for line in proc.stdout:
                 line = line.rstrip()
@@ -121,22 +205,7 @@ def _isolated_run(job, logger):
                     raise RuntimeError(f"{job['name']} exited with status {proc.returncode}; see the preceding run log")
             except BaseException:
                 # A dead run's pool can still hold stdout open. Stop it before joining the log reader.
-                if os.name == 'posix':
-                    with suppress(ProcessLookupError):
-                        os.killpg(proc.pid, signal.SIGKILL)
-                else:
-                    # Windows retains the creating parent's pid on orphaned processes.
-                    import psutil
-                    children = {}
-                    for child in psutil.process_iter(['ppid']):
-                        children.setdefault(child.info['ppid'], []).append(child)
-                    proc.kill()
-                    pending = children.get(proc.pid, [])
-                    while pending:
-                        child = pending.pop()
-                        with suppress(psutil.NoSuchProcess):
-                            child.kill()
-                        pending.extend(children.pop(child.pid, []))
+                _kill_run_group(proc)
                 raise
             log.result()
 
@@ -144,6 +213,8 @@ def _isolated_run(job, logger):
 def compute_first_passes(jobs, parallel, workers, logger):
     if not jobs:
         return
+    if parallel > 1 and threading.current_thread() is not threading.main_thread():
+        return _threaded_controller(jobs, parallel, workers, logger)
     logger.info(f"computing {len(jobs)} runs, {parallel} at a time, {workers} workers each")
     started = time.monotonic()
     # Estimate elapsed wall time from volumes per lane so other running jobs count towards progress.
@@ -163,7 +234,7 @@ def compute_first_passes(jobs, parallel, workers, logger):
                 with limit_native_threads(workers):
                     compute_run(job, logger)
             else:
-                _isolated_run(job, logger)
+                _isolated_run(job, logger, active)
         except Exception as exc:
             raise RuntimeError(f"Failed {job['name']} in {job['folder']}: {exc}") from exc
         return time.monotonic() - begin
@@ -180,12 +251,16 @@ def compute_first_passes(jobs, parallel, workers, logger):
         for i, job in enumerate(jobs, 1):
             complete(job, run(job), i)
     else:
-        with ThreadPoolExecutor(parallel) as pool:
-            futures = {pool.submit(run, job): job for job in jobs}
+        active = _ActiveRuns()
+        with _controller_signals(), ThreadPoolExecutor(parallel) as pool:
+            futures = {}
             try:
+                for job in jobs:
+                    futures[pool.submit(run, job)] = job
                 for i, future in enumerate(as_completed(futures), 1):
                     complete(futures[future], future.result(), i)
             except BaseException:
+                active.stop()
                 for future in futures:
                     future.cancel()
                 raise
@@ -193,4 +268,12 @@ def compute_first_passes(jobs, parallel, workers, logger):
 
 if __name__ == '__main__':
     logging.basicConfig(level=logging.INFO, format='%(message)s')
-    compute_run(json.load(sys.stdin), logging.getLogger(__name__))
+    if sys.argv[1:] == ['--controller']:
+        jobs, parallel, workers = json.loads(sys.stdin.readline())
+        def watch_parent():
+            os.read(sys.stdin.fileno(), 1)
+            os.kill(os.getpid(), signal.SIGTERM)
+        threading.Thread(target=watch_parent, daemon=True).start()
+        compute_first_passes(jobs, parallel, workers, logging.getLogger(__name__))
+    else:
+        compute_run(json.load(sys.stdin), logging.getLogger(__name__))

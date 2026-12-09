@@ -132,7 +132,7 @@ def test_failed_run_keeps_successful_signature(tmp_path, monkeypatch):
         from wbfm.utils.segmentation.util.utils_reference_segmentation_segments import write_run_provenance
         write_run_provenance(folder, job['provenance'])
         completed.append(folder)
-    monkeypatch.setattr(scheduler, '_isolated_run', fail_second)
+    monkeypatch.setattr(scheduler, '_isolated_run', lambda job, logger, active: fail_second(job, logger))
     out = tmp_path / 'segments'
     opts = dict(segment_volumes=4, overlap=3, segment_parallel_runs=2, n_workers=2)
     with pytest.raises(RuntimeError, match=r'run 2/2 .*bad volume'):
@@ -175,7 +175,7 @@ def test_failed_run_with_inherited_stdout(tmp_path, monkeypatch):
     monkeypatch.setattr(subprocess, 'Popen', lambda args, **kw: popen([sys.executable, '-c', child], **kw))
     started = time.monotonic()
     with pytest.raises(RuntimeError, match='exited with status'):
-        scheduler._isolated_run({'name': 'failed run', 'workers': 1}, logging.getLogger(__name__))
+        scheduler._isolated_run({'name': 'failed run', 'workers': 1}, logging.getLogger(__name__), scheduler._ActiveRuns())
     assert time.monotonic() - started < 5
     pid = int(pidfile.read_text())
     assert not psutil.pid_exists(pid) or psutil.Process(pid).status() == psutil.STATUS_ZOMBIE
@@ -194,3 +194,69 @@ def test_sequential_first_pass_limits_native_threads(monkeypatch):
     scheduler.compute_first_passes([dict(name='run', folder='.', provenance=dict(start=0, end=3))],
                                    1, 1, logging.getLogger(__name__))
     assert os.environ['OMP_NUM_THREADS'] == '4'
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='POSIX controller signals and process groups')
+@pytest.mark.parametrize('stop', ['SIGTERM', 'SIGINT', 'job_failure', 'threaded_SIGTERM'])
+def test_parallel_controller_reaps_active_runs(tmp_path, stop):
+    import signal
+    import subprocess
+    import sys
+    import time
+    import psutil
+
+    # Substitute small real processes for just the run command, also in a workflow thread's controller.
+    child = """import json, os, pathlib, sys, time
+directory = pathlib.Path(os.environ['PID_DIR'])
+name = json.load(sys.stdin)['name']
+(directory / name).write_text(str(os.getpid()))
+while not (directory / 'first').exists():
+    time.sleep(.02)
+if name == 'second' and os.environ['STOP'] == 'job_failure':
+    sys.exit(2)
+time.sleep(20)
+"""
+    (tmp_path / 'sitecustomize.py').write_text("""import subprocess, sys
+start = subprocess.Popen
+def launch(args, **kw):
+    if args[-2:] == ['-m', 'wbfm.utils.segmentation.util.reference_run_scheduler']:
+        args = [sys.executable, '-c', CHILD]
+    return start(args, **kw)
+subprocess.Popen = launch
+""".replace('CHILD', repr(child)))
+    controller = """import logging, os, threading
+from wbfm.utils.segmentation.util import reference_run_scheduler as scheduler
+jobs = [dict(name=name, folder='.', provenance=dict(start=0, end=2)) for name in ('first', 'second')]
+args = jobs, 2, 1, logging.getLogger()
+if os.environ['STOP'] == 'threaded_SIGTERM':
+    thread = threading.Thread(target=scheduler.compute_first_passes, args=args)
+    thread.start()
+    thread.join()
+else:
+    scheduler.compute_first_passes(*args)
+"""
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join([str(tmp_path), *sys.path]), PID_DIR=str(tmp_path), STOP=stop)
+    proc = subprocess.Popen([sys.executable, '-c', controller], env=env)
+    files = [tmp_path / name for name in ('first', 'second')]
+    try:
+        deadline = time.monotonic() + 10
+        while not all(p.exists() and p.stat().st_size for p in files):
+            assert time.monotonic() < deadline and proc.poll() is None
+            time.sleep(.05)
+        if stop != 'job_failure':
+            proc.send_signal(signal.SIGINT if stop == 'SIGINT' else signal.SIGTERM)
+        assert proc.wait(timeout=4) != 0
+        # A terminated embedding process closes its pipe to the controller, which reaps its own children.
+        deadline = time.monotonic() + 3
+        while any(psutil.pid_exists(int(p.read_text())) for p in files):
+            assert time.monotonic() < deadline
+            time.sleep(.05)
+    finally:
+        for path in files:
+            if path.exists():
+                try:
+                    os.killpg(int(path.read_text()), signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+        proc.kill()
+        proc.wait()

@@ -942,11 +942,17 @@ class PaperDataCache:
         if delete_invalid_indices:
             possible_fnames.append(self.invalid_indices_cache_fname())
         for fname in possible_fnames:
-            if fname is not None and os.path.exists(fname):
-                if verbose >= 1:
-                    print(f"Deleting {fname}")
-                if not dry_run:
+            if fname is None:
+                continue
+            try:
+                if dry_run:
+                    os.stat(fname)
+                else:
                     os.remove(fname)
+            except FileNotFoundError:
+                continue
+            if verbose >= 1:
+                print(f"Deleting {fname}")
 
 
 def plot_box_multi_axis(df, x_columns_list, y_column, color_names=None, cmap=None, DEBUG=False):

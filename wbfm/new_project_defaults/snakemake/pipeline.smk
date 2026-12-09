@@ -3,7 +3,8 @@ import os
 import shutil
 
 from ruamel.yaml import YAML
-from wbfm.utils.segmentation.util.utils_paths import project_owns_path, segmentation_output_paths
+from wbfm.utils.segmentation.util.utils_paths import (
+    owns_trace_outputs, project_owns_path, segmentation_output_paths, trace_output_paths)
 from wbfm.utils.external.custom_errors import NoBehaviorDataError, RawDataFormatError
 from wbfm.utils.projects.finished_project_data import ProjectData
 import snakemake
@@ -145,7 +146,8 @@ reference_manifest = []
 if reference_project:
     from wbfm.utils.segmentation.util.utils_reference_segmentation import (
         has_reference_runs, reference_preprocessed_paths, reference_segmentation_dir)
-    preprocessing_ready = all(path and path.exists() for path in reference_preprocessed_paths(project_config).values())
+    required_stores = reference_preprocessed_paths(project_config)
+    preprocessing_ready = all(path and path.exists() for path in required_stores.values())
     refdir = reference_segmentation_dir(segmentation_cfg)
     segmentation_paths.append(refdir)
     if has_reference_runs(segment_config):
@@ -154,6 +156,18 @@ else:
     preprocessing_ready = project_data.check_preprocessed_data()
 owns_segmentation = all(project_owns_path(project_dir, path) for path in segmentation_paths + reference_manifest)
 
+traces_cfg = project_config.get_traces_config()
+owns_traces = owns_trace_outputs(project_dir, traces_cfg)
+matches_path, red_path, green_path, reindexed_zip = trace_output_paths(traces_cfg)
+trace_inputs = green_path
+if not owns_traces:
+    # The source project supplies its selected traces and segmentation; the clone has no extraction rule.
+    from wbfm.utils.external.utils_zarr import resolve_zarr_path
+    channels = traces_cfg.config['traces']
+    trace_inputs = [matches_path, traces_cfg.resolve_relative_path(channels.get('red')) or red_path,
+                    traces_cfg.resolve_relative_path(channels.get('green')) or green_path,
+                    str(resolve_zarr_path(reindexed_zip))]
+
 reference_outputs, local_reference_outputs = reference_tracking_outputs(project_config) if write_reference_tracks else ([], [])
 
 
@@ -161,9 +175,16 @@ onstart:
     # Snakemake 7.32 prepares jobs by deleting their declared outputs, before the run block.
     if reference_project:
         scheduled = {job.rule.name for job in workflow.persistence.dag.needrun_jobs()}
+        if 'restore_reference_tracks' in scheduled:
+            from wbfm.utils.segmentation.util.utils_reference_segmentation import check_reference_step1_marker
+            check_reference_step1_marker(refdir)
         if scheduled.intersection({'segmentation', 'alt_segmentation'}):
-            if not preprocessing_ready:
+            if not preprocessing_ready and scheduled.intersection({'preprocessing', 'alt_preprocessing'}):
                 logging.warning("Skipping reference run cache check until preprocessing recreates the missing Zarr")
+            elif not preprocessing_ready:
+                missing = {color: str(path) for color, path in required_stores.items() if not path or not path.exists()}
+                raise ValueError(f"Missing required preprocessed Zarr {missing}; no preprocessing job is scheduled. "
+                                 "Restore the store or rerun preprocessing before segmentation.")
             elif os.path.exists(raw_masks_zip) or os.path.exists(metadata_output) or refdir.exists():
                 from wbfm.utils.segmentation.util.utils_reference_segmentation import check_reference_run_cache
                 check_reference_run_cache(segmentation_cfg, project_config)
@@ -216,12 +237,12 @@ if owns_segmentation:
 # This is important for immobilized worms, which don't have behavior
 rule traces:
     input:
-        traces=os.path.join(project_dir, "4-traces/green_traces.h5")
+        traces=trace_inputs
 
 # Many projects will also want to run behavior
 rule traces_and_behavior:
     input:
-        traces=os.path.join(project_dir, "4-traces/green_traces.h5"),
+        traces=trace_inputs,
         #trace_summary=os.path.join(output_visualization_directory, "heatmap_with_behavior.mp4"),
         beh_figure=f"{output_behavior_dir}/behavioral_summary_figure.pdf",
         beh_hilbert=f"{output_behavior_dir}/hilbert_inst_amplitude.csv"
@@ -425,25 +446,26 @@ rule alt_barlow_embedding:
 #
 # Traces
 #
-rule extract_full_traces:
-    input:
-        cfg=project_cfg_fname,
-        tracks_combined=_choose_tracker(),
-        reference_segmentation=[_raw_segmentation_masks(), metadata_output] if write_reference_tracks or not owns_segmentation else [],
-        manifest=reference_manifest,
-    output:
-        os.path.join(project_dir, "4-traces/all_matches.pickle"),
-        os.path.join(project_dir, "4-traces/red_traces.h5"),
-        os.path.join(project_dir, "4-traces/green_traces.h5"),
-        masks=os.path.join(project_dir, "4-traces/reindexed_masks.zarr.zip")
-    threads: 56
-    run:
-        try:
-            shell("ml p7zip")  # Needed on the cluster as of May 2025
-        except:
-            # Then we are running locally, so ignore
-            pass
-        _run_helper("4-make_final_traces", str(input.cfg))
+if owns_traces:
+    rule extract_full_traces:
+        input:
+            cfg=project_cfg_fname,
+            tracks_combined=_choose_tracker(),
+            reference_segmentation=[_raw_segmentation_masks(), metadata_output] if write_reference_tracks or not owns_segmentation else [],
+            manifest=reference_manifest,
+        output:
+            matches_path,
+            red_path,
+            green_path,
+            masks=reindexed_zip
+        threads: 56
+        run:
+            try:
+                shell("ml p7zip")  # Needed on the cluster as of May 2025
+            except:
+                # Then we are running locally, so ignore
+                pass
+            _run_helper("4-make_final_traces", str(input.cfg))
 
 
 # TODO: FINISH
@@ -990,7 +1012,7 @@ rule process_skeleton_curvature:
 rule make_heatmap_with_behavior_video:
     input:
         cfg=project_cfg_fname,
-        traces=os.path.join(project_dir, "4-traces/green_traces.h5"),
+        traces=trace_inputs,
         behavior_btf=behavior_btf if os.path.exists(behavior_btf) else raw_data_subfolder,
     output:
         figure=os.path.join(output_visualization_directory, "heatmap_with_behavior.mp4")

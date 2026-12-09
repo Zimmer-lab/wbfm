@@ -414,7 +414,7 @@ def recalculate_metadata_from_config(project_cfg, name_mode, DEBUG=False,
 
 
 def calc_metadata_full_video(frame_list: list, masks_zarr: zarr.Array, video_dat: zarr.Array,
-                             metadata_fname: str = None, name_mode='neuron', props_to_save=None) -> dict:
+                             metadata_fname: str = None, name_mode='neuron', props_to_save=None, max_workers=None) -> dict:
     """
     Calculates metadata once segmentation is finished
 
@@ -446,7 +446,8 @@ def calc_metadata_full_video(frame_list: list, masks_zarr: zarr.Array, video_dat
             tasks.append(dask.delayed(process_metadata)(masks, volume, i_vol))
 
         with ProgressBar():
-            results = dask.compute(*tasks)
+            options = {} if max_workers is None else dict(num_workers=max_workers)
+            results = dask.compute(*tasks, **options)
 
         for i_vol, meta in results:
             metadata[i_vol] = meta
@@ -460,7 +461,7 @@ def calc_metadata_full_video(frame_list: list, masks_zarr: zarr.Array, video_dat
                 volume = video_dat[i_vol, ...]
                 metadata[i_vol] = get_metadata_dictionary(masks, volume, name_mode=name_mode, props_to_save=props_to_save)
 
-            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4 if max_workers is None else max_workers) as executor:
                 futures = {executor.submit(parallel_func, i): i for i in enumerate(frame_list)}
                 for future in concurrent.futures.as_completed(futures):
                     future.result()

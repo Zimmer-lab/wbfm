@@ -42,3 +42,24 @@ def check_owned_segmentation_outputs(project_dir, segment_cfg, paths):
     for path in (*paths, segment_cfg.absolute_self_path):
         if not project_owns_path(project_dir, path):
             raise ValueError(f"Step 1 output {path} is outside the invoking project {project_dir}")
+
+
+def trace_output_paths(traces_cfg):
+    """The products of the raw trace rule, resolved against the traces config's project."""
+    from wbfm.utils.external.utils_zarr import get_zipped_zarr_path
+    return (traces_cfg.resolve_relative_path_from_config('all_matches'),
+            traces_cfg.resolve_relative_path('4-traces/red_traces.h5'),
+            traces_cfg.resolve_relative_path('4-traces/green_traces.h5'),
+            get_zipped_zarr_path(traces_cfg.resolve_relative_path_from_config('reindexed_masks')))
+
+
+def owns_trace_outputs(project_dir, traces_cfg):
+    from wbfm.utils.external.utils_zarr import get_unzipped_zarr_path
+    products = trace_output_paths(traces_cfg)
+    paths = [*products, get_unzipped_zarr_path(products[-1]), traces_cfg.absolute_self_path,
+             traces_cfg.absolute_subfolder, Path(project_dir) / '.cache']
+    for channel in ('red', 'green'):
+        selected = traces_cfg.config['traces'].get(channel)
+        if selected:
+            paths.append(traces_cfg.resolve_relative_path(selected))
+    return all(project_owns_path(project_dir, path) for path in paths)

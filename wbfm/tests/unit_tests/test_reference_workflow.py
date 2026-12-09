@@ -139,6 +139,21 @@ def test_borrowed_segmentation_is_only_an_input(tmp_path, monkeypatch, storage, 
         assert snakemake.snakemake(str(snake_dir / 'pipeline.smk'), targets=['restore_reference_tracks'],
                                    cores=1, force_use_threads=True)
         if shared_training:
+            from wbfm.utils.segmentation.util.utils_reference_segmentation import (
+                restore_reference_tracks_using_config, write_reference_tracklets_using_config)
+            write_reference_tracklets_using_config(cfg)
+            assert tracklets.read_bytes() == original_tracklets
+            marker = refdir / 'step1.incomplete'
+            marker.touch()
+            with pytest.raises(ValueError, match='rerun step 1'):
+                restore_reference_tracks_using_config(cfg, jobs['restore_reference_tracks']['output'])
+            with pytest.raises(ValueError, match='rerun step 1'):
+                write_reference_tracklets_using_config(cfg)
+            before = automatic.stat().st_mtime_ns
+            assert not snakemake.snakemake(str(snake_dir / 'pipeline.smk'), targets=['restore_reference_tracks'],
+                                           forcerun=['restore_reference_tracks'], cores=1, force_use_threads=True)
+            assert automatic.stat().st_mtime_ns == before
+            marker.unlink()
             assert str(tracklets) in inputs
             assert tracklets.read_bytes() == original_tracklets
         from types import SimpleNamespace
@@ -148,7 +163,7 @@ def test_borrowed_segmentation_is_only_an_input(tmp_path, monkeypatch, storage, 
         assert all(Path(path).is_file() for path in jobs['restore_reference_tracks']['output'])
 
 
-@pytest.mark.parametrize('rule', ['segmentation', 'alt_segmentation', 'extract_full_traces', 'missing_preprocessing'])
+@pytest.mark.parametrize('rule', ['segmentation', 'alt_segmentation', 'extract_full_traces', 'missing_preprocessing', 'unscheduled_preprocessing'])
 def test_scheduled_recovery_checks_before_output_removal(tmp_path, monkeypatch, caplog, rule):
     import pickle
     import pandas as pd
@@ -209,8 +224,45 @@ def test_scheduled_recovery_checks_before_output_removal(tmp_path, monkeypatch, 
         preprocessing.ex.run.assert_called_once()
         assert 'Skipping reference run cache check' in caplog.text
         return
+    if rule == 'unscheduled_preprocessing':
+        shutil.rmtree(video)
+        rule = 'segmentation'
+        diagnostic = 'preprocessed'
+    else:
+        diagnostic = 'Incomplete reference segmentation' if rule == 'extract_full_traces' else 'other settings'
     assert not snakemake.snakemake(str(snake_dir / 'pipeline.smk'), targets=[rule], forcerun=[rule],
                                    cores=1, force_use_threads=True, log_handler=[messages.append])
     assert all(p.is_file() and p.read_bytes() == data for p, data in originals.items())
-    diagnostic = 'Incomplete reference segmentation' if rule == 'extract_full_traces' else 'other settings'
     assert any(diagnostic in str(msg) for msg in messages)
+
+
+def test_borrowed_traces_are_inputs(tmp_path, monkeypatch):
+    import pandas as pd
+    import snakemake
+    from wbfm.pipeline import traces
+    owner = make_synthetic_project(tmp_path, project_name='owner', num_frames=3)
+    borrower = make_synthetic_project(tmp_path, project_name='borrower', num_frames=3)
+    cfg = ModularProjectConfig(str(borrower.project_config_fname))
+    folder = owner.project_dir / '4-traces'
+    cfg.config['subfolder_configs']['traces'] = str(folder / 'traces_config.yaml')
+    cfg.update_self_on_disk()
+    for name in ('red_traces.h5', 'green_traces.h5'):
+        pd.DataFrame(index=range(3)).to_hdf(folder / name, key='df')
+    pd.to_pickle({}, folder / 'all_matches.pickle')
+    (folder / 'paper_traces.h5').touch()
+    import zarr
+    with zarr.ZipStore(str(folder / 'reindexed_masks.zarr.zip'), mode='w') as store:
+        zarr.zeros((3, 1, 2, 2), store=store)
+    protected = {p: p.read_bytes() for p in folder.iterdir() if p.is_file()}
+    for entry in (traces.full_step_4_make_traces_from_config, traces.finish_step_4_paper_traces):
+        with pytest.raises(ValueError, match='outside.*project|borrowed'):
+            entry(cfg)
+        assert all(p.read_bytes() == data for p, data in protected.items())
+    snake_dir = borrower.project_dir / 'snakemake'
+    monkeypatch.chdir(snake_dir)
+    jobs = []
+    assert snakemake.snakemake(str(snake_dir / 'pipeline.smk'), targets=['traces'], cores=1,
+                               dryrun=True, log_handler=[jobs.append])
+    assert not any(msg.get('name') == 'extract_full_traces' for msg in jobs)
+    (folder / 'green_traces.h5').unlink()
+    assert not snakemake.snakemake(str(snake_dir / 'pipeline.smk'), targets=['traces'], cores=1, dryrun=True)

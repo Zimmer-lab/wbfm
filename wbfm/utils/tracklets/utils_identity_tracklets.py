@@ -206,10 +206,12 @@ def save_tracklets_and_matches_using_config(project_cfg, df_tracklets: pd.DataFr
     labels_source = track_cfg.resolve_relative_path(DEFAULT_IDENTITY_TRACKS_FNAME)
     tracklets_fname = train_cfg.resolve_relative_path(DEFAULT_TRACKLETS_FNAME)
     matches_fname = track_cfg.resolve_relative_path(DEFAULT_GLOBAL2TRACKLET_FNAME)
-    if outputs is None or tracklets_fname in outputs:
+    if outputs is None:
+        _, outputs = reference_tracking_outputs(project_cfg)
+    if tracklets_fname in outputs:
         train_cfg.pickle_data_in_local_project(df_tracklets, DEFAULT_TRACKLETS_FNAME, custom_writer=pd.to_pickle)
         select_automatic_output_if_unset(train_cfg, 'df_3d_tracklets', DEFAULT_TRACKLETS_FNAME, labels_source)
-    if outputs is None or matches_fname in outputs:
+    if matches_fname in outputs:
         track_cfg.pickle_data_in_local_project(global2tracklet, DEFAULT_GLOBAL2TRACKLET_FNAME)
         select_automatic_output_if_unset(track_cfg, 'global2tracklet_matches_fname', DEFAULT_GLOBAL2TRACKLET_FNAME,
                                          labels_source)
@@ -221,5 +223,5 @@ def save_tracklets_and_matches_using_config(project_cfg, df_tracklets: pd.DataFr
             logging.warning(f"{key} exists ({fname}) and takes precedence over the tracklets / matches just written")
     num_tracklets = sum(len(v) for v in global2tracklet.values())
     project_cfg.logger.info(f"Built {num_tracklets} tracklets for {len(global2tracklet)} neurons; "
-                            f"tracking outputs: {list(outputs) if outputs is not None else [tracklets_fname, matches_fname]}")
+                            f"tracking outputs: {list(outputs)}")
     return tracklets_fname, matches_fname

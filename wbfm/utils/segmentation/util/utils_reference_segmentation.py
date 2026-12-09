@@ -1465,6 +1465,7 @@ def identity_tracks_from_saved_outputs(refseg_dir, n_total: Optional[int] = None
     """
     import pandas as pd
     refseg_dir = Path(refseg_dir)
+    check_reference_step1_marker(refseg_dir)
     if (refseg_dir / 'segments.npz').exists():   # segment-wise run: the stitched tracks are saved as such
         return pd.read_hdf(refseg_dir / 'tracks_stitched.h5')
     ms = np.load(refseg_dir / 'mask_shifts.npz')
@@ -1491,6 +1492,11 @@ def identity_tracks_from_saved_outputs(refseg_dir, n_total: Optional[int] = None
 
 
 STEP1_INCOMPLETE = 'step1.incomplete'
+
+
+def check_reference_step1_marker(refdir):
+    if (refdir / STEP1_INCOMPLETE).exists():
+        raise ValueError(f"Incomplete reference segmentation at {refdir}; rerun step 1 before using its outputs")
 
 
 def reference_segmentation_dir(segment_cfg):
@@ -1908,6 +1914,7 @@ def segment_video_using_reference(preprocessing_cfg, segment_cfg, project_cfg, c
     from wbfm.utils.tracklets.utils_identity_tracklets import (
         DEFAULT_IDENTITY_TRACKS_FNAME, reference_tracking_outputs, select_automatic_output_if_unset)
     from wbfm.utils.segmentation.util.utils_metadata import calc_metadata_full_video
+    from wbfm.utils.general.compute_resources import usable_cpus
 
     if continue_from_frame is not None:
         raise NotImplementedError("continue_from_frame is not supported for reference_propagation")
@@ -1933,6 +1940,11 @@ def segment_video_using_reference(preprocessing_cfg, segment_cfg, project_cfg, c
     run_kw['logger'] = project_cfg.logger
     manifest_name = 'segments.pending.npz'
     segment_volumes = params.get('segment_volumes', DEFAULT_SEGMENT_VOLUMES)
+    cpus = usable_cpus()
+    if cpu_limit is not None:
+        cpus = min(cpu_limit, cpus)
+    if cpus < 1:
+        raise ValueError("The allocated CPU count must be positive")
     incomplete = out_dir / STEP1_INCOMPLETE
     with _reference_mask_output(segment_cfg, mask_zip) as abs_mask_fname:
         run_kw['masks_out_fname'] = abs_mask_fname
@@ -1967,12 +1979,8 @@ def segment_video_using_reference(preprocessing_cfg, segment_cfg, project_cfg, c
                                                    **run_kw)
         else:
             run_kw['tracks_out_fname'] = tracks_fname or out_dir / 'tracks_propagated.h5'
-            from wbfm.utils.general.compute_resources import usable_cpus
             from wbfm.utils.segmentation.util.reference_run_scheduler import limit_native_threads
-            cpus = usable_cpus()
-            workers = min(run_kw['n_workers'], cpus, cpus if cpu_limit is None else cpu_limit)
-            if workers < 1:
-                raise ValueError("The allocated CPU count must be positive")
+            workers = min(run_kw['n_workers'], cpus)
             run_kw['n_workers'] = workers
             with limit_native_threads(workers):
                 out_dir.mkdir(parents=True, exist_ok=True)
@@ -1983,7 +1991,7 @@ def segment_video_using_reference(preprocessing_cfg, segment_cfg, project_cfg, c
             project_cfg.get_preprocessing_class().get_path_to_preprocessed_data(red_not_green=True)
         red_data = zarr_reader_folder_or_zipstore(Path(project_cfg.project_dir) / red_fname)
         masks_zarr = zarr_reader_folder_or_zipstore(abs_mask_fname)
-        calc_metadata_full_video(list(range(num_frames)), masks_zarr, red_data, metadata_fname)
+        calc_metadata_full_video(list(range(num_frames)), masks_zarr, red_data, metadata_fname, max_workers=min(4, cpus))
 
         # Tracklets + matches for the GUI and manual correction (they need the metadata written just above)
         if tracks_fname is not None:

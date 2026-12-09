@@ -11,11 +11,38 @@ from wbfm.utils.general.postprocessing.utils_metadata import region_props_all_vo
     _convert_nested_dict_to_dataframe
 from wbfm.utils.projects.finished_project_data import PAPER_TRACE_FILENAMES, ProjectData
 from wbfm.utils.projects.utils_project import safe_cd
+from wbfm.utils.segmentation.util.utils_paths import owns_trace_outputs
 from wbfm.utils.traces.traces_pipeline import _unpack_configs_for_traces, match_segmentation_and_tracks_using_centroids, \
     _unpack_configs_for_extraction, _save_traces_as_hdf_and_update_configs, match_segmentation_and_tracks_using_indices
 from wbfm.utils.general.high_performance_pandas import get_names_from_df
 from wbfm.utils.visualization.plot_traces import make_default_summary_plots_using_config
 from wbfm.utils.visualization.utils_segmentation import _unpack_config_reindexing, reindex_segmentation
+
+
+def _validate_tracking_for_matching(project_data, allow_only_global_tracker, match_using_indices):
+    final_tracks = project_data.final_tracks
+    if final_tracks is None:
+        raise ValueError("Step 4 requires final tracks")
+    # Sanity check: make sure that this is not just the global tracker, unless that is explicitly allowed
+    if not allow_only_global_tracker:
+        # Load the file, which saves which filename was used for the global tracks
+        _ = project_data.intermediate_global_tracks
+        if project_data.final_tracks_fname == project_data.intermediate_tracks_fname:
+            raise ValueError("Final tracks and global tracks are the same. "
+                             "If you want to use the global tracker, set allow_only_global_tracker=True")
+
+    if not final_tracks.index.is_unique or not final_tracks.columns.is_unique:
+        raise ValueError("Final tracks must have unique volume indices and neuron measurement columns")
+    names = get_names_from_df(final_tracks)
+    required = ('raw_segmentation_id',) if match_using_indices else ('z', 'x', 'y')
+    for name in names:
+        if 'tracklet' in name:
+            raise ValueError(f"Improper neuron name in final tracks: {name}")
+        name2int_neuron_and_tracklet(name)
+        for column in required:
+            if (name, column) not in final_tracks.columns:
+                raise ValueError(f"Step-4 matching requires column {column!r} for {name}")
+    return names
 
 
 def match_segmentation_and_tracks_using_config(project_data: ProjectData,
@@ -51,18 +78,7 @@ def match_segmentation_and_tracks_using_config(project_data: ProjectData,
     max_dist, params_start_volume, num_frames = _unpack_configs_for_traces(project_cfg, track_cfg)
     final_tracks = project_data.final_tracks
 
-    # Sanity check: make sure that this is not just the global tracker, unless that is explicitly allowed
-    if not allow_only_global_tracker:
-        # Load the file, which saves which filename was used for the global tracks
-        _ = project_data.intermediate_global_tracks
-        if project_data.final_tracks_fname == project_data.intermediate_tracks_fname:
-            raise ValueError("Final tracks and global tracks are the same. "
-                             "If you want to use the global tracker, set allow_only_global_tracker=True")
-
-    # Match -> Reindex raw segmentation -> Get traces
-    final_neuron_names = get_names_from_df(final_tracks)
-    for name in final_neuron_names:
-        assert 'tracklet' not in name, f"Improper name found: {name}"
+    final_neuron_names = _validate_tracking_for_matching(project_data, allow_only_global_tracker, match_using_indices)
 
     # Main loop: Match segmentations to tracks
     # Also: get connected red brightness and mask
@@ -83,8 +99,6 @@ def match_segmentation_and_tracks_using_config(project_data: ProjectData,
         all_matches.update((t, np.empty((0, 3))) for t in frame_list)
     elif match_using_indices:
         # If present, we can just directly use the columns from the final_tracks dataframe
-        if 'raw_segmentation_id' not in final_tracks.columns.get_level_values(1).unique():
-            raise NotImplementedError("Matching using indices requires the 'raw_segmentation_id' column ")
         try:
             match_segmentation_and_tracks_using_indices(final_tracks, frame_list, all_matches)
         except KeyError as e:
@@ -106,12 +120,11 @@ def _check_reference_step1(project_data):
     project_cfg = project_data.project_config
     segment_cfg = project_cfg.get_segmentation_config()
     from wbfm.utils.segmentation.util.utils_reference_segmentation import (
-        STEP1_INCOMPLETE, has_reference_runs, reference_segmentation_dir)
+        check_reference_step1_marker, has_reference_runs, reference_segmentation_dir)
     if segment_cfg.config.get('segmentation_type') != 'reference_propagation':
         return
     refdir = reference_segmentation_dir(segment_cfg)
-    if (refdir / STEP1_INCOMPLETE).exists():
-        raise ValueError(f"Incomplete reference segmentation at {refdir}; rerun step 1 before extracting traces")
+    check_reference_step1_marker(refdir)
     if has_reference_runs(segment_cfg.config):
         from wbfm.utils.segmentation.util.utils_reference_segmentation_segments import validate_segment_manifest
         if project_cfg.start_volume != 0:
@@ -339,20 +352,48 @@ def _remove_published_paper_traces(traces_cfg):
         (folder / name).unlink(missing_ok=True)
 
 
-def _mark_raw_traces_complete(path):
+def _mark_raw_traces_complete(path, single_channel):
     # PPCA draws from NumPy's global RandomState. Persist its state at the old raw/paper boundary
     # so a separate process (or a retry) gets the same initial loadings as the combined step.
     generator, keys, position, has_gaussian, gaussian = np.random.get_state()
     temporary = path.with_suffix('.partial.npz')
     np.savez(temporary, generator=generator, keys=keys, position=position,
-             has_gaussian=has_gaussian, gaussian=gaussian)
+             has_gaussian=has_gaussian, gaussian=gaussian, single_channel=single_channel)
     temporary.replace(path)
 
 
-def _write_paper_traces(project_cfg, **project_kwargs):
+def _require_owned_traces(project_cfg, traces_cfg):
+    if not owns_trace_outputs(project_cfg.project_dir, traces_cfg):
+        raise ValueError(f"Cannot write borrowed trace outputs from {traces_cfg.absolute_self_path}: "
+                         f"outputs must belong to the invoking project {project_cfg.project_dir}")
+
+
+def _legacy_paper_channel_mode(project_data):
+    # Mirror hybrid loading when the acquisition supplies the video. Only inspect the channel metadata.
+    cfg = project_data.project_config
+    if (project_data.red_data is None and project_data.green_data is None
+            and not cfg.get_preprocessing_class().has_raw_data):
+        try:
+            nwb = cfg.get_nwb_config(make_subfolder=False)
+        except (FileNotFoundError, PermissionError):
+            return project_data.is_single_channel
+        path = nwb.resolve_relative_path_from_config('nwb_filename')
+        if path and Path(path).is_file():
+            from pynwb import NWBHDF5IO
+            from wbfm.utils.nwb.utils_nwb_export import nwb_channel_count
+            with NWBHDF5IO(path, mode='r', load_namespaces=True) as io:
+                count = nwb_channel_count(io.read())
+            if count is not None:
+                return count == 1
+    return project_data.is_single_channel
+
+
+def _write_paper_traces(project_cfg, single_channel, **project_kwargs):
     traces_cfg = project_cfg.get_traces_config()
     project_kwargs.update(allow_hybrid_loading=False, require_step4_traces=True)
     project_data = ProjectData.load_final_project_data(project_cfg, **project_kwargs)
+    project_data._is_single_channel = (_legacy_paper_channel_mode(project_data) if single_channel is None
+                                       else single_channel)
     _remove_published_paper_traces(traces_cfg)
     try:
         calc_paper_traces_using_config(project_data)
@@ -365,15 +406,19 @@ def _write_paper_traces(project_cfg, **project_kwargs):
 def finish_step_4_paper_traces(project_cfg, **project_kwargs):
     """Rebuild paper traces from finished raw traces, replaying the saved RNG state when available."""
     traces_cfg = project_cfg.get_traces_config()
+    _require_owned_traces(project_cfg, traces_cfg)
     with safe_cd(project_cfg.project_dir):
+        single_channel = None
         marker = Path(traces_cfg.absolute_subfolder) / 'raw_traces_complete.npz'
         if marker.with_suffix('.partial.npz').exists():
             raise RuntimeError("Raw trace extraction is incomplete. Finish step 4 before retrying paper traces.")
         if marker.exists():
             with np.load(marker) as state:
+                if 'single_channel' in state:
+                    single_channel = bool(state['single_channel'])
                 np.random.set_state((str(state['generator']), state['keys'], int(state['position']),
                                      int(state['has_gaussian']), float(state['gaussian'])))
-        _write_paper_traces(project_cfg, **project_kwargs)
+        _write_paper_traces(project_cfg, single_channel, **project_kwargs)
 
 
 def full_step_4_make_traces_from_config(project_cfg, allow_only_global_tracker=False, match_using_indices=True,
@@ -381,12 +426,20 @@ def full_step_4_make_traces_from_config(project_cfg, allow_only_global_tracker=F
     project_kwargs['verbose'] = project_kwargs.get('verbose', 0)
     project_dir = project_cfg.project_dir
     project_data = ProjectData.load_final_project_data(project_cfg, **project_kwargs)
+    _validate_tracking_for_matching(project_data, allow_only_global_tracker, match_using_indices)
     _check_reference_step1(project_data)
+    if project_data.raw_segmentation is None or project_data.red_data is None:
+        raise FileNotFoundError("Step 4 requires raw segmentation masks and the red video")
+    if not project_data.is_single_channel and project_data.green_data is None:
+        raise FileNotFoundError("The green video is missing from this two-channel project")
     # Set environment variables to (try to) deal with rare blosc decompression errors
     os.environ["BLOSC_NOLOCK"] = "1"
     os.environ["BLOSC_NTHREADS"] = "1"
     with safe_cd(project_dir):
         traces_cfg = project_cfg.get_traces_config()
+        _require_owned_traces(project_cfg, traces_cfg)
+        _remove_published_paper_traces(traces_cfg)
+        project_data.data_cacher.clear_disk_cache(verbose=0)
         marker = Path(traces_cfg.absolute_subfolder) / 'raw_traces_complete.npz'
         # The traces target requires green. Publish it last so any interruption schedules raw extraction.
         green = Path(traces_cfg.resolve_relative_path('4-traces/green_traces.h5'))
@@ -419,19 +472,15 @@ def full_step_4_make_traces_from_config(project_cfg, allow_only_global_tracker=F
         project_data = ProjectData.load_final_project_data(project_cfg, **project_kwargs)
         extract_traces_using_config(project_data, name_mode='neuron', DEBUG=DEBUG, green_output=pending_green)
 
-        _mark_raw_traces_complete(marker)
+        single_channel = project_data.is_single_channel
+        _mark_raw_traces_complete(marker, single_channel)
         pending_green.replace(green)
         project_cfg.logger.info("raw traces complete")
         if not make_paper_traces:
-            try:
-                _remove_published_paper_traces(traces_cfg)
-                project_data.data_cacher.clear_disk_cache(verbose=0)
-            except Exception as exc:
-                project_cfg.logger.warning(f"Could not invalidate previous paper traces: {exc}")
             return
 
         try:
-            _write_paper_traces(project_cfg, **project_kwargs)
+            _write_paper_traces(project_cfg, single_channel, **project_kwargs)
         except Exception as e:
             project_cfg.logger.exception(f"paper traces FAILED (raw traces are fine): {e}")
 
