@@ -5,7 +5,6 @@ import re
 from contextlib import contextmanager
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Dict, Union
-from uuid import uuid4
 
 import numpy as np
 import pandas as pd
@@ -17,7 +16,9 @@ from wbfm.utils.external.custom_errors import UnknownValueError, RawDataFormatEr
 def atomic_output_path(destination):
     """Publish a closed file by renaming it within the destination directory."""
     destination = Path(destination)
-    temporary = destination.with_name(f'.{destination.name}.{uuid4().hex}.partial')
+    # A fixed name, so that the file left by a killed writer is replaced by the next attempt
+    temporary = destination.with_name(f'.{destination.name}.partial')
+    temporary.unlink(missing_ok=True)
     with temporary.open('xb'):
         pass
     try:

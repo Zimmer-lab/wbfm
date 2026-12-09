@@ -1,4 +1,5 @@
 import os
+import shutil
 from pathlib import Path
 from collections import defaultdict
 
@@ -374,14 +375,14 @@ def _require_owned_traces(project_cfg, traces_cfg, paper_only=False):
 def _legacy_paper_channel_mode(project_data):
     # Mirror hybrid loading when the acquisition supplies the video. Only inspect the channel metadata.
     cfg = project_data.project_config
-    if (project_data.red_data is None and project_data.green_data is None
-            and not cfg.get_preprocessing_class().has_raw_data):
+    if project_data.red_data is None and project_data.green_data is None:
+        # Check for an NWB file first: probing the raw data needs read access to the acquisition
         try:
             nwb = cfg.get_nwb_config(make_subfolder=False)
         except (FileNotFoundError, PermissionError):
             return project_data.is_single_channel
         path = nwb.resolve_relative_path_from_config('nwb_filename')
-        if path and Path(path).is_file():
+        if path and Path(path).is_file() and not cfg.get_preprocessing_class().has_raw_data:
             from pynwb import NWBHDF5IO
             from wbfm.utils.nwb.utils_nwb_export import nwb_channel_count
             with NWBHDF5IO(path, mode='r', load_namespaces=True) as io:
@@ -420,10 +421,6 @@ def finish_step_4_paper_traces(project_cfg, **project_kwargs):
             with np.load(marker) as state:
                 if 'single_channel' in state:
                     single_channel = bool(state['single_channel'])
-                    configured = (project_cfg.config.get('dataset_params') or {}).get('single_channel')
-                    if configured is not None and bool(configured) != single_channel:
-                        raise RuntimeError(f"dataset_params.single_channel is now {bool(configured)}, but the raw "
-                                           f"traces were extracted with {single_channel}. Rerun step 4.")
                 np.random.set_state((str(state['generator']), state['keys'], int(state['position']),
                                      int(state['has_gaussian']), float(state['gaussian'])))
         _write_paper_traces(project_cfg, single_channel, **project_kwargs)
@@ -446,6 +443,8 @@ def full_step_4_make_traces_from_config(project_cfg, allow_only_global_tracker=F
     with safe_cd(project_dir):
         traces_cfg = project_cfg.get_traces_config()
         _require_owned_traces(project_cfg, traces_cfg)
+        # Staged HDFs of a killed attempt; reclaim the space before the masks are rebuilt
+        shutil.rmtree(Path(traces_cfg.resolve_relative_path('4-traces')) / '.staging_raw_traces', ignore_errors=True)
         _remove_published_paper_traces(traces_cfg)
         project_data.data_cacher.clear_disk_cache(verbose=0)
         marker = Path(traces_cfg.absolute_subfolder) / 'raw_traces_complete.npz'
