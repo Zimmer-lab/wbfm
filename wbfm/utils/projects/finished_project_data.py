@@ -2441,6 +2441,13 @@ class ProjectData:
         return [x[0], x[-1]]
     
     # Functions for the current status of a project (and which steps have been completed)
+    def close_zip_stores(self):
+        """Release file handles opened for the preprocessed volumes and segmentation arrays."""
+        for array in (self.red_data, self.green_data, self.raw_segmentation, self.segmentation):
+            store = getattr(array, 'store', None)
+            if isinstance(store, zarr.ZipStore):
+                store.close()
+
     def check_preprocessed_data(self):
         return (self.red_data is not None) and (self.green_data is not None)
     

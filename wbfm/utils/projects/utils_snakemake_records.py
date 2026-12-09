@@ -182,6 +182,10 @@ def segmentation_records_need_zip_conversion(project_dir: str, mask_dir: Optiona
     segmentation (deleting the masks) e.g. after project_config.yaml was touched. Raises if a record can't be read
     """
     if mask_dir is None:
-        mask_dir = os.path.join(str(project_dir), '1-segmentation', 'masks.zarr')
+        from wbfm.utils.projects.utils_snakemake_compatibility import get_local_segmentation_paths
+        paths = get_local_segmentation_paths(project_dir)
+        if paths is None:
+            return False
+        mask_dir = paths[0]
     return bool(copy_snakemake_output_record(str(project_dir), mask_dir, dryrun=True) or
                 update_snakemake_input_records(str(project_dir), mask_dir, dryrun=True))

@@ -2,7 +2,6 @@ import os
 from collections import defaultdict
 
 import numpy as np
-import zarr
 
 from wbfm.utils.external.utils_zarr import zip_raw_data_zarr
 from wbfm.utils.general.postprocessing.utils_metadata import region_props_all_volumes, \
@@ -46,7 +45,7 @@ def match_segmentation_and_tracks_using_config(project_data: ProjectData,
     project_cfg = project_data.project_config
     track_cfg = project_cfg.get_tracking_config()
     traces_cfg = project_cfg.get_traces_config()
-    max_dist, params_start_volume, num_frames = _unpack_configs_for_traces(project_cfg, track_cfg)
+    max_dist, frame_list = _unpack_configs_for_traces(project_cfg, track_cfg, project_data.num_frames)
     final_tracks = project_data.final_tracks
 
     # Sanity check: make sure that this is not just the global tracker, unless that is explicitly allowed
@@ -66,8 +65,6 @@ def match_segmentation_and_tracks_using_config(project_data: ProjectData,
     # Also: get connected red brightness and mask
     # Initialize multi-index dataframe for data
     all_matches = defaultdict(list)  # key = i_vol; val = [Final idx, segmentation idx, confidence]
-    # TODO: Why is this one frame too short?
-    frame_list = list(range(params_start_volume, num_frames + params_start_volume - 1))
     if DEBUG:
         frame_list = frame_list[:2]  # Shorten (to avoid break)
     coords = ['z', 'x', 'y']
@@ -175,9 +172,7 @@ def full_step_4_make_traces_from_config(project_cfg, allow_only_global_tracker=F
         new_mask_fname = reindex_segmentation_using_config(project_data)
 
         # On Windows the previous step-4 archive must be closed before its replacement is published.
-        previous_store = getattr(project_data.segmentation, 'store', None)
-        if isinstance(previous_store, zarr.ZipStore):
-            previous_store.close()
+        project_data.close_zip_stores()
         # Zips the reindexed segmentations to shrink requirements
         out_fname_zip = str(zip_raw_data_zarr(new_mask_fname))
         traces_cfg = project_data.project_config.get_traces_config()

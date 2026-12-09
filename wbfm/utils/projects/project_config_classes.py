@@ -122,6 +122,14 @@ class ConfigFileWithProjectContext:
         val = self.config.get(key, None)
         return self.resolve_relative_path(val)
 
+    def resolve_output_path(self, raw_path: Optional[str]) -> Optional[str]:
+        """Resolve the parent, preserving the configured output's final component for symlink checks."""
+        if raw_path is None:
+            return None
+        # Configs on either OS can use Windows separators and mounted drives.
+        path = PureWindowsPath(raw_path)
+        return os.path.join(self.resolve_relative_path(path.parent.as_posix()), path.name)
+
     def resolve_relative_path(self, val: str) -> Optional[str]:
         if val is None:
             return val
@@ -245,14 +253,6 @@ class SubfolderConfigFile(ConfigFileWithProjectContext):
     def __post_init__(self):
         pass
 
-    def resolve_output_path(self, raw_path: Optional[str]) -> Optional[str]:
-        """Resolve the parent, preserving the configured output's final component for symlink checks."""
-        if raw_path is None:
-            return None
-        # Configs on either OS can use Windows separators and mounted drives.
-        path = PureWindowsPath(raw_path)
-        return os.path.join(self.resolve_relative_path(path.parent.as_posix()), path.name)
-
     def resolve_relative_path(self, raw_path: Optional[str], prepend_subfolder=False) -> Optional[str]:
         if raw_path is None:
             return None
@@ -316,7 +316,17 @@ class ModularProjectConfig(ConfigFileWithProjectContext):
         return remote_project_dir
 
     def get_segmentation_config(self) -> SubfolderConfigFile:
-        fname = Path(self.config['subfolder_configs']['segmentation'])
+        fname = (self.config.get('subfolder_configs') or {}).get('segmentation')
+        if not fname:
+            raise FileNotFoundError(f"No subfolder_configs.segmentation in {self.absolute_self_path}")
+        fname = Path(str(fname).replace('\\', '/'))
+        if not is_absolute_in_any_os(fname):
+            # A reference project can also be linked by a relative path. Load its config
+            # in the same project context as the equivalent absolute path.
+            resolved = Path(self.resolve_relative_path(str(fname)))
+            owner = resolved.parent.parent
+            if owner != Path(self.project_dir).resolve() and (owner / 'project_config.yaml').is_file():
+                fname = resolved
         return SubfolderConfigFile(**self._check_path_and_load_config(fname))
 
     def get_training_config(self) -> SubfolderConfigFile:

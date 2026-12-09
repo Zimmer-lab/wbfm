@@ -4,7 +4,7 @@ import os
 from ruamel.yaml import YAML
 from wbfm.utils.external.custom_errors import NoBehaviorDataError, RawDataFormatError
 from wbfm.utils.projects.project_config_classes import ModularProjectConfig
-from wbfm.utils.segmentation.util.utils_paths import SegmentationOutputs
+from wbfm.utils.segmentation.util.utils_paths import optional_segmentation_inputs
 import snakemake
 
 from wbfm.utils.general.utils_hardcoded import load_hardcoded_neural_network_paths
@@ -85,7 +85,7 @@ def _cleanup_helper(output_path):
         return output_path
 
 
-segmentation_outputs = SegmentationOutputs(project_config)
+segmentation_outputs, masks_input, metadata_input = optional_segmentation_inputs(project_config)
 
 # See this for branching function: https://snakemake.readthedocs.io/en/stable/snakefiles/rules.html#snakefiles-branch-function
 # Note that branch was only added in version 8+ of snakemake, which requires python 3.9 for 8.0 and 3.11 for others :(
@@ -142,7 +142,10 @@ rule preprocessing:
 #
 # Segmentation
 #
-if segmentation_outputs.local:
+if segmentation_outputs is None:
+    rule segmentation:
+        input: metadata_input
+elif segmentation_outputs.local:
     rule segmentation:
         input:
             cfg=project_cfg_fname,
@@ -161,8 +164,8 @@ if segmentation_outputs.local:
 rule build_frame_objects:
     input:
         cfg=project_cfg_fname,
-        masks=segmentation_outputs.masks_input(),
-        metadata=segmentation_outputs.metadata
+        masks=masks_input,
+        metadata=metadata_input
     output:
         os.path.join(project_dir, "2-training_data/raw/frame_dat.pickle")
     threads: 56
@@ -173,8 +176,8 @@ rule build_frame_objects:
 rule match_frame_pairs:
     input:
         cfg=project_cfg_fname,
-        masks=ancient(segmentation_outputs.masks_input()),
-        metadata=segmentation_outputs.metadata,
+        masks=ancient(masks_input),
+        metadata=metadata_input,
         frames=os.path.join(project_dir, "2-training_data/raw/frame_dat.pickle")
     output:
         matches=os.path.join(project_dir, "2-training_data/raw/match_dat.pickle")
@@ -201,7 +204,7 @@ rule postprocess_matches_to_tracklets:
 rule tracking:
     input:
         cfg=project_cfg_fname,
-        metadata=segmentation_outputs.metadata,
+        metadata=metadata_input,
         frames=os.path.join(project_dir, "2-training_data/raw/frame_dat.pickle"),
     output:
         tracks_global=os.path.join(project_dir, "3-tracking/postprocessing/df_tracks_embedding.h5"),
@@ -225,7 +228,7 @@ rule combine_tracking_and_tracklets:
 rule barlow_tracking:
     input:
         cfg=project_cfg_fname,
-        metadata=segmentation_outputs.metadata,
+        metadata=metadata_input,
         # frames=os.path.join(project_dir, "2-training_data/raw/frame_dat.pickle"),
     output:
         tracks_global=os.path.join(project_dir, "3-tracking/barlow_tracker/df_barlow_tracks.h5"),
@@ -242,7 +245,7 @@ rule extract_full_traces:
     input:
         cfg=project_cfg_fname,
         tracks_combined=_choose_tracker(),
-        metadata=segmentation_outputs.metadata,
+        metadata=metadata_input,
     output:
         os.path.join(project_dir, "4-traces/all_matches.pickle"),
         os.path.join(project_dir, "4-traces/red_traces.h5"),

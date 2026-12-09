@@ -23,7 +23,16 @@ if not snakemake.__version__.startswith("7.32"):
 
 # Load the folders needed for the behavioral part of the pipeline
 project_data = ProjectData.load_final_project_data(project_cfg_fname, allow_hybrid_loading=True)
-project_config = project_data.project_config
+try:
+    project_config = project_data.project_config
+    segmentation_outputs = SegmentationOutputs(project_config)
+    has_segmentation = project_data.check_segmentation()
+    has_preprocessing = project_data.check_preprocessed_data()
+    use_alt_segmentation = (segmentation_outputs.local and has_preprocessing
+                            and project_data.check_segmentation_metadata())
+finally:
+    project_data.close_zip_stores()
+del project_data
 output_visualization_directory = project_config.get_visualization_config().absolute_subfolder
 
 try:
@@ -94,8 +103,6 @@ def _cleanup_helper(output_path):
         return output_path
 
 
-segmentation_outputs = SegmentationOutputs(project_config)
-
 # See this for branching function: https://snakemake.readthedocs.io/en/stable/snakefiles/rules.html#snakefiles-branch-function
 # Note that branch was only added in version 8+ of snakemake, which requires python 3.9 for 8.0 and 3.11 for others :(
 
@@ -109,7 +116,7 @@ def _choose_tracker():
         return os.path.join(project_dir, "3-tracking/postprocessing/combined_3d_tracks.h5")
 
 # For skipping some steps, use ruleorder
-if project_data.check_segmentation():
+if has_segmentation:
     print("Detected completed segmentation; allowing rules that skip segmentation")
     ruleorder: alt_build_frame_objects > build_frame_objects
     ruleorder: alt_barlow_embedding > barlow_embedding
@@ -117,14 +124,14 @@ else:
     ruleorder: build_frame_objects > alt_build_frame_objects
     ruleorder: barlow_embedding > alt_barlow_embedding
 
-if project_data.check_preprocessed_data():
+if has_preprocessing:
     print("Detected completed preprocessing; allowing rules that skip preprocessing")
     ruleorder: alt_preprocessing > preprocessing
 else:
     ruleorder: preprocessing > alt_preprocessing
 
 if segmentation_outputs.local:
-    if project_data.check_preprocessed_data() and project_data.check_segmentation_metadata():
+    if use_alt_segmentation:
         ruleorder: alt_segmentation > segmentation
     else:
         ruleorder: segmentation > alt_segmentation
