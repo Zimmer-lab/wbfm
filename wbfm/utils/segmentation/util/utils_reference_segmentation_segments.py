@@ -1326,21 +1326,18 @@ def _run_props_one_volume(lab, red, green, n_labels):
     """Per local label (0..n_labels-1) in one volume: voxel count, red and green sums, geometric centroid, and the
     red / green weighted centroids (as regionprops 'weighted_centroid'), from the voxels with a label."""
     idx = np.flatnonzero(lab)
+    zyx = np.unravel_index(idx, lab.shape)
     lab = lab.ravel()[idx]
-    zyx = np.unravel_index(idx, red.shape)
-    r = red.ravel()[idx].astype(np.float64)
-    g = None if green is None else green.ravel()[idx].astype(np.float64)
     cnt = np.bincount(lab, minlength=n_labels)[:n_labels].astype(np.float64)
-    out = dict(area=cnt, red=np.bincount(lab, weights=r, minlength=n_labels)[:n_labels])
-    if g is not None:
-        out['green'] = np.bincount(lab, weights=g, minlength=n_labels)[:n_labels]
+    out = dict(area=cnt)
     with np.errstate(invalid='ignore', divide='ignore'):
         out['c'] = np.stack([np.bincount(lab, weights=c, minlength=n_labels)[:n_labels] / cnt for c in zyx], 1)
-        out['c_red'] = np.stack([np.bincount(lab, weights=c * r, minlength=n_labels)[:n_labels] / out['red']
-                                 for c in zyx], 1)
-        if g is not None:
-            out['c_green'] = np.stack([np.bincount(lab, weights=c * g, minlength=n_labels)[:n_labels] / out['green']
-                                       for c in zyx], 1)
+        for key, image in [('red', red), ('green', green)]:
+            if image is not None:
+                v = image.ravel()[idx].astype(np.float64)
+                out[key] = np.bincount(lab, weights=v, minlength=n_labels)[:n_labels]
+                out['c_' + key] = np.stack([np.bincount(lab, weights=c * v, minlength=n_labels)[:n_labels] / out[key]
+                                            for c in zyx], 1)
     return out
 
 
@@ -1557,6 +1554,10 @@ def blend_segment_traces(refseg_dir, df_red: pd.DataFrame, df_green: Optional[pd
                          z_to_xy_ratio: float = 1.0, blend_gate: str = 'xy_median'):
     """
     Crossfade the traces of overlapping segment runs instead of switching at one volume (traces step).
+    Sparse requests match full ones using the full overlap for each gate and the full assignment history for ownership.
+    Limits of a sparse request: a neuron gets new columns only if it is present in a requested volume (a full
+    request also adds them, with area 0, for a neuron present only elsewhere), and df_green must list the volumes
+    in the order of df_red (as step 4 builds them).
 
     In every volume covered by two runs (the overlaps of the middle-anchored runs), each run's masks of a neuron (its
     shared shape, moved by that run's tracking; segment_XX/masks_shared.zarr over the whole run) give an area, red and
@@ -1636,29 +1637,42 @@ def blend_segment_traces(refseg_dir, df_red: pd.DataFrame, df_green: Optional[pd
     vols = np.flatnonzero(covered)
     vols = vols[np.isin(vols, df_red.index.values)]
     if len(vols) == 0:
+        # nothing to blend in the requested volumes, but the offset still applies to them (as in a full request)
+        _subtract_offset(df_red, red_video, offset, 'red')
+        if not single:
+            _subtract_offset(df_green, green_video, offset, 'green')
         return df_red, df_red.copy() if single else df_green
-    pos = {t: i for i, t in enumerate(vols)}
+    # Measure geometry across the entire positive-weight overlap of each requested boundary.
+    geometry = np.zeros(n_total, dtype=bool)
+    geometry[vols] = True
+    for left, right in zip(w, w[1:]):
+        overlap = (left > 0) & (right > 0)
+        if overlap[vols].any():
+            geometry |= overlap
+    measure_vols = np.flatnonzero(geometry)
+    requested = set(vols)
     keys = ['area', 'red', 'c', 'c_red'] + ([] if single else ['green', 'c_green'])
     # per run, global-labelled properties in its blended volumes (NaN where the run lacks the neuron)
     runs = []
     if from_shifts:
-        runs = _run_props_from_shifts(refseg_dir, s, bounds, vols, keys, n_g, red_video, green_video, n_workers,
+        runs = _run_props_from_shifts(refseg_dir, s, bounds, measure_vols, keys, n_g, red_video, green_video,
+                                      n_workers, requested=requested,
                                       placement=placement, voxels=voxels, subpixel_z=subpixel_z,
                                       max_overlap_fraction=max_overlap_fraction,
                                       min_kept_fraction=min_kept_fraction)
     for k, b in enumerate(bounds if not from_shifts else []):
         lut = s[f'global_of_{k:02d}'].astype(np.int64)
         masks = zarr_reader_folder_or_zipstore(str(refseg_dir / str(s['segment_masks'][k])))
-        ts = vols[(vols >= b[2]) & (vols < b[3])]
+        ts = measure_vols[(measure_vols >= b[2]) & (measure_vols < b[3])]
         local = {t: i for i, t in enumerate(ts)}
         acc = {key: np.full((len(ts), n_g + 1) + ((3,) if key.startswith('c') else ()), np.nan) for key in keys}
 
         def one(t, masks=masks, lut=lut, acc=acc, local=local):
-            p = _run_props_one_volume(np.asarray(masks[t]), np.asarray(red_video[t]),
-                                      None if single else np.asarray(green_video[t]), len(lut))
+            p = _run_props_one_volume(np.asarray(masks[t]), np.asarray(red_video[t]) if t in requested else None,
+                                      np.asarray(green_video[t]) if not single and t in requested else None, len(lut))
             present = (p['area'] > 0) & (lut > 0)
             present[0] = False
-            for key in keys:
+            for key in p:
                 acc[key][local[t], lut[present]] = p[key][present]
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=n_workers) as ex:
@@ -1699,7 +1713,13 @@ def blend_segment_traces(refseg_dir, df_red: pd.DataFrame, df_green: Optional[pd
         keep_b = ((wb > wa) | ((wb == wa) & (hard_of[common] == k)))[:, None]
         Ws[k - 1][ia] *= ~(bad & keep_b)
         Ws[k][ib] *= ~(bad & ~keep_b)
-    run_rows = [np.array([pos[t] for t in ts], dtype=int) for ts, _ in runs]
+    # Drop geometry-only rows after computing the gate and before accumulating trace outputs.
+    if len(measure_vols) != len(vols):
+        for k, (ts, acc) in enumerate(runs):
+            take = np.isin(ts, vols)
+            runs[k] = ts[take], {key: acc[key][take] for key in keys}
+            Ws[k] = Ws[k][take]
+    run_rows = [np.searchsorted(vols, ts) for ts, _ in runs]
     out = {}
     for key in keys:
         total = np.zeros((len(vols), n_g + 1) + ((3,) if key.startswith('c') else ()))
@@ -1719,7 +1739,9 @@ def blend_segment_traces(refseg_dir, df_red: pd.DataFrame, df_green: Optional[pd
     absent = ~np.isfinite(out['area'])
     # Resolve identities before selecting the blended values. Curation can remove a raw mask,
     # split it, swap it with a neighbour, or move it into a newly named neuron.
-    source = _blend_source_labels(refseg_dir, assigned_sources, df_red.index, n_g).loc[vols]
+    # (all volumes of the runs and of the saved assignments, which may extend past the runs)
+    history = (pd.RangeIndex(n_total).union(assigned_sources.index) if assigned_sources is not None else vols)
+    source = _blend_source_labels(refseg_dir, assigned_sources, history, n_g).loc[vols]
     rows = df_red.index.get_indexer(vols)
     channels = [(df_red, 'red', red_video)]
     if not single:
@@ -1745,12 +1767,7 @@ def blend_segment_traces(refseg_dir, df_red: pd.DataFrame, df_green: Optional[pd
                 if col not in df.columns:
                     df[col] = 0.0
                 df.iloc[rows[t], df.columns.get_loc(col)] = np.where(present, values, 0)
-        if offset is not None:
-            o = camera_offset(video) if offset == 'auto' else float(offset)
-            for name in df.columns.get_level_values(0).unique():
-                df[name, 'intensity_image'] -= o * df[name, 'area']
-            df.attrs['subtracted_offset'] = o
-            logging.info(f"Traces: offset {o:.1f} per voxel subtracted from the {key} sums")
+        _subtract_offset(df, video, offset, key)
     if single:
         df_green = df_red.copy()
     logging.info(f"Blended the traces of {len(runs)} segment runs in {len(vols)} volumes; {n_gated} neurons x "
@@ -1758,10 +1775,23 @@ def blend_segment_traces(refseg_dir, df_red: pd.DataFrame, df_green: Optional[pd
     return df_red, df_green
 
 
+def _subtract_offset(df, video, offset, key):
+    """blend_segment_traces: subtract a constant offset per voxel (offset 'auto': camera_offset of the video) from
+    every neuron's intensity sum in df, in place."""
+    if offset is None:
+        return
+    o = camera_offset(video) if offset == 'auto' else float(offset)
+    for name in df.columns.get_level_values(0).unique():
+        df[name, 'intensity_image'] -= o * df[name, 'area']
+    df.attrs['subtracted_offset'] = o
+    logging.info(f"Traces: offset {o:.1f} per voxel subtracted from the {key} sums")
+
+
 def _run_props_from_shifts(refseg_dir, s, bounds, vols, keys, n_g, red_video, green_video, n_workers: int = 4,
-                           **kwargs):
+                           requested=None, **kwargs):
     """For blend_segment_traces: per run, global-labelled properties (NaN where the run lacks the neuron) in the
-    volumes of vols it covers, measured with RunPlacement.volume_props (kwargs go there); each volume is read once."""
+    volumes of vols it covers, measured with RunPlacement.volume_props (kwargs go there). Read signal only for
+    requested volumes, once per frame."""
     import concurrent.futures
     single = green_video is None
     places, luts, accs, local = [], [], [], []
@@ -1778,9 +1808,11 @@ def _run_props_from_shifts(refseg_dir, s, bounds, vols, keys, n_g, red_video, gr
                           for key in keys}))
 
     def one(t):
-        vv = [np.asarray(red_video[t])] + ([] if single else [np.asarray(green_video[t])])
-        if kwargs.get('placement') == 'subpixel':   # one float copy per volume, shared by the runs covering it
-            vv = [v.astype(np.float32) for v in vv]
+        vv = []
+        if requested is None or t in requested:
+            vv = [np.asarray(red_video[t])] + ([] if single else [np.asarray(green_video[t])])
+            if kwargs.get('placement') == 'subpixel':   # one float copy per volume, shared by the runs covering it
+                vv = [v.astype(np.float32) for v in vv]
         for k, b in enumerate(bounds):
             if not (b[2] <= t < b[3]):
                 continue
@@ -1791,7 +1823,7 @@ def _run_props_from_shifts(refseg_dir, s, bounds, vols, keys, n_g, red_video, gr
             present[:m] = (p['area'][:m] > 0) & (lut[:m] > 0)
             present[0] = False
             acc = accs[k][1]
-            for key in keys:
+            for key in acc.keys() & p.keys():
                 acc[key][local[k][t], lut[present]] = p[key][:len(lut)][present]
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=n_workers) as ex:

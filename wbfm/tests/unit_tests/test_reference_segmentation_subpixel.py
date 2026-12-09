@@ -404,7 +404,8 @@ def test_reference_traces_not_a_mapping_is_a_clear_error(tmp_path, blend_calls, 
         _blend_reference_segment_traces(_fake_project(tmp_path, given), 'r', 'g', None, 0)
 
 
-def test_gate_median_over_the_crossfade_only(tmp_path):
+@pytest.fixture
+def crossfade_gate_runs(tmp_path):
     """The distance gate of a boundary is the median over its crossfade (both weights > 0) in both modes: measured
     from the shifts, the runs also share volumes where one has weight 0 (worm10 neuron_192: 2.83 px over all shared
     volumes, > 3 px over the crossfade). Here: run 1 places the neuron 0 px from run 0 in the shared volumes 10 and 19
@@ -435,13 +436,78 @@ def test_gate_median_over_the_crossfade_only(tmp_path):
     red = np.random.default_rng(0).uniform(100, 200, (T,) + SHAPE)
     cols = pd.MultiIndex.from_product([['neuron_001'], ['area', 'z', 'x', 'y', 'intensity_image', 'label']])
     df = pd.DataFrame(0.0, index=np.arange(T), columns=cols)
+    return d, red, df, ref, xfade
+
+
+def test_gate_median_over_the_crossfade_only(crossfade_gate_runs):
+    d, red, df, ref, xfade = crossfade_gate_runs
     old, _ = blend_segment_traces(d, df.copy(), None, red, None, n_workers=1, **LABEL_VIDEO_TRACES)
     new, _ = blend_segment_traces(d, df.copy(), None, red, None, n_workers=1, all_volumes=True, **LABEL_VIDEO_TRACES)
     F_old, F_new = old[('neuron_001', 'intensity_image')], new[('neuron_001', 'intensity_image')]
     np.testing.assert_allclose(F_new[xfade], F_old[xfade], rtol=1e-10)
     # gated: run 0 (the larger weight) alone in the first half of the crossfade
-    run0 = np.array([red[t][ref > 0].sum() for t in range(T)])
+    run0 = np.array([vol[ref > 0].sum() for vol in red])
     np.testing.assert_allclose(F_new[11:15], run0[11:15], rtol=1e-10)
+
+
+@pytest.mark.parametrize('options', [{}, LABEL_VIDEO_TRACES], ids=['saved-shifts', 'label-video'])
+def test_sparse_distance_gate_uses_full_overlap(crossfade_gate_runs, options):
+    d, red, df, _, xfade = crossfade_gate_runs
+    green = red[..., ::-1]
+    full = blend_segment_traces(d, df.copy(), df.copy(), red, green, n_workers=1, **options)
+
+    class VideoReads:
+        def __init__(self, video):
+            self.video = video
+            self.frames = []
+
+        def __getitem__(self, t):
+            self.frames.append(t)
+            return self.video[t]
+
+    # The runs are only 2 px apart at rows 11 and 12, but the overlap median is 4 px.
+    for rows in ([12], [29, 12, 11, 0]):
+        videos = [VideoReads(red), VideoReads(green)]
+        sparse = blend_segment_traces(d, df.loc[rows].copy(), df.loc[rows].copy(), *videos, n_workers=1, **options)
+        for result, expected in zip(sparse, full):
+            pd.testing.assert_frame_equal(result, expected.loc[rows], check_exact=True)
+        for video in videos:
+            if options == LABEL_VIDEO_TRACES:
+                assert set(video.frames) == set(rows).intersection(xfade)
+            else:
+                assert sorted(video.frames) == sorted(rows)  # one read shared by all runs
+
+
+def test_sparse_request_outside_the_runs_still_subtracts_the_offset(crossfade_gate_runs):
+    """A request with no volume covered by the runs (e.g. a hand-drawn mask past the last run) skips the blending
+    but, as in a full request, still has the offset subtracted."""
+    d, red, df, _, _ = crossfade_gate_runs
+    outside = len(red) + 5
+    df = pd.concat([df, pd.DataFrame(0.0, index=[outside], columns=df.columns)])
+    df.loc[outside, ('neuron_001', 'area')] = 4.0
+    df.loc[outside, ('neuron_001', 'intensity_image')] = 400.0
+    full, _ = blend_segment_traces(d, df.copy(), None, red, None, n_workers=1, offset=75.0)
+    sparse, _ = blend_segment_traces(d, df.loc[[outside]].copy(), None, red, None, n_workers=1, offset=75.0)
+    assert full.loc[outside, ('neuron_001', 'intensity_image')] == 100.0
+    pd.testing.assert_frame_equal(sparse, full.loc[[outside]], check_exact=True)
+    assert sparse.attrs['subtracted_offset'] == full.attrs['subtracted_offset'] == 75.0
+
+
+def test_ownership_history_includes_assignments_past_the_runs(crossfade_gate_runs, monkeypatch):
+    """Curated ownership is resolved over the runs' volumes and every saved assignment, including assignments after
+    the last run (a later owner can make an unobserved gap ambiguous)."""
+    from wbfm.utils.segmentation.util import utils_reference_segmentation_segments as segments
+    d, red, df, _, _ = crossfade_gate_runs
+    seen, original = {}, segments._blend_source_labels
+
+    def spy(refseg_dir, assigned, index, n_global):
+        seen['index'] = list(index)
+        return original(refseg_dir, assigned, index, n_global)
+
+    monkeypatch.setattr(segments, '_blend_source_labels', spy)
+    assigned = pd.DataFrame({'neuron_001': 1}, index=np.arange(len(red) + 5))
+    segments.blend_segment_traces(d, df.loc[[12]].copy(), None, red, None, n_workers=1, assigned_sources=assigned)
+    assert seen['index'] == list(range(len(red) + 5))
 
 
 def test_subpixel_per_volume_excludes_samples_beyond_lateral_edge(tmp_path):
@@ -560,6 +626,22 @@ def test_saved_traces_follow_time_varying_edits_and_retain_secondary_measurement
         assert red.loc[t, (n3, 'area')] == (0 if t >= 9 else (ref == 3).sum())
     assert red.loc[t_extra, (n4, 'intensity_image')] == pytest.approx(movie[t_extra][ref == 4].sum())
     assert red.loc[t_extra, (n4, 'label')] == 4
+
+
+def test_sparse_trace_inherits_curated_owner_across_stitched_gap(edited_reference_project):
+    from wbfm.pipeline.traces import _blend_reference_segment_traces
+    from wbfm.utils.projects.finished_project_data import ProjectData
+    sp, ref, t = edited_reference_project
+    project = ProjectData.load_final_project_data(str(sp.project_config_fname), verbose=0)
+    empty = pd.read_hdf(sp.project_dir / '4-traces/red_traces.h5') * 0
+
+    def blend(rows):
+        return _blend_reference_segment_traces(project, empty.loc[rows].copy(), None, ('z', 'x', 'y'), 0)[0]
+
+    full = blend(empty.index)
+    assert full.loc[t, ('neuron_002', 'intensity_image')] == project.red_data[t][ref == 1].sum() > 0
+    for rows in ([t], [15, t, 0]):
+        pd.testing.assert_frame_equal(blend(rows), full.loc[rows], check_exact=True)
 
 
 def test_offset_is_applied_once_in_loaded_integration_traces(edited_reference_project):
