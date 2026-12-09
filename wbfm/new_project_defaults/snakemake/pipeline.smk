@@ -217,14 +217,25 @@ else:
     ruleorder: build_frame_objects > alt_build_frame_objects
     ruleorder: barlow_embedding > alt_barlow_embedding
 
-if preprocessing_ready:
+# In reference projects, later steps depend on the segmentation outputs and so on these rules' outputs. Keep the rule that
+# made a finished output: switching rules changes its recorded code or input set, and Snakemake would then rerun it and
+# every later step
+from wbfm.utils.projects.utils_snakemake_records import get_recorded_rule
+bounding_boxes = os.path.join(project_dir, "dat/bounding_boxes.pickle")
+if reference_project and get_recorded_rule(project_dir, bounding_boxes) == 'preprocessing' and preprocessing_ready:
+    ruleorder: preprocessing > alt_preprocessing
+elif preprocessing_ready:
     print("Detected completed preprocessing; allowing rules that skip preprocessing")
     ruleorder: alt_preprocessing > preprocessing
 else:
     ruleorder: preprocessing > alt_preprocessing
 
 if owns_segmentation:
-    if preprocessing_ready and (reference_project or project_data.check_segmentation_metadata()):
+    # As above (alt_segmentation has no bounding boxes in its input set)
+    if (reference_project and get_recorded_rule(project_dir, raw_masks_zip) == 'segmentation'
+            and os.path.exists(bounding_boxes)):
+        ruleorder: segmentation > alt_segmentation
+    elif preprocessing_ready and (reference_project or project_data.check_segmentation_metadata()):
         ruleorder: alt_segmentation > segmentation
     else:
         ruleorder: segmentation > alt_segmentation
