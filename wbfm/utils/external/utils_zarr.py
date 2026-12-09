@@ -22,15 +22,6 @@ def get_zipped_zarr_path(fname: Union[str, Path]) -> str:
     return get_unzipped_zarr_path(fname) + '.zip'
 
 
-def resolve_zarr_path(fname: Union[str, Path]) -> Path:
-    """Use the configured path if it exists, falling back to an existing folder/ZIP sibling."""
-    path = Path(fname)
-    if path.exists():
-        return path
-    sibling = path.with_suffix('') if path.suffix == '.zip' else Path(get_zipped_zarr_path(path))
-    return sibling if sibling.exists() else path
-
-
 def is_zarr_folder(fname: Union[str, Path]) -> bool:
     """True if fname is a zarr folder (DirectoryStore) containing an array or a group at its root"""
     return os.path.isfile(os.path.join(fname, '.zarray')) or os.path.isfile(os.path.join(fname, '.zgroup'))

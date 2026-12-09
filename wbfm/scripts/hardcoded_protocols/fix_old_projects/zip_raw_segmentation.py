@@ -47,6 +47,7 @@ from pathlib import Path
 from typing import List, Optional
 
 from wbfm.utils.external.utils_zarr import get_zipped_zarr_path, get_unzipped_zarr_path, is_zarr_folder
+from wbfm.utils.general.utils_filenames import is_absolute_in_any_os, resolve_mounted_path_in_current_os
 from wbfm.utils.projects.project_config_classes import ModularProjectConfig
 from wbfm.utils.projects.utils_project import iter_project_configs
 from wbfm.utils.projects.utils_snakemake_records import _get_snakemake_mtime, _set_mtime, _get_record_fname, \
@@ -115,9 +116,14 @@ def zip_raw_segmentation_of_project(project_config_fname, dryrun=False) -> str:
     configured_masks = segment_cfg.config.get('output_masks')
     if configured_masks is None:
         return "skipped: no output_masks in segmentation config"
-    # Check the entry itself before resolving a relative path, which follows symlinks.
-    configured_masks = configured_masks.replace('\\', '/')
-    entry = Path(segment_cfg.project_dir) / configured_masks
+    # Check the configured entry itself for a symlink: resolving the path would follow it. Only the parent is
+    # resolved (absolute paths may be written on another OS and need the mount translation)
+    configured_masks = configured_masks.replace('\\', '/').rstrip('/')
+    parent, name = os.path.split(configured_masks)
+    if is_absolute_in_any_os(configured_masks):
+        entry = Path(resolve_mounted_path_in_current_os(parent)) / name
+    else:
+        entry = Path(segment_cfg.project_dir) / parent / name
     if entry.is_symlink():
         return f"skipped, PROBLEM: masks path is a symlink ({entry} -> {os.readlink(entry)})"
     mask_fname = os.path.normpath(segment_cfg.resolve_relative_path(configured_masks).replace('\\', '/'))

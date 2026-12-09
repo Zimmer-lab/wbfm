@@ -15,7 +15,8 @@ from skimage.segmentation import find_boundaries
 from tqdm.auto import tqdm
 import skimage
 from scipy.optimize import curve_fit
-from wbfm.utils.external.utils_zarr import zarr_reader_folder_or_zipstore, get_unzipped_zarr_path, resolve_zarr_path
+from wbfm.utils.external.utils_zarr import zarr_reader_folder_or_zipstore, get_unzipped_zarr_path, \
+    get_zipped_zarr_path
 from wbfm.utils.general.utils_networkx import calc_bipartite_from_candidates
 from wbfm.utils.projects.project_config_classes import ModularProjectConfig
 from wbfm.utils.general.utils_filenames import get_sequential_filename
@@ -1104,7 +1105,8 @@ def _get_new_masks_folder_name(old_seg_fname: str) -> str:
     old_dir = get_unzipped_zarr_path(old_seg_fname)
 
     def reserved(path):
-        return str(path) == old_dir or resolve_zarr_path(path).exists()
+        # A suffix is taken if either the folder or its zipped form exists
+        return str(path) == old_dir or os.path.exists(path) or os.path.exists(get_zipped_zarr_path(path))
 
     return get_sequential_filename(old_dir, exists=reserved)
 

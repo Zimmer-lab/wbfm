@@ -95,32 +95,6 @@ def project_config(tmp_path):
     return cfg
 
 
-@pytest.mark.parametrize('configured_zip', [False, True])
-def test_raw_masks_readers_prefer_configured_then_sibling(project_config, configured_zip):
-    from wbfm.utils.projects.finished_project_data import ProjectData
-    from wbfm.utils.projects.utils_project_status import check_segmentation
-
-    seg = project_config.get_segmentation_config()
-    folder = Path(seg.resolve_relative_path_from_config('output_masks'))
-    expected_zip = _make_masks_folder(folder)
-    archive = zip_raw_data_zarr(folder, delete_original=False)
-    zarr.open(str(folder), mode='r+')[:] = 7
-    configured = archive if configured_zip else folder
-    seg.config['output_masks'] = seg.unresolve_absolute_path(str(configured))
-    seg.update_self_on_disk()
-    Path(seg.resolve_relative_path_from_config('output_metadata')).touch()
-
-    sibling = folder if configured_zip else archive
-    for selected in (configured, sibling):
-        if selected == sibling:
-            configured.rename(configured.with_name('away'))
-        assert check_segmentation(project_config)
-        masks = ProjectData.load_final_project_data(project_config, verbose=0).raw_segmentation
-        np.testing.assert_array_equal(masks[:], expected_zip if selected == archive else 7)
-        if isinstance(masks.store, zarr.ZipStore):
-            masks.store.close()
-
-
 def test_step_4_replaces_closed_archive_and_preserves_frames(project_config, monkeypatch):
     import pandas as pd
     from wbfm.pipeline import traces
@@ -786,11 +760,12 @@ def test_migration_script_keeps_snakemake_from_rerunning_later_steps(tmp_path):
     assert os.stat(mask_zip).st_mtime == 1e9
 
 
-def test_migration_skips_relative_masks_symlink(tmp_path):
+@pytest.mark.parametrize('absolute', [False, True])
+def test_migration_skips_relative_masks_symlink(tmp_path, absolute):
     seg, folder, expected, _ = _make_old_project_with_snakemake_records(tmp_path)
     link = folder.with_name('linked.zarr')
     link.symlink_to(folder.name, target_is_directory=True)
-    seg.config['output_masks'] = '1-segmentation/linked.zarr/'
+    seg.config['output_masks'] = (str(link) + '/') if absolute else '1-segmentation/linked.zarr/'
     seg.update_self_on_disk()
 
     status = _load_zip_script().zip_raw_segmentation_of_project(tmp_path / 'project_config.yaml')

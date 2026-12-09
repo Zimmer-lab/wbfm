@@ -102,9 +102,9 @@ raw_masks_metadata = os.path.join(project_dir, "1-segmentation/metadata.pickle")
 
 
 def _raw_segmentation_masks():
-    """A finished legacy folder is covered by the metadata input, which survives a rebuild as a ZIP."""
+    """Path to the finished raw segmentation masks: the zip, unless only a finished (old-style) folder exists"""
     if not os.path.exists(raw_masks_zip) and os.path.isdir(raw_masks_folder) and os.path.exists(raw_masks_metadata):
-        return []
+        return raw_masks_folder
     return raw_masks_zip
 
 
@@ -113,8 +113,8 @@ def _remove_raw_masks_folder():
     if os.path.isdir(raw_masks_folder):
         logging.warning(f"Removing previous unzipped segmentation at {raw_masks_folder} before re-running segmentation. "
                         f"Note: if this was a finished segmentation from an older version of wbfm, the next snakemake "
-                        f"run may re-run the steps after segmentation once more, because masks.zarr.zip becomes "
-                        f"an input; to avoid that, run snakemake with: "
+                        f"run may re-run the steps after segmentation once more, because their input changes from "
+                        f"masks.zarr to masks.zarr.zip; to avoid that, run snakemake with: "
                         f"--rerun-triggers mtime params software-env code")
         shutil.rmtree(raw_masks_folder)
     # Unfinished zip or unzip from a killed job
