@@ -2,7 +2,7 @@ import logging
 import os.path as osp
 from tqdm.auto import tqdm
 
-from wbfm.utils.external.utils_zarr import zarr_reader_folder_or_zipstore
+from wbfm.utils.external.utils_zarr import resolve_zarr_path, zarr_reader_folder_or_zipstore
 from wbfm.utils.external.custom_errors import AnalysisOutOfOrderError, IncompleteConfigFileError
 from wbfm.utils.projects.project_config_classes import ModularProjectConfig
 from wbfm.utils.projects.utils_project import safe_cd
@@ -77,7 +77,7 @@ def check_segmentation(project_config: ModularProjectConfig, verbose=0):
 
     try:
         all_to_check = [
-            cfg_segment.resolve_relative_path_from_config('output_masks'),
+            resolve_zarr_path(cfg_segment.resolve_relative_path_from_config('output_masks')),
             cfg_segment.resolve_relative_path_from_config('output_metadata')
         ]
         all_exist = _check_and_print(all_to_check, 'segmentation', verbose)

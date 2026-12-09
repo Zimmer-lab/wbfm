@@ -9,10 +9,10 @@ import dask.array as da
 from skimage.measure import regionprops
 from wbfm.utils.external.custom_errors import NoMatchesError
 from wbfm.utils.external.utils_yaml import load_config
-from wbfm.utils.external.utils_zarr import get_unzipped_zarr_path, get_zipped_zarr_path, unzip_zarr, \
-    zip_raw_data_zarr
+from wbfm.utils.external.utils_zarr import get_unzipped_zarr_path, get_zipped_zarr_path, resolve_zarr_path, \
+    unzip_zarr, zarr_reader_folder_or_zipstore, zip_raw_data_zarr
 from wbfm.utils.projects.finished_project_data import ProjectData
-from wbfm.utils.general.utils_filenames import add_name_suffix
+from wbfm.utils.general.utils_filenames import get_sequential_filename
 from wbfm.utils.projects.utils_project_status import check_all_needed_data_for_step
 from wbfm.utils.projects.utils_snakemake_compatibility import raise_if_project_snakefile_is_outdated
 from numcodecs import blosc
@@ -716,22 +716,21 @@ def resplit_masks_in_z_from_config(preprocessing_cfg: ConfigFileWithProjectConte
                                    project_cfg: ModularProjectConfig,
                                    continue_from_frame: int = None, DEBUG=False) -> None:
     """
-    Similar to segment_full_video_2d, but this assumes a previously segmented video
-
+    Resplit previously segmented masks into a fresh store. A retry processes every
+    frame because the fresh store has no completed prefix to resume from.
     """
 
-    (mask_fname, metadata_fname, _, verbose, video_path, zero_out_borders,
-     all_bounding_boxes, sum_red_and_green_channels) = _unpack_config_file(
+    (mask_fname, metadata_fname, _, verbose, video_path, _,
+     all_bounding_boxes, _, _) = _unpack_config_file(
         preprocessing_cfg, segment_cfg, project_cfg, DEBUG)
 
     # Get data: needs both segmentation and raw video
     check_all_needed_data_for_step(project_cfg, 2)
-    masks_old = zarr.open(mask_fname, mode='r')
-    # masks_old = np.array(masks_zarr[:num_frames, ...])  # TEST
+    masks_old = zarr_reader_folder_or_zipstore(resolve_zarr_path(mask_fname))
 
     # Do not overwrite old file
-    new_fname = str(add_name_suffix(mask_fname, '1'))
-    masks_zarr = zarr.open_like(masks_old, path=new_fname)
+    new_fname = post._get_new_masks_folder_name(mask_fname)
+    masks_zarr = zarr.open_like(masks_old, path=new_fname, mode='w-')
     video_dat = zarr.open(video_path, mode='r')
 
     num_frames = video_dat.shape[0]
@@ -751,35 +750,20 @@ def resplit_masks_in_z_from_config(preprocessing_cfg: ConfigFileWithProjectConte
     write_lock = threading.Lock()
     opt['read_lock'] = read_lock
     opt['write_lock'] = write_lock
-    if continue_from_frame is None:
-        # Note that this does NOT have a separate 'do first volume' function
-        continue_from_frame = 0
-
-    for i_out, i_vol in enumerate(tqdm(frame_list[continue_from_frame:])):
-        _only_postprocess2d(i_out + continue_from_frame, i_vol, video_dat=video_dat,
+    if continue_from_frame:
+        segment_cfg.logger.info(f"Resplitting from frame 0 because {new_fname} is a new mask store")
+    for i_vol in tqdm(frame_list):
+        _only_postprocess2d(i_vol, i_vol, video_dat=video_dat,
                             masks_old=masks_old, masks_zarr=masks_zarr, **opt)
 
-    #... GENUINELY NO IDEA WHY THREADS DON'T WORK HERE
-    # Actually split
-    # with tqdm(total=num_frames - continue_from_frame) as pbar:
-    #     def parallel_func(i_both):
-    #         i_out, i_vol = i_both
-    #         _only_postprocess2d(i_out + continue_from_frame, i_vol, video_dat=video_dat, masks_zarr=masks_zarr,
-    #                             masks_old=masks_old, **opt)
-    #
-    #     with concurrent.futures.ThreadPoolExecutor(max_workers=16) as executor:
-    #         futures = {executor.submit(parallel_func, i): i for i in enumerate(frame_list[continue_from_frame:])}
-    #         for future in concurrent.futures.as_completed(futures):
-    #             future.result()
-    #             pbar.update(1)
-
-    # Update metadata
-    segment_cfg.update_self_on_disk()
+    # Keep the original pair published until both new outputs are complete.
+    new_metadata = get_sequential_filename(metadata_fname)
+    calc_metadata_full_video(frame_list, masks_zarr, video_dat, new_metadata)
+    segment_cfg.config.update(output_masks=segment_cfg.unresolve_absolute_path(new_fname),
+                              output_metadata=segment_cfg.unresolve_absolute_path(new_metadata))
+    segment_cfg.update_self_on_disk(raise_error_if_failed=True)
     if verbose >= 1:
-        print(f'Done with segmentation pipeline! Mask data saved at {mask_fname}')
-
-    # Same 2d and 3d
-    calc_metadata_full_video(frame_list, masks_zarr, video_dat, metadata_fname)
+        print(f'Done with segmentation pipeline! Mask data saved at {new_fname}')
 
 
 def _only_postprocess2d(i, i_volume, masks_zarr, opt_postprocessing,

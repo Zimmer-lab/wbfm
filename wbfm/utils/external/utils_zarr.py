@@ -23,6 +23,19 @@ def get_zipped_zarr_path(fname: Union[str, Path]) -> str:
     return get_unzipped_zarr_path(fname) + '.zip'
 
 
+def resolve_zarr_path(fname: Union[str, Path]) -> Path:
+    """Find a finished mask store, preferring the verified ZIP over a partly cleaned-up directory."""
+    path = Path(fname)
+    if path.name.endswith(('.zarr', '.zarr.zip')):
+        archive = Path(get_zipped_zarr_path(path))
+        if archive.is_file():
+            return archive
+        folder = Path(get_unzipped_zarr_path(path))
+        if folder.is_dir():
+            return folder
+    return path
+
+
 def is_zarr_folder(fname: Union[str, Path]) -> bool:
     """True if fname is a zarr folder (DirectoryStore) containing an array or a group at its root"""
     return os.path.isfile(os.path.join(fname, '.zarray')) or os.path.isfile(os.path.join(fname, '.zgroup'))

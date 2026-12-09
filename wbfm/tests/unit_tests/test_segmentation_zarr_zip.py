@@ -4,6 +4,8 @@ Raw segmentation masks are written as a zarr folder during segmentation, then zi
 These tests use small synthetic arrays, and do not need a project on disk
 """
 import os
+import pickle
+import shutil
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -306,6 +308,77 @@ def test_postprocessed_masks_do_not_reuse_segmentation_folder_name(tmp_path):
     new_name = _get_new_masks_folder_name(zip_fname)
     assert new_name not in (str(folder), str(tmp_path / 'masks-1.zarr'))
     assert not os.path.exists(new_name)
+
+
+def test_postprocessing_reserves_archived_suffixes(tmp_path):
+    from wbfm.utils.segmentation.util.utils_postprocessing import _get_new_masks_folder_name
+
+    for name in ('masks.zarr', 'masks-1.zarr'):
+        _make_masks_folder(tmp_path / name)
+        zip_raw_data_zarr(tmp_path / name)
+    _make_masks_folder(tmp_path / 'masks-2.zarr')
+
+    for name in ('masks.zarr.zip', 'masks-1.zarr.zip'):
+        assert _get_new_masks_folder_name(tmp_path / name) == str(tmp_path / 'masks-3.zarr')
+
+
+@pytest.mark.parametrize(('storage', 'continue_from_frame'), [
+    ('sibling-zip', None), ('explicit-zip', None), ('directory-and-zip', None), ('sibling-zip', 1),
+])
+def test_resplit_publishes_new_masks_and_metadata(tmp_path, monkeypatch, storage, continue_from_frame):
+    from wbfm.utils.projects.project_config_classes import ModularProjectConfig
+    from wbfm.utils.segmentation.util import utils_pipeline as pipeline
+
+    root = tmp_path / 'project'
+    shutil.copytree(Path(__file__).resolve().parents[2] / 'new_project_defaults', root)
+    project = ModularProjectConfig(str(root))
+    seg = project.get_segmentation_config()
+    prep = project.get_preprocessing_config()
+    prep.config.update(bounding_boxes_fname=None, do_background_subtraction=False,
+                       preprocessed_red_fname='dat/video.zarr', preprocessed_green_fname='dat/video.zarr')
+    prep.update_self_on_disk()
+    folder = Path(seg.resolve_relative_path_from_config('output_masks'))
+    source = _make_masks_folder(folder)
+    archive = zip_raw_data_zarr(folder)
+    expected = source.copy()  # The verified ZIP wins over a leftover directory (as in step-1 continuation)
+    if storage == 'explicit-zip':
+        seg.config['output_masks'] = archive.relative_to(root).as_posix()
+        seg.update_self_on_disk()
+    elif storage == 'directory-and-zip':
+        source[:, :, :, 0] = 0  # Distinguish the leftover directory from the archive.
+        zarr.save(str(folder), source)
+    if continue_from_frame:
+        # An interrupted output occupies the first suffix. A retry gets a fresh store.
+        partial = zarr.zeros(source.shape, store=str(folder.with_name('masks-1.zarr')), dtype='uint16')
+        partial[0] = source[0] > 0
+    zarr.ones(source.shape, store=str(root / 'dat/video.zarr'), dtype='uint16')
+    old_metadata = Path(seg.resolve_relative_path_from_config('output_metadata'))
+    original = pickle.dumps({})
+    old_metadata.write_bytes(original)
+    old_config = project.get_segmentation_config().config
+
+    def resplit(i, i_volume, masks_zarr, masks_old, **kwargs):
+        masks_zarr[i] = (masks_old[i_volume] > 0).astype('uint16')
+
+    calculate_metadata = pipeline.calc_metadata_full_video
+
+    def calculate_before_publish(*args, **kwargs):
+        assert project.get_segmentation_config().config == old_config
+        return calculate_metadata(*args, **kwargs)
+
+    monkeypatch.setattr(pipeline, '_only_postprocess2d', resplit)
+    monkeypatch.setattr(pipeline, 'calc_metadata_full_video', calculate_before_publish)
+    pipeline.resplit_masks_in_z_from_config(prep, seg, project, continue_from_frame=continue_from_frame)
+
+    published = project.get_segmentation_config()
+    new_masks = Path(published.resolve_relative_path_from_config('output_masks'))
+    assert new_masks == folder.with_name('masks-2.zarr' if continue_from_frame else 'masks-1.zarr')
+    np.testing.assert_array_equal(zarr.open(str(new_masks), mode='r')[:], expected > 0)
+    assert old_metadata.read_bytes() == original
+    new_metadata = Path(published.resolve_relative_path_from_config('output_metadata'))
+    metadata = pickle.loads(new_metadata.read_bytes())
+    assert set(metadata) == set(range(len(source)))
+    assert all(list(frame.index) == [1] for frame in metadata.values())
 
 
 def test_zip_with_missing_keys_keeps_original(tmp_path, monkeypatch):
