@@ -67,6 +67,9 @@ from wbfm.utils.visualization.filtering_traces import fast_slow_decomposition, f
     fill_nan_in_dataframe
 
 
+_NWB_READER_OPTIONS = ('load_traces', 'lazy_segmentation', 'full_pynwb_read')
+
+
 def _nwb_segmentation_to_tzxy(dat, lazy: bool) -> da.Array:
     """NWB segmentation (TXYZ, possibly with trailing singleton axes) to a dask array in TZXY, one chunk per volume.
 
@@ -631,6 +634,7 @@ class ProjectData:
         if initialization_kwargs is None:
             initialization_kwargs = {}
         else:
+            initialization_kwargs = {k: v for k, v in initialization_kwargs.items() if k not in _NWB_READER_OPTIONS}
             cfg.logger.debug(f"Initialized project with custom settings: {initialization_kwargs}")
 
         obj = ProjectData(project_dir, cfg, **initialization_kwargs)
@@ -715,6 +719,9 @@ class ProjectData:
 
         If it is already a project, return it as-is
 
+        initialization_kwargs accepts ProjectData constructor arguments and NWB reader options
+        (load_traces, lazy_segmentation, full_pynwb_read). Reader options apply only to NWB reads
+        and take precedence over the automatic hybrid defaults.
 
         Parameters
         ----------
@@ -753,16 +760,17 @@ class ProjectData:
             nwb_filename = cfg_nwb.resolve_relative_path_from_config('nwb_filename')
             if nwb_filename is not None and os.path.exists(nwb_filename):
                 project_data.logger.info(f"Found nwb file at {nwb_filename}; attempting to load additional data or analysis")
-                initialization_kwargs = dict(kwargs.get('initialization_kwargs') or {})
+                initialization_kwargs = kwargs.get('initialization_kwargs') or {}
+                nwb_kwargs = {k: v for k, v in initialization_kwargs.items() if k in _NWB_READER_OPTIONS}
                 if project_data.segmentation is not None and project_data.raw_segmentation is not None:
                     # The nwb segmentations are only copied over if the project lacks them (fields_to_load below);
                     # do not read them into memory just to discard them (2 x ~20 GB for a 1667-volume Zimmer file)
-                    initialization_kwargs['lazy_segmentation'] = True
+                    nwb_kwargs.setdefault('lazy_segmentation', True)
                 if all(getattr(project_data, f, None) is not None for f in ('red_traces', 'green_traces', 'final_tracks')):
                     # Same for the traces: they would be discarded. intermediate_global_tracks (the nwb centroids)
                     # does not depend on them
-                    initialization_kwargs['load_traces'] = False
-                project_data_nwb = ProjectData.load_final_project_data_from_nwb(nwb_filename, **initialization_kwargs)
+                    nwb_kwargs.setdefault('load_traces', False)
+                project_data_nwb = ProjectData.load_final_project_data_from_nwb(nwb_filename, **nwb_kwargs)
 
                 # First: raw data loaded from the nwb file
                 nwb_preprocessing_class = project_data_nwb.project_config.get_preprocessing_class()
