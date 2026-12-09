@@ -1,6 +1,7 @@
 """First-pass scheduling, independent of the installed StarDist weights."""
 import json
 import os
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -197,7 +198,9 @@ def test_sequential_first_pass_limits_native_threads(monkeypatch):
 
 
 @pytest.mark.skipif(os.name != 'posix', reason='POSIX controller signals and process groups')
-@pytest.mark.parametrize('stop', ['SIGTERM', 'SIGINT', 'job_failure', 'threaded_SIGTERM'])
+@pytest.mark.parametrize('stop', ['SIGTERM', 'SIGINT', 'job_failure', 'threaded_SIGTERM',
+                                  pytest.param('SIGKILL', marks=pytest.mark.skipif(sys.platform != 'linux',
+                                                                                 reason='Linux parent-death signal'))])
 def test_parallel_controller_reaps_active_runs(tmp_path, stop):
     import signal
     import subprocess
@@ -205,28 +208,27 @@ def test_parallel_controller_reaps_active_runs(tmp_path, stop):
     import time
     import psutil
 
-    # Substitute small real processes for just the run command, also in a workflow thread's controller.
-    child = """import json, os, pathlib, sys, time
-directory = pathlib.Path(os.environ['PID_DIR'])
-name = json.load(sys.stdin)['name']
-(directory / name).write_text(str(os.getpid()))
-while not (directory / 'first').exists():
-    time.sleep(.02)
-if name == 'second' and os.environ['STOP'] == 'job_failure':
-    sys.exit(2)
-time.sleep(20)
-"""
-    (tmp_path / 'sitecustomize.py').write_text("""import subprocess, sys
-start = subprocess.Popen
-def launch(args, **kw):
-    if args[-2:] == ['-m', 'wbfm.utils.segmentation.util.reference_run_scheduler']:
-        args = [sys.executable, '-c', CHILD]
-    return start(args, **kw)
-subprocess.Popen = launch
-""".replace('CHILD', repr(child)))
+    # Keep the real run entry point and process groups, replacing only the segmentation work.
+    (tmp_path / 'sitecustomize.py').write_text("""import os, pathlib, subprocess, sys, time, types
+def segment(video, start, end, folder, **kwargs):
+    directory = pathlib.Path(os.environ['PID_DIR'])
+    if os.environ['STOP'] == 'SIGKILL':
+        child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(20)'])
+        (directory / (folder.name + '.worker')).write_text(str(child.pid))
+    (directory / folder).write_text(str(os.getpid()))
+    while not (directory / 'first').exists():
+        time.sleep(.02)
+    if folder.name == 'second' and os.environ['STOP'] == 'job_failure':
+        sys.exit(2)
+    time.sleep(20)
+prefix = 'wbfm.utils.segmentation.util.utils_reference_segmentation'
+sys.modules[prefix] = types.SimpleNamespace(run_reference_segmentation=segment)
+sys.modules[prefix + '_segments'] = types.SimpleNamespace(write_run_provenance=lambda *args: None)
+""")
     controller = """import logging, os, threading
 from wbfm.utils.segmentation.util import reference_run_scheduler as scheduler
-jobs = [dict(name=name, folder='.', provenance=dict(start=0, end=2)) for name in ('first', 'second')]
+jobs = [dict(name=name, folder=name, n_total=2, params={}, provenance=dict(video='', start=0, end=2))
+        for name in ('first', 'second')]
 args = jobs, 2, 1, logging.getLogger()
 if os.environ['STOP'] == 'threaded_SIGTERM':
     thread = threading.Thread(target=scheduler.compute_first_passes, args=args)
@@ -243,12 +245,23 @@ else:
         while not all(p.exists() and p.stat().st_size for p in files):
             assert time.monotonic() < deadline and proc.poll() is None
             time.sleep(.05)
-        if stop != 'job_failure':
+        if stop == 'SIGKILL':
+            proc.kill()
+        elif stop != 'job_failure':
             proc.send_signal(signal.SIGINT if stop == 'SIGINT' else signal.SIGTERM)
         assert proc.wait(timeout=4) != 0
         # A terminated embedding process closes its pipe to the controller, which reaps its own children.
         deadline = time.monotonic() + 3
-        while any(psutil.pid_exists(int(p.read_text())) for p in files):
+        # A hard-killed controller cannot reap its children; an orphaned zombie has stopped executing.
+        monitored = files if stop != 'SIGKILL' else files + [p.with_suffix('.worker') for p in files]
+        def alive(path):
+            try:
+                status = psutil.Process(int(path.read_text())).status()
+            except psutil.NoSuchProcess:
+                return False
+            return stop != 'SIGKILL' or status != psutil.STATUS_ZOMBIE
+
+        while any(alive(path) for path in monitored):
             assert time.monotonic() < deadline
             time.sleep(.05)
     finally:

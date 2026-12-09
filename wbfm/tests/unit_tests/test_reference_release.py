@@ -351,13 +351,80 @@ def test_paper_retry_replays_rng_and_preserves_raw_outputs(tmp_path, monkeypatch
 
     def interrupt(*args, **kwargs):
         raise RuntimeError('interrupted raw extraction')
-    monkeypatch.setattr(traces, 'match_segmentation_and_tracks_using_config', interrupt)
-    with pytest.raises(RuntimeError, match='interrupted raw extraction'):
-        traces.full_step_4_make_traces_from_config(cfg, make_paper_traces=False)
+    green = folder / 'green_traces.h5'
+    previous = green.with_suffix('.previous.h5')
+    original = green.read_bytes()
+    with monkeypatch.context() as patch:
+        patch.setattr(traces, 'match_segmentation_and_tracks_using_config', interrupt)
+        for _ in range(2):
+            with pytest.raises(RuntimeError, match='interrupted raw extraction'):
+                traces.full_step_4_make_traces_from_config(cfg, make_paper_traces=False)
+            assert previous.read_bytes() == original
     assert not (folder / 'green_traces.h5').exists()  # Snakemake's traces target
     assert not (folder / 'raw_traces_complete.npz').exists()
     with pytest.raises(RuntimeError, match='Raw trace extraction is incomplete'):
         traces.finish_step_4_paper_traces(cfg)
+    traces.full_step_4_make_traces_from_config(cfg, make_paper_traces=False)
+    assert green.is_file() and not previous.exists()
+
+
+def test_paper_table_publication_is_atomic(tmp_path, monkeypatch):
+    import shutil
+    from wbfm.utils.projects.finished_project_data import ProjectData
+    cache, folder = tmp_path / 'cache', tmp_path / '4-traces'
+    cache.mkdir()
+    folder.mkdir()
+    source = cache / 'paper_traces.h5'
+    target = folder / source.name
+    source.write_bytes(b'new table')
+    target.write_bytes(b'previous table')
+    project = SimpleNamespace(data_cacher=SimpleNamespace(cache_dir=cache), project_config=Mock())
+    project.project_config.get_traces_config.return_value.absolute_subfolder = folder
+
+    def interrupt(src, dst):
+        Path(dst).write_bytes(b'partial')
+        raise OSError('interrupted copy')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(shutil, 'copy', interrupt)
+        with pytest.raises(OSError, match='interrupted copy'):
+            ProjectData.copy_paper_traces_to_main_folder(project)
+    assert target.read_bytes() == b'previous table'
+    ProjectData.copy_paper_traces_to_main_folder(project)
+    assert target.read_bytes() == source.read_bytes()
+
+
+def test_reindex_retry_clears_unmatched_volumes_and_protects_raw_masks(tmp_path):
+    import os
+    from wbfm.pipeline.traces import reindex_segmentation_using_config
+    from wbfm.tests.fixtures.synthetic_project import make_synthetic_project
+    from wbfm.utils.projects.project_config_classes import ModularProjectConfig
+    sp = make_synthetic_project(tmp_path, num_frames=3)
+    cfg = ModularProjectConfig(str(sp.project_config_fname))
+    traces_cfg = cfg.get_traces_config()
+    raw_path = cfg.get_segmentation_config().resolve_relative_path_from_config('output_masks')
+    raw = zarr.open(raw_path, mode='r')
+    project = SimpleNamespace(project_config=cfg, raw_segmentation=raw)
+    matches = traces_cfg.resolve_relative_path_from_config('all_matches')
+    pd.to_pickle({0: [[9, 1]], 1: [[9, 1]]}, matches)
+    output = reindex_segmentation_using_config(project)
+    assert zarr.open(output, mode='r')[1].max() == 9
+    pd.to_pickle({0: [[8, 1]]}, matches)
+    reindex_segmentation_using_config(project)
+    result = zarr.open(output, mode='r')
+    assert result[0].max() == 8 and result[1].max() == 0
+    traces_cfg.config['reindexed_masks'] = raw_path + '.zip'
+    traces_cfg.update_self_on_disk()
+    with pytest.raises(ValueError, match='raw masks'):
+        reindex_segmentation_using_config(project)
+    np.testing.assert_array_equal(raw[:], sp.masks)
+    if os.name == 'posix':
+        # A raw ZIP can point at the archive that step 4 would publish after reindexing.
+        traces_cfg.config['reindexed_masks'] = output
+        traces_cfg.update_self_on_disk()
+        Path(raw_path + '.zip').symlink_to(output + '.zip')
+        with pytest.raises(ValueError, match='raw masks'):
+            reindex_segmentation_using_config(project)
 
 
 @pytest.mark.parametrize('marker,channel,damage', [(True, 'red', 'missing'), (False, 'green', 'missing'),

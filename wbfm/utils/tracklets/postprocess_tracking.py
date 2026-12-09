@@ -1,7 +1,7 @@
 import warnings
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from typing import List
+from typing import List, Optional
 
 import numpy as np
 import pandas as pd
@@ -78,10 +78,15 @@ class OutlierRemoval:
 
     all_matrices_to_remove: List[np.ndarray] = None
     all_outlier_values: List[np.ndarray] = None
+    cpu_limit: Optional[int] = None
 
     def __post_init__(self):
         self.all_matrices_to_remove = []
         self.all_outlier_values = []
+
+    def _pool_size(self, maximum):
+        workers = min(usable_cpus(), maximum)
+        return min(workers, self.cpu_limit) if self.cpu_limit is not None else workers
 
     @staticmethod
     def load_from_project(project_data, names=None, min_nonnan=None, verbose=0, **kwargs):
@@ -136,7 +141,7 @@ class OutlierRemoval:
             all_dist[t] = _frame_distances(positions[t])
 
         # Each BLAS product has only three coordinates. Parallelize over frames and avoid nested BLAS pools.
-        with threadpool_limits(limits=1, user_api='blas'), ThreadPoolExecutor(min(usable_cpus(), 8)) as pool:
+        with threadpool_limits(limits=1, user_api='blas'), ThreadPoolExecutor(self._pool_size(8)) as pool:
             list(pool.map(fill_frame, range(1, len(positions))))
         self._distance_positions = positions.copy()
         all_dist_flattened = all_dist.reshape(all_dist.shape[0], -1)
@@ -191,7 +196,7 @@ class OutlierRemoval:
 
         with warnings.catch_warnings():
             warnings.simplefilter(action='ignore', category=RuntimeWarning)
-            with ThreadPoolExecutor(min(usable_cpus(), 4)) as pool:
+            with ThreadPoolExecutor(self._pool_size(4)) as pool:
                 list(pool.map(score_group, range(0, all_dist.shape[1], group_size)))
 
         # Get individual outliers, and decide which to remove in this iteration

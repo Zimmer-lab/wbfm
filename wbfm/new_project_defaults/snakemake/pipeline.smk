@@ -86,6 +86,9 @@ def _run_helper(script_name, project_path, **kwargs):
         _remove_raw_masks_folder()
         if write_reference_tracks:
             kwargs['reference_outputs'] = local_reference_outputs
+    elif script_name == "4-make_final_traces":
+        # Read the calling rule's allocated threads here so existing extraction code records stay valid.
+        kwargs['cpu_limit'] = int(snakemake.utils.format("{threads}", stepout=2))
     _module = importlib.import_module(f"wbfm.scripts.{script_name}")
     config_updates = dict(project_path=project_path)
     config_updates.update(kwargs)

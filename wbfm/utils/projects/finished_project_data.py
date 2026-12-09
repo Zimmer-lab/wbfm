@@ -59,7 +59,7 @@ from wbfm.utils.projects.plotting_classes import TracePlotter, TrackletAndSegmen
 from wbfm.utils.segmentation.util.utils_metadata import DetectedNeurons
 from wbfm.utils.projects.project_config_classes import ModularProjectConfig, SubfolderConfigFile
 from wbfm.utils.general.utils_filenames import add_name_suffix, read_if_exists, pickle_load_binary, \
-    load_file_according_to_precedence, pandas_read_any_filetype, get_sequential_filename
+    load_file_according_to_precedence, pandas_read_any_filetype, get_sequential_filename, atomic_output_path
 from wbfm.utils.projects.utils_project import safe_cd
 # from functools import cached_property # Only from python>=3.8
 from backports.cached_property import cached_property
@@ -1547,7 +1547,8 @@ class ProjectData:
             if fname in PAPER_TRACE_FILENAMES:
                 source_path = os.path.join(source_folder, fname)
                 target_path = os.path.join(target_folder, fname)
-                shutil.copy(source_path, target_path)
+                with atomic_output_path(target_path) as staged:
+                    shutil.copy(source_path, staged)
 
     @lru_cache(maxsize=16)
     def calc_raw_traces(self, neuron_names: tuple, **opt: dict):

@@ -2,13 +2,29 @@ import logging
 import os
 import pickle
 import re
+from contextlib import contextmanager
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Dict, Union
+from uuid import uuid4
 
 import numpy as np
 import pandas as pd
 
 from wbfm.utils.external.custom_errors import UnknownValueError, RawDataFormatError
+
+
+@contextmanager
+def atomic_output_path(destination):
+    """Publish a closed file by renaming it within the destination directory."""
+    destination = Path(destination)
+    temporary = destination.with_name(f'.{destination.name}.{uuid4().hex}.partial')
+    with temporary.open('xb'):
+        pass
+    try:
+        yield temporary
+        os.replace(temporary, destination)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def check_exists(abs_path, allow_overwrite):

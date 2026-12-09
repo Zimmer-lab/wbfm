@@ -186,6 +186,8 @@ def _isolated_run(job, logger, active):
     # A fresh interpreter per run keeps TensorFlow out of forked processes and releases its model between runs.
     env = dict(os.environ, **_thread_environment(job['workers']))
     env['PYTHONPATH'] = os.pathsep.join(os.path.abspath(path) for path in sys.path)
+    if sys.platform == 'linux':
+        env['WBFM_RUN_CONTROLLER_PID'] = str(os.getpid())
     payload = json.dumps(job, default=_json_argument)
     with active.open([sys.executable, '-u', '-m', __spec__.name], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                      stderr=subprocess.STDOUT, text=True, errors='replace', env=env,
@@ -208,6 +210,24 @@ def _isolated_run(job, logger, active):
                 _kill_run_group(proc)
                 raise
             log.result()
+
+
+def _stop_with_controller(controller_pid):
+    """Terminate this Linux session leader and its workers if its spawning controller dies."""
+    import ctypes
+
+    def kill_group(signum, frame):
+        os.killpg(os.getpid(), signal.SIGKILL)
+
+    signal.signal(signal.SIGTERM, kill_group)
+    pr_set_pdeathsig = 1
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.prctl(pr_set_pdeathsig, signal.SIGTERM, 0, 0, 0) != 0:
+        errno = ctypes.get_errno()
+        raise OSError(errno, os.strerror(errno))
+    # The controller may already have died before prctl installed the signal.
+    if os.getppid() != controller_pid:
+        kill_group(None, None)
 
 
 def compute_first_passes(jobs, parallel, workers, logger):
@@ -276,4 +296,6 @@ if __name__ == '__main__':
         threading.Thread(target=watch_parent, daemon=True).start()
         compute_first_passes(jobs, parallel, workers, logging.getLogger(__name__))
     else:
+        if sys.platform == 'linux' and 'WBFM_RUN_CONTROLLER_PID' in os.environ:
+            _stop_with_controller(int(os.environ.pop('WBFM_RUN_CONTROLLER_PID')))
         compute_run(json.load(sys.stdin), logging.getLogger(__name__))

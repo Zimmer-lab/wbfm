@@ -9,6 +9,62 @@ from wbfm.tests.fixtures.synthetic_project import make_synthetic_project
 from wbfm.utils.projects.project_config_classes import ModularProjectConfig
 
 
+@pytest.fixture
+def workflow_project(tmp_path, monkeypatch):
+    from wbfm.utils.general import utils_hardcoded
+    sp = make_synthetic_project(tmp_path, num_frames=24)
+    monkeypatch.chdir(sp.project_dir / 'snakemake')
+    defaults = Path(utils_hardcoded.__file__).parents[1] / 'projects' / 'wbfm_config.yaml'
+    monkeypatch.setattr(utils_hardcoded, 'load_hardcoded_neural_network_paths', lambda: YAML().load(defaults))
+    return sp
+
+
+def test_reference_dry_run_keeps_recorded_producers(workflow_project):
+    import pickle
+    snakemake = pytest.importorskip('snakemake')
+    from snakemake.persistence import Persistence
+    from wbfm.utils.external.utils_zarr import zip_raw_data_zarr
+    sp = workflow_project
+    cfg = ModularProjectConfig(str(sp.project_config_fname))
+    seg = cfg.get_segmentation_config()
+    seg.config.update(segmentation_type='reference_propagation',
+                      reference_segmentation_params=dict(segment_volumes=None, write_identity_tracks=False))
+    seg.update_self_on_disk()
+    archive = str(zip_raw_data_zarr(seg.resolve_relative_path_from_config('output_masks')))
+    boxes = sp.project_dir / 'dat/bounding_boxes.pickle'
+    boxes.write_bytes(pickle.dumps(None))
+    # Touch mode records the real rule code and inputs without executing preprocessing or segmentation.
+    rules = ['preprocessing', 'segmentation']
+    assert snakemake.snakemake('pipeline.smk', targets=[archive], allowed_rules=rules, forcerun=rules,
+                               cores=1, touch=True, no_hooks=True)
+    records = Persistence()
+    assert records.rule(archive) == 'segmentation' and str(boxes) in records.input(archive)
+    assert records.rule(str(boxes)) == 'preprocessing'
+    messages = []
+    assert snakemake.snakemake('pipeline.smk', targets=[archive], cores=1, dryrun=True,
+                               log_handler=[messages.append])
+    assert [m['name'] for m in messages if m['level'] == 'job_info'] == []
+
+
+def test_extraction_rule_passes_allocated_threads_to_ppca(workflow_project, monkeypatch):
+    from wbfm.pipeline import traces
+    from wbfm.utils.tracklets import postprocess_tracking as ppca
+    snakemake = pytest.importorskip('snakemake')
+    monkeypatch.setattr(traces, 'make_default_summary_plots_using_config', lambda _: None)
+    monkeypatch.setattr(ppca, 'usable_cpus', lambda: 16)
+    sizes = []
+    executor = ppca.ThreadPoolExecutor
+
+    def pool(size):
+        sizes.append(size)
+        return executor(size)
+
+    monkeypatch.setattr(ppca, 'ThreadPoolExecutor', pool)
+    assert snakemake.snakemake('pipeline.smk', targets=['extract_full_traces'], allowed_rules=['extract_full_traces'],
+                               cores=1, force_use_threads=True)
+    assert len(sizes) >= 2 and set(sizes) == {1}, sizes
+
+
 @pytest.mark.parametrize('identity_tracks,single_reference', [(True, False), (False, False), (True, True)])
 @pytest.mark.parametrize('custom_masks', [True, False])
 def test_reference_traces_dag(tmp_path, monkeypatch, identity_tracks, single_reference, custom_masks):

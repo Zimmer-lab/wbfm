@@ -54,6 +54,7 @@ import numpy as np
 import pandas as pd
 
 from wbfm.utils.external.utils_zarr import resolve_zarr_path, zarr_reader_folder_or_zipstore, zip_raw_data_zarr
+from wbfm.utils.general.utils_filenames import atomic_output_path
 from wbfm.utils.segmentation.util.utils_reference_segmentation import (
     load_reference_labels, reference_labels_path, save_reference_labels, StageTimer,
 )
@@ -1377,10 +1378,13 @@ def run_reference_segmentation_in_segments(video_fname: str, start: int, end: in
     df_tracks = pd.DataFrame(data, index=index)
     df_tracks.columns = pd.MultiIndex.from_tuples(df_tracks.columns, names=[None, 'coords'])
     df_tracks = df_tracks.sort_index(axis=1, level=0, sort_remaining=False)
-    df_tracks.to_hdf(out_dir / 'tracks_stitched.h5', key='df_with_missing')
+    destinations = [out_dir / 'tracks_stitched.h5']
     if tracks_out_fname is not None:
-        Path(tracks_out_fname).parent.mkdir(parents=True, exist_ok=True)
-        df_tracks.to_hdf(tracks_out_fname, key='df_with_missing')
+        destinations.append(Path(tracks_out_fname))
+    for destination in destinations:
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        with atomic_output_path(destination) as staged:
+            df_tracks.to_hdf(staged, key='df_with_missing', mode='w')
 
     timer.finish()
     pd.DataFrame(qc).to_csv(out_dir / 'qc_runs.csv', index=False)

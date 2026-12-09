@@ -388,10 +388,11 @@ def _legacy_paper_channel_mode(project_data):
     return project_data.is_single_channel
 
 
-def _write_paper_traces(project_cfg, single_channel, **project_kwargs):
+def _write_paper_traces(project_cfg, single_channel, cpu_limit=None, **project_kwargs):
     traces_cfg = project_cfg.get_traces_config()
     project_kwargs.update(allow_hybrid_loading=False, require_step4_traces=True)
     project_data = ProjectData.load_final_project_data(project_cfg, **project_kwargs)
+    project_data.data_cacher.ppca_cpu_limit = cpu_limit
     project_data._is_single_channel = (_legacy_paper_channel_mode(project_data) if single_channel is None
                                        else single_channel)
     _remove_published_paper_traces(traces_cfg)
@@ -422,7 +423,7 @@ def finish_step_4_paper_traces(project_cfg, **project_kwargs):
 
 
 def full_step_4_make_traces_from_config(project_cfg, allow_only_global_tracker=False, match_using_indices=True,
-                                        DEBUG=False, make_paper_traces=True, **project_kwargs):
+                                        DEBUG=False, make_paper_traces=True, cpu_limit=None, **project_kwargs):
     project_kwargs['verbose'] = project_kwargs.get('verbose', 0)
     project_dir = project_cfg.project_dir
     project_data = ProjectData.load_final_project_data(project_cfg, **project_kwargs)
@@ -444,7 +445,10 @@ def full_step_4_make_traces_from_config(project_cfg, allow_only_global_tracker=F
         # The traces target requires green. Publish it last so any interruption schedules raw extraction.
         green = Path(traces_cfg.resolve_relative_path('4-traces/green_traces.h5'))
         pending_green = green.with_suffix('.partial.h5')
-        green.unlink(missing_ok=True)
+        previous_green = green.with_suffix('.previous.h5')
+        if green.exists():
+            green.replace(previous_green)
+            project_cfg.logger.info(f"Moved previous green traces to {previous_green} for recovery")
         # Distinguish an interrupted extraction with old raw HDFs from a complete, pre-marker project.
         partial = marker.with_suffix('.partial.npz')
         if marker.exists():
@@ -475,18 +479,20 @@ def full_step_4_make_traces_from_config(project_cfg, allow_only_global_tracker=F
         single_channel = project_data.is_single_channel
         _mark_raw_traces_complete(marker, single_channel)
         pending_green.replace(green)
+        previous_green.unlink(missing_ok=True)
         project_cfg.logger.info("raw traces complete")
         if not make_paper_traces:
             return
 
         try:
-            _write_paper_traces(project_cfg, single_channel, **project_kwargs)
+            _write_paper_traces(project_cfg, single_channel, cpu_limit=cpu_limit, **project_kwargs)
         except Exception as e:
             project_cfg.logger.exception(f"paper traces FAILED (raw traces are fine): {e}")
 
         try:
             # By default make some visualizations
             project_data = ProjectData.load_final_project_data(project_cfg, **project_kwargs)
+            project_data.data_cacher.ppca_cpu_limit = cpu_limit
             if project_data.neuron_names:
                 make_default_summary_plots_using_config(project_data)
             else:

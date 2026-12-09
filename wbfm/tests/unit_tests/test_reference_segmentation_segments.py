@@ -266,9 +266,24 @@ def test_stitch_empty_runs_and_recompute_after_input_replacement(tmp_path, monke
     assert tracks.shape == (8, 0) and tracks.columns.nlevels == 2
     assert not np.any(zarr.open(mask_path, mode='r')[:])
     assert calls == [(0, 7), (4, 8)]
+    stitched = args[-1] / 'tracks_stitched.h5'
+    stitched.write_bytes(b'interrupted HDF write')
     stitch()
+    pd.testing.assert_frame_equal(pd.read_hdf(stitched), tracks)
     assert pd.read_csv(args[-1] / 'qc_runs.csv').cached.all()
     assert len(calls) == 2
+    previous = stitched.read_bytes()
+
+    def interrupt(df, path, **kwargs):
+        assert path.parent == stitched.parent and kwargs['mode'] == 'w'
+        path.write_bytes(b'partial')
+        raise OSError('interrupted write')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pd.DataFrame, 'to_hdf', interrupt)
+        with pytest.raises(OSError, match='interrupted write'):
+            stitch()
+    assert stitched.read_bytes() == previous
     # Legacy .npy files suffice even after the per-run stores have been packaged.
     assert not list(args[-1].glob('segment_*/masks_shared.zarr'))
     (args[-1] / 'segment_01' / 'masks_ref.npy').unlink()

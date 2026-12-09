@@ -63,6 +63,7 @@ from scipy import ndimage
 from skimage.registration import phase_cross_correlation
 
 from wbfm.utils.external.utils_zarr import zarr_reader_folder_or_zipstore
+from wbfm.utils.general.utils_filenames import atomic_output_path
 
 
 class StageTimer:
@@ -1397,7 +1398,8 @@ def run_reference_segmentation(video_fname: str, start: int, end: int, out_dir, 
                                         shifts_z=shifts_z, n_voxels=n_voxels)
     tracks_out_fname = out_dir / 'tracks_propagated.h5' if tracks_out_fname is None else Path(tracks_out_fname)
     tracks_out_fname.parent.mkdir(parents=True, exist_ok=True)
-    df_tracks.to_hdf(tracks_out_fname, key='df_with_missing', complevel=5, complib='zlib')
+    with atomic_output_path(tracks_out_fname) as staged:
+        df_tracks.to_hdf(staged, key='df_with_missing', mode='w', complevel=5, complib='zlib')
     timer.finish()
     obsolete = ['segments.npz']
     if not contact_gap:
