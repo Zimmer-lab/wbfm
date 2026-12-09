@@ -71,6 +71,12 @@ python wbfm/gui/trace_explorer.py --project_path PATH-TO-YOUR-PROJECT
 ```
 
 
+# Updating existing projects
+
+Existing projects keep their own copies of the config files and the snakemake pipeline. To change config values in one or
+many projects, update an old project's snakemake folder, or migrate old projects to a new format (e.g. if snakemake
+crashes with `OutdatedSnakefileError`), see [Updating and migrating existing projects](docs/updating_existing_projects.md).
+
 # FAQ, including fixes for common problems
 
 [FAQ](docs/faq.md)
@@ -86,6 +92,8 @@ Please also check (via search) the open and closed issues on github.
 [Known issues](docs/known_issues.md)
 
 [Folder organization](docs/data_folder_organization.md)
+
+[Updating and migrating existing projects (config values, snakemake folder, old project formats)](docs/updating_existing_projects.md)
 
 [NWB file format (axis order, channel naming)](docs/nwb_format.md)
 
