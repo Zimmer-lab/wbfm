@@ -109,13 +109,21 @@ def _configured_entry(segment_cfg, configured: str) -> Optional[str]:
     """
     The configured masks entry without following a symlink at its last component: the parent is resolved with the
     config's own resolver (same semantics for relative, absolute, mounted and Windows spellings), the name is appended.
-    None if the last component is '.' or '..' (then the entry cannot be named).
+    Trailing separators (either kind, as the migration normalizes both) and '.' components are dropped. None if the
+    last component is '..' (then the entry cannot be named).
     """
     separators = '/\\' if os.name == 'nt' else '/'
-    stripped = configured.rstrip(separators)
+    stripped = configured
+    while True:
+        previous = stripped
+        stripped = stripped.rstrip('/\\')
+        if stripped.endswith(('/.', '\\.')) or stripped == '.':
+            stripped = stripped[:-1]
+        if stripped == previous:
+            break
     cut = max(stripped.rfind(sep) for sep in separators)
     parent, name = stripped[:cut + 1], stripped[cut + 1:]
-    if name in ('', '.', '..'):
+    if name in ('', '..'):
         return None
     resolved_parent = segment_cfg.resolve_relative_path(parent) if parent else str(segment_cfg.project_dir)
     return os.path.join(resolved_parent, name)
@@ -181,7 +189,7 @@ def zip_raw_segmentation_of_project(project_config_fname, dryrun=False) -> str:
                    f"exists){changes}{owner_note}"
         return f"skipped: no segmentation found ({mask_fname})"
     if configured_entry is None:
-        return f"skipped, PROBLEM: output_masks ends in '.' or '..', so it cannot be checked for a symlink " \
+        return f"skipped, PROBLEM: output_masks ends in '..', so it cannot be checked for a symlink " \
                f"({segment_cfg.config['output_masks']})"
     if os.path.islink(mask_fname) or os.path.islink(configured_entry):
         return f"skipped, PROBLEM: masks folder is a symlink ({configured_entry} -> {os.path.realpath(mask_fname)})"

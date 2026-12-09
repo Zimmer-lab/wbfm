@@ -695,7 +695,8 @@ def test_migration_script_keeps_snakemake_from_rerunning_later_steps(tmp_path):
     assert os.stat(mask_zip).st_mtime == 1e9
 
 
-@pytest.mark.parametrize('spelling', ['relative', 'absolute', 'colon', 'dotdot', 'missing-dotdot', 'trailing-dot'])
+@pytest.mark.parametrize('spelling', ['relative', 'absolute', 'colon', 'dotdot', 'missing-dotdot', 'trailing-dot',
+                                      'trailing-backslash'])
 def test_migration_skips_relative_masks_symlink(tmp_path, spelling):
     seg, folder, expected, _ = _make_old_project_with_snakemake_records(tmp_path)
     parent = folder.parent / 'run-12:30' if spelling == 'colon' else folder.parent
@@ -708,7 +709,7 @@ def test_migration_skips_relative_masks_symlink(tmp_path, spelling):
     configured = {'relative': '1-segmentation/linked.zarr/', 'absolute': str(link) + '/',
                   'colon': '1-segmentation/run-12:30/linked.zarr', 'dotdot': 'current/../1-segmentation/linked.zarr',
                   'missing-dotdot': 'removed/../1-segmentation/linked.zarr',
-                  'trailing-dot': '1-segmentation/linked.zarr/.'}
+                  'trailing-dot': '1-segmentation/linked.zarr/.', 'trailing-backslash': '1-segmentation/linked.zarr/\\'}
     seg.config['output_masks'] = configured[spelling]
     seg.update_self_on_disk()
 
@@ -990,6 +991,14 @@ def test_migration_converts_dotdot_through_removed_folder(tmp_path):
     """No symlinks: a spelling through a removed folder and '..' still converts, as on dev"""
     seg, folder, _, _ = _make_old_project_with_snakemake_records(tmp_path)
     seg.config['output_masks'] = 'scratch/../' + str(folder.relative_to(tmp_path))
+    seg.update_self_on_disk()
+    status = _load_zip_script().zip_raw_segmentation_of_project(tmp_path / 'project_config.yaml', dryrun=True)
+    assert 'PROBLEM' not in status, status
+
+
+def test_migration_converts_real_folder_with_trailing_dot(tmp_path):
+    seg, folder, _, _ = _make_old_project_with_snakemake_records(tmp_path)
+    seg.config['output_masks'] = str(folder.relative_to(tmp_path)) + '/.'
     seg.update_self_on_disk()
     status = _load_zip_script().zip_raw_segmentation_of_project(tmp_path / 'project_config.yaml', dryrun=True)
     assert 'PROBLEM' not in status, status
