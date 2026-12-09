@@ -26,7 +26,7 @@ from wbfm.utils.projects.project_config_classes import ModularProjectConfig, Con
 from wbfm.utils.general.preprocessing.utils_preprocessing import perform_preprocessing
 # metadata
 from wbfm.utils.segmentation.util.utils_config_files import _unpack_config_file
-from wbfm.utils.segmentation.util.utils_paths import require_mask_store
+from wbfm.utils.segmentation.util.utils_paths import require_configured_mask_folder, require_mask_store
 from wbfm.utils.segmentation.util.utils_metadata import get_metadata_dictionary, calc_metadata_full_video
 import zarr
 import concurrent.futures
@@ -222,7 +222,8 @@ def _prepare_unzipped_mask_folder(segment_cfg: ConfigFileWithProjectContext, mas
             raise FileExistsError(f"Finished segmentation already exists at {mask_zip}; "
                                   f"delete it to re-run segmentation, or pass continue_from_frame")
     if os.path.lexists(mask_dir):
-        require_mask_store(mask_dir)
+        configured_mask = segment_cfg.config.get('output_masks') or mask_fname
+        require_configured_mask_folder(segment_cfg.resolve_output_path(configured_mask), mask_dir)
     if continue_from_frame is not None and os.path.exists(mask_zip):
         require_mask_store(mask_zip)
         # Continuing a finished (zipped) segmentation: it needs to be writable again

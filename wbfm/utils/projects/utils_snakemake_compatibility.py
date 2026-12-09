@@ -61,10 +61,10 @@ def get_local_segmentation_paths(project_dir: str):
 
     try:
         project = ModularProjectConfig(str(project_dir))
-    except FileNotFoundError:
-        project = None
-    if project is not None and (project.config.get('subfolder_configs') or {}).get('segmentation'):
         outputs = SegmentationOutputs(project, validate_existing=False)
+    except FileNotFoundError:
+        pass
+    else:
         if outputs.local:
             return outputs.folder, outputs.archive, outputs.metadata
         return None
@@ -88,7 +88,7 @@ def get_unfinished_zip_conversion(project_dir: str) -> Optional[str]:
         # Not finished; segmentation is re-run anyway
         return None
     try:
-        if segmentation_records_need_zip_conversion(str(project_dir), raw_masks_folder):
+        if segmentation_records_need_zip_conversion(str(project_dir), raw_masks_folder, metadata):
             return f"snakemake's records were not updated for {raw_masks_zip}"
     except OSError as e:
         return f"could not check snakemake's records ({e})"

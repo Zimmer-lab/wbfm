@@ -1,6 +1,7 @@
 import logging
 import os
 import shutil
+import tempfile
 import zipfile
 from pathlib import Path
 from typing import Union
@@ -39,8 +40,8 @@ def zip_raw_data_zarr(raw_fname, delete_original=True, verbose=1):
     if verbose >= 1:
         print(f"Zipping zarr file {raw_fname} to {out_fname_zip}")
 
-    tmp_fname_zip = out_fname_zip.with_name(out_fname_zip.name + '.partial')
-    try:
+    with tempfile.TemporaryDirectory(dir=out_fname_zip.parent, prefix='.wbfm-zip-') as stage:
+        tmp_fname_zip = Path(stage) / out_fname_zip.name
         raw_data_store = zarr.DirectoryStore(str(raw_fname))
         with zarr.ZipStore(str(tmp_fname_zip), mode='w') as target_data_store:
             # Copy the data to the zip store
@@ -56,9 +57,6 @@ def zip_raw_data_zarr(raw_fname, delete_original=True, verbose=1):
         if first_bad_file is not None:
             raise IOError(f"Zipping {raw_fname} failed: {first_bad_file} is corrupted in the zip (CRC check)")
         os.replace(tmp_fname_zip, out_fname_zip)
-    finally:
-        if tmp_fname_zip.exists():
-            tmp_fname_zip.unlink()
 
     if delete_original:
         if verbose >= 1:
@@ -81,16 +79,13 @@ def unzip_zarr(zip_fname, out_fname=None, verbose=1) -> str:
     if verbose >= 1:
         print(f"Unzipping zarr file {zip_fname} to {out_fname}")
 
-    tmp_fname = str(out_fname) + '.partial'
-    if os.path.exists(tmp_fname):
-        shutil.rmtree(tmp_fname)
-    try:
+    parent = Path(out_fname).parent
+    parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=parent, prefix='.wbfm-unzip-') as stage:
+        tmp_fname = os.path.join(stage, 'store')
         with zarr.ZipStore(str(zip_fname), mode='r') as source_store:
             zarr.copy_store(source_store, zarr.DirectoryStore(tmp_fname))
         os.replace(tmp_fname, out_fname)
-    finally:
-        if os.path.exists(tmp_fname):
-            shutil.rmtree(tmp_fname)
 
     return str(out_fname)
 

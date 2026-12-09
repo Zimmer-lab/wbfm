@@ -1,5 +1,5 @@
 from wbfm.utils.general.utils_filenames import pickle_load_binary
-from wbfm.utils.segmentation.util.utils_paths import resolve_segmentation_output_paths
+from wbfm.utils.segmentation.util.utils_paths import check_preprocessed_paths, resolve_segmentation_output_paths
 
 
 def _unpack_config_file(preprocessing_cfg, segment_cfg, project_cfg, DEBUG):
@@ -8,6 +8,7 @@ def _unpack_config_file(preprocessing_cfg, segment_cfg, project_cfg, DEBUG):
         num_frames = 1
     video_path = project_cfg.get_preprocessing_class().get_path_to_preprocessed_data(red_not_green=True)
     mask_fname, metadata_fname = resolve_segmentation_output_paths(segment_cfg)
+    check_preprocessed_paths(project_cfg, mask_fname, metadata_fname, preprocessing_cfg)
     segment_cfg.config['output_masks'] = segment_cfg.unresolve_absolute_path(mask_fname)
     segment_cfg.config['output_metadata'] = segment_cfg.unresolve_absolute_path(metadata_fname)
     verbose = project_cfg.config['verbose']

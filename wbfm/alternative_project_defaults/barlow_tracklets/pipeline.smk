@@ -64,6 +64,12 @@ config = _config
 print(f"Loaded snakemake config file with parameters: {config}")
 
 
+onstart:
+    # Snakemake removes a scheduled job's outputs before entering its run block.
+    if any(job.name in ('segmentation', 'alt_segmentation') for job in workflow.persistence.dag.needrun_jobs()):
+        segmentation_outputs.validate_existing_masks()
+
+
 def _run_helper(script_name, project_path, **kwargs):
     """Runs a script with a given name that can't be imported directly (e.g. because it starts with a number)"""
     import importlib

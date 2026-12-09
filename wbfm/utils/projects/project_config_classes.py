@@ -123,12 +123,22 @@ class ConfigFileWithProjectContext:
         return self.resolve_relative_path(val)
 
     def resolve_output_path(self, raw_path: Optional[str]) -> Optional[str]:
-        """Resolve the parent, preserving the configured output's final component for symlink checks."""
+        """Join relative outputs to the project as spelled by the workflow (also through symlinks)."""
         if raw_path is None:
             return None
         # Configs on either OS can use Windows separators and mounted drives.
         path = PureWindowsPath(raw_path)
-        return os.path.join(self.resolve_relative_path(path.parent.as_posix()), path.name)
+        root = Path(os.path.abspath(self.project_dir))
+        if not is_absolute_in_any_os(path.as_posix()):
+            return str(root / path.as_posix())
+        output = Path(resolve_mounted_path_in_current_os(path.parent.as_posix())) / path.name
+        if root not in output.parents:
+            # An absolute config entry may use a different mount spelling of this project.
+            real_root = root.resolve()
+            for parent in output.parents:
+                if parent.resolve() == real_root:
+                    return str(root / output.relative_to(parent))
+        return str(output)
 
     def resolve_relative_path(self, val: str) -> Optional[str]:
         if val is None:
@@ -327,7 +337,10 @@ class ModularProjectConfig(ConfigFileWithProjectContext):
             owner = resolved.parent.parent
             if owner != Path(self.project_dir).resolve() and (owner / 'project_config.yaml').is_file():
                 fname = resolved
-        return SubfolderConfigFile(**self._check_path_and_load_config(fname))
+        seg = SubfolderConfigFile(**self._check_path_and_load_config(fname))
+        if is_absolute_in_any_os(fname) and Path(seg.project_dir).resolve() == Path(self.project_dir).resolve():
+            seg.project_dir = self.project_dir
+        return seg
 
     def get_training_config(self) -> SubfolderConfigFile:
         fname = Path(self.config['subfolder_configs']['training_data'])

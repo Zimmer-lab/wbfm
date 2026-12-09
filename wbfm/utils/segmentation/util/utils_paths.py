@@ -1,5 +1,4 @@
 import logging
-import os
 import os.path as osp
 import shutil
 from datetime import datetime
@@ -47,23 +46,59 @@ def require_mask_store(path):
     raise ValueError(error)
 
 
+def is_project_output(path, root):
+    """A writable output must be inside root without crossing into a nested project."""
+    if osp.islink(path):
+        return False
+    for parent in Path(path).resolve().parents:
+        if parent == root:
+            return True
+        if (parent / 'project_config.yaml').is_file():
+            return False
+    return False
+
+
+def check_preprocessed_paths(project, mask, metadata, preprocessing=None):
+    """Step 1 must never replace a fluorescence channel, even if it looks like a mask array."""
+    if preprocessing is None:
+        try:
+            preprocessing = project.get_preprocessing_config()
+        except FileNotFoundError:
+            pass  # Older projects keep the channel paths in project_config.yaml.
+    outputs = {osp.realpath(p) for p in (get_unzipped_zarr_path(mask), get_zipped_zarr_path(mask), metadata)}
+    for channel in ('red', 'green'):
+        path = preprocessing and preprocessing.resolve_relative_path_from_config(f'preprocessed_{channel}_fname')
+        path = path or project.resolve_relative_path_from_config(f'preprocessed_{channel}')
+        if path and osp.realpath(path) in outputs:
+            raise ValueError(f"Refusing to overwrite preprocessed {channel} data at {path}")
+
+
+def require_configured_mask_folder(configured_mask, folder):
+    if osp.realpath(configured_mask) != osp.realpath(folder):
+        raise ValueError(f"Refusing to remove {folder}: the configured mask store is {configured_mask}")
+    require_mask_store(folder)
+
+
 class SegmentationOutputs:
     """The files that step 1 publishes and the project Snakefiles track."""
 
     def __init__(self, project_config, *, validate_existing=True):
-        seg = project_config.get_segmentation_config()
-        mask, self.metadata = resolve_segmentation_output_paths(seg)
-        self.folder = get_unzipped_zarr_path(mask)
-        self.archive = get_zipped_zarr_path(mask)
-        # A copied project can read another project's segmentation. Declaring those paths as
-        # outputs would let Snakemake delete the owner's data before the step-1 script starts.
-        root = Path(project_config.project_dir).resolve()
-        paths = (seg.absolute_self_path, self.folder, self.archive, self.metadata)
-        self.local = (Path(seg.project_dir).resolve() == root and
-                      all(root in Path(p).resolve().parents and not osp.islink(p) for p in paths))
-        # Also protect existing project copies of the templates that instantiate this helper.
-        if self.local and validate_existing:
-            self.validate_existing_masks()
+        self.project = project_config
+        self.seg = project_config.get_segmentation_config()
+        self.mask, self.metadata = resolve_segmentation_output_paths(self.seg)
+        self.folder = get_unzipped_zarr_path(self.mask)
+        self.archive = get_zipped_zarr_path(self.mask)
+        # Older project copies lack the job preflight. Protect the file they declare as output.
+        if validate_existing and osp.lexists(self.archive) and self.local:
+            require_mask_store(self.archive)
+
+    @property
+    def local(self):
+        # A copied project can read another project's segmentation. Snakemake may only delete
+        # outputs owned by this project, both at rule declaration and when step 1 actually runs.
+        root = Path(self.project.project_dir).resolve()
+        paths = (self.seg.absolute_self_path, self.folder, self.archive, self.metadata)
+        return Path(self.seg.project_dir).resolve() == root and all(is_project_output(p, root) for p in paths)
 
     def masks_input(self):
         if not osp.isfile(self.archive) and osp.isdir(self.folder) and osp.isfile(self.metadata):
@@ -76,10 +111,11 @@ class SegmentationOutputs:
         """Check both paths before Snakemake can remove the published outputs."""
         if not self.local:
             raise ValueError(f"Cannot replace segmentation owned by another project: {self.archive}")
+        check_preprocessed_paths(self.project, self.mask, self.metadata)
         if osp.lexists(self.archive):
             require_mask_store(self.archive)
         if osp.lexists(self.folder):
-            require_mask_store(self.folder)
+            require_configured_mask_folder(self.mask, self.folder)
 
     def remove_leftovers(self):
         """Snakemake removes the declared ZIP before rerunning step 1."""
@@ -89,10 +125,23 @@ class SegmentationOutputs:
                             f"Snakemake may rerun downstream jobs once more when their recorded inputs change. "
                             f"To ignore input changes use --rerun-triggers mtime params software-env code")
             shutil.rmtree(self.folder)
-        if osp.exists(self.archive + '.partial'):
-            os.remove(self.archive + '.partial')
-        if osp.isdir(self.folder + '.partial'):
-            shutil.rmtree(self.folder + '.partial')
+        remove_interrupted_zip_staging(self.archive)
+
+
+def remove_interrupted_zip_staging(archive):
+    """
+    Remove staging directories that zip_raw_data_zarr / unzip_zarr leave behind when a job is killed (e.g. a SLURM
+    timeout), which would otherwise keep a hidden, possibly multi-GB partial copy. Only directories with the staging
+    prefix whose single entry is this archive's name (zip) or 'store' (unzip) are removed.
+    """
+    parent = Path(archive).parent
+    if not parent.is_dir():
+        return
+    for prefix, entry in (('.wbfm-zip-', Path(archive).name), ('.wbfm-unzip-', 'store')):
+        for stage in parent.glob(prefix + '*'):
+            if stage.is_dir() and not stage.is_symlink() and [p.name for p in stage.iterdir()] == [entry]:
+                logging.warning(f"Removing staging folder left by an interrupted (un)zip: {stage}")
+                shutil.rmtree(stage)
 
 
 def optional_segmentation_inputs(project_config):

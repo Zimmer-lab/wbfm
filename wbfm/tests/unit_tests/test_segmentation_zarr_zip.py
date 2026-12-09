@@ -5,6 +5,7 @@ These tests use small synthetic arrays, and do not need a project on disk
 """
 import os
 from pathlib import Path
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -93,9 +94,7 @@ def test_failed_zip_leaves_no_partial_file(tmp_path, monkeypatch):
 
     with pytest.raises(RuntimeError):
         zip_raw_data_zarr(str(folder))
-    assert folder.is_dir()
-    assert not (tmp_path / 'masks.zarr.zip').exists()
-    assert not (tmp_path / 'masks.zarr.zip.partial').exists()
+    assert list(tmp_path.iterdir()) == [folder]
 
 
 def test_unzip_roundtrip(tmp_path):
@@ -112,6 +111,25 @@ def test_unzip_roundtrip(tmp_path):
 
     with pytest.raises(AssertionError):
         unzip_zarr(str(zip_fname))
+    nested = tmp_path / 'new' / 'subdir' / 'labels.zarr'
+    assert unzip_zarr(zip_fname, nested) == str(nested)
+    np.testing.assert_array_equal(zarr.open_array(str(nested), mode='r')[:], expected)
+
+
+def test_staging_preserves_custom_partial_siblings(tmp_path):
+    folder = tmp_path / 'custom.zarr'
+    expected = _make_masks_folder(folder)
+    partial_zip = tmp_path / 'custom.zarr.zip.partial'
+    partial_zip.write_bytes(b'other output')
+    partial_folder = tmp_path / 'custom.zarr.partial'
+    partial_folder.mkdir()
+    annotation = partial_folder / 'notes'
+    annotation.write_text('keep')
+    archive = zip_raw_data_zarr(folder)
+    unzip_zarr(archive, folder)
+    np.testing.assert_array_equal(zarr.open_array(str(folder), mode='r')[:], expected)
+    assert partial_zip.read_bytes() == b'other output'
+    assert annotation.read_text() == 'keep'
 
 
 def test_segmentation_writes_folder_then_zip(tmp_path):
@@ -187,7 +205,7 @@ def test_config_points_at_zip_before_folder_is_deleted(tmp_path, monkeypatch):
 
     def _crash(*args, **kwargs):
         raise RuntimeError("Simulated crash while deleting the folder")
-    monkeypatch.setattr(utils_pipeline.shutil, 'rmtree', _crash)
+    monkeypatch.setattr(utils_pipeline, 'shutil', Mock(rmtree=_crash))
     with pytest.raises(RuntimeError):
         zip_mask_folder_and_update_config(segment_cfg, mask_dir)
 
@@ -244,6 +262,18 @@ def test_continue_segmentation_preserves_unrelated_sibling(tmp_path):
     with pytest.raises(ValueError, match='mask store'):
         _prepare_unzipped_mask_folder(seg, str(archive), 1)
     assert backup.read_text() == 'keep'
+    assert archive.is_file()
+
+
+def test_continue_from_zip_preserves_unconfigured_integer_store(tmp_path):
+    seg = _make_segment_cfg(tmp_path, '1-segmentation/custom.zip')
+    folder = tmp_path / '1-segmentation/custom'
+    _make_masks_folder(folder)
+    archive = zip_raw_data_zarr(folder)
+    other_data = _make_masks_folder(folder, num_frames=1)
+    with pytest.raises(ValueError, match='configured mask store'):
+        _prepare_unzipped_mask_folder(seg, str(archive), 0)
+    np.testing.assert_array_equal(zarr.open_array(str(folder), mode='r')[:], other_data)
     assert archive.is_file()
 
 
@@ -723,7 +753,7 @@ def test_migration_script_finishes_after_crash(tmp_path, monkeypatch):
     segment_cfg, mask_dir, _, record_fname = _make_old_project_with_snakemake_records(tmp_path / 'a')
     def _crash(*args, **kwargs):
         raise KeyboardInterrupt
-    monkeypatch.setattr(utils_pipeline.shutil, 'rmtree', _crash)
+    monkeypatch.setattr(utils_pipeline, 'shutil', Mock(rmtree=_crash))
     with pytest.raises(KeyboardInterrupt):
         zip_script.zip_raw_segmentation_of_project(tmp_path / 'a' / 'project_config.yaml')
     monkeypatch.undo()
@@ -1026,6 +1056,42 @@ def test_refresh_checks_configured_masks_metadata_and_records(tmp_path, monkeypa
     assert not segmentation_records_need_zip_conversion(str(tmp_path))
     refresh_snakemake_folder(tmp_path, verbose=0)
     assert snakefile.read_text() != OLD_SNAKEFILE
+
+
+def test_migration_and_refresh_share_metadata_fallback(tmp_path, monkeypatch):
+    from wbfm.utils.projects.utils_project import refresh_snakemake_folder
+    _use_package_project_defaults(monkeypatch)
+    seg, folder, expected, _ = _make_old_project_with_snakemake_records(tmp_path)
+    labels = tmp_path / 'labels'
+    labels.mkdir()
+    folder.rename(labels / folder.name)
+    (folder.parent / 'metadata.pickle').rename(labels / 'metadata.pickle')
+    seg.config.update(output_folder='labels', output_masks='labels/masks.zarr', output_metadata=None)
+    seg.update_self_on_disk()
+    with pytest.raises(RuntimeError, match='unzipped segmentation'):
+        refresh_snakemake_folder(tmp_path)
+    status = _load_zip_script().zip_raw_segmentation_of_project(tmp_path / 'project_config.yaml')
+    assert status.startswith('zipped'), status
+    assert _load_yaml(seg.absolute_self_path)['output_metadata'] == 'labels/metadata.pickle'
+    with zarr.ZipStore(str(labels / 'masks.zarr.zip'), mode='r') as store:
+        np.testing.assert_array_equal(zarr.open_array(store, mode='r')[:], expected)
+    refresh_snakemake_folder(tmp_path)
+
+
+@pytest.mark.parametrize('template', ['barlow_tracklets', 'non_equidistant_kymograph'])
+def test_refresh_missing_segmentation_yaml_checks_legacy_defaults(tmp_path, monkeypatch, template):
+    from wbfm.utils.general import utils_filenames
+    from wbfm.utils.projects.utils_project import refresh_snakemake_folder
+    _use_package_project_defaults(monkeypatch)
+    alternatives = Path(__file__).parents[2] / 'alternative_project_defaults'
+    monkeypatch.setattr(utils_filenames, 'get_location_of_alternative_project_defaults', lambda: str(alternatives))
+    seg, folder, _, _ = _make_old_project_with_snakemake_records(tmp_path)
+    Path(seg.absolute_self_path).unlink()
+    with pytest.raises(RuntimeError, match='unzipped segmentation'):
+        refresh_snakemake_folder(tmp_path, alternative_pipeline=template)
+    (folder.parent / 'metadata.pickle').unlink()
+    refresh_snakemake_folder(tmp_path, alternative_pipeline=template)
+    assert (tmp_path / 'snakemake/pipeline.smk').read_bytes() == (alternatives / template / 'pipeline.smk').read_bytes()
 
 
 def test_unlistable_snakemake_records_are_not_treated_as_missing(tmp_path, monkeypatch):

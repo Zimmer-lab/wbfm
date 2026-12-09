@@ -94,9 +94,10 @@ def _write_atomically(fname: str, write_func, like_fname: str) -> None:
     os.replace(tmp_fname, fname)
 
 
-def update_snakemake_input_records(project_dir: str, mask_dir: str, dryrun: bool = False) -> List[str]:
+def update_snakemake_input_records(project_dir: str, mask_dir: str, dryrun: bool = False,
+                                   metadata_fname: Optional[str] = None) -> List[str]:
     """
-    Replaces the masks folder by the zip in snakemake's records of the input files of each job
+    Replaces folder inputs with the ZIP and fills in mask inputs previously represented by metadata alone.
 
     Snakemake (7.32, default --rerun-triggers) re-runs a job if its input files differ from the recorded ones, e.g.
     tracking after its input changed from masks.zarr to masks.zarr.zip.
@@ -116,6 +117,16 @@ def update_snakemake_input_records(project_dir: str, mask_dir: str, dryrun: bool
             continue
         new_inputs = [os.path.normpath(x) + '.zip' if isinstance(x, str) and _is_same_path(x, mask_dir) else x
                       for x in inputs]
+        # A finished local folder could be represented by metadata alone. Only the frame and
+        # match rules that consume that metadata acquire the ZIP as an additional input.
+        if (metadata_fname and record.get('rule') in ('build_frame_objects', 'match_frame_pairs')
+                and not any(isinstance(x, str) and _is_same_path(x, mask_dir + '.zip') for x in new_inputs)):
+            for path in inputs:
+                if isinstance(path, str) and _is_same_path(path, metadata_fname):
+                    # Preserve the mount spelling used by this workflow's records.
+                    relative_zip = os.path.relpath(mask_dir + '.zip', os.path.dirname(metadata_fname))
+                    new_inputs.append(os.path.normpath(os.path.join(os.path.dirname(path), relative_zip)))
+                    break
         if new_inputs == inputs:
             continue
         changed.append(record_fname)
@@ -156,9 +167,9 @@ def copy_snakemake_output_record(project_dir: str, mask_dir: str, dryrun: bool =
     return created
 
 
-def _check_snakemake_records(project_dir: str, mask_dir: str) -> None:
+def _check_snakemake_records(project_dir: str, mask_dir: str, metadata_fname: str) -> None:
     """Raises before anything is changed if the records can't be read, or the needed ones can't be written"""
-    to_write = update_snakemake_input_records(project_dir, mask_dir, dryrun=True) + \
+    to_write = update_snakemake_input_records(project_dir, mask_dir, dryrun=True, metadata_fname=metadata_fname) + \
         copy_snakemake_output_record(project_dir, mask_dir, dryrun=True)
     for record_fname in to_write:
         # The first existing folder (new records may need new subfolders)
@@ -175,7 +186,8 @@ def _get_snakemake_lock_files(project_dir: str) -> list:
     return sorted(os.listdir(lock_dir)) if os.path.isdir(lock_dir) else []
 
 
-def segmentation_records_need_zip_conversion(project_dir: str, mask_dir: Optional[str] = None) -> bool:
+def segmentation_records_need_zip_conversion(project_dir: str, mask_dir: Optional[str] = None,
+                                            metadata_fname: Optional[str] = None) -> bool:
     """
     True if snakemake's records of the project still refer to the (zipped) masks folder: the zip has no record of its
     own, or later steps record the folder as their input. A refreshed snakefile would then re-run these steps, and
@@ -186,6 +198,6 @@ def segmentation_records_need_zip_conversion(project_dir: str, mask_dir: Optiona
         paths = get_local_segmentation_paths(project_dir)
         if paths is None:
             return False
-        mask_dir = paths[0]
+        mask_dir, _, metadata_fname = paths
     return bool(copy_snakemake_output_record(str(project_dir), mask_dir, dryrun=True) or
-                update_snakemake_input_records(str(project_dir), mask_dir, dryrun=True))
+                update_snakemake_input_records(str(project_dir), mask_dir, dryrun=True, metadata_fname=metadata_fname))

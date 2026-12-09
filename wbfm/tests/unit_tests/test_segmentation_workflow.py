@@ -33,7 +33,7 @@ def project(tmp_path, monkeypatch):
     return cfg
 
 
-def _plan(*targets, error=None, **kwargs):
+def _plan(*targets, error=None, snakefile=None, dryrun=True, **kwargs):
     snakemake = pytest.importorskip('snakemake')
     jobs = {}
     errors = []
@@ -44,8 +44,8 @@ def _plan(*targets, error=None, **kwargs):
         if msg['level'] == 'error':
             errors.append(msg['msg'])
 
-    ok = snakemake.snakemake(str(Path.cwd() / 'pipeline.smk'), targets=list(targets), cores=1,
-                             dryrun=True, log_handler=[record], **kwargs)
+    ok = snakemake.snakemake(str(snakefile or Path.cwd() / 'pipeline.smk'), targets=list(targets), cores=1,
+                             dryrun=dryrun, log_handler=[record], **kwargs)
     if error is None:
         assert ok, errors
     else:
@@ -154,15 +154,15 @@ def test_configured_segmentation_outputs_and_cleanup(project, monkeypatch, templ
     snakemake.workflow.workflow.globals['_run_helper']('1-segment_video', project.absolute_self_path)
     assert default_folder.is_dir()
     assert not folder.exists()
-    assert not partial_folder.exists()
-    assert not partial_archive.exists()
+    assert partial_folder.is_dir()
+    assert partial_archive.is_file()
     expected = {str(folder) + '.zip', str(folder.with_suffix('.pickle'))}
     assert set(jobs['segmentation']['output']) == expected
     assert expected <= set(jobs['build_frame_objects']['input'])
 
 
 @pytest.mark.parametrize('template', ['default'] + ALTERNATIVES)
-@pytest.mark.parametrize('location', ['sibling', 'nested', 'nested-relative'])
+@pytest.mark.parametrize('location', ['sibling', 'nested', 'nested-relative', 'nested-masks', 'nested-metadata'])
 def test_borrowed_masks_are_never_workflow_outputs(project, template, location):
     if template != 'default':
         shutil.copyfile(PACKAGE / 'alternative_project_defaults' / template / 'pipeline.smk', 'pipeline.smk')
@@ -174,8 +174,15 @@ def test_borrowed_masks_are_never_workflow_outputs(project, template, location):
     config_path = Path(seg.absolute_self_path)
     if location == 'nested-relative':
         config_path = config_path.relative_to(root)
-    project.config['subfolder_configs']['segmentation'] = str(config_path)
-    project.update_self_on_disk()
+    if location in ('nested-masks', 'nested-metadata'):
+        local = project.get_segmentation_config()
+        _finish_segmentation(local, 'directory')
+        key = 'output_masks' if location == 'nested-masks' else 'output_metadata'
+        local.config[key] = 'reference/' + seg.config[key]
+        local.update_self_on_disk()
+    else:
+        project.config['subfolder_configs']['segmentation'] = str(config_path)
+        project.update_self_on_disk()
     jobs = _plan('traces')
     assert 'extract_full_traces' in jobs
     assert not {'segmentation', 'alt_segmentation'}.intersection(jobs)
@@ -185,19 +192,26 @@ def test_borrowed_masks_are_never_workflow_outputs(project, template, location):
 
 
 @pytest.mark.parametrize('template', ['default'] + ALTERNATIVES)
-def test_unsafe_sibling_refused_before_rerun(project, template):
+def test_unsafe_sibling_refused_before_rerun(project, template, monkeypatch):
     if template != 'default':
         shutil.copyfile(PACKAGE / 'alternative_project_defaults' / template / 'pipeline.smk', 'pipeline.smk')
     seg = project.get_segmentation_config()
     seg.config['output_masks'] = '1-segmentation/manual'
+    (Path(project.project_dir) / 'dat/bounding_boxes.pickle').touch()
     folder = _finish_segmentation(seg, 'zip')
-    folder.mkdir()
+    zarr.ones((2, 1, 3, 4), store=str(folder), dtype='uint16')
+    (folder / '.zarray').unlink()  # Interrupted rmtree after the ZIP and config were published.
     annotation = folder / 'annotations.pickle'
     annotation.write_bytes(b'keep me')
     archive = folder.with_suffix('.zip')
     original = archive.read_bytes()
-    _plan('segmentation', forcerun=['segmentation'], error='mask store')
+    _finish_behavior_inputs(project, monkeypatch)
+    assert 'behavior' in _plan('behavior')
+    assert 'segmentation' not in _plan('traces')
+    _plan('segmentation', forcerun=['segmentation'], dryrun=False, error='mask store')
     assert annotation.read_bytes() == b'keep me'
+    assert project.get_segmentation_config().resolve_relative_path_from_config('output_masks') == str(archive)
+    assert Path(seg.resolve_relative_path_from_config('output_metadata')).is_file()
     assert archive.read_bytes() == original
 
 
@@ -221,6 +235,14 @@ def test_behavior_without_segmentation_config(project, template, missing, monkey
     else:
         Path(project.get_segmentation_config().absolute_self_path).unlink()
 
+    _finish_behavior_inputs(project, monkeypatch)
+    assert {'behavior', 'make_behaviour_figure'} <= _plan('behavior').keys()
+    error = 'subfolder_configs.segmentation' if missing == 'key' else 'segment_config.yaml'
+    _plan('traces', error=error)
+    _plan('segmentation', error=error)
+
+
+def _finish_behavior_inputs(project, monkeypatch):
     behavior = Path(project.project_dir) / 'behavior'
     monkeypatch.setattr(ModularProjectConfig, 'get_folders_for_behavior_pipeline',
                         lambda self: tuple(str(behavior / p) for p in
@@ -230,19 +252,74 @@ def test_behavior_without_segmentation_config(project, template, missing, monkey
                   'principal_components.csv',
                   'beh_annotation.csv', 'signed_worm_speed.csv', 'turns_annotation.csv', 'hilbert_inst_amplitude.csv'):
         (behavior / fname).touch()
-    assert {'behavior', 'make_behaviour_figure'} <= _plan('behavior').keys()
-    error = 'subfolder_configs.segmentation' if missing == 'key' else 'segment_config.yaml'
-    _plan('traces', error=error)
-    _plan('segmentation', error=error)
 
 
 def _finish_preprocessing(project):
     pre = project.get_preprocessing_config()
     for channel in ('red', 'green'):
         fname = f'dat/{channel}.zarr'
-        zarr.zeros((2, 1, 3, 4), store=pre.resolve_relative_path(fname))
+        zarr.zeros((2, 1, 3, 4), store=pre.resolve_relative_path(fname), dtype='uint16')
         pre.config[f'preprocessed_{channel}_fname'] = fname
     pre.update_self_on_disk()
+
+
+@pytest.mark.parametrize('channel', ['red', 'green'])
+@pytest.mark.parametrize('suffix', ['', '.zip'])
+def test_cleanup_preserves_preprocessed_channel(project, channel, suffix):
+    from wbfm.utils.segmentation.util.utils_paths import SegmentationOutputs
+    _finish_preprocessing(project)
+    seg = project.get_segmentation_config()
+    video = f'dat/{channel}.zarr'
+    seg.config['output_masks'] = video + suffix
+    seg.update_self_on_disk()
+    with pytest.raises(ValueError, match='preprocessed'):
+        SegmentationOutputs(project).remove_leftovers()
+    assert zarr.open_array(str(Path(project.project_dir) / video), mode='r').shape == (2, 1, 3, 4)
+
+
+@pytest.mark.parametrize('template', ['default'] + ALTERNATIVES)
+@pytest.mark.parametrize('absolute_config', [False, True])
+def test_symlinked_project_zip_target(project, template, absolute_config):
+    root = Path(project.project_dir)
+    alias = root.with_name('run')
+    alias.symlink_to(root, target_is_directory=True)
+    if absolute_config:
+        seg = project.get_segmentation_config()
+        seg.config['output_masks'] = seg.resolve_relative_path_from_config('output_masks')
+        seg.update_self_on_disk()
+        project.config['subfolder_configs']['segmentation'] = seg.absolute_self_path
+        project.update_self_on_disk()
+    if template != 'default':
+        shutil.copyfile(PACKAGE / 'alternative_project_defaults' / template / 'pipeline.smk', 'pipeline.smk')
+    outputs = [str(alias / '1-segmentation' / p) for p in ('metadata.pickle', 'masks.zarr.zip')]
+    jobs = _plan(outputs[1], 'traces', snakefile=alias / 'snakemake/pipeline.smk')
+    assert list(jobs['segmentation']['output']) == outputs
+    assert set(outputs) <= set(jobs['build_frame_objects']['input'])
+
+
+@pytest.mark.parametrize('template', ['default'] + ALTERNATIVES)
+def test_migrated_finished_traces_are_idle(project, template):
+    from wbfm.scripts.hardcoded_protocols.fix_old_projects.zip_raw_segmentation import zip_raw_segmentation_of_project
+    if template != 'default':
+        shutil.copyfile(PACKAGE / 'alternative_project_defaults' / template / 'pipeline.smk', 'pipeline.smk')
+    root = Path(project.project_dir)
+    (root / 'dat/bounding_boxes.pickle').touch()
+    folder = _finish_segmentation(project.get_segmentation_config(), 'directory')
+    _plan('traces')
+    # Let Snakemake write its own completion records with the inputs from the legacy-folder DAG.
+    import snakemake.workflow
+    persistence = snakemake.workflow.workflow.persistence
+    for level in persistence.dag.toposorted(set(persistence.dag.needrun_jobs(exclude_finished=False))):
+        for job in level:
+            for output in job.output:
+                Path(output).parent.mkdir(parents=True, exist_ok=True)
+                Path(output).touch()
+            persistence.finished(job)
+    assert _plan('traces') == {}
+    alias = root.with_name('run')
+    alias.symlink_to(root, target_is_directory=True)
+    assert zip_raw_segmentation_of_project(alias / 'project_config.yaml').startswith('zipped')
+    assert _plan('traces', str(folder) + '.zip') == {}
 
 
 def test_default_checks_null_metadata_after_preprocessing(project):
@@ -337,3 +414,25 @@ def test_step_one_writes_declared_outputs(project, monkeypatch, mode, use_defaul
     saved = project.get_segmentation_config()
     assert saved.config['output_masks'] == archive.relative_to(root).as_posix()
     assert saved.config['output_metadata'] == metadata.relative_to(root).as_posix()
+
+
+def test_cleanup_removes_staging_left_by_interrupted_zip(tmp_path):
+    from wbfm.utils.segmentation.util.utils_paths import remove_interrupted_zip_staging
+    archive = tmp_path / 'masks.zarr.zip'
+    stale_zip = tmp_path / '.wbfm-zip-abc'
+    stale_zip.mkdir()
+    (stale_zip / archive.name).write_bytes(b'partial')
+    stale_unzip = tmp_path / '.wbfm-unzip-def'
+    (stale_unzip / 'store').mkdir(parents=True)
+    other_archive = tmp_path / '.wbfm-zip-ghi'
+    other_archive.mkdir()
+    (other_archive / 'other.zarr.zip').write_bytes(b'partial')
+    user_folder = tmp_path / '.wbfm-zip-notes'
+    user_folder.mkdir()
+    (user_folder / archive.name).write_bytes(b'x')
+    (user_folder / 'notes.txt').write_text('keep')
+
+    remove_interrupted_zip_staging(str(archive))
+
+    assert not stale_zip.exists() and not stale_unzip.exists()
+    assert other_archive.exists() and user_folder.exists()
