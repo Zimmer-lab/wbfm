@@ -716,6 +716,7 @@ def test_migration_skips_relative_masks_symlink(tmp_path, spelling):
     assert status.startswith('skipped, PROBLEM'), status
     assert 'symlink' in status
     assert folder.is_dir()
+    assert not Path(get_zipped_zarr_path(folder)).exists()
     assert _load_yaml(seg.absolute_self_path)['output_masks'] == seg.config['output_masks']
     np.testing.assert_array_equal(zarr.open(str(link), mode='r')[:], expected)
     assert not Path(get_zipped_zarr_path(folder)).exists()
