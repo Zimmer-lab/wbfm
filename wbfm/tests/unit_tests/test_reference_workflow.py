@@ -66,7 +66,7 @@ def test_reference_traces_dag(tmp_path, monkeypatch, identity_tracks, single_ref
 
 
 @pytest.mark.parametrize('storage,shared_training', [('zip', False), ('directory', False), ('missing', False),
-                                                   ('zip', True)])
+                                                   ('zip', True), ('filenames', False)])
 def test_borrowed_segmentation_is_only_an_input(tmp_path, monkeypatch, storage, shared_training):
     import numpy as np
     import pandas as pd
@@ -80,7 +80,14 @@ def test_borrowed_segmentation_is_only_an_input(tmp_path, monkeypatch, storage, 
     seg = source.get_segmentation_config()
     seg.config.update(segmentation_type='reference_propagation')
     seg.update_self_on_disk()
-    cfg.config['subfolder_configs']['segmentation'] = str(seg.absolute_self_path)
+    if storage == 'filenames':
+        local_seg = cfg.get_segmentation_config()
+        local_seg.config.update(segmentation_type='reference_propagation',
+                                output_masks=seg.resolve_relative_path_from_config('output_masks'),
+                                output_metadata=seg.resolve_relative_path_from_config('output_metadata'))
+        local_seg.update_self_on_disk()
+    else:
+        cfg.config['subfolder_configs']['segmentation'] = str(seg.absolute_self_path)
     if shared_training:
         train = source.get_training_config()
         cfg.config['subfolder_configs']['training_data'] = train.absolute_self_path
@@ -97,7 +104,13 @@ def test_borrowed_segmentation_is_only_an_input(tmp_path, monkeypatch, storage, 
     refdir = masks.parent / 'reference_segmentation'
     refdir.mkdir()
     manifest = refdir / 'segments.npz'
-    np.savez(manifest, bounds=[[0, 3, 0, 3]], ranges=[[0, 3]], n_global=6)
+    import zarr
+    from wbfm.tests.unit_tests.test_reference_segmentation_subpixel import _write_run
+    _write_run(refdir / 'segment_00', owner.masks[0], np.zeros((3, 6, 2)))
+    run_masks = 'segment_00/masks_shared.zarr'
+    zarr.save(str(refdir / run_masks), owner.masks)
+    np.savez(manifest, bounds=[[0, 3, 0, 3]], ranges=[[0, 3]], n_global=6, n_total=3,
+             segment_masks=[run_masks], global_of_00=np.arange(7), blend_traces=True)
     stitched = refdir / 'tracks_stitched.h5'
     automatic = Path(cfg.get_tracking_config().resolve_relative_path_from_config('final_3d_tracks_df'))
     automatic.rename(stitched)
@@ -127,5 +140,63 @@ def test_borrowed_segmentation_is_only_an_input(tmp_path, monkeypatch, storage, 
         if shared_training:
             assert str(tracklets) in inputs
             assert tracklets.read_bytes() == original_tracklets
+        from types import SimpleNamespace
+        from wbfm.pipeline.traces import _check_reference_step1
+        _check_reference_step1(SimpleNamespace(project_config=cfg, num_frames=3))
         pd.testing.assert_frame_equal(pd.read_hdf(automatic), pd.read_hdf(stitched))
         assert all(Path(path).is_file() for path in jobs['restore_reference_tracks']['output'])
+
+
+@pytest.mark.parametrize('rule', ['segmentation', 'alt_segmentation', 'extract_full_traces'])
+def test_scheduled_recovery_checks_before_output_removal(tmp_path, monkeypatch, rule):
+    import pickle
+    import pandas as pd
+    from wbfm.tests.unit_tests.test_reference_segmentation_subpixel import _two_runs
+    from wbfm.utils.external.utils_zarr import zip_raw_data_zarr
+    from wbfm.utils.general import utils_hardcoded
+    from wbfm.utils.segmentation.util.utils_reference_segmentation_segments import run_provenance, write_run_provenance
+    snakemake = pytest.importorskip('snakemake')
+    sp = make_synthetic_project(tmp_path, single_channel=True, num_frames=20)
+    cfg = ModularProjectConfig(str(sp.project_config_fname))
+    seg = cfg.get_segmentation_config()
+    seg.config.update(segmentation_type='reference_propagation', reference_segmentation_params={'segment_volumes': 10})
+    seg.update_self_on_disk()
+    archive = zip_raw_data_zarr(seg.resolve_relative_path_from_config('output_masks'))
+    metadata = Path(seg.resolve_relative_path_from_config('output_metadata'))
+    refdir = archive.parent / 'reference_segmentation'
+    _two_runs(tmp_path)[0].rename(refdir)
+    tracks = Path(cfg.get_tracking_config().resolve_relative_path_from_config('final_3d_tracks_df'))
+    shutil.copyfile(tracks, refdir / 'tracks_stitched.h5')
+    # Complete all rule outputs so that only the requested rule is forced.
+    (sp.project_dir / 'dat/bounding_boxes.pickle').write_bytes(pickle.dumps(None))
+    pd.DataFrame().to_pickle(sp.project_dir / '2-training_data/all_tracklets.pickle')
+    (sp.project_dir / '3-tracking/global2tracklet.pickle').write_bytes(pickle.dumps({}))
+    protected = [archive, metadata, refdir / 'segments.npz', tracks]
+    if rule == 'extract_full_traces':
+        shutil.rmtree(refdir / 'segment_01/masks_shared.zarr')
+        folder = sp.project_dir / '4-traces'
+        matches = folder / 'all_matches.pickle'
+        matches.write_bytes(pickle.dumps({}))
+        protected.append(matches)
+        for name in ['red_traces.h5', 'green_traces.h5']:
+            pd.DataFrame({'curated': [1]}).to_hdf(folder / name, key='df')
+            protected.append(folder / name)
+        shutil.copyfile(archive, folder / 'reindexed_masks.zarr.zip')
+        protected.append(folder / 'reindexed_masks.zarr.zip')
+    else:
+        run = refdir / 'segment_00'
+        shutil.copyfile(tracks, run / 'tracks.h5')
+        shutil.copyfile(run / 'masks_ref_shared.npy', run / 'masks_ref.npy')
+        video = cfg.get_preprocessing_class().get_path_to_preprocessed_data()
+        write_run_provenance(run, run_provenance(video, 0, 20, dict(max_objects=999)))
+    originals = {p: p.read_bytes() for p in protected}
+    snake_dir = sp.project_dir / 'snakemake'
+    monkeypatch.chdir(snake_dir)
+    defaults = Path(utils_hardcoded.__file__).parents[1] / 'projects' / 'wbfm_config.yaml'
+    monkeypatch.setattr(utils_hardcoded, 'load_hardcoded_neural_network_paths', lambda: YAML().load(defaults))
+    messages = []
+    assert not snakemake.snakemake(str(snake_dir / 'pipeline.smk'), targets=[rule], forcerun=[rule],
+                                   cores=1, force_use_threads=True, log_handler=[messages.append])
+    assert all(p.is_file() and p.read_bytes() == data for p, data in originals.items())
+    diagnostic = 'Incomplete reference segmentation' if rule == 'extract_full_traces' else 'other settings'
+    assert any(diagnostic in str(msg) for msg in messages)

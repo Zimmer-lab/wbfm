@@ -9,7 +9,7 @@ from wbfm.utils.external.utils_neuron_names import int2name_using_mode, name2int
 from wbfm.utils.external.utils_zarr import zip_raw_data_zarr
 from wbfm.utils.general.postprocessing.utils_metadata import region_props_all_volumes, \
     _convert_nested_dict_to_dataframe
-from wbfm.utils.projects.finished_project_data import ProjectData
+from wbfm.utils.projects.finished_project_data import PAPER_TRACE_FILENAMES, ProjectData
 from wbfm.utils.projects.utils_project import safe_cd
 from wbfm.utils.traces.traces_pipeline import _unpack_configs_for_traces, match_segmentation_and_tracks_using_centroids, \
     _unpack_configs_for_extraction, _save_traces_as_hdf_and_update_configs, match_segmentation_and_tracks_using_indices
@@ -104,12 +104,18 @@ def match_segmentation_and_tracks_using_config(project_data: ProjectData,
 def _check_reference_step1(project_data):
     project_cfg = project_data.project_config
     segment_cfg = project_cfg.get_segmentation_config()
-    from wbfm.utils.segmentation.util.utils_reference_segmentation import has_reference_runs, reference_segmentation_dir
+    from wbfm.utils.segmentation.util.utils_reference_segmentation import (
+        STEP1_INCOMPLETE, has_reference_runs, reference_segmentation_dir)
+    if segment_cfg.config.get('segmentation_type') != 'reference_propagation':
+        return
+    refdir = reference_segmentation_dir(segment_cfg)
+    if (refdir / STEP1_INCOMPLETE).exists():
+        raise ValueError(f"Incomplete reference segmentation at {refdir}; rerun step 1 before extracting traces")
     if has_reference_runs(segment_cfg.config):
         from wbfm.utils.segmentation.util.utils_reference_segmentation_segments import validate_segment_manifest
         if project_cfg.start_volume != 0:
             raise ValueError("Set start_volume to 0 in project_config.yaml for reference segmentation")
-        validate_segment_manifest(reference_segmentation_dir(segment_cfg), project_data.num_frames)
+        validate_segment_manifest(refdir, project_data.num_frames)
 
 
 def extract_traces_using_config(project_data: ProjectData,
@@ -358,16 +364,17 @@ def full_step_4_make_traces_from_config(project_cfg, allow_only_global_tracker=F
         extract_traces_using_config(project_data, name_mode='neuron', DEBUG=DEBUG)
 
         project_cfg.logger.info("raw traces complete")
-        for paper in Path(traces_cfg.absolute_subfolder).glob('paper_traces*.h5'):
-            paper.unlink()
+        paper_traces = [Path(traces_cfg.absolute_subfolder) / name for name in PAPER_TRACE_FILENAMES]
+        for paper in paper_traces:
+            paper.unlink(missing_ok=True)
         try:
             # Also produce the paper-style "final" traces, and copy them to the final traces folder
             project_data = ProjectData.load_final_project_data(project_cfg, **project_kwargs)
             calc_paper_traces_using_config(project_data)
             project_cfg.logger.info("paper traces complete")
         except Exception as e:
-            for paper in Path(traces_cfg.absolute_subfolder).glob('paper_traces*.h5'):
-                paper.unlink()
+            for paper in paper_traces:
+                paper.unlink(missing_ok=True)
             project_cfg.logger.exception(f"paper traces FAILED (raw traces are fine): {e}")
 
         try:

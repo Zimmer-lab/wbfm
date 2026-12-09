@@ -162,7 +162,9 @@ def test_production_and_short_presets():
 
 @pytest.mark.parametrize('damage', ['missing manifest', 'truncated manifest', 'missing bounds', 'missing identity map',
                                      'missing ranges', 'missing last run', 'missing run masks', 'missing motion',
-                                     'missing mask_shifts', 'missing shared shape', 'wrong frame count'])
+                                     'missing mask_shifts', 'missing shared shape', 'wrong frame count',
+                                     'empty shifts', 'invalid motion', 'invalid shared shape', 'invalid shifts shape',
+                                     'missing ok', 'truncated stitched tracks'])
 def test_step4_refuses_incomplete_step1(tmp_path, damage):
     from wbfm.pipeline.traces import _check_reference_step1
     from wbfm.tests.unit_tests.test_reference_segmentation_subpixel import _two_runs
@@ -188,6 +190,23 @@ def test_step4_refuses_incomplete_step1(tmp_path, damage):
     elif damage.startswith('missing ') and damage.split()[-1] in ('motion', 'mask_shifts', 'shape'):
         name = {'shape': 'masks_ref_shared.npy', 'motion': 'motion.npz', 'mask_shifts': 'mask_shifts.npz'}[damage.split()[-1]]
         (d / 'segment_00' / name).unlink()
+    elif damage == 'empty shifts':
+        (d / 'segment_00/mask_shifts.npz').write_bytes(b'')
+    elif damage == 'invalid motion':
+        np.savez(d / 'segment_00/motion.npz', start=[0, 1])
+    elif damage == 'invalid shared shape':
+        np.savez_compressed(d / 'segment_00/masks_ref_shared.npz', labels=np.ones((2, 2)))
+    elif damage in ('invalid shifts shape', 'missing ok'):
+        path = d / 'segment_00/mask_shifts.npz'
+        with np.load(path) as archive:
+            arrays = dict(archive)
+        if damage == 'missing ok':
+            del arrays['ok']
+        else:
+            arrays['shifts'] = arrays['shifts'][:, :, :1]
+        np.savez(path, **arrays)
+    elif damage == 'truncated stitched tracks':
+        (d / 'tracks_stitched.h5').write_bytes(b'')
     else:
         if damage == 'wrong frame count':
             project.num_frames += 1
@@ -237,7 +256,8 @@ def test_gui_trace_progress_depends_on_actual_outputs(tmp_path, monkeypatch, ref
     ui.tracesProgress.setValue.assert_called_with(100)
 
 
-def test_failed_paper_cache_cannot_leave_previous_paper_traces(tmp_path, monkeypatch):
+@pytest.mark.parametrize('fail_copy', [True, False])
+def test_paper_cleanup_preserves_user_saved_traces(tmp_path, monkeypatch, fail_copy):
     from wbfm.pipeline import traces
     from wbfm.tests.fixtures.synthetic_project import make_synthetic_project
     from wbfm.utils.projects.project_config_classes import ModularProjectConfig
@@ -245,18 +265,31 @@ def test_failed_paper_cache_cannot_leave_previous_paper_traces(tmp_path, monkeyp
     cfg = ModularProjectConfig(str(sp.project_config_fname), log_to_file=True)
     logger = cfg.setup_logger('step_4.log')
     folder = sp.project_dir / '4-traces'
-    for name in ('paper_traces.h5', 'paper_traces_red.h5'):
+    for name in ('paper_traces.h5', 'paper_traces_red.h5', 'paper_traces_green.h5', 'paper_traces_no_interpolation.h5'):
         (folder / name).write_bytes(b'old run')
 
-    def fail(_):
-        assert not list(folder.glob('paper_traces*.h5'))
+    saved = folder / 'paper_traces_before_curation.h5'
+    saved.write_bytes(b'curated')
+    def copy(_):
+        assert set(folder.glob('paper_traces*.h5')) == {saved}
+        if not fail_copy:
+            return
         (folder / 'paper_traces.h5').write_bytes(b'interrupted copy')
         raise RuntimeError('paper cache unavailable')
-    monkeypatch.setattr(traces, 'calc_paper_traces_using_config', fail)
+    monkeypatch.setattr(traces, 'calc_paper_traces_using_config', copy)
     monkeypatch.setattr(traces, 'make_default_summary_plots_using_config', lambda _: None)
     traces.full_step_4_make_traces_from_config(cfg, allow_only_global_tracker=True)
-    assert not list(folder.glob('paper_traces*.h5'))
+    assert set(folder.glob('paper_traces*.h5')) == {saved}
+    assert saved.read_bytes() == b'curated'
     assert len(pd.read_hdf(folder / 'red_traces.h5')) == 5
     log = next(h for h in logger.handlers if isinstance(h, logging.FileHandler) and str(sp.project_dir) in h.baseFilename)
     message = Path(log.baseFilename).read_text()
-    assert message.index('raw traces complete') < message.index('paper traces FAILED (raw traces are fine)')
+    assert message.index('raw traces complete') < message.index('paper traces FAILED (raw traces are fine)' if fail_copy else 'paper traces complete')
+
+
+def test_inactive_epoch_and_historical_null_options(inputs):
+    seg, project = inputs
+    seg.config['reference_segmentation_params'].update(motion_model=None, max_number_of_objects=None,
+                                                       epoch_volumes=None, epoch_step=100)
+    params, *_ = ref.preflight_reference_segmentation(seg, project)
+    assert params['motion_model'] == 'flow' and params['max_number_of_objects'] == 220

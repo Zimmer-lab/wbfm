@@ -18,7 +18,7 @@ from scipy.optimize import curve_fit
 from wbfm.utils.external.utils_zarr import resolve_zarr_path, zarr_reader_folder_or_zipstore, get_unzipped_zarr_path
 from wbfm.utils.general.utils_networkx import calc_bipartite_from_candidates
 from wbfm.utils.projects.project_config_classes import ModularProjectConfig
-from wbfm.utils.general.utils_filenames import get_sequential_filename, add_name_suffix
+from wbfm.utils.general.utils_filenames import get_sequential_filename
 from wbfm.utils.tracklets.utils_tracklets import build_tracklets_dfs
 from scipy.signal import find_peaks
 from skimage.measure import regionprops
@@ -1102,9 +1102,7 @@ def _get_new_masks_folder_name(old_seg_fname: str) -> str:
     segmentation step uses for its unfinished output
     """
     old_dir = get_unzipped_zarr_path(old_seg_fname)
-    if not os.path.exists(old_dir):
-        old_dir = str(add_name_suffix(old_dir, '-1'))
-    return get_sequential_filename(old_dir)
+    return get_sequential_filename(old_dir, exists=lambda p: str(p) == old_dir or resolve_zarr_path(p).exists())
 
 
 def zero_out_borders_using_config(project_config: ModularProjectConfig):

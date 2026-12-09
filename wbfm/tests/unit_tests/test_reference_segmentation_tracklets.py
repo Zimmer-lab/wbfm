@@ -106,7 +106,8 @@ def test_tracklets_without_metadata():
 def _ok_matrix(n_t, n_masks):
     ok = np.ones((n_t, n_masks), dtype=bool)
     for m, ts in LEFT_OUT.items():
-        ok[ts, m] = False
+        if m < n_masks:
+            ok[ts, m] = False
     return ok
 
 
@@ -399,3 +400,131 @@ def test_step1_rerun_preserves_selected_corrections(tmp_path, monkeypatch):
         assert versioned.read_bytes() == saved, key
         assert Path(owner.resolve_relative_path_from_config(key)) == versioned
         assert auto.exists(), key
+
+
+@pytest.fixture
+def direct_reference_project(tmp_path, monkeypatch):
+    sp = make_synthetic_project(tmp_path, single_channel=True, num_frames=NUM_FRAMES)
+    cfg = ModularProjectConfig(str(sp.project_config_fname))
+    seg = cfg.get_segmentation_config()
+    seg.config.update(segmentation_type='reference_propagation',
+                      reference_segmentation_params=dict(segment_volumes=None))
+    seg.update_self_on_disk()
+    monkeypatch.setattr(refseg, 'run_reference_segmentation', _fake_run_reference_segmentation(sp.masks[0]))
+    prep = cfg.get_preprocessing_config()
+    prep.config['bounding_boxes_fname'] = None
+    return cfg, seg, prep
+
+
+@pytest.mark.parametrize('mode', ['reference_propagation', '2d', '3d'])
+def test_direct_step1_refuses_borrowed_mask_zip(direct_reference_project, tmp_path, monkeypatch, mode):
+    from wbfm.utils.segmentation.util import utils_pipeline as pipeline
+    from wbfm.utils.external.utils_zarr import zip_raw_data_zarr
+    cfg, seg, prep = direct_reference_project
+    owner = make_synthetic_project(tmp_path, project_name='owner', num_frames=3)
+    masks = owner.project_dir / '1-segmentation/masks.zarr'
+    archive = zip_raw_data_zarr(masks)
+    original = archive.read_bytes()
+    metadata = Path(seg.resolve_relative_path_from_config('output_metadata'))
+    original_metadata = metadata.read_bytes()
+    seg.config.update(output_masks=str(masks), segmentation_type=mode)
+    runners = {'2d': pipeline.segment_video_using_config_2d, '3d': pipeline.segment_video_using_config_3d,
+               'reference_propagation': refseg.segment_video_using_reference}
+    monkeypatch.setattr(pipeline, 'initialize_stardist_model', lambda *args: pytest.fail('must check ownership first'))
+    with pytest.raises(ValueError, match='outside.*project'):
+        runners[mode](prep, seg, cfg, continue_from_frame=None if mode == 'reference_propagation' else 1)
+    assert archive.read_bytes() == original
+    assert metadata.read_bytes() == original_metadata
+    assert not (masks.parent / 'reference_segmentation').exists()
+    assert not (metadata.parent / 'reference_segmentation').exists()
+
+
+@pytest.mark.parametrize('borrowed,workflow', [('training_data', False), ('tracking', False), ('training_data', True)])
+def test_step1_writes_only_owned_tracking_products(direct_reference_project, tmp_path, monkeypatch, borrowed, workflow):
+    from wbfm.utils.tracklets.utils_identity_tracklets import (
+        DEFAULT_IDENTITY_TRACKS_FNAME, DEFAULT_TRACKLETS_FNAME, DEFAULT_GLOBAL2TRACKLET_FNAME)
+    cfg, seg, prep = direct_reference_project
+    owner = make_synthetic_project(tmp_path, project_name='owner', num_frames=3)
+    owner_cfg = ModularProjectConfig(str(owner.project_config_fname))
+    external = owner_cfg.get_training_config() if borrowed == 'training_data' else owner_cfg.get_tracking_config()
+    cfg.config['subfolder_configs'][borrowed] = external.absolute_self_path
+    products = [DEFAULT_TRACKLETS_FNAME, DEFAULT_IDENTITY_TRACKS_FNAME, DEFAULT_GLOBAL2TRACKLET_FNAME]
+    originals = {}
+    local = []
+    for path in products:
+        if (path == DEFAULT_TRACKLETS_FNAME) == (borrowed == 'training_data'):
+            file = owner.project_dir / path
+            if not file.exists():
+                pd.to_pickle({'owner': []}, file)
+            originals[file] = file.read_bytes()
+        else:
+            file = Path(cfg.project_dir) / path
+            file.unlink(missing_ok=True)
+            local.append(file)
+    if workflow:
+        from ruamel.yaml import YAML
+        from wbfm.utils.general import utils_hardcoded
+        snakemake = pytest.importorskip('snakemake')
+        prep.update_self_on_disk()
+        cfg.update_self_on_disk()
+        snake_dir = Path(cfg.project_dir) / 'snakemake'
+        monkeypatch.chdir(snake_dir)
+        defaults = Path(utils_hardcoded.__file__).parents[1] / 'projects' / 'wbfm_config.yaml'
+        monkeypatch.setattr(utils_hardcoded, 'load_hardcoded_neural_network_paths', lambda: YAML().load(defaults))
+        assert snakemake.snakemake(str(snake_dir / 'pipeline.smk'), targets=['alt_segmentation'],
+                                   cores=1, force_use_threads=True)
+    else:
+        refseg.segment_video_using_reference(prep, seg, cfg)
+    assert all(file.read_bytes() == original for file, original in originals.items())
+    assert all(file.is_file() for file in local)
+
+
+def test_single_reference_zip_failure_blocks_step4_until_retry(direct_reference_project, monkeypatch):
+    from wbfm.pipeline.traces import full_step_4_make_traces_from_config, _check_reference_step1
+    from wbfm.utils.external import utils_zarr
+    cfg, seg, prep = direct_reference_project
+    refseg.segment_video_using_reference(prep, seg, cfg)
+    archive = Path(seg.resolve_relative_path_from_config('output_masks'))
+    original = archive.read_bytes()
+    seg.config['reference_segmentation_params']['max_number_of_objects'] = 1
+    seg.update_self_on_disk()
+    labels = refseg.load_reference_labels(refseg.reference_segmentation_dir(seg) / 'masks_ref')
+    monkeypatch.setattr(refseg, 'run_reference_segmentation', _fake_run_reference_segmentation(
+        np.where(labels == 1, labels, 0)))
+    with monkeypatch.context() as failed:
+        def fail_zip(*args, **kwargs):
+            raise OSError('compression failed')
+        failed.setattr(utils_zarr, 'zip_raw_data_zarr', fail_zip)
+        with pytest.raises(OSError, match='compression failed'):
+            refseg.segment_video_using_reference(prep, seg, cfg)
+    assert archive.read_bytes() == original
+    tracks = pd.read_hdf(cfg.get_tracking_config().resolve_relative_path_from_config('final_3d_tracks_df'))
+    assert list(tracks.columns.unique(level=0)) == ['neuron_001']
+    monkeypatch.setattr('wbfm.pipeline.traces.match_segmentation_and_tracks_using_config',
+                        lambda *a, **kw: pytest.fail('step 4 reached matching after a failed rerun'))
+    with pytest.raises(ValueError, match='rerun step 1'):
+        full_step_4_make_traces_from_config(cfg, allow_only_global_tracker=True)
+    assert not (Path(cfg.project_dir) / '4-traces/all_matches.pickle').exists()
+    refseg.segment_video_using_reference(prep, seg, cfg)
+    _check_reference_step1(ProjectData.load_final_project_data(cfg))
+
+
+def test_reference_step1_accepts_missing_bounding_boxes(direct_reference_project):
+    cfg, seg, prep = direct_reference_project
+    prep.config['bounding_boxes_fname'] = 'dat/bounding_boxes.pickle'
+    assert not Path(prep.resolve_relative_path_from_config('bounding_boxes_fname')).exists()
+    refseg.segment_video_using_reference(prep, seg, cfg)
+    assert Path(seg.resolve_relative_path_from_config('output_masks')).is_file()
+
+
+@pytest.mark.parametrize('available,select_green', [('green', False), ('red', True)])
+def test_step1_one_available_channel_for_reference_and_metadata(direct_reference_project, available, select_green):
+    cfg, seg, prep = direct_reference_project
+    missing = 'red' if available == 'green' else 'green'
+    prep.config[f'preprocessed_{missing}_fname'] = None
+    prep.update_self_on_disk()
+    cfg.config['dataset_params']['segment_and_track_on_green_channel'] = select_green
+    metadata = Path(seg.resolve_relative_path_from_config('output_metadata'))
+    metadata.unlink()
+    refseg.segment_video_using_reference(prep, seg, cfg)
+    assert len(pd.read_pickle(metadata)) == NUM_FRAMES

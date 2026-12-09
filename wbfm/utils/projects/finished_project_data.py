@@ -68,6 +68,10 @@ from wbfm.utils.visualization.filtering_traces import fast_slow_decomposition, f
     fill_nan_in_dataframe
 
 
+PAPER_TRACE_FILENAMES = ('paper_traces.h5', 'paper_traces_red.h5', 'paper_traces_green.h5',
+                        'paper_traces_no_interpolation.h5')
+
+
 def _nwb_segmentation_to_tzxy(dat, lazy: bool) -> da.Array:
     """NWB segmentation (TXYZ, possibly with trailing singleton axes) to a dask array in TZXY, one chunk per volume.
 
@@ -1513,7 +1517,7 @@ class ProjectData:
         target_folder = self.project_config.get_traces_config().absolute_subfolder
         # Copy a set of .h5 files
         for fname in os.listdir(source_folder):
-            if fname in ['paper_traces.h5', 'paper_traces_red.h5', 'paper_traces_green.h5', 'paper_traces_no_interpolation.h5']:
+            if fname in PAPER_TRACE_FILENAMES:
                 source_path = os.path.join(source_folder, fname)
                 target_path = os.path.join(target_folder, fname)
                 shutil.copy(source_path, target_path)

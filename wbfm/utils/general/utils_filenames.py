@@ -294,18 +294,19 @@ def get_most_recently_modified(possible_fnames: Dict[str, str]) -> str:
     return most_recent_modified_key
 
 
-def get_sequential_filename(fname: str, verbose=1) -> str:
+def get_sequential_filename(fname: str, verbose=1, exists=Path.exists) -> str:
     """
     Check if the file or dir exists, and if so, append an integer
 
-    Also check if this function has been used before, and remove the suffix
+    Also check if this function has been used before, and remove the suffix.
+    The optional exists predicate can reserve alternate representations of a path.
 
     Example if the files test.h5 and test-1.h5 exist:
         get_sequential_filename('test.h5') -> 'test-2.h5'
     """
     i = 1
     fpath = Path(fname)
-    if fpath.exists():
+    if exists(fpath):
         if verbose >= 1:
             print(f"Original fname {fpath} exists, so will be suffixed")
         base_fname, suffix_filetype = fpath.stem, fpath.suffix
@@ -317,7 +318,7 @@ def get_sequential_filename(fname: str, verbose=1) -> str:
         matches = list(re.finditer(regex, base_fname))
         if len(matches) > 0:
             stripped_base = base_fname[:matches[0].start()]
-            if (fpath.parent / (stripped_base + suffix_filetype)).exists():
+            if exists(fpath.parent / (stripped_base + suffix_filetype)):
                 base_fname = stripped_base.strip('-')
                 if verbose >= 1:
                     print(f"Removed suffix {matches[0].group()}, so the basename is taken as: {base_fname}")
@@ -325,18 +326,10 @@ def get_sequential_filename(fname: str, verbose=1) -> str:
                 print(f"Keeping suffix {matches[0].group()} as part of basename (no {stripped_base}{suffix_filetype} found), "
                       f"so the basename is taken as: {base_fname}")
 
-        new_base_fname = f"{str(base_fname)}-{i}"
-        candidate_fname = fpath.with_name(new_base_fname + str(suffix_filetype))
-        while Path(candidate_fname).exists():
-            # Increment the suffix
+        candidate_fname = fpath.with_name(f"{base_fname}-{i}{suffix_filetype}")
+        while exists(candidate_fname):
             i += 1
-            str_len = len(str(i))
-            # Remove the previous suffix
-            new_base_fname = new_base_fname[:-str_len].strip('-')
-            # Add the new suffix and get the full path
-            new_base_fname = f"{new_base_fname}-{i}"
-            candidate_fname = fpath.with_name(f"{new_base_fname}{suffix_filetype}")
-
+            candidate_fname = fpath.with_name(f"{base_fname}-{i}{suffix_filetype}")
             if verbose >= 2:
                 print(f"Trying {candidate_fname}...")
     else:
