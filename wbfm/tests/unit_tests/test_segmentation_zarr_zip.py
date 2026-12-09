@@ -997,3 +997,16 @@ def test_migration_skips_symlink_named_with_trailing_backslash(tmp_path):
     status = _load_zip_script().zip_raw_segmentation_of_project(tmp_path / 'project_config.yaml')
     assert status.startswith('skipped, PROBLEM') and 'symlink' in status, status
     assert folder.is_dir() and not Path(get_zipped_zarr_path(folder)).exists()
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='a backslash is a filename character only on Linux/macOS')
+def test_migration_skips_symlink_below_folder_with_backslash(tmp_path):
+    seg, folder, _, _ = _make_old_project_with_snakemake_records(tmp_path)
+    parent = tmp_path / 'run\\01'
+    parent.mkdir()
+    (parent / 'linked.zarr').symlink_to(folder, target_is_directory=True)
+    seg.config['output_masks'] = 'run\\01/linked.zarr'
+    seg.update_self_on_disk()
+    status = _load_zip_script().zip_raw_segmentation_of_project(tmp_path / 'project_config.yaml')
+    assert status.startswith('skipped, PROBLEM') and 'symlink' in status, status
+    assert folder.is_dir() and not Path(get_zipped_zarr_path(folder)).exists()

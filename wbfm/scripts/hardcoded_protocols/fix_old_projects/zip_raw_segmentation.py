@@ -108,38 +108,21 @@ def _describe(changes: List[str], dryrun: bool) -> str:
 
 
 def _configured_entries(segment_cfg, configured: str) -> List[str]:
-    """_configured_entry, plus (on Linux/macOS) the entry with only native trailing separators removed"""
-    entry = _configured_entry(segment_cfg, configured)
-    if entry is None:
-        return []
-    entries = [entry]
-    if os.name != 'nt' and configured.rstrip('/') != configured.rstrip('/\\'):
-        # A backslash is a valid filename character here, so the literal name is an entry of its own
-        literal = configured.rstrip('/')
-        parent, name = literal[:literal.rfind('/') + 1], literal[literal.rfind('/') + 1:]
-        resolved_parent = segment_cfg.resolve_relative_path(parent) if parent else str(segment_cfg.project_dir)
-        entries.append(os.path.join(resolved_parent, name))
-    return entries
-
-
-def _configured_entry(segment_cfg, configured: str) -> Optional[str]:
     """
-    For a relative output_masks, the configured entry without following a symlink at its last component: the parent
-    is resolved with the config's own resolver (which follows symlinks for relative paths), the name is appended.
-    Absolute paths return None: their mount translation does not follow symlinks, so the resolved path is the entry.
-    Raises ValueError for '.' or '..' components, which wbfm never writes and which would make the entry ambiguous.
+    For a relative output_masks, the configured entry joined to the project without following a symlink at its last
+    component, in the native spelling and with Windows separators converted (resolve_relative_path follows symlinks
+    for relative paths, so the resolved path alone may already be the link's target).
+    Absolute paths give []: their mount translation does not follow symlinks, so the resolved path is checked.
+    Raises ValueError for '.' or '..' components, which wbfm never writes.
     """
     if is_absolute_in_any_os(configured):
-        return None
-    parts = [p for p in re.split(r'[\\/]+', configured) if p]
-    if not parts or any(p in ('.', '..') for p in parts):
+        return []
+    if any(p in ('.', '..') for p in re.split(r'[\\/]+', configured)):
         raise ValueError(f"output_masks contains '.' or '..' ({configured}); set it to the folder's direct path")
-    separators = '/\\' if os.name == 'nt' else '/'
-    stripped = configured.rstrip('/\\')
-    cut = max(stripped.rfind(sep) for sep in separators)
-    parent, name = stripped[:cut + 1], stripped[cut + 1:]
-    resolved_parent = segment_cfg.resolve_relative_path(parent) if parent else str(segment_cfg.project_dir)
-    return os.path.join(resolved_parent, name)
+    project_dir = str(segment_cfg.project_dir)
+    native = os.path.join(project_dir, configured.rstrip(os.sep + (os.altsep or '')))
+    converted = os.path.join(project_dir, configured.replace('\\', '/').rstrip('/'))
+    return [native, converted]
 
 
 def zip_raw_segmentation_of_project(project_config_fname, dryrun=False) -> str:
