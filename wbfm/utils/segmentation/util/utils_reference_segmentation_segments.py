@@ -1026,13 +1026,13 @@ def check_cached_run(seg_dir, prov: dict):
 def run_reference_segmentation_in_segments(video_fname: str, start: int, end: int, out_dir, n_total: Optional[int] = None,
                                            segment_volumes: int = 300, overlap: int = 10, min_iou: float = 0.3,
                                            masks_out_fname: Optional[str] = None,
-                                           tracks_out_fname: Optional[str] = None, n_workers: int = 12,
+                                           tracks_out_fname: Optional[str] = None, n_workers: Optional[int] = None,
                                            link_volumes: Optional[int] = 30, link_reid: Optional[List[str]] = None,
                                            reid_kwargs: Optional[dict] = None, shared_max_dev=(1, 1, 1),
                                            shared_cut_overlaps: bool = True, carry_runs: int = 0,
                                            carry_kwargs: Optional[dict] = None, shared_centre: str = DEFAULT_SHARED_CENTRE,
                                            shared_centre_tol: float = DEFAULT_SHARED_CENTRE_TOL, logger=None,
-                                           manifest_name='segments.npz', **kwargs):
+                                           manifest_name='segments.npz', segment_parallel_runs=None, cpu_limit=None, **kwargs):
     """
     See the module docstring. kwargs go to run_reference_segmentation (e.g. max_objects, track_z, motion_model,
     anchor). link_volumes: at most this many (evenly spaced) overlap volumes are used for the IoU.
@@ -1071,7 +1071,16 @@ def run_reference_segmentation_in_segments(video_fname: str, start: int, end: in
     """
     import zarr
     from wbfm.utils.segmentation.util.utils_reference_segmentation import process_pool
-    from wbfm.utils.segmentation.util.utils_reference_segmentation import run_reference_segmentation
+    from wbfm.utils.general.compute_resources import available_memory, usable_cpus
+    from wbfm.utils.segmentation.util.reference_run_scheduler import (
+        compute_first_passes, first_pass_plan, validate_parallel_runs,
+    )
+    validate_parallel_runs(segment_parallel_runs)
+    cpus = usable_cpus()
+    budget = min(cpus, n_workers if n_workers is not None else cpus, cpu_limit if cpu_limit is not None else cpus)
+    if budget < 1:
+        raise ValueError("n_workers and the allocated CPU count must be positive")
+    n_workers = min(12 if n_workers is None else n_workers, budget)
     if shared_centre not in SHARED_CENTRE_MODES:
         raise ValueError(f"segment_shared_centre {shared_centre!r}: one of {SHARED_CENTRE_MODES}")
     if not (np.isfinite(float(shared_centre_tol)) and float(shared_centre_tol) >= 0):
@@ -1103,10 +1112,11 @@ def run_reference_segmentation_in_segments(video_fname: str, start: int, end: in
         required.append('flow.npz')
     if link_reid or (carry_kwargs or {}).get('rescue_prob'):
         required.append('ref_mean.npy')
+    jobs = []
+    cached = []
     for k, (ca, cb, ra, rb) in enumerate(bounds):
-        run_started = time.monotonic()
         d = out_dir / f'segment_{k:02d}'
-        prov = dict(base_provenance, start=ra, end=rb)
+        prov = dict(base_provenance, start=int(ra), end=int(rb))
         reusable = reference_labels_path(d / 'masks_ref').is_file() and all((d / f).is_file() for f in required)
         if reusable:
             try:
@@ -1114,24 +1124,33 @@ def run_reference_segmentation_in_segments(video_fname: str, start: int, end: in
             except _StaleInput as exc:
                 logging.info(f"Recomputing segment {k}: {exc}")
                 reusable = False
-        # Once this attempt starts modifying run products the previous manifest cannot certify them.
-        if k == 0:
-            (out_dir / 'segments.npz').unlink(missing_ok=True)
         run = f"run {k + 1}/{len(bounds)} (volumes {ra}-{rb - 1})"
         logger.info(f"{run}: {'cached' if reusable else 'computing'}")
-        if not reusable:
-            # Unpublish the old signature before replacing any outputs. A retry of an interrupted run must not
-            # treat a mix of old and new artifacts as a successful run. Rescues depend on the old reference too.
-            for derived in ('run_params.json', 'candidates.npz'):
-                (d / derived).unlink(missing_ok=True)
-            # the run's own label video is not needed: every run is propagated again with the shared shapes
-            run_reference_segmentation(video_fname, ra, rb, d, n_total=n_total, n_workers=n_workers,
-                                       masks_out_fname=False, tracks_out_fname=str(d / 'tracks.h5'), logger=logger, **kwargs)
-            write_run_provenance(d, prov)
+        cached.append(reusable)
         seg_dirs.append(d)
-        elapsed = time.monotonic() - run_started
-        eta = (time.monotonic() - started) / (k + 1) * (len(bounds) - k - 1)
-        logger.info(f"{run} complete ({elapsed:.1f}s), first-pass ETA {eta:.1f}s")
+        if not reusable:
+            jobs.append(dict(name=run, folder=str(d), provenance=prov, n_total=int(n_total), params=kwargs))
+
+    if jobs:
+        video = zarr_reader_folder_or_zipstore(video_fname)
+        shape = video.shape[1:]
+        if hasattr(video.store, 'close'):
+            video.store.close()
+        length = max(job['provenance']['end'] - job['provenance']['start'] for job in jobs)
+        memory = available_memory(cpus)
+        parallel, workers, estimate = first_pass_plan(len(jobs), length, shape, kwargs, segment_parallel_runs,
+                                                      budget, memory)
+        logger.info(f"First-pass budget: {budget} CPUs, {memory / 1024**3:.1f} GiB available, "
+                    f"estimated {estimate / 1024**3:.1f} GiB per run")
+    # Only invalidate the manifest after all cache settings have been checked, before changing any products.
+    (out_dir / 'segments.npz').unlink(missing_ok=True)
+    if jobs:
+        for job in jobs:
+            for derived in ('run_params.json', 'candidates.npz'):
+                (Path(job['folder']) / derived).unlink(missing_ok=True)
+        compute_first_passes(jobs, parallel, workers, logger)
+
+    for k, ((ca, cb, ra, rb), d, reusable) in enumerate(zip(bounds, seg_dirs, cached)):
         with np.load(d / 'mask_shifts.npz') as shifts, np.load(d / 'motion.npz') as motion:
             after = len(shifts['labels'])
             # Old caches did not record pre-cap counts. Below the cap the count is unambiguous.

@@ -50,6 +50,7 @@ In `1-segmentation/segment_config.yaml`, `segmentation_type: reference_propagati
 | Setting | Starting value and when to change it |
 |---|---|
 | `segment_volumes` / `segment_overlap` | **150 / 150**. Start a run every 150 core volumes and extend it into the next core by up to 150. A short tail joins the previous core. Shorten both for excessive drift within a run or to reduce peak memory. Keep enough overlap for at least three sampled volumes per link. |
+| `segment_parallel_runs` | **auto** (also YAML `null`). Compute uncached first passes concurrently. A positive integer sets the maximum simultaneous runs. Set **1** for sequential execution. Changing this option reuses successful run caches. |
 | `max_number_of_objects` | **220** brightest detections per reference, ranked by mean intensity. Inspect dim objects when the cap is hit. If they are real neurons in dense dual-label data, try **400**. A high recording-wide identity count can also come from broken links. |
 | `segment_carry_runs` | **0**. Try **2** to bridge intermittent detections. Check the recovered identities. If masks are actually carried, step 4 automatically uses rounded per-volume measurements with crossfading. |
 | `segment_shared_centre` / `segment_shared_centre_tol` | **chain_tight / 0.75**. Chain placement from the previous run while the shared centroid stays within 0.75 z planes of the local detection. Otherwise recenter on the local mask. Inspect axial jumps at run switches. Changing the centre can reuse first-pass motion and detections. |
@@ -66,6 +67,10 @@ bash RUNME.sh -c -s traces    # local
 bash RUNME.sh -s traces       # SLURM
 ```
 
+Auto scheduling budgets up to four workers per simultaneous run. It uses CPU affinity, the workflow's thread allocation, `SLURM_CPUS_PER_TASK` and an explicitly configured `n_workers` as CPU ceilings. It fits the largest uncached run into 85% of available memory, accounting for host, cgroup and SLURM memory limits. The estimate includes the model, worker volumes and adaptive slab flow fields. The segmentation rules request 40 threads and the standard SLURM profile allocates 40 CPUs and 256 GiB. An explicit run count overrides the automatic memory limit. Check the estimated GiB and chosen concurrency in the project log.
+
+On the short test recording (22 × 650 × 900 voxels, six slabs), three simultaneous first passes used 5.1–5.4 GiB each at peak, sampled as the summed resident size of a run process and its workers. The estimate was 9.7 GiB for the longest 40-volume run. At 300 volumes, one float16 flow field takes 3.92 GiB (300 × 6 slabs × 2 components × 650 × 900 × 2 bytes). The four-worker estimate is 23.3 GiB per run including temporaries, model and worker volumes.
+
 Run only one controller per project. From another terminal, use `squeue -u "$USER"` on SLURM and read `snakemake/log_snakemake_step-<jobid>.out`. Both execution modes write project logs. Stage times and the first-pass ETA appear in the step-1 log. Linking, shared-mask propagation, stitching and metadata follow the first pass.
 
 ```bash
@@ -74,13 +79,15 @@ ls "$project"/1-segmentation/reference_segmentation/segment_*/run_params.json
 tail -f "$(ls -t "$project"/log/step_1*.log | head -1)"  # Ctrl-C to stop watching
 ```
 
-For comparison, a local CPU run on 62 volumes of 22 × 650 × 900 voxels took **16 min 45 s** from project creation through trace plots. It used the short 20/20 preset, three uncached runs, 24 available cores and four OpenMP threads. The slowest run's first pass took 4 min 11 s. Production 150/150 runs process more volumes per reference.
+For comparison, a local CPU run on 62 volumes of 22 × 650 × 900 voxels took **16 min 45 s** from project creation through trace plots. It ran the first passes sequentially with the short 20/20 preset, three uncached runs, 24 available cores and four OpenMP threads. The slowest run's first pass took 4 min 11 s. Production 150/150 runs process more volumes per reference.
+
+A later back-to-back check on the shared machine used the same short preset and CPU limits. The fresh sequential control took 1 h 36 min 53 s through trace plots. Three concurrent first passes with four workers each brought that to 54 min 18 s. The first passes themselves took 48 min 56 s sequentially and 21 min 58 s concurrently. Mask, track and trace arrays matched bitwise.
 
 ## Outputs and quality checks
 
 - **Step 1.** `1-segmentation/segment_config.yaml` points to the stitched raw masks (normally `masks.zarr.zip`) and `metadata.pickle`. Keep the entire `reference_segmentation/` folder, including `segments.npz`, `tracks_stitched.h5` and every `segment_*/`. Step 4 needs the per-run measurements. Step 1 also writes `2-training_data/all_tracklets.pickle`, `3-tracking/global2tracklet.pickle` and `3-tracking/postprocessing/combined_3d_tracks.h5`.
 - **Run QC.** Read `reference_segmentation/qc_runs.csv` in run order. Volume numbers are zero-based. Each run includes its start index and excludes its end index. Compare detections before/after the cap, active tiles and `mean_presence` (fraction of run mask–volume pairs observed). A blank pre-cap count means an older saturated cache lacks that count. A drop in presence or many new identities next to few links warrants inspection. `carried` counts added masks. Check `diagnostics/maxproj.png` and compare low `single_p10` with `floor_p10` in `maxproj_summary.csv` for the same run. Inspect raw planes and masks across the suspect switch.
-- **Step 4.** In `4-traces/`, `all_matches.pickle` records assignments, `reindexed_masks.zarr.zip` contains colored masks and `red_traces.h5` / `green_traces.h5` contain raw measurements. Read `qc_blend.csv` for the actual placement, voxels, and number of neurons excluded by the distance gate at each switch. Those neurons use one run there. Check suspect identities against their raw traces. The separate `paper_traces*.h5` files contain processed traces. Look for both completion messages in the step-4 log.
+- **Step 4.** In `4-traces/`, `all_matches.pickle` records assignments, `reindexed_masks.zarr.zip` contains colored masks and `red_traces.h5` / `green_traces.h5` contain raw measurements. Read `qc_blend.csv` for the actual placement, voxels, and number of neurons excluded by the distance gate at each switch. Those neurons use one run there. Check suspect identities against their raw traces. The separate `paper_traces*.h5` files contain processed traces. Step 4 writes `raw_traces_complete.npz` after closing both raw HDFs, then generates the paper traces in the same process. Look for both completion messages in the step-4 log.
 
 ### Why does a voxel sum over the GUI mask differ from my trace?
 
@@ -105,4 +112,8 @@ python wbfm/scripts/postprocessing/3b+update_after_manual_annotation.py with pro
 python wbfm/scripts/4-make_final_traces.py with project_path="$cfg"
 ```
 
-After a timeout, confirm the previous job has stopped and relaunch the same target. Completed first-pass runs with matching signatures are reused. For a cache-settings mismatch, archive the affected run directory named in the error before restarting. For missing run products, restore the complete step-1 folder or rerun the segmentation rule shown in the dry-run with `bash RUNME.sh -c -R segmentation -s traces` (use `alt_segmentation` if selected). For a verified older recording processed as a single reference, retain `segment_volumes: null` in its segment config. Step 4 logs its compatibility mode and measures the stitched masks. For empty runs, inspect channel, z planes and reference contrast before retuning. Use a fresh project when retuning curated data, since earlier manual matches may refer to different neuron numbers. If only paper traces fail, the raw HDFs are usable. Correct the logged error and rerun step 4.
+After a timeout, confirm the previous job has stopped and relaunch the same target. Completed first-pass runs with matching signatures are reused. For a cache-settings mismatch, archive the affected run directory named in the error before restarting. For missing run products, restore the complete step-1 folder or rerun the segmentation rule shown in the dry-run with `bash RUNME.sh -c -R segmentation -s traces` (use `alt_segmentation` if selected). For a verified older recording processed as a single reference, retain `segment_volumes: null` in its segment config. Step 4 logs its compatibility mode and measures the stitched masks. For empty runs, inspect channel, z planes and reference contrast before retuning. Use a fresh project when retuning curated data, since earlier manual matches may refer to different neuron numbers. If only paper traces fail, the raw HDFs remain usable. Correct the logged error and retry from the checkout with the command below. When `raw_traces_complete.npz` exists, the retry uses its saved NumPy random state to reproduce the in-process PPCA initialization. Older projects can run the same command using their completed raw HDFs.
+
+```bash
+python wbfm/scripts/postprocessing/4+export_paper_traces.py with project_path="$cfg"
+```

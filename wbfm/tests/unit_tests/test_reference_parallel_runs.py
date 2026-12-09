@@ -1,0 +1,142 @@
+"""First-pass scheduling, independent of the installed StarDist weights."""
+import json
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from wbfm.utils.general import compute_resources
+from wbfm.utils.segmentation.util import reference_run_scheduler as scheduler
+
+
+def test_programmatic_first_pass_settings_can_cross_processes():
+    settings = {'window': np.int32(5), 'track_z': np.bool_(True), 'stardist_model_name': Path('my-model')}
+    assert json.loads(json.dumps(settings, default=scheduler._json_argument)) == {
+        'window': 5, 'track_z': True, 'stardist_model_name': 'my-model'}
+
+
+def test_auto_plan_respects_cpu_and_memory(monkeypatch):
+    monkeypatch.setattr(compute_resources.os, 'sched_getaffinity', lambda _: set(range(24)))
+    monkeypatch.setenv('SLURM_CPUS_PER_TASK', '20')
+    assert compute_resources.usable_cpus() == 20
+    args = (15, 300, (22, 650, 900), dict(motion_model='flow', flow_slabs=6))
+    runs, workers, size = scheduler.first_pass_plan(*args, None, 20, 256 * 1024**3)
+    assert (runs, workers) == (5, 4)
+    assert scheduler.first_pass_plan(*args, 'auto', 20, 3 * size)[:2] == (2, 4)
+    assert scheduler.first_pass_plan(*args, None, 20, 1)[0] == 1
+    assert scheduler.first_pass_plan(*args, 'auto', 4, 256 * 1024**3)[:2] == (2, 2)
+    assert scheduler.first_pass_plan(*args, 6, 12, 256 * 1024**3)[:2] == (6, 2)
+    assert scheduler.first_pass_plan(*args, np.int64(6), 12, 256 * 1024**3)[:2] == (6, 2)
+    assert scheduler.first_pass_plan(2, *args[1:], None, 20, 256 * 1024**3)[0] == 2
+
+
+def test_auto_memory_budget_accounts_for_job_and_ancestor_usage(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    mib = 1024**2
+    group = tmp_path / 'cgroup'
+    (group / 'job/step').mkdir(parents=True)
+    (group / 'job/memory.max').write_text(str(1000 * mib))
+    (group / 'job/memory.current').write_text(str(600 * mib))
+    membership = tmp_path / 'membership'
+    membership.write_text('0::/job/step')
+    paths = {'/proc/self/cgroup': membership, '/sys/fs/cgroup': group}
+    monkeypatch.setattr(compute_resources, 'Path', paths.__getitem__)
+    monkeypatch.setattr(compute_resources.psutil, 'virtual_memory', lambda: SimpleNamespace(available=2000 * mib))
+    monkeypatch.setenv('SLURM_MEM_PER_NODE', '500')
+    assert compute_resources.available_memory(4) == 400 * mib
+    monkeypatch.delenv('SLURM_MEM_PER_NODE')
+    monkeypatch.setenv('SLURM_MEM_PER_CPU', '80')
+    assert compute_resources.available_memory(4) == 320 * mib
+
+
+def _assert_array_identical(actual, expected):
+    assert actual.dtype == expected.dtype and actual.shape == expected.shape
+    assert actual.tobytes() == expected.tobytes()
+
+
+def test_spawned_first_passes_and_final_traces_match_serial(tmp_path, monkeypatch):
+    from wbfm.tests.fixtures.reference_detector import install_synthetic_detector
+    from wbfm.tests.fixtures.synthetic_project import make_synthetic_project
+    from wbfm.pipeline import traces
+    from wbfm.utils.external.utils_zarr import zarr_reader_folder_or_zipstore
+    from wbfm.utils.projects.project_config_classes import ModularProjectConfig
+    from wbfm.utils.segmentation.util import utils_reference_segmentation as ref
+
+    install_synthetic_detector(monkeypatch)
+    monkeypatch.setattr(traces, 'make_default_summary_plots_using_config', lambda _: None)
+    roots = []
+    for parallel in (1, 2):
+        sp = make_synthetic_project(tmp_path, project_name=f'project_{parallel}', single_channel=True, num_frames=24)
+        cfg = ModularProjectConfig(str(sp.project_config_fname))
+        prep = cfg.get_preprocessing_config()
+        prep.config['bounding_boxes_fname'] = None
+        prep.update_self_on_disk()
+        seg = cfg.get_segmentation_config()
+        seg.config.update(segmentation_type='reference_propagation',
+                          reference_segmentation_params=dict(segment_volumes=12, segment_overlap=4, n_workers=2,
+                                                             tile_size=32, tile_stride=16, z_block=4,
+                                                             segment_parallel_runs=parallel))
+        seg.update_self_on_disk()
+        tracking = cfg.get_tracking_config()
+        tracking.config['final_3d_tracks_df'] = None
+        tracking.update_self_on_disk()
+        ref.segment_video_using_reference(prep, seg, cfg)
+        np.random.seed(123)
+        traces.full_step_4_make_traces_from_config(cfg)
+        roots.append(sp.project_dir)
+    a, b = roots
+    files = [p.relative_to(a) for p in (a / '1-segmentation/reference_segmentation').rglob('*') if p.is_file()]
+    files += [Path('1-segmentation/masks.zarr.zip'), Path('4-traces/reindexed_masks.zarr.zip')]
+    files += [Path('4-traces') / f'{name}.h5' for name in
+              ('red_traces', 'green_traces', 'paper_traces', 'paper_traces_no_interpolation', 'paper_traces_green',
+               'paper_traces_red')]
+    for path in files:
+        if path.suffix == '.npz':
+            with np.load(a / path) as left, np.load(b / path) as right:
+                assert set(left.files) == set(right.files)
+                for key in left.files:
+                    _assert_array_identical(left[key], right[key])
+        elif path.suffix == '.npy':
+            _assert_array_identical(np.load(a / path), np.load(b / path))
+        elif path.suffix == '.h5':
+            left, right = pd.read_hdf(a / path), pd.read_hdf(b / path)
+            pd.testing.assert_frame_equal(left, right, check_exact=True)
+            _assert_array_identical(left.to_numpy(), right.to_numpy())
+        elif path.suffix == '.zip':
+            left, right = (zarr_reader_folder_or_zipstore(root / path) for root in roots)
+            try:
+                _assert_array_identical(left[:], right[:])
+            finally:
+                left.store.close()
+                right.store.close()
+
+
+def test_failed_run_keeps_successful_signature(tmp_path, monkeypatch):
+    import zarr
+    from wbfm.utils.segmentation.util.utils_reference_segmentation_segments import run_reference_segmentation_in_segments
+    movie = tmp_path / 'movie.zarr'
+    zarr.save(str(movie), np.ones((8, 1, 4, 4), dtype=np.uint16))
+    completed = []
+    def fail_second(job, logger):
+        if job['provenance']['start']:
+            raise ValueError('bad volume')
+        folder = Path(job['folder'])
+        folder.mkdir(exist_ok=True)
+        for file in ('masks_ref.npy', 'motion.npz', 'mask_shifts.npz', 'tracks.h5'):
+            (folder / file).touch()
+        from wbfm.utils.segmentation.util.utils_reference_segmentation_segments import write_run_provenance
+        write_run_provenance(folder, job['provenance'])
+        completed.append(folder)
+    monkeypatch.setattr(scheduler, '_isolated_run', fail_second)
+    out = tmp_path / 'segments'
+    opts = dict(segment_volumes=4, overlap=3, segment_parallel_runs=2, n_workers=2)
+    with pytest.raises(RuntimeError, match=r'run 2/2 .*bad volume'):
+        run_reference_segmentation_in_segments(str(movie), 0, 8, out, **opts)
+    assert (out / 'segment_00/run_params.json').exists()
+    assert not (out / 'segment_01/run_params.json').exists()
+    assert not (out / 'segments.npz').exists()
+    monkeypatch.setattr(scheduler, 'compute_run', fail_second)
+    with pytest.raises(RuntimeError, match=r'run 2/2 .*bad volume'):
+        run_reference_segmentation_in_segments(str(movie), 0, 8, out, **opts)
+    assert completed == [out / 'segment_00']

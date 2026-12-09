@@ -326,8 +326,49 @@ def reindex_segmentation_using_config(project_data: ProjectData, DEBUG=False):
     return out_fname
 
 
-def full_step_4_make_traces_from_config(project_cfg, allow_only_global_tracker=False, match_using_indices=True, 
-                                        DEBUG=False, **project_kwargs):
+def _remove_published_paper_traces(traces_cfg):
+    for paper in Path(traces_cfg.absolute_subfolder).glob('paper_traces*.h5'):
+        paper.unlink()
+
+
+def _mark_raw_traces_complete(path):
+    # PPCA draws from NumPy's global RandomState. Persist its state at the old raw/paper boundary
+    # so a separate process (or a retry) gets the same initial loadings as the combined step.
+    generator, keys, position, has_gaussian, gaussian = np.random.get_state()
+    temporary = path.with_suffix('.partial.npz')
+    np.savez(temporary, generator=generator, keys=keys, position=position,
+             has_gaussian=has_gaussian, gaussian=gaussian)
+    temporary.replace(path)
+
+
+def _write_paper_traces(project_cfg, **project_kwargs):
+    traces_cfg = project_cfg.get_traces_config()
+    _remove_published_paper_traces(traces_cfg)
+    try:
+        project_data = ProjectData.load_final_project_data(project_cfg, **project_kwargs)
+        calc_paper_traces_using_config(project_data)
+    except Exception:
+        _remove_published_paper_traces(traces_cfg)
+        raise
+    project_cfg.logger.info("paper traces complete")
+
+
+def finish_step_4_paper_traces(project_cfg, **project_kwargs):
+    """Rebuild paper traces from finished raw traces, replaying the saved RNG state when available."""
+    traces_cfg = project_cfg.get_traces_config()
+    with safe_cd(project_cfg.project_dir):
+        marker = Path(traces_cfg.absolute_subfolder) / 'raw_traces_complete.npz'
+        if marker.with_suffix('.partial.npz').exists():
+            raise RuntimeError("Raw trace extraction is incomplete. Finish step 4 before retrying paper traces.")
+        if marker.exists():
+            with np.load(marker) as state:
+                np.random.set_state((str(state['generator']), state['keys'], int(state['position']),
+                                     int(state['has_gaussian']), float(state['gaussian'])))
+        _write_paper_traces(project_cfg, **project_kwargs)
+
+
+def full_step_4_make_traces_from_config(project_cfg, allow_only_global_tracker=False, match_using_indices=True,
+                                        DEBUG=False, make_paper_traces=True, **project_kwargs):
     project_kwargs['verbose'] = project_kwargs.get('verbose', 0)
     project_dir = project_cfg.project_dir
     project_data = ProjectData.load_final_project_data(project_cfg, **project_kwargs)
@@ -336,6 +377,13 @@ def full_step_4_make_traces_from_config(project_cfg, allow_only_global_tracker=F
     os.environ["BLOSC_NOLOCK"] = "1"
     os.environ["BLOSC_NTHREADS"] = "1"
     with safe_cd(project_dir):
+        marker = Path(project_cfg.get_traces_config().absolute_subfolder) / 'raw_traces_complete.npz'
+        # Distinguish an interrupted extraction with old raw HDFs from a complete, pre-marker project.
+        partial = marker.with_suffix('.partial.npz')
+        if marker.exists():
+            marker.replace(partial)
+        else:
+            partial.touch()
         # Overwrites matching pickle object; nothing needs to be reloaded
         match_segmentation_and_tracks_using_config(project_data,
                                                    allow_only_global_tracker=allow_only_global_tracker,
@@ -357,17 +405,19 @@ def full_step_4_make_traces_from_config(project_cfg, allow_only_global_tracker=F
         project_data = ProjectData.load_final_project_data(project_cfg, **project_kwargs)
         extract_traces_using_config(project_data, name_mode='neuron', DEBUG=DEBUG)
 
+        _mark_raw_traces_complete(marker)
         project_cfg.logger.info("raw traces complete")
-        for paper in Path(traces_cfg.absolute_subfolder).glob('paper_traces*.h5'):
-            paper.unlink()
+        if not make_paper_traces:
+            try:
+                _remove_published_paper_traces(traces_cfg)
+                project_data.data_cacher.clear_disk_cache(verbose=0)
+            except Exception as exc:
+                project_cfg.logger.warning(f"Could not invalidate previous paper traces: {exc}")
+            return
+
         try:
-            # Also produce the paper-style "final" traces, and copy them to the final traces folder
-            project_data = ProjectData.load_final_project_data(project_cfg, **project_kwargs)
-            calc_paper_traces_using_config(project_data)
-            project_cfg.logger.info("paper traces complete")
+            _write_paper_traces(project_cfg, **project_kwargs)
         except Exception as e:
-            for paper in Path(traces_cfg.absolute_subfolder).glob('paper_traces*.h5'):
-                paper.unlink()
             project_cfg.logger.exception(f"paper traces FAILED (raw traces are fine): {e}")
 
         try:

@@ -12,6 +12,7 @@ segmentation_type: 3d # '3d', '2d', or 'reference_propagation' (immobilized reco
 #   motion_model: flow          # dense optical flow
 #   segment_volumes: 150        # middle-anchored runs of 150 volumes ...
 #   segment_overlap: 150        # ... overlapping by 150 (every volume in two runs, crossfaded in the traces)
+#   segment_parallel_runs: auto # fit uncached first passes to available CPU and memory (1 for sequential)
 #   flow_adaptive_step: 2.0
 #   flow_slab_mode: residual
 #   contact_gap: true

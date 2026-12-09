@@ -28,7 +28,8 @@ def inputs(tmp_path):
 
 @pytest.mark.parametrize('key,value', [
     ('segment_volumes', 0), ('segment_volumes', -2), ('segment_volumes', 1.5), ('segment_volumes', False),
-    ('segment_overlap', -1), ('max_number_of_objects', 0), ('n_workers', 0), ('segment_carry_runs', -1),
+    ('segment_parallel_runs', 0), ('segment_parallel_runs', True), ('segment_parallel_runs', 2.5),
+    ('segment_parallel_runs', 'automatic'), ('segment_overlap', -1), ('max_number_of_objects', 0), ('n_workers', 0), ('segment_carry_runs', -1),
     ('track_z', 'false'), ('contact_gap', 'false'), ('write_identity_tracks', 1), ('segment_link_gated', 1),
     ('segment_shared_cut_overlaps', 'true'), ('flow_refine', 'no'), ('flow_z_edge', 'pad'),
     ('anchor', 'end'), ('motion_model', 'rigid'), ('flow_z_interp', 'spline'), ('flow_slab_mode', 'linked'),
@@ -235,28 +236,55 @@ def test_gui_trace_progress_depends_on_actual_outputs(tmp_path, monkeypatch, ref
         (sp.project_dir / '4-traces' / name).touch()
     gui.UiMainWindow.check_project_status(ui)
     ui.tracesProgress.setValue.assert_called_with(100)
+    (sp.project_dir / '4-traces/raw_traces_complete.partial.npz').touch()
+    gui.UiMainWindow.check_project_status(ui)
+    ui.tracesProgress.setValue.assert_called_with(0)
 
 
 def test_failed_paper_cache_cannot_leave_previous_paper_traces(tmp_path, monkeypatch):
     from wbfm.pipeline import traces
     from wbfm.tests.fixtures.synthetic_project import make_synthetic_project
     from wbfm.utils.projects.project_config_classes import ModularProjectConfig
-    sp = make_synthetic_project(tmp_path, single_channel=True, num_frames=5)
+    sp = make_synthetic_project(tmp_path, single_channel=True, num_frames=24)
     cfg = ModularProjectConfig(str(sp.project_config_fname), log_to_file=True)
     logger = cfg.setup_logger('step_4.log')
     folder = sp.project_dir / '4-traces'
     for name in ('paper_traces.h5', 'paper_traces_red.h5'):
         (folder / name).write_bytes(b'old run')
 
+    draws = []
     def fail(_):
+        draws.append(np.random.randn(4))
         assert not list(folder.glob('paper_traces*.h5'))
         (folder / 'paper_traces.h5').write_bytes(b'interrupted copy')
         raise RuntimeError('paper cache unavailable')
+    paper = traces.calc_paper_traces_using_config
     monkeypatch.setattr(traces, 'calc_paper_traces_using_config', fail)
-    monkeypatch.setattr(traces, 'make_default_summary_plots_using_config', lambda _: None)
+    plot = Mock()
+    monkeypatch.setattr(traces, 'make_default_summary_plots_using_config', plot)
     traces.full_step_4_make_traces_from_config(cfg, allow_only_global_tracker=True)
+    plot.assert_called_once()
     assert not list(folder.glob('paper_traces*.h5'))
-    assert len(pd.read_hdf(folder / 'red_traces.h5')) == 5
+    assert len(pd.read_hdf(folder / 'red_traces.h5')) == 24
     log = next(h for h in logger.handlers if isinstance(h, logging.FileHandler) and str(sp.project_dir) in h.baseFilename)
     message = Path(log.baseFilename).read_text()
     assert message.index('raw traces complete') < message.index('paper traces FAILED (raw traces are fine)')
+    raw = {p: p.stat().st_mtime_ns for p in (folder / 'red_traces.h5', folder / 'green_traces.h5',
+                                              folder / 'reindexed_masks.zarr.zip', folder / 'raw_traces_complete.npz')}
+    np.random.randn(10)
+    with pytest.raises(RuntimeError, match='paper cache unavailable'):
+        traces.finish_step_4_paper_traces(cfg)
+    np.testing.assert_array_equal(draws[0], draws[1])
+    monkeypatch.setattr(traces, 'calc_paper_traces_using_config', paper)
+    traces.finish_step_4_paper_traces(cfg)
+    assert (folder / 'paper_traces.h5').is_file()
+    assert all(p.stat().st_mtime_ns == mtime for p, mtime in raw.items())
+
+    def interrupt(*args, **kwargs):
+        raise RuntimeError('interrupted raw extraction')
+    monkeypatch.setattr(traces, 'match_segmentation_and_tracks_using_config', interrupt)
+    with pytest.raises(RuntimeError, match='interrupted raw extraction'):
+        traces.full_step_4_make_traces_from_config(cfg, make_paper_traces=False)
+    assert not (folder / 'raw_traces_complete.npz').exists()
+    with pytest.raises(RuntimeError, match='Raw trace extraction is incomplete'):
+        traces.finish_step_4_paper_traces(cfg)

@@ -242,11 +242,8 @@ def test_changing_the_centre_reuses_the_cached_runs(tmp_path, monkeypatch, fake_
 
 @pytest.fixture
 def fake_stardist(monkeypatch):
-    from scipy import ndimage
-    from wbfm.utils.segmentation.util import utils_model, utils_pipeline
-    monkeypatch.setattr(utils_pipeline, 'initialize_stardist_model', lambda *a, **k: None)
-    monkeypatch.setattr(utils_model, 'segment_with_stardist_3d',
-                        lambda vol, model: ndimage.label(vol > np.percentile(vol, 99.3))[0])
+    from wbfm.tests.fixtures.reference_detector import install_synthetic_detector
+    install_synthetic_detector(monkeypatch, keep_postprocessing=True)
 
 
 def _parent_shared_mask_shapes(refs: List[np.ndarray], labels_of: List[np.ndarray], global_of: List[np.ndarray],

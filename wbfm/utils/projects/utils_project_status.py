@@ -146,6 +146,8 @@ def check_traces(project_config: ModularProjectConfig, verbose=0, require_matche
     try:
         with safe_cd(project_config.project_dir):
             traces_cfg = project_config.get_traces_config()
+            if osp.exists(osp.join(traces_cfg.absolute_subfolder, 'raw_traces_complete.partial.npz')):
+                return False
             all_to_check = []
             for channel in ('red', 'green'):
                 configured = traces_cfg.config.get('traces', {}).get(channel)

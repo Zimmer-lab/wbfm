@@ -201,18 +201,15 @@ def test_step_4_with_subpixel_traces(tmp_path):
     """Steps 1 and 4 on a synthetic project, then the traces again with the traces config's reference_traces set:
     sub-pixel placement with fixed voxels gives traces close to the rounded ones, with constant voxel counts."""
     from pathlib import Path
-    from scipy import ndimage
     from wbfm.pipeline.traces import full_step_4_make_traces_from_config, extract_traces_using_config
+    from wbfm.tests.fixtures.reference_detector import install_synthetic_detector
     from wbfm.tests.fixtures.synthetic_project import make_synthetic_project
     from wbfm.utils.projects.finished_project_data import ProjectData
     from wbfm.utils.projects.project_config_classes import ModularProjectConfig
     from wbfm.utils.projects.utils_project import safe_cd
     from wbfm.utils.segmentation.util import utils_reference_segmentation as refseg
-    from wbfm.utils.segmentation.util import utils_model, utils_pipeline
     mp = pytest.MonkeyPatch()
-    mp.setattr(utils_pipeline, 'initialize_stardist_model', lambda *a, **k: None)
-    mp.setattr(utils_model, 'segment_with_stardist_3d', lambda vol, model: ndimage.label(vol > np.percentile(vol, 99.3))[0])
-    mp.setattr(utils_pipeline, 'perform_post_processing_3d', lambda masks, *a, **k: masks)
+    install_synthetic_detector(mp)
     try:
         sp = make_synthetic_project(tmp_path, single_channel=True, num_frames=30)
         cfg = ModularProjectConfig(str(sp.project_config_fname))

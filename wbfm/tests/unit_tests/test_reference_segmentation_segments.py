@@ -277,12 +277,8 @@ def test_stitch_empty_runs_and_recompute_after_input_replacement(tmp_path, monke
 
 @pytest.fixture
 def fake_stardist(monkeypatch):
-    from scipy import ndimage
-    from wbfm.utils.segmentation.util import utils_model, utils_pipeline
-    monkeypatch.setattr(utils_pipeline, 'initialize_stardist_model', lambda *a, **k: None)
-    monkeypatch.setattr(utils_model, 'segment_with_stardist_3d',
-                        lambda vol, model: ndimage.label(vol > np.percentile(vol, 99.3))[0])
-    monkeypatch.setattr(utils_pipeline, 'perform_post_processing_3d', lambda masks, *a, **k: masks)
+    from wbfm.tests.fixtures.reference_detector import install_synthetic_detector
+    install_synthetic_detector(monkeypatch)
 
 
 def test_segments_end_to_end(tmp_path, fake_stardist):

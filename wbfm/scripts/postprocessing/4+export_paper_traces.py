@@ -1,5 +1,5 @@
 """
-The top level function for getting final traces from 3d tracks and neuron masks
+Rebuild the paper-trace cache from completed raw traces.
 """
 
 # Experiment tracking
@@ -8,9 +8,7 @@ from sacred import Experiment
 from sacred import SETTINGS
 # main function
 from wbfm.utils.external.monkeypatch_json import using_monkeypatch
-from wbfm.utils.projects.finished_project_data import ProjectData
-from wbfm.utils.projects.utils_project_status import check_all_needed_data_for_step
-from wbfm.pipeline.traces import calc_paper_traces_using_config
+from wbfm.pipeline.traces import finish_step_4_paper_traces
 from wbfm.utils.projects.project_config_classes import ModularProjectConfig
 
 import cgitb
@@ -27,9 +25,8 @@ ex.add_config(project_path=None, DEBUG=False)
 @ex.config
 def cfg(project_path, DEBUG):
     # Manually load yaml files
-    cfg = ModularProjectConfig(project_path)
-
-    check_all_needed_data_for_step(cfg, 4, training_data_required=False)
+    cfg = ModularProjectConfig(project_path, log_to_file=True)
+    cfg.setup_logger('step_4.log')
 
     if not DEBUG:
         using_monkeypatch()
@@ -41,7 +38,4 @@ def cfg(project_path, DEBUG):
 def main(_config, _run):
     sacred.commands.print_config(_run)
 
-    DEBUG = _config['DEBUG']
-    project_cfg = _config['cfg']
-    project_data = ProjectData.load_final_project_data_from_config(project_cfg)
-    calc_paper_traces_using_config(project_data, DEBUG)
+    finish_step_4_paper_traces(_config['cfg'], allow_hybrid_loading=True, verbose=0)

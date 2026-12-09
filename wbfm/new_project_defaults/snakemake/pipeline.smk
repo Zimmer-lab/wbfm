@@ -269,9 +269,9 @@ if owns_segmentation:
             masks=raw_masks_zip,
             identity=local_reference_outputs,
             manifest=reference_manifest
-        threads: 56
+        threads: 40
         run:
-            _run_helper("1-segment_video", str(input.cfg))
+            _run_helper("1-segment_video", str(input.cfg), cpu_limit=threads)
 
     # No input version, i.e. remote preprocessing
     rule alt_segmentation:
@@ -281,9 +281,9 @@ if owns_segmentation:
             masks=raw_masks_zip,
             identity=local_reference_outputs,
             manifest=reference_manifest
-        threads: 56
+        threads: 40
         run:
-            _run_helper("1-segment_video", str(input.cfg))
+            _run_helper("1-segment_video", str(input.cfg), cpu_limit=threads)
 elif local_reference_outputs:
     if reference_manifest:
         track_sources = [str(refdir / 'tracks_stitched.h5')]

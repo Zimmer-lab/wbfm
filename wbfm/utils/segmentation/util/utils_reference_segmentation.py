@@ -1219,9 +1219,10 @@ def run_reference_segmentation(video_fname: str, start: int, end: int, out_dir, 
     z_window = window
     if motion_model == 'flow':
         from wbfm.utils.segmentation.util import utils_reference_segmentation_flow as F
+        flow_threads = min(8, n_workers)
         ws, wq, starts, vs, vq, vr, offsets, mips_c, wflows, nodes = F.estimate_flow_motion(
             mips, grid, active, window=window, anchor=anchor, chain=flow_chain, refine=flow_refine,
-            adaptive_step=flow_adaptive_step)
+            adaptive_step=flow_adaptive_step, n_threads=flow_threads)
         if nodes is not None:
             window = 1   # adaptive time resolution: per-volume fields from here on (the z model keeps z_window)
         slabs, sflows = None, None
@@ -1229,9 +1230,10 @@ def run_reference_segmentation(video_fname: str, start: int, end: int, out_dir, 
             slabs = F.slab_bounds(nz, int(flow_slabs))
             swm = F.slab_window_means(video_fname, start, end, window, slabs, offsets, n_workers=n_workers)
             if flow_slab_mode == 'residual':
-                sflows = F.residual_slab_flows(swm, wflows, anchor=anchor, nodes=nodes)
+                sflows = F.residual_slab_flows(swm, wflows, anchor=anchor, nodes=nodes, n_threads=flow_threads)
             elif flow_slab_mode == 'chain':
-                sflows = F.chained_slab_flows(swm, anchor=anchor, chain=flow_chain, refine=flow_refine, nodes=nodes)
+                sflows = F.chained_slab_flows(swm, anchor=anchor, chain=flow_chain, refine=flow_refine,
+                                              nodes=nodes, n_threads=flow_threads)
             else:
                 raise ValueError(f"Unknown flow_slab_mode {flow_slab_mode!r}; expected 'chain' or 'residual'")
             del swm
@@ -1335,7 +1337,7 @@ def run_reference_segmentation(video_fname: str, start: int, end: int, out_dir, 
         feet = [np.unique(p.coords[:, 1:], axis=0) for p in props]
         mws, mwq = F.mask_shifts_from_flow(mips_c, starts, window, ref_mean.max(0), cents, feet, wflows,
                                            patch=flow_mask_patch, search_radius=flow_mask_search, slab_flows=sflows,
-                                           slabs=slabs, mask_coords=[p.coords for p in props], nz=nz)
+                                           slabs=slabs, mask_coords=[p.coords for p in props], nz=nz, n_threads=flow_threads)
         del wflows, sflows
     else:
         mws, mwq = mask_shifts_per_window(mips_c, starts, window, ref_mean.max(0), cents, ws, grid.centers, active)
@@ -1626,7 +1628,10 @@ def preflight_reference_segmentation(segment_cfg, project_cfg, debug=False):
                   segment_carry_rescue_prob=(0, 1), segment_blend_max_dist=(0, np.inf))
     nullable = {'segment_volumes', 'segment_link_volumes', 'flow_adaptive_step', 'z_support_min_quality',
                 'mask_depth_min_corr', 'segment_carry_rescue_prob', 'segment_link_reid',
-                'segment_link_reid_barlow_networks', 'segment_shared_max_dev', 'segment_shared_centre_tol'}
+                'segment_link_reid_barlow_networks', 'segment_shared_max_dev', 'segment_shared_centre_tol',
+                'segment_parallel_runs'}
+    from wbfm.utils.segmentation.util.reference_run_scheduler import validate_parallel_runs
+    validate_parallel_runs(params.get('segment_parallel_runs'))
     known = (boolean | positive | nonnegative | set(enums) | set(ranges) | nullable | set(REMOVED_PARAMS))
     unknown = [key for key in params if key not in known]
     if unknown:
@@ -1762,7 +1767,7 @@ def _reference_mask_output(segment_cfg, mask_zip):
 
 
 def segment_video_using_reference(preprocessing_cfg, segment_cfg, project_cfg, continue_from_frame=None,
-                                  DEBUG: bool = False) -> None:
+                                  DEBUG: bool = False, cpu_limit=None) -> None:
     """
     Pipeline step 1 for segment_config `segmentation_type: reference_propagation` (immobilized recordings).
 
@@ -1882,8 +1887,11 @@ def segment_video_using_reference(preprocessing_cfg, segment_cfg, project_cfg, c
             from wbfm.utils.segmentation.util.utils_reference_segmentation_segments import (
                 DEFAULT_SHARED_CENTRE, DEFAULT_SHARED_CENTRE_TOL, run_reference_segmentation_in_segments,
             )
+            run_kw['n_workers'] = params.get('n_workers')
             run_reference_segmentation_in_segments(video_fname, 0, num_frames, out_dir, n_total=num_frames,
                                                    manifest_name=manifest_name, segment_volumes=int(segment_volumes),
+                                                   segment_parallel_runs=params.get('segment_parallel_runs'),
+                                                   cpu_limit=cpu_limit,
                                                    overlap=int(params.get('segment_overlap', segment_volumes)),
                                                    min_iou=float(params.get('segment_min_iou', 0.3)),
                                                    link_volumes=params.get('segment_link_volumes', 30),

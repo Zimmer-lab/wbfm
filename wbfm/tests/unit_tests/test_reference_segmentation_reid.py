@@ -70,12 +70,8 @@ def test_short_run_does_not_duplicate_frame_votes(tmp_path):
 
 @pytest.fixture
 def fake_stardist(monkeypatch):
-    from scipy import ndimage
-    from wbfm.utils.segmentation.util import utils_model, utils_pipeline
-    monkeypatch.setattr(utils_pipeline, 'initialize_stardist_model', lambda *a, **k: None)
-    monkeypatch.setattr(utils_model, 'segment_with_stardist_3d',
-                        lambda vol, model: ndimage.label(vol > np.percentile(vol, 99.3))[0])
-    monkeypatch.setattr(utils_pipeline, 'perform_post_processing_3d', lambda masks, *a, **k: masks)
+    from wbfm.tests.fixtures.reference_detector import install_synthetic_detector
+    install_synthetic_detector(monkeypatch)
 
 
 def _nearest(frames_a, frames_b, swap=False):
