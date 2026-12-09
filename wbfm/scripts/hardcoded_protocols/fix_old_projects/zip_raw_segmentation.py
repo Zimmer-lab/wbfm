@@ -121,10 +121,16 @@ def zip_raw_segmentation_of_project(project_config_fname, dryrun=False) -> str:
     # E.g. a trailing slash would make the symlink check below follow the link; also configs written on Windows
     mask_fname = os.path.normpath(mask_fname.replace('\\', '/'))
     # resolve_relative_path follows symlinks for relative paths, so also check the configured entry itself
-    configured_masks = str(segment_cfg.config['output_masks']).replace('\\', '/')
+    # Classify and join the value as written, like the config resolver (on Windows a rooted path without a drive is
+    # joined to the project's drive); elsewhere Windows separators are converted first.
     # (Path() strips a trailing separator but keeps '..', so the entry is looked up as the filesystem does)
+    configured_masks = str(segment_cfg.config['output_masks'])
+    if os.name != 'nt':
+        configured_masks_local = configured_masks.replace('\\', '/')
+    else:
+        configured_masks_local = configured_masks
     configured_entry = mask_fname if is_absolute_in_any_os(configured_masks) else \
-        str(Path(segment_cfg.project_dir) / configured_masks)
+        str(Path(segment_cfg.project_dir) / configured_masks_local)
     mask_dir, mask_zip = get_unzipped_zarr_path(mask_fname), get_zipped_zarr_path(mask_fname)
 
     # Note: for remote segmentation (config in another project), the masks belong to the other project
