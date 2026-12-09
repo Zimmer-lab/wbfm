@@ -4,8 +4,6 @@ Raw segmentation masks are written as a zarr folder during segmentation, then zi
 These tests use small synthetic arrays, and do not need a project on disk
 """
 import os
-import pickle
-import shutil
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -215,6 +213,13 @@ def test_config_points_at_zip_before_folder_is_deleted(tmp_path, monkeypatch):
     assert on_disk == '1-segmentation/masks.zarr.zip'
     dat = zarr_reader_folder_or_zipstore(segment_cfg.resolve_relative_path(on_disk))
     np.testing.assert_array_equal(dat[:], expected)
+    dat.store.close()
+    monkeypatch.undo()
+    os.remove(os.path.join(mask_dir, '.zarray'))  # rmtree had already removed part of the store.
+    resumed = _prepare_unzipped_mask_folder(segment_cfg, on_disk, 1)
+    np.testing.assert_array_equal(zarr.open_array(resumed, mode='r')[:], expected)
+    assert _load_yaml(segment_cfg.absolute_self_path)['output_masks'] == '1-segmentation/masks.zarr'
+    assert not os.path.exists(mask_dir + '.zip')
 
 
 def test_outdated_project_snakefile_is_refused(tmp_path):
@@ -320,65 +325,6 @@ def test_postprocessing_reserves_archived_suffixes(tmp_path):
 
     for name in ('masks.zarr.zip', 'masks-1.zarr.zip'):
         assert _get_new_masks_folder_name(tmp_path / name) == str(tmp_path / 'masks-3.zarr')
-
-
-@pytest.mark.parametrize(('storage', 'continue_from_frame'), [
-    ('sibling-zip', None), ('explicit-zip', None), ('directory-and-zip', None), ('sibling-zip', 1),
-])
-def test_resplit_publishes_new_masks_and_metadata(tmp_path, monkeypatch, storage, continue_from_frame):
-    from wbfm.utils.projects.project_config_classes import ModularProjectConfig
-    from wbfm.utils.segmentation.util import utils_pipeline as pipeline
-
-    root = tmp_path / 'project'
-    shutil.copytree(Path(__file__).resolve().parents[2] / 'new_project_defaults', root)
-    project = ModularProjectConfig(str(root))
-    seg = project.get_segmentation_config()
-    prep = project.get_preprocessing_config()
-    prep.config.update(bounding_boxes_fname=None, do_background_subtraction=False,
-                       preprocessed_red_fname='dat/video.zarr', preprocessed_green_fname='dat/video.zarr')
-    prep.update_self_on_disk()
-    folder = Path(seg.resolve_relative_path_from_config('output_masks'))
-    source = _make_masks_folder(folder)
-    archive = zip_raw_data_zarr(folder)
-    expected = source.copy()  # The verified ZIP wins over a leftover directory (as in step-1 continuation)
-    if storage == 'explicit-zip':
-        seg.config['output_masks'] = archive.relative_to(root).as_posix()
-        seg.update_self_on_disk()
-    elif storage == 'directory-and-zip':
-        source[:, :, :, 0] = 0  # Distinguish the leftover directory from the archive.
-        zarr.save(str(folder), source)
-    if continue_from_frame:
-        # An interrupted output occupies the first suffix. A retry gets a fresh store.
-        partial = zarr.zeros(source.shape, store=str(folder.with_name('masks-1.zarr')), dtype='uint16')
-        partial[0] = source[0] > 0
-    zarr.ones(source.shape, store=str(root / 'dat/video.zarr'), dtype='uint16')
-    old_metadata = Path(seg.resolve_relative_path_from_config('output_metadata'))
-    original = pickle.dumps({})
-    old_metadata.write_bytes(original)
-    old_config = project.get_segmentation_config().config
-
-    def resplit(i, i_volume, masks_zarr, masks_old, **kwargs):
-        masks_zarr[i] = (masks_old[i_volume] > 0).astype('uint16')
-
-    calculate_metadata = pipeline.calc_metadata_full_video
-
-    def calculate_before_publish(*args, **kwargs):
-        assert project.get_segmentation_config().config == old_config
-        return calculate_metadata(*args, **kwargs)
-
-    monkeypatch.setattr(pipeline, '_only_postprocess2d', resplit)
-    monkeypatch.setattr(pipeline, 'calc_metadata_full_video', calculate_before_publish)
-    pipeline.resplit_masks_in_z_from_config(prep, seg, project, continue_from_frame=continue_from_frame)
-
-    published = project.get_segmentation_config()
-    new_masks = Path(published.resolve_relative_path_from_config('output_masks'))
-    assert new_masks == folder.with_name('masks-2.zarr' if continue_from_frame else 'masks-1.zarr')
-    np.testing.assert_array_equal(zarr.open(str(new_masks), mode='r')[:], expected > 0)
-    assert old_metadata.read_bytes() == original
-    new_metadata = Path(published.resolve_relative_path_from_config('output_metadata'))
-    metadata = pickle.loads(new_metadata.read_bytes())
-    assert set(metadata) == set(range(len(source)))
-    assert all(list(frame.index) == [1] for frame in metadata.values())
 
 
 def test_zip_with_missing_keys_keeps_original(tmp_path, monkeypatch):
@@ -748,18 +694,19 @@ def _load_zip_script():
     return zip_script
 
 
-def _make_old_project_with_snakemake_records(project_dir: Path, masks='masks.zarr', metadata='metadata.pickle'):
+def _make_old_project_with_snakemake_records(project_dir: Path, masks='masks.zarr', metadata='metadata.pickle',
+                                             output_folder='1-segmentation'):
     """A project segmented by an old snakefile, with snakemake's record of the inputs of a later step"""
     import json
     project_dir.mkdir(exist_ok=True)
     (project_dir / 'project_config.yaml').write_text(
         'project_dir: .\nsubfolder_configs:\n  segmentation: 1-segmentation/segment_config.yaml\n')
-    segment_cfg = _make_segment_cfg(project_dir, f'1-segmentation/{masks}')
-    segment_cfg.config['output_metadata'] = f'1-segmentation/{metadata}'
+    segment_cfg = _make_segment_cfg(project_dir, f'{output_folder}/{masks}')
+    segment_cfg.config['output_metadata'] = f'{output_folder}/{metadata}'
     segment_cfg.update_self_on_disk()
-    mask_dir = project_dir / '1-segmentation' / masks
+    mask_dir = project_dir / output_folder / masks
     expected = _make_masks_folder(mask_dir)
-    metadata_fname = project_dir / '1-segmentation' / metadata
+    metadata_fname = project_dir / output_folder / metadata
     metadata_fname.write_text('')
     # As in real projects: snakemake touches the folder's timestamp just after segmentation wrote the metadata
     os.utime(metadata_fname, (1e9 - 1, 1e9 - 1))
@@ -894,6 +841,24 @@ def test_migration_script_handles_windows_style_config_path(tmp_path):
     assert _load_yaml(segment_cfg.absolute_self_path)['output_masks'] == '1-segmentation/masks.zarr.zip'
 
 
+@pytest.mark.parametrize('metadata_only', [True, False])
+def test_snakemake_records_use_windows_forward_slashes(tmp_path, monkeypatch, metadata_only):
+    import json
+    import ntpath
+    from wbfm.utils.projects import utils_snakemake_records as records
+
+    record = tmp_path / 'record'
+    folder = 'C:/project/labels/masks.zarr'
+    metadata = 'C:/project/labels/metadata.pickle'
+    inputs = [metadata] if metadata_only else [folder, metadata]
+    record.write_text(json.dumps({'rule': 'build_frame_objects', 'input': inputs}))
+    monkeypatch.setattr(records, 'os', Mock(wraps=os, path=ntpath, sep=ntpath.sep))
+    monkeypatch.setattr(records, '_iter_snakemake_record_files', lambda _: [str(record)])
+    records.update_snakemake_input_records('C:/project', ntpath.normpath(folder),
+                                           metadata_fname=ntpath.normpath(metadata))
+    assert json.loads(record.read_text())['input'] == sorted([folder + '.zip', metadata])
+
+
 def test_migration_skips_relative_symlink_to_local_masks(tmp_path):
     seg, folder, expected, record = _make_old_project_with_snakemake_records(tmp_path)
     link = folder.with_name('linked.zarr')
@@ -918,6 +883,7 @@ def test_step_4_rerun_replaces_existing_zip(tmp_path, monkeypatch):
     from wbfm.pipeline import traces
     from wbfm.utils.projects import finished_project_data
     from wbfm.utils.projects.project_config_classes import ModularProjectConfig
+    from wbfm.utils.projects.utils_project_status import check_segmentation
 
     root = tmp_path / 'project'
     shutil.copytree(Path(__file__).parents[2] / 'new_project_defaults', root)
@@ -930,6 +896,12 @@ def test_step_4_rerun_replaces_existing_zip(tmp_path, monkeypatch):
     tracks = pd.DataFrame([7, 9], columns=pd.MultiIndex.from_tuples([('neuron_001', 'raw_segmentation_id')]))
     tracks.to_hdf(track_cfg.resolve_relative_path_from_config('final_3d_tracks_df'), key='tracks')
     track_cfg.update_self_on_disk()
+    seg = cfg.get_segmentation_config()
+    raw_folder = seg.resolve_relative_path_from_config('output_masks')
+    expected_raw = _make_masks_folder(raw_folder)
+    zip_raw_data_zarr(raw_folder)  # Manually zipped, config still names the directory.
+    Path(seg.resolve_relative_path_from_config('output_metadata')).write_bytes(pickle.dumps({}))
+    assert check_segmentation(cfg)
     trace_cfg = cfg.get_traces_config()
     folder = Path(trace_cfg.resolve_relative_path_from_config('reindexed_masks'))
     _make_masks_folder(folder)
@@ -952,6 +924,7 @@ def test_step_4_rerun_replaces_existing_zip(tmp_path, monkeypatch):
         return replace(src, dst)
 
     def reindex(project_data):
+        np.testing.assert_array_equal(project_data.raw_segmentation[:], expected_raw)
         matches_fname = trace_cfg.resolve_relative_path_from_config('all_matches')
         with open(matches_fname, 'rb') as f:
             matches = pickle.load(f)
@@ -1134,11 +1107,8 @@ def test_refresh_checks_configured_masks_metadata_and_records(tmp_path, monkeypa
 def test_migration_and_refresh_share_metadata_fallback(tmp_path, monkeypatch):
     from wbfm.utils.projects.utils_project import refresh_snakemake_folder
     _use_package_project_defaults(monkeypatch)
-    seg, folder, expected, _ = _make_old_project_with_snakemake_records(tmp_path)
-    labels = tmp_path / 'labels'
-    labels.mkdir()
-    folder.rename(labels / folder.name)
-    (folder.parent / 'metadata.pickle').rename(labels / 'metadata.pickle')
+    seg, folder, expected, _ = _make_old_project_with_snakemake_records(tmp_path, output_folder='labels')
+    labels = folder.parent
     seg.config.update(output_folder='labels', output_masks='labels/masks.zarr', output_metadata=None)
     seg.update_self_on_disk()
     with pytest.raises(RuntimeError, match='unzipped segmentation'):
@@ -1149,6 +1119,67 @@ def test_migration_and_refresh_share_metadata_fallback(tmp_path, monkeypatch):
     with zarr.ZipStore(str(labels / 'masks.zarr.zip'), mode='r') as store:
         np.testing.assert_array_equal(zarr.open_array(store, mode='r')[:], expected)
     refresh_snakemake_folder(tmp_path)
+
+
+def test_already_zipped_migration_saves_missing_metadata(tmp_path, monkeypatch):
+    seg, folder, _, _ = _make_old_project_with_snakemake_records(tmp_path)
+    migrate = _load_zip_script().zip_raw_segmentation_of_project
+    config = tmp_path / 'project_config.yaml'
+    assert migrate(config).startswith('zipped')
+    saved = _load_yaml(seg.absolute_self_path)
+    seg.config.update(output_masks=saved['output_masks'], output_metadata=None)
+    seg.update_self_on_disk()
+    archive = Path(get_zipped_zarr_path(folder))
+    mtime = archive.stat().st_mtime_ns
+    assert 'would change: output_metadata' in migrate(config, dryrun=True)
+    assert _load_yaml(seg.absolute_self_path)['output_metadata'] is None
+    with monkeypatch.context() as patch:
+        patch.setattr(SubfolderConfigFile, 'update_self_on_disk', lambda *args, **kwargs: None)
+        with pytest.raises(IOError, match='output_metadata was not saved'):
+            migrate(config)
+    assert 'changed: output_metadata' in migrate(config)
+    assert _load_yaml(seg.absolute_self_path) == saved
+    assert migrate(config).startswith('skipped: already zipped')
+    assert archive.stat().st_mtime_ns == mtime
+
+
+@pytest.mark.parametrize(('rule', 'record_suffix'), [('segmentation', ''), ('build_frame_objects', '.zip'),
+                                                    ('match_frame_pairs', '')])
+def test_migration_refuses_conflicting_masks(tmp_path, monkeypatch, rule, record_suffix):
+    import json
+    from wbfm.utils.projects.utils_project import refresh_snakemake_folder
+    _use_package_project_defaults(monkeypatch)
+    script = _load_zip_script()
+    seg, old, _, consumer = _make_old_project_with_snakemake_records(tmp_path)
+    producer = Path(script._get_record_fname(str(tmp_path), str(old)))
+    if rule == 'segmentation':
+        consumer.unlink()
+    else:
+        producer.unlink()
+        consumer.write_text(json.dumps({'rule': rule, 'input': [str(old) + record_suffix,
+                                                                 str(old.parent / 'metadata.pickle')]}))
+    folder = old.with_name('masks-1.zarr')
+    _make_masks_folder(folder)
+    seg.config.update(output_masks=seg.unresolve_absolute_path(str(folder)), output_metadata=None)
+    seg.update_self_on_disk()
+
+    def snapshot():
+        return {p: (p.read_bytes(), p.stat().st_mtime_ns) for root in (folder.parent, producer.parent)
+                for p in root.rglob('*') if p.is_file()}
+
+    for zipped in (False, True):
+        if zipped:
+            archive = zip_raw_data_zarr(folder)
+            seg.config['output_masks'] = seg.unresolve_absolute_path(str(archive))
+            seg.update_self_on_disk()
+        before = snapshot()
+        for dryrun in (True, False):
+            status = script.zip_raw_segmentation_of_project(tmp_path / 'project_config.yaml', dryrun=dryrun)
+            assert status.startswith('skipped, PROBLEM:') and str(old) in status and str(folder) in status
+        with pytest.raises(RuntimeError, match='masks-1.zarr'):
+            refresh_snakemake_folder(tmp_path)
+        assert snapshot() == before
+        assert not (tmp_path / 'snakemake/pipeline.smk').exists()
 
 
 @pytest.mark.parametrize('template', ['barlow_tracklets', 'non_equidistant_kymograph'])

@@ -12,6 +12,14 @@ from base64 import urlsafe_b64decode, urlsafe_b64encode
 from typing import List, Optional
 
 
+class ConflictingMaskRecord(OSError):
+    """The workflow tracked a different raw mask store from the one configured now."""
+
+
+def _snakemake_path(path: str) -> str:
+    return os.path.normpath(path).replace(os.sep, '/')
+
+
 def _get_snakemake_mtime(fname: str) -> float:
     """The modification time that snakemake (7.32) uses for a file, or for a directory() output folder"""
     timestamp_fname = os.path.join(fname, '.snakemake_timestamp')
@@ -112,10 +120,24 @@ def update_snakemake_input_records(project_dir: str, mask_dir: str, dryrun: bool
         except (OSError, ValueError) as e:
             raise IOError(f"Could not read the snakemake record {record_fname}: {e}. If it is corrupt (e.g. empty after "
                           f"a crash), delete it; snakemake does the same") from e
-        inputs = record.get('input') if isinstance(record, dict) else None
+        if not isinstance(record, dict):
+            continue
+        inputs = record.get('input')
+        # Older templates hardcoded the pre-postprocessing masks as an output and/or input.
+        rule = record.get('rule')
+        if rule in ('segmentation', 'alt_segmentation'):
+            mask_paths = [_get_record_output(project_dir, record_fname)]
+        elif rule in ('build_frame_objects', 'match_frame_pairs') and isinstance(inputs, list):
+            mask_paths = inputs
+        else:
+            mask_paths = []
+        for path in mask_paths:
+            if isinstance(path, str) and os.path.normpath(path).endswith(('.zarr', '.zarr.zip')):
+                if not (_is_same_path(path, mask_dir) or _is_same_path(path, mask_dir + '.zip')):
+                    raise ConflictingMaskRecord(f"{rule} recorded {path}, but the configured masks are {mask_dir}")
         if not isinstance(inputs, list):
             continue
-        new_inputs = [os.path.normpath(x) + '.zip' if isinstance(x, str) and _is_same_path(x, mask_dir) else x
+        new_inputs = [_snakemake_path(x) + '.zip' if isinstance(x, str) and _is_same_path(x, mask_dir) else x
                       for x in inputs]
         # A finished local folder could be represented by metadata alone. Only the frame and
         # match rules that consume that metadata acquire the ZIP as an additional input.
@@ -125,7 +147,7 @@ def update_snakemake_input_records(project_dir: str, mask_dir: str, dryrun: bool
                 if isinstance(path, str) and _is_same_path(path, metadata_fname):
                     # Preserve the mount spelling used by this workflow's records.
                     relative_zip = os.path.relpath(mask_dir + '.zip', os.path.dirname(metadata_fname))
-                    new_inputs.append(os.path.normpath(os.path.join(os.path.dirname(path), relative_zip)))
+                    new_inputs.append(_snakemake_path(os.path.join(os.path.dirname(path), relative_zip)))
                     break
         if new_inputs == inputs:
             continue
@@ -156,7 +178,7 @@ def copy_snakemake_output_record(project_dir: str, mask_dir: str, dryrun: bool =
         if output_fname is None or not _is_same_path(output_fname, mask_dir):
             continue
         # The same spelling of the path as snakemake uses
-        zip_record_fname = _get_record_fname(project_dir, os.path.normpath(output_fname) + '.zip')
+        zip_record_fname = _get_record_fname(project_dir, _snakemake_path(output_fname) + '.zip')
         if os.path.exists(zip_record_fname):
             continue
         created.append(zip_record_fname)
@@ -167,8 +189,8 @@ def copy_snakemake_output_record(project_dir: str, mask_dir: str, dryrun: bool =
     return created
 
 
-def _check_snakemake_records(project_dir: str, mask_dir: str, metadata_fname: str) -> None:
-    """Raises before anything is changed if the records can't be read, or the needed ones can't be written"""
+def _check_snakemake_records(project_dir: str, mask_dir: str, metadata_fname: str) -> bool:
+    """Check all records before migration and return whether any need to change."""
     to_write = update_snakemake_input_records(project_dir, mask_dir, dryrun=True, metadata_fname=metadata_fname) + \
         copy_snakemake_output_record(project_dir, mask_dir, dryrun=True)
     for record_fname in to_write:
@@ -179,6 +201,7 @@ def _check_snakemake_records(project_dir: str, mask_dir: str, metadata_fname: st
         if not os.access(folder, os.W_OK):
             raise PermissionError(f"Can't write snakemake records in {folder} (e.g. snakemake was run by another "
                                   f"user)")
+    return bool(to_write)
 
 
 def _get_snakemake_lock_files(project_dir: str) -> list:

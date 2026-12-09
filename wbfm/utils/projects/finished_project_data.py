@@ -21,7 +21,7 @@ from sklearn.decomposition import PCA
 from wbfm.utils.general.utils_paper import PaperDataCache, apply_figure_settings, paper_trace_settings
 from wbfm.utils.general.utils_behavior_annotation import BehaviorCodes
 from wbfm.utils.external.utils_jupyter import executing_in_notebook
-from wbfm.utils.external.utils_zarr import zarr_reader_folder_or_zipstore
+from wbfm.utils.external.utils_zarr import resolve_zarr_path, zarr_reader_folder_or_zipstore
 from wbfm.utils.external.custom_errors import NoMatchesError, NoNeuronsError, NoBehaviorAnnotationsError, \
     IncompleteConfigFileError, DataSynchronizationError, MissingAnalysisError
 from wbfm.utils.general.postprocessing.utils_imputation import impute_missing_values_in_dataframe
@@ -648,6 +648,8 @@ class ProjectData:
 
         # final_tracks_fname = tracking_cfg.resolve_relative_path_from_config('final_3d_tracks_df')
         seg_fname_raw = segment_cfg.resolve_relative_path_from_config('output_masks')
+        if seg_fname_raw is not None:
+            seg_fname_raw = str(resolve_zarr_path(seg_fname_raw))
         seg_fname = traces_cfg.resolve_relative_path_from_config('reindexed_masks')
 
         # Metadata uses class from wbfm.utils.segmentation package, which does lazy loading itself

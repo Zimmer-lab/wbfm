@@ -79,6 +79,23 @@ def require_configured_mask_folder(configured_mask, folder):
     require_mask_store(folder)
 
 
+def require_archived_mask_leftover(folder, archive):
+    """A crash during rmtree can leave any subset of the configured ZIP's files."""
+    root = Path(folder)
+    error = f"Refusing to remove {folder}: its contents differ from the configured mask store {archive}"
+    if root.is_symlink() or not root.is_dir():
+        raise ValueError(error)
+    with zarr.ZipStore(archive, mode='r') as store:
+        for path in root.rglob('*'):
+            if path.is_symlink():
+                raise ValueError(error)
+            if path.is_dir():
+                continue
+            key = path.relative_to(root).as_posix()
+            if not path.is_file() or key not in store or path.read_bytes() != store[key]:
+                raise ValueError(error)
+
+
 class SegmentationOutputs:
     """The files that step 1 publishes and the project Snakefiles track."""
 
@@ -131,23 +148,29 @@ class SegmentationOutputs:
 def remove_interrupted_zip_staging(archive):
     """
     Remove staging directories that zip_raw_data_zarr / unzip_zarr leave behind when a job is killed (e.g. a SLURM
-    timeout), which would otherwise keep a hidden, possibly multi-GB partial copy. Only directories with the staging
-    prefix whose single entry is this archive's name (zip) or 'store' (unzip) are removed.
+    timeout). Only directories named for this archive whose single entry is the partial payload are removed; one
+    Snakemake controller per project means no other job is (un)zipping the same archive meanwhile.
     """
-    parent = Path(archive).parent
+    archive = Path(archive)
+    parent = archive.parent
     if not parent.is_dir():
         return
-    for prefix, entry in (('.wbfm-zip-', Path(archive).name), ('.wbfm-unzip-', 'store')):
-        for stage in parent.glob(prefix + '*'):
-            if stage.is_dir() and not stage.is_symlink() and [p.name for p in stage.iterdir()] == [entry]:
-                logging.warning(f"Removing staging folder left by an interrupted (un)zip: {stage}")
-                shutil.rmtree(stage)
+    entries = {f'.wbfm-zip-{archive.name}': archive.name,
+               f'.wbfm-unzip-{Path(get_unzipped_zarr_path(archive)).name}': 'store'}
+    for stage in parent.iterdir():
+        entry = entries.get(stage.name.rpartition('-')[0])
+        if entry is None or stage.is_symlink() or not stage.is_dir():
+            continue
+        if [p.name for p in stage.iterdir()] != [entry]:
+            continue
+        logging.warning(f"Removing staging folder left by an interrupted (un)zip: {stage}")
+        shutil.rmtree(stage)
 
 
-def optional_segmentation_inputs(project_config):
+def optional_segmentation_inputs(project_config, *, validate_existing=True):
     """Alternative workflows can run behavior with no segmentation config."""
     try:
-        outputs = SegmentationOutputs(project_config)
+        outputs = SegmentationOutputs(project_config, validate_existing=validate_existing)
     except FileNotFoundError as exc:
         message = f"Missing segmentation configuration: {exc}"
 

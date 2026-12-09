@@ -91,7 +91,7 @@ def _cleanup_helper(output_path):
         return output_path
 
 
-segmentation_outputs, masks_input, metadata_input = optional_segmentation_inputs(project_config)
+segmentation_outputs, masks_input, metadata_input = optional_segmentation_inputs(project_config, validate_existing=False)
 
 # See this for branching function: https://snakemake.readthedocs.io/en/stable/snakefiles/rules.html#snakefiles-branch-function
 # Note that branch was only added in version 8+ of snakemake, which requires python 3.9 for 8.0 and 3.11 for others :(

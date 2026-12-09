@@ -242,6 +242,22 @@ def test_behavior_without_segmentation_config(project, template, missing, monkey
     _plan('segmentation', error=error)
 
 
+@pytest.mark.parametrize('template', ALTERNATIVES)
+def test_behavior_with_truncated_masks_zip(project, template, monkeypatch):
+    from wbfm.utils.segmentation.util.utils_paths import optional_segmentation_inputs
+    shutil.copyfile(PACKAGE / 'alternative_project_defaults' / template / 'pipeline.smk', 'pipeline.smk')
+    root = Path(project.project_dir)
+    archive = root / '1-segmentation/masks.zarr.zip'
+    archive.write_bytes(b'PK')
+    (root / 'dat/bounding_boxes.pickle').touch()
+    _finish_behavior_inputs(project, monkeypatch)
+    assert 'behavior' in _plan('behavior')
+    _plan('segmentation', forcerun=['segmentation'], dryrun=False, error='four-dimensional integer')
+    assert archive.read_bytes() == b'PK'
+    with pytest.raises(ValueError, match='four-dimensional integer'):
+        optional_segmentation_inputs(project)  # Older Snakefiles have no onstart hook.
+
+
 def _finish_behavior_inputs(project, monkeypatch):
     behavior = Path(project.project_dir) / 'behavior'
     monkeypatch.setattr(ModularProjectConfig, 'get_folders_for_behavior_pipeline',
@@ -419,15 +435,14 @@ def test_step_one_writes_declared_outputs(project, monkeypatch, mode, use_defaul
 def test_cleanup_removes_staging_left_by_interrupted_zip(tmp_path):
     from wbfm.utils.segmentation.util.utils_paths import remove_interrupted_zip_staging
     archive = tmp_path / 'masks.zarr.zip'
-    stale_zip = tmp_path / '.wbfm-zip-abc'
+    stale_zip = tmp_path / '.wbfm-zip-masks.zarr.zip-abc'
     stale_zip.mkdir()
     (stale_zip / archive.name).write_bytes(b'partial')
-    stale_unzip = tmp_path / '.wbfm-unzip-def'
+    stale_unzip = tmp_path / '.wbfm-unzip-masks.zarr-def'
     (stale_unzip / 'store').mkdir(parents=True)
-    other_archive = tmp_path / '.wbfm-zip-ghi'
-    other_archive.mkdir()
-    (other_archive / 'other.zarr.zip').write_bytes(b'partial')
-    user_folder = tmp_path / '.wbfm-zip-notes'
+    other_archive = tmp_path / '.wbfm-unzip-masks-1.zarr-ghi'
+    (other_archive / 'store').mkdir(parents=True)
+    user_folder = tmp_path / '.wbfm-zip-masks.zarr.zip-notes'
     user_folder.mkdir()
     (user_folder / archive.name).write_bytes(b'x')
     (user_folder / 'notes.txt').write_text('keep')

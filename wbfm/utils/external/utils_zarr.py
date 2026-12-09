@@ -3,6 +3,7 @@ import os
 import shutil
 import tempfile
 import zipfile
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Union
 
@@ -41,6 +42,13 @@ def is_zarr_folder(fname: Union[str, Path]) -> bool:
     return os.path.isfile(os.path.join(fname, '.zarray')) or os.path.isfile(os.path.join(fname, '.zgroup'))
 
 
+@contextmanager
+def _staging_folder(parent, prefix):
+    # The prefix names the archive, so cleanup after an interrupted job only reclaims this archive's staging
+    with tempfile.TemporaryDirectory(dir=parent, prefix=prefix) as stage:
+        yield Path(stage)
+
+
 def zip_raw_data_zarr(raw_fname, delete_original=True, verbose=1):
     """
     Copies a zarr folder (DirectoryStore) into a single-file zarr ZipStore next to it, i.e. foo.zarr -> foo.zarr.zip
@@ -53,8 +61,8 @@ def zip_raw_data_zarr(raw_fname, delete_original=True, verbose=1):
     if verbose >= 1:
         print(f"Zipping zarr file {raw_fname} to {out_fname_zip}")
 
-    with tempfile.TemporaryDirectory(dir=out_fname_zip.parent, prefix='.wbfm-zip-') as stage:
-        tmp_fname_zip = Path(stage) / out_fname_zip.name
+    with _staging_folder(out_fname_zip.parent, f'.wbfm-zip-{out_fname_zip.name}-') as stage:
+        tmp_fname_zip = stage / out_fname_zip.name
         raw_data_store = zarr.DirectoryStore(str(raw_fname))
         with zarr.ZipStore(str(tmp_fname_zip), mode='w') as target_data_store:
             # Copy the data to the zip store
@@ -94,7 +102,8 @@ def unzip_zarr(zip_fname, out_fname=None, verbose=1) -> str:
 
     parent = Path(out_fname).parent
     parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=parent, prefix='.wbfm-unzip-') as stage:
+    store_name = Path(get_unzipped_zarr_path(zip_fname)).name
+    with _staging_folder(parent, f'.wbfm-unzip-{store_name}-') as stage:
         tmp_fname = os.path.join(stage, 'store')
         with zarr.ZipStore(str(zip_fname), mode='r') as source_store:
             zarr.copy_store(source_store, zarr.DirectoryStore(tmp_fname))
