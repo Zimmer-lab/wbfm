@@ -31,17 +31,20 @@ def _validate_tracking_for_matching(project_data, allow_only_global_tracker, mat
             raise ValueError("Final tracks and global tracks are the same. "
                              "If you want to use the global tracker, set allow_only_global_tracker=True")
 
-    if not final_tracks.index.is_unique or not final_tracks.columns.is_unique:
-        raise ValueError("Final tracks must have unique volume indices and neuron measurement columns")
+    if not final_tracks.index.is_unique:
+        raise ValueError("Final tracks must have unique volume indices")
     names = get_names_from_df(final_tracks)
     required = ('raw_segmentation_id',) if match_using_indices else ('z', 'x', 'y')
+    # Only the columns the matching reads must be unique (e.g. NWB tracks can repeat raw_segmentation_id)
+    column_counts = final_tracks.columns.value_counts()
     for name in names:
         if 'tracklet' in name:
             raise ValueError(f"Improper neuron name in final tracks: {name}")
         name2int_neuron_and_tracklet(name)
         for column in required:
-            if (name, column) not in final_tracks.columns:
-                raise ValueError(f"Step-4 matching requires column {column!r} for {name}")
+            count = column_counts.get((name, column), 0)
+            if count != 1:
+                raise ValueError(f"Step-4 matching requires exactly one column {column!r} for {name} (found {count})")
     return names
 
 
@@ -417,6 +420,10 @@ def finish_step_4_paper_traces(project_cfg, **project_kwargs):
             with np.load(marker) as state:
                 if 'single_channel' in state:
                     single_channel = bool(state['single_channel'])
+                    configured = (project_cfg.config.get('dataset_params') or {}).get('single_channel')
+                    if configured is not None and bool(configured) != single_channel:
+                        raise RuntimeError(f"dataset_params.single_channel is now {bool(configured)}, but the raw "
+                                           f"traces were extracted with {single_channel}. Rerun step 4.")
                 np.random.set_state((str(state['generator']), state['keys'], int(state['position']),
                                      int(state['has_gaussian']), float(state['gaussian'])))
         _write_paper_traces(project_cfg, single_channel, **project_kwargs)
@@ -462,7 +469,7 @@ def full_step_4_make_traces_from_config(project_cfg, allow_only_global_tracker=F
                                                    DEBUG=DEBUG)
 
         # Creates segmentations indexed to tracking
-        project_data = ProjectData.load_final_project_data(project_cfg, **project_kwargs)
+        project_data = ProjectData.load_final_project_data(project_cfg, skip_nwb_traces=True, **project_kwargs)
         new_mask_fname = reindex_segmentation_using_config(project_data)
 
         # Zips the reindexed segmentations to shrink requirements
@@ -473,7 +480,7 @@ def full_step_4_make_traces_from_config(project_cfg, allow_only_global_tracker=F
         traces_cfg.update_self_on_disk()
 
         # Reads masks from disk, and writes traces
-        project_data = ProjectData.load_final_project_data(project_cfg, **project_kwargs)
+        project_data = ProjectData.load_final_project_data(project_cfg, skip_nwb_traces=True, **project_kwargs)
         extract_traces_using_config(project_data, name_mode='neuron', DEBUG=DEBUG, green_output=pending_green)
 
         single_channel = project_data.is_single_channel

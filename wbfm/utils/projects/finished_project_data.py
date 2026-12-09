@@ -788,6 +788,9 @@ class ProjectData:
 
         """
         loaded_via_nwb = False
+        # Internal reloads that do not use the fluorescence (e.g. step 4 while its outputs are being replaced) skip
+        # reading it from the NWB file, as long as the project has its own final tracks
+        skip_nwb_traces = kwargs.pop('skip_nwb_traces', False)
         if isinstance(project_path, str):
             if project_path.endswith('.nwb'):
                 # Most kwargs are ignored here
@@ -823,7 +826,7 @@ class ProjectData:
                 have_local_traces = all(getattr(project_data, f) is not None
                                         for f in ('red_traces', 'green_traces', 'final_tracks'))
                 load_normalized_only = have_local_traces and initialization_kwargs.get('load_traces', True)
-                if have_local_traces:
+                if have_local_traces or (skip_nwb_traces and project_data.final_tracks is not None):
                     # Same for the traces: they would be discarded. intermediate_global_tracks (the nwb centroids)
                     # does not depend on them
                     initialization_kwargs['load_traces'] = False

@@ -1,7 +1,7 @@
 import os
+import shutil
 from collections import defaultdict
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from typing import Callable
 
 import numpy as np
@@ -48,14 +48,19 @@ def _save_traces_as_hdf_and_update_configs(final_neuron_names: list,
     red_path = Path(traces_cfg.resolve_relative_path(str(red_fname)))
     green_path = green_output or Path(traces_cfg.resolve_relative_path(str(green_fname)))
     red_path.parent.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(dir=red_path.parent) as tmp:
-        staged = Path(tmp)
+    # A fixed staging folder, so that one left by a killed attempt is removed by the next
+    staged = red_path.parent / '.staging_raw_traces'
+    shutil.rmtree(staged, ignore_errors=True)
+    staged.mkdir()
+    try:
         for channel, df in [('red', df_red), ('green', df_green)]:
             path = staged / f'{channel}.h5'
             df.to_hdf(path, key='df_with_missing')
             read_step4_traces(path, channel)
         (staged / 'red.h5').replace(red_path)
         (staged / 'green.h5').replace(green_path)
+    finally:
+        shutil.rmtree(staged, ignore_errors=True)
 
     # Save the output filenames
     traces_cfg.config['traces']['green'] = str(green_fname)

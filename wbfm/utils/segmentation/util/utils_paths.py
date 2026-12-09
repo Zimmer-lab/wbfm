@@ -65,8 +65,6 @@ def owns_trace_outputs(project_dir, traces_cfg, paper_only=False):
     products = trace_output_paths(traces_cfg)
     paths = [*products, get_unzipped_zarr_path(products[-1]), traces_cfg.absolute_self_path,
              traces_cfg.absolute_subfolder, Path(project_dir) / '.cache']
-    for channel in ('red', 'green'):
-        selected = traces_cfg.config['traces'].get(channel)
-        if selected:
-            paths.append(traces_cfg.resolve_relative_path(selected))
+    # Raw HDFs selected per channel (e.g. shared ones, docs/nwb_format.md) are inputs: extraction writes the canonical
+    # files in the traces folder and then selects those
     return all(project_owns_path(project_dir, path) for path in paths)
