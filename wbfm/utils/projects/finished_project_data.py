@@ -702,13 +702,6 @@ class ProjectData:
             cfg.logger.debug(obj)
         return obj
 
-    def close_zip_stores(self):
-        """Close the ZIP readers opened for preprocessed volumes and segmentation masks."""
-        for array in (self.red_data, self.green_data, self.raw_segmentation, self.segmentation):
-            store = getattr(array, 'store', None)
-            if isinstance(store, zarr.ZipStore):
-                store.close()
-
     @staticmethod
     def load_final_project_data(project_path, allow_hybrid_loading=False, **kwargs):
         """

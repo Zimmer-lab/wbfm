@@ -45,7 +45,7 @@ def match_segmentation_and_tracks_using_config(project_data: ProjectData,
     project_cfg = project_data.project_config
     track_cfg = project_cfg.get_tracking_config()
     traces_cfg = project_cfg.get_traces_config()
-    max_dist, frame_list = _unpack_configs_for_traces(project_cfg, track_cfg, project_data.num_frames)
+    max_dist, params_start_volume, num_frames = _unpack_configs_for_traces(project_cfg, track_cfg)
     final_tracks = project_data.final_tracks
 
     # Sanity check: make sure that this is not just the global tracker, unless that is explicitly allowed
@@ -65,6 +65,8 @@ def match_segmentation_and_tracks_using_config(project_data: ProjectData,
     # Also: get connected red brightness and mask
     # Initialize multi-index dataframe for data
     all_matches = defaultdict(list)  # key = i_vol; val = [Final idx, segmentation idx, confidence]
+    # TODO: Why is this one frame too short?
+    frame_list = list(range(params_start_volume, num_frames + params_start_volume - 1))
     if DEBUG:
         frame_list = frame_list[:2]  # Shorten (to avoid break)
     coords = ['z', 'x', 'y']
@@ -162,16 +164,15 @@ def full_step_4_make_traces_from_config(project_cfg, allow_only_global_tracker=F
     os.environ["BLOSC_NOLOCK"] = "1"
     os.environ["BLOSC_NTHREADS"] = "1"
     with safe_cd(project_dir):
-        try:
-            match_segmentation_and_tracks_using_config(project_data,
-                                                       allow_only_global_tracker=allow_only_global_tracker,
-                                                       match_using_indices=match_using_indices,
-                                                       DEBUG=DEBUG)
-            # Reindexing reads the new matches from disk.
-            new_mask_fname = reindex_segmentation_using_config(project_data)
-        finally:
-            # Windows requires the previous archive to be closed before replacement.
-            project_data.close_zip_stores()
+        # Overwrites matching pickle object; nothing needs to be reloaded
+        match_segmentation_and_tracks_using_config(project_data,
+                                                   allow_only_global_tracker=allow_only_global_tracker,
+                                                   match_using_indices=match_using_indices,
+                                                   DEBUG=DEBUG)
+
+        # Creates segmentations indexed to tracking
+        project_data = ProjectData.load_final_project_data(project_cfg, **project_kwargs)
+        new_mask_fname = reindex_segmentation_using_config(project_data)
 
         # Zips the reindexed segmentations to shrink requirements
         out_fname_zip = str(zip_raw_data_zarr(new_mask_fname))
