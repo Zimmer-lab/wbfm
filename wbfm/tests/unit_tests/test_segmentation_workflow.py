@@ -451,3 +451,51 @@ def test_cleanup_removes_staging_left_by_interrupted_zip(tmp_path):
 
     assert not stale_zip.exists() and not stale_unzip.exists()
     assert other_archive.exists() and user_folder.exists()
+
+
+def test_rerun_reclaims_exact_leftover_of_published_zip(project):
+    """Step 1 died after publishing the ZIP but before deleting its folder: an identical leftover is reclaimed"""
+    from wbfm.utils.segmentation.util.utils_paths import SegmentationOutputs
+    seg = project.get_segmentation_config()
+    folder = Path(seg.resolve_relative_path_from_config('output_masks'))
+    zarr.zeros((2, 1, 3, 4), store=str(folder), dtype='uint16')[:] = 1  # Writes a chunk file
+    archive = zip_raw_data_zarr(folder, delete_original=False)
+    seg.config['output_masks'] = seg.unresolve_absolute_path(str(archive))
+    seg.update_self_on_disk()
+    Path(seg.resolve_relative_path_from_config('output_metadata')).write_bytes(pickle.dumps({0: [], 1: []}))
+    original = archive.read_bytes()
+    (folder / '0.0.0.0').unlink()  # Interrupted rmtree
+
+    SegmentationOutputs(project).remove_leftovers()
+    assert not folder.exists() and archive.read_bytes() == original
+
+    zarr.ones((2, 1, 3, 4), store=str(folder), dtype='uint16')
+    zarr.open_array(str(folder), mode='r+')[0] = 7  # Differs from the archive: not a leftover of it
+    with pytest.raises(ValueError, match='differ'):
+        SegmentationOutputs(project).remove_leftovers()
+    assert folder.is_dir()
+
+
+def test_unreadable_borrowed_segmentation_config_defers_the_error(project, monkeypatch):
+    from wbfm.utils.segmentation.util.utils_paths import optional_segmentation_inputs
+
+    def unreadable():
+        raise PermissionError('segment_config.yaml')
+
+    monkeypatch.setattr(project, 'get_segmentation_config', unreadable)
+    outputs, masks, metadata = optional_segmentation_inputs(project)
+    assert outputs is None and masks == []
+    with pytest.raises(ValueError, match='segment_config.yaml'):
+        metadata(None)
+
+
+def test_default_parses_with_float_labels(project, monkeypatch):
+    """E.g. NWB conversions can give float labels: readable, so only a scheduled step 1 refuses them"""
+    seg = project.get_segmentation_config()
+    folder = Path(seg.resolve_relative_path_from_config('output_masks'))
+    zarr.zeros((2, 1, 3, 4), store=str(folder), dtype='float32')[:] = 1
+    archive = zip_raw_data_zarr(folder)
+    seg.config['output_masks'] = seg.unresolve_absolute_path(str(archive))
+    seg.update_self_on_disk()
+    _finish_behavior_inputs(project, monkeypatch)
+    assert 'behavior' in _plan('behavior')

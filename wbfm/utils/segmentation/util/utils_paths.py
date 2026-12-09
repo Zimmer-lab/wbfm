@@ -132,7 +132,11 @@ class SegmentationOutputs:
         if osp.lexists(self.archive):
             require_mask_store(self.archive)
         if osp.lexists(self.folder):
-            require_configured_mask_folder(self.mask, self.folder)
+            if osp.isfile(self.archive) and osp.realpath(self.mask) == osp.realpath(self.archive):
+                # Step 1 died after publishing the ZIP but before deleting its folder (e.g. --rerun-incomplete)
+                require_archived_mask_leftover(self.folder, self.archive)
+            else:
+                require_configured_mask_folder(self.mask, self.folder)
 
     def remove_leftovers(self):
         """Snakemake removes the declared ZIP before rerunning step 1."""
@@ -171,7 +175,7 @@ def optional_segmentation_inputs(project_config, *, validate_existing=True):
     """Alternative workflows can run behavior with no segmentation config."""
     try:
         outputs = SegmentationOutputs(project_config, validate_existing=validate_existing)
-    except FileNotFoundError as exc:
+    except (FileNotFoundError, PermissionError) as exc:
         message = f"Missing segmentation configuration: {exc}"
 
         def missing_config(wildcards):

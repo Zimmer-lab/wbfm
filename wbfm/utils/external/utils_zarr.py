@@ -25,15 +25,26 @@ def get_zipped_zarr_path(fname: Union[str, Path]) -> str:
 
 
 def resolve_zarr_path(fname: Union[str, Path]) -> Path:
-    """Find a finished mask store, preferring the verified ZIP over a partly cleaned-up directory."""
+    """
+    Find a finished mask store given its configured path (folder or ZIP).
+
+    If only one of the folder and its sibling .zarr.zip exists, use it. If both exist, use the newer one, judged by
+    the folder's .zarray/.zgroup (written when the folder is created): a ZIP made from the folder is newer than it
+    (and the folder may be partly deleted), while a folder written after an older ZIP of the same name (e.g. a reused
+    postprocessing suffix) is newer than that ZIP.
+    """
     path = Path(fname)
-    if path.name.endswith(('.zarr', '.zarr.zip')):
-        archive = Path(get_zipped_zarr_path(path))
-        if archive.is_file():
-            return archive
-        folder = Path(get_unzipped_zarr_path(path))
-        if folder.is_dir():
+    if not path.name.endswith(('.zarr', '.zarr.zip')):
+        return path
+    archive = Path(get_zipped_zarr_path(path))
+    folder = Path(get_unzipped_zarr_path(path))
+    if archive.is_file():
+        header = next((folder / name for name in ('.zarray', '.zgroup') if (folder / name).is_file()), None)
+        if header is not None and header.stat().st_mtime > archive.stat().st_mtime:
             return folder
+        return archive
+    if folder.is_dir():
+        return folder
     return path
 
 

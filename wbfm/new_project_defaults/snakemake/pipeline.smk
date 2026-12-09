@@ -25,7 +25,7 @@ if not snakemake.__version__.startswith("7.32"):
 project_data = ProjectData.load_final_project_data(project_cfg_fname, allow_hybrid_loading=True)
 try:
     project_config = project_data.project_config
-    segmentation_outputs = SegmentationOutputs(project_config)
+    segmentation_outputs = SegmentationOutputs(project_config, validate_existing=False)
     has_segmentation = project_data.check_segmentation()
     has_preprocessing = project_data.check_preprocessed_data()
     use_alt_segmentation = (segmentation_outputs.local and has_preprocessing

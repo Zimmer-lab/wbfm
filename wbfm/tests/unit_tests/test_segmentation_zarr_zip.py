@@ -1237,3 +1237,24 @@ def test_snakemake_records_behind_dangling_link_are_not_treated_as_missing(tmp_p
     os.replace(tmp_path / 'other_project_snakemake', tmp_path / 'other' / 'snakemake')
     with pytest.raises(IOError, match='Could not list'):
         segmentation_records_need_zip_conversion(str(tmp_path / 'other'))
+
+
+def test_resolve_zarr_path_uses_the_newer_of_folder_and_zip(tmp_path):
+    from wbfm.utils.external.utils_zarr import resolve_zarr_path
+    folder = tmp_path / 'masks-1.zarr'
+    _make_masks_folder(folder)
+    archive = zip_raw_data_zarr(folder, delete_original=False)
+    # The ZIP was made from the folder (or the folder is a leftover of the ZIP): use the ZIP
+    for configured in (folder, archive):
+        assert resolve_zarr_path(configured) == archive
+    # A folder written after an older ZIP of the same name (reused postprocessing suffix): use the folder
+    later = archive.stat().st_mtime + 10
+    os.utime(folder / '.zarray', (later, later))
+    for configured in (folder, archive):
+        assert resolve_zarr_path(configured) == folder
+    # Partly deleted folder without its header: use the ZIP
+    (folder / '.zarray').unlink()
+    assert resolve_zarr_path(folder) == archive
+    # Only one of them
+    archive.unlink()
+    assert resolve_zarr_path(archive) == folder
