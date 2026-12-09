@@ -121,7 +121,8 @@ def _configured_entries(segment_cfg, configured: str) -> List[str]:
         raise ValueError(f"output_masks contains '.' or '..' ({configured}); set it to the folder's direct path")
     project_dir = str(segment_cfg.project_dir)
     native = os.path.join(project_dir, configured.rstrip(os.sep + (os.altsep or '')))
-    converted = os.path.join(project_dir, configured.replace('\\', '/').rstrip('/'))
+    # A leading separator of a Windows-style relative spelling stays below the project, as for the resolver
+    converted = os.path.join(project_dir, configured.replace('\\', '/').strip('/'))
     return [native, converted]
 
 
