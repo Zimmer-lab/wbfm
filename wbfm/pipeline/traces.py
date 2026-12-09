@@ -362,8 +362,8 @@ def _mark_raw_traces_complete(path, single_channel):
     temporary.replace(path)
 
 
-def _require_owned_traces(project_cfg, traces_cfg):
-    if not owns_trace_outputs(project_cfg.project_dir, traces_cfg):
+def _require_owned_traces(project_cfg, traces_cfg, paper_only=False):
+    if not owns_trace_outputs(project_cfg.project_dir, traces_cfg, paper_only=paper_only):
         raise ValueError(f"Cannot write borrowed trace outputs from {traces_cfg.absolute_self_path}: "
                          f"outputs must belong to the invoking project {project_cfg.project_dir}")
 
@@ -407,7 +407,7 @@ def _write_paper_traces(project_cfg, single_channel, cpu_limit=None, **project_k
 def finish_step_4_paper_traces(project_cfg, **project_kwargs):
     """Rebuild paper traces from finished raw traces, replaying the saved RNG state when available."""
     traces_cfg = project_cfg.get_traces_config()
-    _require_owned_traces(project_cfg, traces_cfg)
+    _require_owned_traces(project_cfg, traces_cfg, paper_only=True)
     with safe_cd(project_cfg.project_dir):
         single_channel = None
         marker = Path(traces_cfg.absolute_subfolder) / 'raw_traces_complete.npz'
@@ -482,6 +482,8 @@ def full_step_4_make_traces_from_config(project_cfg, allow_only_global_tracker=F
         previous_green.unlink(missing_ok=True)
         project_cfg.logger.info("raw traces complete")
         if not make_paper_traces:
+            # A session open during extraction may have cached paper traces of the previous raw traces
+            project_data.data_cacher.clear_disk_cache(verbose=0)
             return
 
         try:

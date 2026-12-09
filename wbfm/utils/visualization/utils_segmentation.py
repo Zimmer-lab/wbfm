@@ -1,7 +1,6 @@
 import concurrent.futures
 import logging
 import os
-from uuid import uuid4
 import shutil
 from collections import defaultdict
 from pathlib import Path
@@ -77,10 +76,12 @@ def _unpack_config_reindexing(traces_cfg, raw_seg_masks, project_cfg):
         if raw in (destination, archive) or destination in raw.parents or raw in destination.parents:
             raise ValueError(f"Reindexed masks at {destination} would overwrite raw masks at {raw}")
     project_cfg.logger.info(f"Saving masks at {out_fname}")
+    # Leftover of an interrupted attempt. Rename first, so that an interruption while deleting never leaves a
+    # half-deleted store under the configured name; a half-deleted stale store is finished here on the next attempt
+    stale = f"{out_fname}.stale"
+    if os.path.isdir(stale):
+        shutil.rmtree(stale)
     if os.path.isdir(out_fname):
-        # Leftover of an interrupted attempt. Rename first, so that an interruption while deleting never leaves a
-        # half-deleted store under the configured name
-        stale = f"{out_fname}.stale-{uuid4().hex}"
         os.replace(out_fname, stale)
         shutil.rmtree(stale)
     # Check if the raw_seg_masks are zarr or dask

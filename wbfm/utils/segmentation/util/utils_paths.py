@@ -53,8 +53,15 @@ def trace_output_paths(traces_cfg):
             get_zipped_zarr_path(traces_cfg.resolve_relative_path_from_config('reindexed_masks')))
 
 
-def owns_trace_outputs(project_dir, traces_cfg):
+def owns_trace_outputs(project_dir, traces_cfg, paper_only=False):
+    """
+    Whether the trace products belong to project_dir. With paper_only, only the destinations of the paper traces (the
+    traces folder and the cache): their inputs may be shared raw HDFs selected by absolute path
+    """
     from wbfm.utils.external.utils_zarr import get_unzipped_zarr_path
+    if paper_only:
+        return all(project_owns_path(project_dir, path) for path in
+                   (traces_cfg.absolute_self_path, traces_cfg.absolute_subfolder, Path(project_dir) / '.cache'))
     products = trace_output_paths(traces_cfg)
     paths = [*products, get_unzipped_zarr_path(products[-1]), traces_cfg.absolute_self_path,
              traces_cfg.absolute_subfolder, Path(project_dir) / '.cache']
