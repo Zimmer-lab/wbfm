@@ -257,6 +257,9 @@ def test_postprocessing_skips_folder_and_zip_suffixes(tmp_path):
     (tmp_path / 'masks-2.zarr').mkdir()
     for source in ('masks.zarr.zip', 'masks-1.zarr.zip', 'masks-2.zarr'):
         assert _get_new_masks_folder_name(str(tmp_path / source)) == str(tmp_path / 'masks-3.zarr')
+    # A dangling (e.g. unreadable for this user) archive link also reserves its suffix
+    (tmp_path / 'masks-3.zarr.zip').symlink_to(tmp_path / 'missing' / 'masks.zarr.zip')
+    assert _get_new_masks_folder_name(str(tmp_path / 'masks.zarr.zip')) == str(tmp_path / 'masks-4.zarr')
 
 
 def test_zip_with_missing_keys_keeps_original(tmp_path, monkeypatch):
@@ -692,12 +695,19 @@ def test_migration_script_keeps_snakemake_from_rerunning_later_steps(tmp_path):
     assert os.stat(mask_zip).st_mtime == 1e9
 
 
-@pytest.mark.parametrize('absolute', [False, True])
-def test_migration_skips_relative_masks_symlink(tmp_path, absolute):
+@pytest.mark.parametrize('spelling', ['relative', 'absolute', 'colon', 'dotdot'])
+def test_migration_skips_relative_masks_symlink(tmp_path, spelling):
     seg, folder, expected, _ = _make_old_project_with_snakemake_records(tmp_path)
-    link = folder.with_name('linked.zarr')
-    link.symlink_to(folder.name, target_is_directory=True)
-    seg.config['output_masks'] = (str(link) + '/') if absolute else '1-segmentation/linked.zarr/'
+    parent = folder.parent / 'run-12:30' if spelling == 'colon' else folder.parent
+    parent.mkdir(exist_ok=True)
+    link = parent / 'linked.zarr'
+    link.symlink_to(os.path.relpath(folder, parent), target_is_directory=True)
+    if spelling == 'dotdot':
+        # 'current/..' is followed by the filesystem (to the link's parent), not collapsed by the guard
+        (tmp_path / 'current').symlink_to(parent, target_is_directory=True)
+    configured = {'relative': '1-segmentation/linked.zarr/', 'absolute': str(link) + '/',
+                  'colon': '1-segmentation/run-12:30/linked.zarr', 'dotdot': 'current/../1-segmentation/linked.zarr'}
+    seg.config['output_masks'] = configured[spelling]
     seg.update_self_on_disk()
 
     status = _load_zip_script().zip_raw_segmentation_of_project(tmp_path / 'project_config.yaml')

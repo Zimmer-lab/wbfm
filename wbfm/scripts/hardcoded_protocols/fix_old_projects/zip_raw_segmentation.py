@@ -43,9 +43,11 @@ Example:
 import argparse
 import os
 import shutil
+from pathlib import Path
 from typing import List, Optional
 
 from wbfm.utils.external.utils_zarr import get_zipped_zarr_path, get_unzipped_zarr_path, is_zarr_folder
+from wbfm.utils.general.utils_filenames import is_absolute_in_any_os
 from wbfm.utils.projects.project_config_classes import ModularProjectConfig
 from wbfm.utils.projects.utils_project import iter_project_configs
 from wbfm.utils.projects.utils_snakemake_records import _get_snakemake_mtime, _set_mtime, _get_record_fname, \
@@ -120,8 +122,9 @@ def zip_raw_segmentation_of_project(project_config_fname, dryrun=False) -> str:
     mask_fname = os.path.normpath(mask_fname.replace('\\', '/'))
     # resolve_relative_path follows symlinks for relative paths, so also check the configured entry itself
     configured_masks = str(segment_cfg.config['output_masks']).replace('\\', '/')
-    configured_entry = mask_fname if os.path.isabs(configured_masks) or ':' in configured_masks else \
-        os.path.normpath(os.path.join(segment_cfg.project_dir, configured_masks))
+    # (Path() strips a trailing separator but keeps '..', so the entry is looked up as the filesystem does)
+    configured_entry = mask_fname if is_absolute_in_any_os(configured_masks) else \
+        str(Path(segment_cfg.project_dir) / configured_masks)
     mask_dir, mask_zip = get_unzipped_zarr_path(mask_fname), get_zipped_zarr_path(mask_fname)
 
     # Note: for remote segmentation (config in another project), the masks belong to the other project

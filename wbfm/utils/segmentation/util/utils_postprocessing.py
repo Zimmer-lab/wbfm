@@ -1106,7 +1106,7 @@ def _get_new_masks_folder_name(old_seg_fname: str) -> str:
 
     def reserved(path):
         # A suffix is taken if either the folder or its zipped form exists
-        return str(path) == old_dir or os.path.exists(path) or os.path.exists(get_zipped_zarr_path(path))
+        return str(path) == old_dir or os.path.lexists(path) or os.path.lexists(get_zipped_zarr_path(path))
 
     return get_sequential_filename(old_dir, exists=reserved)
 
