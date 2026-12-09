@@ -225,7 +225,10 @@ else:
 # every later step
 from wbfm.utils.projects.utils_snakemake_records import get_recorded_rule
 bounding_boxes = os.path.join(project_dir, "dat/bounding_boxes.pickle")
-if reference_project and get_recorded_rule(project_dir, bounding_boxes) == 'preprocessing' and preprocessing_ready:
+# (Only while the bounding boxes are up to date: after e.g. an edit of the project config, rebuild them without the raw
+# data, as for any project)
+if (reference_project and preprocessing_ready and get_recorded_rule(project_dir, bounding_boxes) == 'preprocessing'
+        and os.path.exists(bounding_boxes) and os.path.getmtime(bounding_boxes) >= os.path.getmtime(project_cfg_fname)):
     ruleorder: preprocessing > alt_preprocessing
 elif preprocessing_ready:
     print("Detected completed preprocessing; allowing rules that skip preprocessing")
