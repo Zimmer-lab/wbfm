@@ -28,7 +28,7 @@ from wbfm.gui.utils.utils_gui import zoom_using_layer_in_viewer, change_viewer_t
 from wbfm.utils.external.utils_pandas import build_tracks_from_dataframe
 from wbfm.utils.external.custom_errors import NoNeuronsError
 from wbfm.utils.projects.finished_project_data import ProjectData
-from wbfm.utils.projects.utils_project_status import check_traces_and_segmentation_sanity
+from wbfm.utils.projects.utils_project_status import available_trace_table, check_traces_and_segmentation_sanity
 import time
 from pathlib import Path
 from wbfm.utils.general.utils_custom_timeseries import (
@@ -38,6 +38,32 @@ from wbfm.utils.general.utils_custom_timeseries import (
 )
 
 # cgitb.enable(format='text')
+
+
+def _trace_explorer_modes(project):
+    """Choose channel and measurement controls supported by the loaded traces."""
+    table = available_trace_table(project)
+    if table is None:
+        return [], None, []
+    red = project.red_traces is not None and not project.red_traces.empty
+    green = project.green_traces is not None and not project.green_traces.empty
+    if not (red or green):
+        return ['SignalDFoF'], 'SignalDFoF', ['stored']
+    if green and (project.is_single_channel or not red):
+        channels = ['green', 'df_over_f_50', 'df_over_f_20']
+        default = 'df_over_f_50' if project.is_single_channel else 'green'
+    elif red and not green:
+        channels, default = ['red'], 'red'
+    else:
+        channels = ['green', 'red', 'ratio', 'linear_model', 'df_over_f_20', 'dr_over_r_20']
+        default = 'ratio'
+    fields = table.columns.get_level_values(1) if table.columns.nlevels > 1 else []
+    measurements = ['integration']
+    if 'z' in fields or 'z_dlc' in fields:
+        measurements.append('z')
+    if 'area' in fields or 'volume' in fields:
+        measurements.append('volume')
+    return channels, default, measurements
 
 
 class NapariTraceExplorer(QtWidgets.QWidget):
@@ -68,6 +94,8 @@ class NapariTraceExplorer(QtWidgets.QWidget):
     def __init__(self, project_data: ProjectData, app: QApplication, **kwargs):
         for k, v in kwargs.items():
             setattr(self, k, v)
+        if not project_data.project_config.has_valid_self_path:
+            self.load_tracklets = False  # Standalone NWB files have no editable tracklets.
         if self.load_tracklets:
             project_data.check_data_desyncing(raise_error=True)
 
@@ -108,7 +136,7 @@ class NapariTraceExplorer(QtWidgets.QWidget):
             project_data.tracklet_annotator.logger = self.logger
         self.logger.debug("Finished initializing Trace Explorer object")
 
-        self.traces_mode_calculation_options = ['integration', 'z', 'volume']
+        self.trace_channels, self.initial_channel, self.traces_mode_calculation_options = _trace_explorer_modes(self.dat)
         self.tracklet_mode_calculation_options = ['z', 'volume', 'likelihood', 'brightness_red']
 
         self.dict_of_saved_times = dict()
@@ -270,14 +298,9 @@ class NapariTraceExplorer(QtWidgets.QWidget):
         self.formlayout3 = QtWidgets.QFormLayout(self.groupBox2TraceCalculation)
 
         self.changeChannelDropdown = QtWidgets.QComboBox()
-        if self.dat.is_single_channel:
-            # Two-channel modes (ratio, ...) raise on single-channel projects
-            self.changeChannelDropdown.addItems(['green', 'df_over_f_50', 'df_over_f_20'])
-            self.changeChannelDropdown.setCurrentText(self.dat.default_channel_mode)
-        else:
-            self.changeChannelDropdown.addItems(['green', 'red', 'ratio', 'linear_model', 'df_over_f_20',
-                                                 'dr_over_r_20'])
-            self.changeChannelDropdown.setCurrentText('ratio')
+        self.changeChannelDropdown.addItems(self.trace_channels)
+        self.changeChannelDropdown.setCurrentText(self.initial_channel)
+        stored = self.initial_channel == 'SignalDFoF'
         self.changeChannelDropdown.currentIndexChanged.connect(self.update_trace_subplot)
         self.formlayout3.addRow("Trace calculation mode:", self.changeChannelDropdown)
 
@@ -296,7 +319,7 @@ class NapariTraceExplorer(QtWidgets.QWidget):
         self.changeTraceFilteringDropdown = QtWidgets.QComboBox()
         self.changeTraceFilteringDropdown.addItems(['no_filtering', 'rolling_mean', 'linear_interpolation',
                                                     'strong_rolling_mean', 'gaussian_moving_average'])
-        self.changeTraceFilteringDropdown.setCurrentText('rolling_mean')
+        self.changeTraceFilteringDropdown.setCurrentText('no_filtering' if stored else 'rolling_mean')
         self.changeTraceFilteringDropdown.currentIndexChanged.connect(self.update_trace_subplot)
         self.formlayout3.addRow("Trace filtering:", self.changeTraceFilteringDropdown)
         # Change trace filtering (dropdown)
@@ -307,12 +330,13 @@ class NapariTraceExplorer(QtWidgets.QWidget):
         self.formlayout3.addRow("Residual Mode:", self.changeResidualModeDropdown)
         # Change trace outlier removal (checkbox)
         self.changeTraceOutlierCheckBox = QtWidgets.QCheckBox()
-        self.changeTraceOutlierCheckBox.setChecked(True)
+        self.changeTraceOutlierCheckBox.setChecked(not stored)
         self.changeTraceOutlierCheckBox.stateChanged.connect(self.update_trace_subplot)
         self.formlayout3.addRow("Remove outliers?", self.changeTraceOutlierCheckBox)
         # Do bleach correction
         self.changeBleachCorrectionCheckBox = QtWidgets.QCheckBox()
-        self.changeBleachCorrectionCheckBox.setChecked(True)
+        self.changeBleachCorrectionCheckBox.setChecked(not stored)
+        self.changeBleachCorrectionCheckBox.setEnabled(not stored)
         self.changeBleachCorrectionCheckBox.stateChanged.connect(self.update_trace_subplot)
         self.formlayout3.addRow("Do bleach correction?", self.changeBleachCorrectionCheckBox)
         # Interpolate nan or not
@@ -588,6 +612,7 @@ class NapariTraceExplorer(QtWidgets.QWidget):
 
     def _select_neuron_using_dropdown(self):
         self.logger.debug("USER: change neuron")
+        self.current_neuron_name = self.changeNeuronDropdown.currentText()
         self.update_gt_correction_interactivity()
         if not self._disable_callbacks:
             # self.update_dataframe_using_final_tracks_layer()
@@ -770,6 +795,8 @@ class NapariTraceExplorer(QtWidgets.QWidget):
         self.dat.tracklet_annotator.clear_currently_selected_segmentations()
 
     def initialize_track_layers(self):
+        if self.dat.final_tracks is None:
+            return
         point_layer_data, track_layer_data = self.get_track_data()
 
         points_opt = dict(face_color='blue', size=4)
@@ -1543,7 +1570,7 @@ class NapariTraceExplorer(QtWidgets.QWidget):
             self.changeReferenceTrace.setCurrentText('None')
         elif current_mode == 'traces':
             self.changeTraceCalculationDropdown.addItems(self.traces_mode_calculation_options)
-            self.changeTraceCalculationDropdown.setCurrentText('integration')
+            self.changeTraceCalculationDropdown.setCurrentText(self.traces_mode_calculation_options[0])
         self._disable_callbacks = False
 
         self.initialize_trace_or_tracklet_subplot()
@@ -2090,7 +2117,8 @@ class NapariTraceExplorer(QtWidgets.QWidget):
         neuron_name = self.current_neuron_name
         df_single_track = self.dat.final_tracks[neuron_name]
         likelihood_threshold = self.dat.likelihood_thresh
-        z_to_xy_ratio = self.dat.physical_unit_conversion.z_to_xy_ratio
+        units = self.dat.physical_unit_conversion
+        z_to_xy_ratio = units.z_to_xy_ratio if units is not None else 1.0
         all_tracks_array, track_of_point, to_remove = build_tracks_from_dataframe(df_single_track,
                                                                                   likelihood_threshold,
                                                                                   z_to_xy_ratio)

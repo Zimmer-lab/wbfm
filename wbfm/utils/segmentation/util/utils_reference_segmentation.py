@@ -52,6 +52,8 @@ experiments/immobilized_segmentation/ (commit ea3edca3, removed again in the nex
 import logging
 import time
 from concurrent.futures import ProcessPoolExecutor
+from contextlib import contextmanager
+from tempfile import TemporaryDirectory
 from dataclasses import dataclass
 from pathlib import Path
 from typing import List, Optional, Tuple
@@ -1492,8 +1494,21 @@ def reference_segmentation_dir(segment_cfg):
     return Path(out_dir) / 'reference_segmentation'
 
 
+def restore_reference_tracks_using_config(project_cfg, outputs):
+    """Build the automatic tracking products from a finished, possibly borrowed, segmentation."""
+    from wbfm.utils.tracklets.utils_identity_tracklets import (
+        DEFAULT_IDENTITY_TRACKS_FNAME, select_automatic_output_if_unset,
+    )
+    tracks = identity_tracks_from_saved_outputs(reference_segmentation_dir(project_cfg.get_segmentation_config()))
+    tracking_cfg = project_cfg.get_tracking_config()
+    if tracking_cfg.resolve_relative_path(DEFAULT_IDENTITY_TRACKS_FNAME) in outputs:
+        tracking_cfg.save_data_in_local_project(tracks, DEFAULT_IDENTITY_TRACKS_FNAME)
+        select_automatic_output_if_unset(tracking_cfg, 'final_3d_tracks_df', DEFAULT_IDENTITY_TRACKS_FNAME)
+    write_reference_tracklets_using_config(project_cfg, df_tracks=tracks, outputs=outputs)
+
+
 def write_reference_tracklets_using_config(project_cfg, df_tracks=None, check_final_tracks: bool = True,
-                                          manifest_name='segments.npz'):
+                                          manifest_name='segments.npz', outputs=None):
     """
     Tracklets and tracklet matches for a `reference_propagation` project, so that the tracklet machinery (trace
     explorer GUI with tracklets, manual correction, 3b+update_after_manual_annotation.py) works although steps 2 and 3
@@ -1528,7 +1543,7 @@ def write_reference_tracklets_using_config(project_cfg, df_tracks=None, check_fi
         project_cfg.logger.info(f"Segment-wise reference segmentation: tracklets split at every segment boundary "
                                 f"({len(next(iter(split_before.values()), []))} boundaries)")
     df_tracklets, global2tracklet = tracklets_from_identity_tracks(df_tracks, metadata, split_before=split_before)
-    return save_tracklets_and_matches_using_config(project_cfg, df_tracklets, global2tracklet)
+    return save_tracklets_and_matches_using_config(project_cfg, df_tracklets, global2tracklet, outputs=outputs)
 
 
 def _compare_with_final_tracks(project_cfg, df_tracks) -> Optional[bool]:
@@ -1722,6 +1737,30 @@ def _optional_float(value) -> Optional[float]:
     return None if value is None else float(value)
 
 
+@contextmanager
+def _reference_mask_output(segment_cfg, mask_zip):
+    """Keep an existing ZIP readable while restitching from the persistent run cache."""
+    from wbfm.utils.external.utils_zarr import get_unzipped_zarr_path, zip_raw_data_zarr
+    from wbfm.utils.projects.utils_snakemake_compatibility import raise_if_project_snakefile_is_outdated
+    from wbfm.utils.segmentation.util.utils_pipeline import (
+        _prepare_unzipped_mask_folder, update_output_masks_in_config, zip_mask_folder_and_update_config,
+    )
+    if not mask_zip.exists():
+        mask_dir = _prepare_unzipped_mask_folder(segment_cfg, str(mask_zip), None)
+        yield mask_dir
+        zip_mask_folder_and_update_config(segment_cfg, mask_dir)
+        return
+
+    raise_if_project_snakefile_is_outdated(segment_cfg.project_dir)
+    with TemporaryDirectory(dir=mask_zip.parent, prefix='.reference-masks-') as staging:
+        mask_dir = Path(staging) / Path(get_unzipped_zarr_path(mask_zip)).name
+        yield str(mask_dir)
+        # zip_raw_data_zarr verifies the store keys and ZIP CRCs before returning.
+        verified = zip_raw_data_zarr(mask_dir)
+        update_output_masks_in_config(segment_cfg, str(mask_zip))
+        verified.replace(mask_zip)
+
+
 def segment_video_using_reference(preprocessing_cfg, segment_cfg, project_cfg, continue_from_frame=None,
                                   DEBUG: bool = False) -> None:
     """
@@ -1786,23 +1825,19 @@ def segment_video_using_reference(preprocessing_cfg, segment_cfg, project_cfg, c
     Removed options (REMOVED_PARAMS) are refused unless set to the behaviour that remains.
     postprocessing_params.max_number_of_objects is not used here: its default (180) is meant for moving recordings.
     """
-    from wbfm.utils.segmentation.util.utils_pipeline import (
-        _prepare_unzipped_mask_folder, zip_mask_folder_and_update_config,
-    )
+    from wbfm.utils.external.utils_zarr import get_zipped_zarr_path
     from wbfm.utils.segmentation.util.utils_config_files import _unpack_config_file
     from wbfm.utils.segmentation.util.utils_metadata import calc_metadata_full_video
-    from wbfm.utils.projects.finished_project_data import ProjectData
 
     if continue_from_frame is not None:
         raise NotImplementedError("continue_from_frame is not supported for reference_propagation")
     params, video_fname, num_frames, intensity_unit = preflight_reference_segmentation(segment_cfg, project_cfg, debug=DEBUG)
-    mask_fname, metadata_fname, stardist_model_name, *_ = _unpack_config_file(
+    mask_fname, metadata_fname, stardist_model_name, _, red_fname, *_ = _unpack_config_file(
         preprocessing_cfg, segment_cfg, project_cfg, DEBUG)
     max_objects = params.get('max_number_of_objects', 220)
 
-    out_dir = Path(segment_cfg.resolve_relative_path(segment_cfg.config['output_folder'], prepend_subfolder=False))
-    out_dir = out_dir / 'reference_segmentation'
-    abs_mask_fname = _prepare_unzipped_mask_folder(segment_cfg, mask_fname, continue_from_frame)
+    out_dir = reference_segmentation_dir(segment_cfg)
+    mask_zip = Path(get_zipped_zarr_path(segment_cfg.resolve_relative_path(mask_fname)))
     tracks_fname = None
     if params.get('write_identity_tracks', True):
         tracking_cfg = project_cfg.get_tracking_config()
@@ -1834,54 +1869,54 @@ def segment_video_using_reference(preprocessing_cfg, segment_cfg, project_cfg, c
                   flow_z_edge=params.get('flow_z_edge', 'clamp') or 'clamp',
                   z_support_min_quality=_optional_float(params.get('z_support_min_quality', None)),
                   mask_depth_min_corr=_optional_float(params.get('mask_depth_min_corr', None)),
-                  masks_out_fname=abs_mask_fname, tracks_out_fname=tracks_fname)
+                  tracks_out_fname=tracks_fname)
     if intensity_unit is not None:
         run_kw['intensity_unit'] = intensity_unit
     run_kw['logger'] = project_cfg.logger
     manifest_name = 'segments.pending.npz'
     segment_volumes = params.get('segment_volumes', DEFAULT_SEGMENT_VOLUMES)
-    if segment_volumes:
-        # one reference per segment of the recording, linked by mask overlap (utils_reference_segmentation_segments)
-        from wbfm.utils.segmentation.util.utils_reference_segmentation_segments import (
-            DEFAULT_SHARED_CENTRE, DEFAULT_SHARED_CENTRE_TOL, run_reference_segmentation_in_segments,
-        )
-        run_reference_segmentation_in_segments(video_fname, 0, num_frames, out_dir, n_total=num_frames,
-                                               manifest_name=manifest_name, segment_volumes=int(segment_volumes),
-                                               overlap=int(params.get('segment_overlap', segment_volumes)),
-                                               min_iou=float(params.get('segment_min_iou', 0.3)),
-                                               link_volumes=params.get('segment_link_volumes', 30),
-                                               link_reid=params.get('segment_link_reid', None),
-                                               shared_max_dev=params.get('segment_shared_max_dev', None) or (1, 1, 1),
-                                               shared_cut_overlaps=bool(params.get('segment_shared_cut_overlaps', True)),
-                                               shared_centre=params.get('segment_shared_centre', DEFAULT_SHARED_CENTRE),
-                                               shared_centre_tol=float(params.get('segment_shared_centre_tol')
-                                                                       if params.get('segment_shared_centre_tol')
-                                                                       is not None else DEFAULT_SHARED_CENTRE_TOL),
-                                               carry_runs=int(params.get('segment_carry_runs', 0) or 0),
-                                               carry_kwargs=dict(max_landmark_error=float(params.get(
-                                                   'segment_carry_max_landmark_error', 1.0)),
-                                                   rescue_prob=params.get('segment_carry_rescue_prob', None)),
-                                               reid_kwargs=dict(alpha=float(preprocessing_cfg.config.get(
-                                                   'alpha_red', None) or 0.0236),
-                                                   networks=params.get('segment_link_reid_barlow_networks', None)),
-                                               **run_kw)
-    else:
-        run_reference_segmentation(video_fname, 0, num_frames, out_dir, n_total=num_frames, **run_kw)
-    # Metadata exactly as for the 3d segmentation (on the red channel)
-    project_dat = ProjectData.load_final_project_data_from_config(project_cfg)
-    masks_zarr = zarr_reader_folder_or_zipstore(abs_mask_fname)
-    calc_metadata_full_video(list(range(num_frames)), masks_zarr, project_dat.red_data,
-                             segment_cfg.resolve_relative_path(metadata_fname, prepend_subfolder=False))
+    with _reference_mask_output(segment_cfg, mask_zip) as abs_mask_fname:
+        run_kw['masks_out_fname'] = abs_mask_fname
+        if segment_volumes:
+            # one reference per segment of the recording, linked by mask overlap (utils_reference_segmentation_segments)
+            from wbfm.utils.segmentation.util.utils_reference_segmentation_segments import (
+                DEFAULT_SHARED_CENTRE, DEFAULT_SHARED_CENTRE_TOL, run_reference_segmentation_in_segments,
+            )
+            run_reference_segmentation_in_segments(video_fname, 0, num_frames, out_dir, n_total=num_frames,
+                                                   manifest_name=manifest_name, segment_volumes=int(segment_volumes),
+                                                   overlap=int(params.get('segment_overlap', segment_volumes)),
+                                                   min_iou=float(params.get('segment_min_iou', 0.3)),
+                                                   link_volumes=params.get('segment_link_volumes', 30),
+                                                   link_reid=params.get('segment_link_reid', None),
+                                                   shared_max_dev=params.get('segment_shared_max_dev', None) or (1, 1, 1),
+                                                   shared_cut_overlaps=bool(params.get('segment_shared_cut_overlaps', True)),
+                                                   shared_centre=params.get('segment_shared_centre', DEFAULT_SHARED_CENTRE),
+                                                   shared_centre_tol=float(params.get('segment_shared_centre_tol')
+                                                                           if params.get('segment_shared_centre_tol')
+                                                                           is not None else DEFAULT_SHARED_CENTRE_TOL),
+                                                   carry_runs=int(params.get('segment_carry_runs', 0) or 0),
+                                                   carry_kwargs=dict(max_landmark_error=float(params.get(
+                                                       'segment_carry_max_landmark_error', 1.0)),
+                                                       rescue_prob=params.get('segment_carry_rescue_prob', None)),
+                                                   reid_kwargs=dict(alpha=float(preprocessing_cfg.config.get(
+                                                       'alpha_red', None) or 0.0236),
+                                                       networks=params.get('segment_link_reid_barlow_networks', None)),
+                                                   **run_kw)
+        else:
+            run_reference_segmentation(video_fname, 0, num_frames, out_dir, n_total=num_frames, **run_kw)
+        # Metadata exactly as for the 3d segmentation (on the red channel)
+        red_data = zarr_reader_folder_or_zipstore(Path(project_cfg.project_dir) / red_fname)
+        masks_zarr = zarr_reader_folder_or_zipstore(abs_mask_fname)
+        calc_metadata_full_video(list(range(num_frames)), masks_zarr, red_data,
+                                 segment_cfg.resolve_relative_path(metadata_fname, prepend_subfolder=False))
 
-    mask_zip = zip_mask_folder_and_update_config(segment_cfg, abs_mask_fname)
-
-    # Tracklets + matches for the GUI and manual correction (they need the metadata written just above)
-    if tracks_fname is not None:
-        import pandas as pd
-        from wbfm.utils.tracklets.utils_identity_tracklets import select_automatic_output_if_unset
-        select_automatic_output_if_unset(tracking_cfg, 'final_3d_tracks_df', DEFAULT_IDENTITY_TRACKS_FNAME)
-        write_reference_tracklets_using_config(project_cfg, df_tracks=pd.read_hdf(tracks_fname),
-                                              manifest_name=manifest_name if segment_volumes else 'segments.npz')
+        # Tracklets + matches for the GUI and manual correction (they need the metadata written just above)
+        if tracks_fname is not None:
+            import pandas as pd
+            from wbfm.utils.tracklets.utils_identity_tracklets import select_automatic_output_if_unset
+            select_automatic_output_if_unset(tracking_cfg, 'final_3d_tracks_df', DEFAULT_IDENTITY_TRACKS_FNAME)
+            write_reference_tracklets_using_config(project_cfg, df_tracks=pd.read_hdf(tracks_fname),
+                                                  manifest_name=manifest_name if segment_volumes else 'segments.npz')
     if segment_volumes:
         # Publish only after masks, metadata and the requested automatic tracks/tracklets are all on disk.
         (out_dir / manifest_name).replace(out_dir / 'segments.npz')

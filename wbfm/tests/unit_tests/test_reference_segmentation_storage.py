@@ -1,4 +1,6 @@
 """Lossless reference labels and crossfades from moved or migrated per-run stores."""
+from pathlib import Path
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -63,3 +65,30 @@ def test_napari_raw_layer_from_zipped_project(tmp_path):
     layer = viewer.layers['Raw segmentation']
     assert not layer.editable
     np.testing.assert_array_equal(layer.data[1], project.masks[1])
+
+
+@pytest.mark.parametrize('storage', ['zip', 'directory'])
+def test_project_reads_borrowed_masks_when_config_names_sibling(tmp_path, storage):
+    from wbfm.tests.fixtures.synthetic_project import make_synthetic_project
+    from wbfm.utils.projects.finished_project_data import ProjectData
+    from wbfm.utils.projects.project_config_classes import ModularProjectConfig
+    from wbfm.utils.projects.utils_project_status import check_segmentation
+
+    sp = make_synthetic_project(tmp_path, num_frames=3)
+    cfg = ModularProjectConfig(str(sp.project_config_fname))
+    seg = cfg.get_segmentation_config()
+    other = tmp_path / 'owner'
+    other.mkdir()
+    folder = other / 'custom.zarr'
+    Path(seg.resolve_relative_path_from_config('output_masks')).rename(folder)
+    configured = folder.with_suffix('.zarr.zip')
+    if storage == 'zip':
+        zip_raw_data_zarr(folder)
+        configured = folder
+    seg.config['output_masks'] = str(configured)
+    seg.update_self_on_disk()
+    assert not configured.exists()
+    assert check_segmentation(cfg)
+    data = ProjectData.load_final_project_data_from_config(cfg)
+    assert data.check_segmentation()
+    np.testing.assert_array_equal(data.raw_segmentation[:], sp.masks)

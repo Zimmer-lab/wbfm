@@ -195,3 +195,57 @@ def test_hybrid_loads_normalization_without_rebuilding_local_fluorescence(synthe
     loaded = ProjectData.load_final_project_data(str(project.project_config_fname), allow_hybrid_loading=True)
     pd.testing.assert_frame_equal(loaded.nwb_dff_traces, expected)
     pd.testing.assert_frame_equal(loaded.red_traces, project.activity)
+
+
+@pytest.mark.parametrize('series,default', [('SignalDFoF', 'SignalDFoF'), ('SignalFluorescence', 'green')])
+def test_explorer_selects_and_plots_signal_only_nwb(synthetic_nwb, tmp_path, series, default):
+    import shutil
+    import h5py
+    from napari.components import ViewerModel
+    from PyQt5.QtWidgets import QApplication
+    from unittest.mock import Mock
+    from wbfm.gui.utils.napari_trace_explorer import napari_trace_explorer
+    from wbfm.utils.projects.finished_project_data import ProjectData
+    from wbfm.utils.projects.utils_project_status import check_traces_and_segmentation_sanity
+
+    path = tmp_path / 'signal_only.nwb'
+    shutil.copyfile(synthetic_nwb, path)
+    with h5py.File(path, 'r+') as f:
+        activity = f['processing/CalciumActivity']
+        # The writer shares one ROI table region. Retain it when removing the reference series.
+        response = activity[series]['SignalCalciumImResponseSeries']
+        rois = response['rois']
+        del response['rois']
+        response['rois'] = rois
+        for name in ('SignalDFoF', 'ReferenceFluorescence', 'SignalFluorescence'):
+            if name != series:
+                del activity[name]
+        response['data'][0, 0] = 0.0  # A measured zero must survive initialization of the spatial layers.
+        expected = response['data'][:]
+    data = ProjectData.load_final_project_data_from_nwb(str(path))
+    try:
+        assert data.red_traces is None
+        assert check_traces_and_segmentation_sanity(data) == []
+        assert data.neuron_names == [f'neuron_{i+1:03d}' for i in range(N_NEURONS)]
+        # Exercise the real controls and plot with a headless layer model.
+        app = QApplication.instance() or QApplication([])
+        model = ViewerModel()
+        viewer = Mock(wraps=model, window=Mock())
+        viewer.layers, viewer.dims = model.layers, model.dims
+        ui, _ = napari_trace_explorer(data, app=app, viewer=viewer)
+        try:
+            assert ui.changeChannelDropdown.currentText() == default
+            assert 'red' not in ui.trace_channels and 'ratio' not in ui.trace_channels
+            assert ui.traces_mode_calculation_options == (['stored'] if series == 'SignalDFoF' else ['integration', 'z'])
+            ui.changeBleachCorrectionCheckBox.setChecked(False)
+            ui.changeTraceFilteringDropdown.setCurrentText('no_filtering')
+            ui.changeTraceOutlierCheckBox.setChecked(False)
+            for i, neuron in enumerate(data.neuron_names):
+                ui.select_neuron(neuron)
+                assert ui.current_neuron_name == neuron
+                np.testing.assert_array_equal(ui.trace_line.get_ydata(), expected[:, i])
+            np.testing.assert_array_equal(ui.tspan, np.arange(N_TIMES))
+        finally:
+            ui.close()
+    finally:
+        data._nwb_io.close()

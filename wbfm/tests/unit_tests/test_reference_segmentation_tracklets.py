@@ -393,9 +393,6 @@ def test_step1_rerun_preserves_selected_corrections(tmp_path, monkeypatch):
     seg_cfg = cfg.get_segmentation_config()
     finished_zip = Path(seg_cfg.resolve_relative_path_from_config('output_masks'))
     assert finished_zip.name == 'masks.zarr.zip'
-    with pytest.raises(FileExistsError, match='Finished segmentation'):
-        refseg.segment_video_using_reference(cfg.get_preprocessing_config(), seg_cfg, cfg)
-    finished_zip.unlink()  # Snakemake removes the declared output before a forced rerun.
     refseg.segment_video_using_reference(cfg.get_preprocessing_config(), seg_cfg, cfg)
     for key, auto, versioned, saved in edited:
         owner = cfg.get_training_config() if key == 'df_3d_tracklets' else cfg.get_tracking_config()

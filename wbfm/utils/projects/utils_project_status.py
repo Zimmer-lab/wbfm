@@ -2,7 +2,7 @@ import logging
 import os.path as osp
 from tqdm.auto import tqdm
 
-from wbfm.utils.external.utils_zarr import zarr_reader_folder_or_zipstore
+from wbfm.utils.external.utils_zarr import resolve_zarr_path, zarr_reader_folder_or_zipstore
 from wbfm.utils.external.custom_errors import AnalysisOutOfOrderError, IncompleteConfigFileError
 from wbfm.utils.projects.project_config_classes import ModularProjectConfig
 from wbfm.utils.projects.utils_project import safe_cd
@@ -77,7 +77,7 @@ def check_segmentation(project_config: ModularProjectConfig, verbose=0):
 
     try:
         all_to_check = [
-            cfg_segment.resolve_relative_path_from_config('output_masks'),
+            resolve_zarr_path(cfg_segment.resolve_relative_path_from_config('output_masks')),
             cfg_segment.resolve_relative_path_from_config('output_metadata')
         ]
         all_exist = _check_and_print(all_to_check, 'segmentation', verbose)
@@ -163,6 +163,15 @@ def check_traces(project_config: ModularProjectConfig, verbose=0, require_matche
         return False
 
 
+def available_trace_table(project_data):
+    """Table supplying the neuron names and time span, including signal-only NWB recordings."""
+    for name in ('red_traces', 'green_traces', 'nwb_dff_traces'):
+        traces = getattr(project_data, name, None)
+        if traces is not None and not traces.empty:
+            return traces
+    return None
+
+
 def check_traces_and_segmentation_sanity(project_data, max_frames_to_sample: int = 20,
                                          check_traces: bool = True,
                                          check_segmentation: bool = True) -> list:
@@ -197,19 +206,13 @@ def check_traces_and_segmentation_sanity(project_data, max_frames_to_sample: int
     problems = []
 
     # --- No traces ---------------------------------------------------------
-    if check_traces:
-        red_traces = getattr(project_data, 'red_traces', None)
-        try:
-            n_traces = 0 if red_traces is None else int(red_traces.shape[1])
-        except Exception:
-            n_traces = 0
-        if n_traces == 0:
-            problems.append(
-                "No traces found: the traces table is empty (or missing). "
-                "This usually means segmentation or tracking failed, or the wrong project was loaded. "
-                "Check that earlier pipeline steps completed and that segmentation parameters "
-                "match this dataset."
-            )
+    if check_traces and available_trace_table(project_data) is None:
+        problems.append(
+            "No traces found: the traces table is empty (or missing). "
+            "This usually means segmentation or tracking failed, or the wrong project was loaded. "
+            "Check that earlier pipeline steps completed and that segmentation parameters "
+            "match this dataset."
+        )
 
     # --- Object counts from segmentation metadata --------------------------
     if not check_segmentation:

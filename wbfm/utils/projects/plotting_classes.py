@@ -23,6 +23,7 @@ from wbfm.utils.tracklets.utils_tracklets import get_time_overlap_of_candidate_t
 from wbfm.utils.tracklets.tracklet_class import DetectedTrackletsAndNeurons
 from wbfm.utils.segmentation.util.utils_metadata import DetectedNeurons
 from wbfm.utils.projects.project_config_classes import SubfolderConfigFile
+from wbfm.utils.projects.utils_project_status import available_trace_table
 from wbfm.utils.general.utils_filenames import read_if_exists, pickle_load_binary, get_sequential_filename
 from wbfm.utils.visualization.filtering_traces import trace_from_dataframe_factory, \
     remove_outliers_using_std, fast_slow_decomposition, fill_nan_in_dataframe, \
@@ -66,10 +67,12 @@ class TracePlotter:
 
     # Single-channel projects: red and green traces are the same data, so two-channel modes raise a ValueError
     single_channel: bool = False
+    nwb_dff_traces: Optional[pd.DataFrame] = None
 
     def __post_init__(self):
         if self.tspan is None:
-            self.tspan = list(range(self.red_traces.shape[0]))
+            traces = available_trace_table(self)
+            self.tspan = list(range(len(traces))) if traces is not None else []
 
     def calculate_traces(self, neuron_name: str) -> pd.Series:
         """
@@ -102,6 +105,11 @@ class TracePlotter:
         -------
 
         """
+        if self.channel_mode == 'SignalDFoF':
+            if self.calculation_mode != 'stored' or self.nwb_dff_traces is None:
+                raise ValueError("SignalDFoF requires a stored NWB normalization")
+            return self._postprocess(neuron_name, self.nwb_dff_traces[neuron_name].copy())
+
         valid_modes = ['green', 'red', 'ratio', 'linear_model',
                        'df_over_f_20', 'df_over_f_50', 'ratio_df_over_f_20', 'dr_over_r_20', 'dr_over_r_50',
                        'linear_model_then_ratio', 'ratio_then_linear_model', 'high_order_linear_model',
@@ -321,12 +329,9 @@ class TracePlotter:
         else:
             raise ValueError("Unknown calculation or channel mode")
 
-        # Actually calculate
-        y = calc_y(neuron_name)
+        return self._postprocess(neuron_name, calc_y(neuron_name))
 
-        ##
-        ## Other postprocessing
-        ##
+    def _postprocess(self, neuron_name, y):
         # Then remove outliers and / or filter
         if self.min_confidence is not None:
             low_confidence = self.final_tracks[neuron_name]['likelihood'] < self.min_confidence
@@ -357,14 +362,10 @@ class TracePlotter:
 
         if names is None:
             if df is None:
-                if min_percent_nonzero is not None:
-                    thresh = min_percent_nonzero * self.red_traces.shape[0]
-                    df = self.red_traces.dropna(axis=1, thresh=thresh, inplace=False)
-                    names = get_names_from_df(df)
-                else:
-                    names = get_names_from_df(self.red_traces)
-            else:
-                names = get_names_from_df(df)
+                df = available_trace_table(self)
+                if df is not None and min_percent_nonzero is not None:
+                    df = df.dropna(axis=1, thresh=min_percent_nonzero * len(df))
+            names = get_names_from_df(df) if df is not None else []
 
         trace_dict = {}
         for name in names:

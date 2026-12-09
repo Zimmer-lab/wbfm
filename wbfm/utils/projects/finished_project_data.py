@@ -22,7 +22,7 @@ from wbfm.utils.general.utils_paper import PaperDataCache, apply_figure_settings
     default_channel_mode, channel_mode_for_project
 from wbfm.utils.general.utils_behavior_annotation import BehaviorCodes
 from wbfm.utils.external.utils_jupyter import executing_in_notebook
-from wbfm.utils.external.utils_zarr import zarr_reader_folder_or_zipstore
+from wbfm.utils.external.utils_zarr import resolve_zarr_path, zarr_reader_folder_or_zipstore
 from wbfm.utils.external.custom_errors import NoMatchesError, NoNeuronsError, NoBehaviorAnnotationsError, \
     IncompleteConfigFileError, DataSynchronizationError, MissingAnalysisError
 from wbfm.utils.general.postprocessing.utils_imputation import impute_missing_values_in_dataframe
@@ -49,7 +49,7 @@ from wbfm.utils.external.utils_pandas import dataframe_to_numpy_zxy_single_frame
     ffill_using_raw_data
 from wbfm.utils.neuron_matching.class_frame_pair import FramePair
 from wbfm.utils.projects.physical_units import PhysicalUnitConversion
-from wbfm.utils.projects.utils_project_status import get_project_status
+from wbfm.utils.projects.utils_project_status import available_trace_table, get_project_status
 from wbfm.utils.traces.residuals import calculate_residual_subtract_pca, calculate_residual_subtract_nmf
 from wbfm.utils.general.high_performance_pandas import get_names_from_df
 from wbfm.utils.tracklets.utils_tracklets import fix_global2tracklet_full_dict, check_for_unmatched_tracklets
@@ -500,6 +500,10 @@ class ProjectData:
                 num_frames = None
 
         if num_frames is None:
+            traces = available_trace_table(self)
+            if traces is not None:
+                num_frames = len(traces)
+        if num_frames is None:
             if posture_class is None:
                 posture_class = self._worm_posture_class
             if posture_class is None:
@@ -653,6 +657,8 @@ class ProjectData:
 
         # final_tracks_fname = tracking_cfg.resolve_relative_path_from_config('final_3d_tracks_df')
         seg_fname_raw = segment_cfg.resolve_relative_path_from_config('output_masks')
+        if seg_fname_raw is not None:
+            seg_fname_raw = str(resolve_zarr_path(seg_fname_raw))
         seg_fname = traces_cfg.resolve_relative_path_from_config('reindexed_masks')
 
         # Metadata uses class from wbfm.utils.segmentation package, which does lazy loading itself
@@ -1102,6 +1108,7 @@ class ProjectData:
             bleach_correct=bleach_correct,
             alternate_dataframe_folder=alternate_dataframe_folder,
             single_channel=self.is_single_channel,
+            nwb_dff_traces=self.nwb_dff_traces,
             **kwargs
         )
         if self._trace_plotter.high_pass_sigma_seconds is not None and self._trace_plotter.volumes_per_second is None:
@@ -1112,7 +1119,8 @@ class ProjectData:
     @property
     def neuron_names(self):
         """All names of neurons"""
-        return get_names_from_df(self.red_traces)
+        traces = available_trace_table(self)
+        return get_names_from_df(traces) if traces is not None else []
 
     @property
     def is_single_channel(self) -> bool:
@@ -1149,7 +1157,10 @@ class ProjectData:
         """
 
         min_nonnan = int(min_nonnan * self.num_frames)
-        df_tmp = self.red_traces.dropna(axis=1, thresh=min_nonnan)
+        traces = available_trace_table(self)
+        if traces is None:
+            return []
+        df_tmp = traces.dropna(axis=1, thresh=min_nonnan)
         neuron_names = get_names_from_df(df_tmp)
         if remove_invalid_neurons:
             invalid_names = self.finished_neuron_names(finished_not_invalid=False)

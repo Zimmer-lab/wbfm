@@ -169,9 +169,9 @@ class NapariLayerInitializer:
 
         project_data.logger.info(f"Finished loading data, trying to add following layers: {which_layers}")
         layers_actually_added = []
-        xy_pixels = project_data.physical_unit_conversion.zimmer_fluroscence_um_per_pixel_xy
-        z_pixels = project_data.physical_unit_conversion.zimmer_um_per_pixel_z
-        z_to_xy_ratio = z_pixels / xy_pixels
+        units = project_data.physical_unit_conversion
+        xy_pixels = units.zimmer_fluroscence_um_per_pixel_xy if units is not None else 1.0
+        z_to_xy_ratio = units.z_to_xy_ratio if units is not None else 1.0
         scale = (1.0, z_to_xy_ratio, 1.0, 1.0)
         if to_remove_flyback:
             raise NotImplementedError
@@ -196,7 +196,7 @@ class NapariLayerInitializer:
             layers_actually_added.append(layer_name)
 
         # Normal (processed) data
-        if 'Red data' in which_layers:
+        if 'Red data' in which_layers and project_data.red_data is not None:
             layer_name = 'Red data'
             contrast_high = NapariLayerInitializer._get_contrast_limits(project_data, red_not_green=True)
             viewer.add_image(project_data.red_data, name=layer_name, opacity=0.5, colormap='PiYG',
@@ -204,7 +204,7 @@ class NapariLayerInitializer:
                              scale=scale,
                              experimental_clipping_planes=clipping_list)
             layers_actually_added.append(layer_name)
-        if 'Green data' in which_layers:
+        if 'Green data' in which_layers and project_data.green_data is not None:
             layer_name = 'Green data'
             contrast_high = NapariLayerInitializer._get_contrast_limits(project_data, red_not_green=False)
             viewer.add_image(project_data.green_data, name=layer_name, opacity=0.5, colormap='green',
@@ -235,7 +235,7 @@ class NapariLayerInitializer:
 
         # Text overlay with automatic names
         if 'Neuron IDs' in which_layers:
-            df = project_data.red_traces
+            df = project_data.red_traces if project_data.red_traces is not None else project_data.green_traces
             try:
                 options = napari_labels_from_traces_dataframe(df, z_to_xy_ratio=z_to_xy_ratio)
                 options['visible'] = force_all_visible
@@ -248,7 +248,7 @@ class NapariLayerInitializer:
         # Text overlay with manual IDs
         if 'Manual IDs' in which_layers:
             # This has the same information as 'GT IDs' but displays the automatic names by default
-            df = project_data.red_traces
+            df = project_data.red_traces if project_data.red_traces is not None else project_data.green_traces
             if gt_neuron_name_dict is None:
                 gt_neuron_name_dict = project_data.neuron_name_to_manual_id_mapping(confidence_threshold=0,
                                                                                     remove_unnamed_neurons=True,

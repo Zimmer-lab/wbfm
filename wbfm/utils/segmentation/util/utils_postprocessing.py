@@ -15,7 +15,7 @@ from skimage.segmentation import find_boundaries
 from tqdm.auto import tqdm
 import skimage
 from scipy.optimize import curve_fit
-from wbfm.utils.external.utils_zarr import zarr_reader_folder_or_zipstore, get_unzipped_zarr_path
+from wbfm.utils.external.utils_zarr import resolve_zarr_path, zarr_reader_folder_or_zipstore, get_unzipped_zarr_path
 from wbfm.utils.general.utils_networkx import calc_bipartite_from_candidates
 from wbfm.utils.projects.project_config_classes import ModularProjectConfig
 from wbfm.utils.general.utils_filenames import get_sequential_filename, add_name_suffix
@@ -1124,7 +1124,7 @@ def zero_out_borders_using_config(project_config: ModularProjectConfig):
 
     segment_cfg = project_config.get_segmentation_config()
     old_seg_fname = segment_cfg.resolve_relative_path_from_config('output_masks')
-    old_masks = zarr_reader_folder_or_zipstore(old_seg_fname)
+    old_masks = zarr_reader_folder_or_zipstore(resolve_zarr_path(old_seg_fname))
     num_frames = old_masks.shape[0]
     do_full_erosion = segment_cfg.config['segmentation_params'].get('full_erosion', False)
 
@@ -1175,7 +1175,7 @@ def create_crop_masks_using_config(project_config: ModularProjectConfig, target_
 
     segment_cfg = project_config.get_segmentation_config()
     old_seg_fname = segment_cfg.resolve_relative_path_from_config('output_masks')
-    old_masks = zarr_reader_folder_or_zipstore(old_seg_fname)
+    old_masks = zarr_reader_folder_or_zipstore(resolve_zarr_path(old_seg_fname))
     num_frames = old_masks.shape[0]
     dz, dx, dy = (np.array(target_sz) / 2.0).astype(int)
 

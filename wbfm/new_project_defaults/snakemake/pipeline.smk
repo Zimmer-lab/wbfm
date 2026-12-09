@@ -1,6 +1,7 @@
 import logging
 import os
 import shutil
+from pathlib import Path
 
 from ruamel.yaml import YAML
 from wbfm.utils.external.utils_zarr import get_unzipped_zarr_path, get_zipped_zarr_path
@@ -143,15 +144,31 @@ def _remove_raw_masks_folder():
 reference_params = segment_config.get('reference_segmentation_params') or {}
 write_reference_tracks = (segment_config.get('segmentation_type') == 'reference_propagation'
                           and reference_params.get('write_identity_tracks', True))
+
+
+def _owned(path):
+    return Path(project_dir).resolve() in Path(path).resolve().parents
+
+
+# Step 1 writes masks and metadata together, and updates the run cache and manifest in place.
+segmentation_paths = [raw_masks_folder, raw_masks_zip, metadata_output, segmentation_cfg.absolute_self_path]
 reference_manifest = []
 if segment_config.get('segmentation_type') == 'reference_propagation':
     from wbfm.utils.segmentation.util.utils_reference_segmentation import has_reference_runs, reference_segmentation_dir
+    refdir = reference_segmentation_dir(segmentation_cfg)
+    segmentation_paths.append(refdir)
     if has_reference_runs(segment_config):
-        reference_manifest = [str(reference_segmentation_dir(segmentation_cfg) / 'segments.npz')]
+        reference_manifest = [str(refdir / 'segments.npz')]
+owns_segmentation = all(_owned(path) for path in segmentation_paths + reference_manifest)
+
 reference_outputs = []
 if write_reference_tracks:
-    reference_outputs = [os.path.join(project_dir, path) for path in
-                         (DEFAULT_IDENTITY_TRACKS_FNAME, DEFAULT_TRACKLETS_FNAME, DEFAULT_GLOBAL2TRACKLET_FNAME)]
+    track_cfg = project_config.get_tracking_config()
+    train_cfg = project_config.get_training_config()
+    reference_outputs = [track_cfg.resolve_relative_path(DEFAULT_IDENTITY_TRACKS_FNAME),
+                         train_cfg.resolve_relative_path(DEFAULT_TRACKLETS_FNAME),
+                         track_cfg.resolve_relative_path(DEFAULT_GLOBAL2TRACKLET_FNAME)]
+local_reference_outputs = [path for path in reference_outputs if _owned(path)]
 
 def _choose_tracker():
     if write_reference_tracks:
@@ -162,9 +179,11 @@ def _choose_tracker():
         return os.path.join(project_dir, "3-tracking/postprocessing/combined_3d_tracks.h5")
 
 # Both segmentation rules can produce the automatic tracks in a reference project.
-if write_reference_tracks:
+if owns_segmentation and write_reference_tracks:
     ruleorder: segmentation > combine_tracking_and_tracklets > postprocess_matches_to_tracklets
     ruleorder: alt_segmentation > combine_tracking_and_tracklets > postprocess_matches_to_tracklets
+elif local_reference_outputs:
+    ruleorder: restore_reference_tracks > combine_tracking_and_tracklets > postprocess_matches_to_tracklets
 
 # For skipping some steps, use ruleorder
 if project_data.check_segmentation():
@@ -178,14 +197,14 @@ else:
 if project_data.check_preprocessed_data():
     print("Detected completed preprocessing; allowing rules that skip preprocessing")
     ruleorder: alt_preprocessing > preprocessing
-    # Further check that metadata exists
-    if project_data.check_segmentation_metadata():
+else:
+    ruleorder: preprocessing > alt_preprocessing
+
+if owns_segmentation:
+    if project_data.check_preprocessed_data() and project_data.check_segmentation_metadata():
         ruleorder: alt_segmentation > segmentation
     else:
         ruleorder: segmentation > alt_segmentation
-else:
-    ruleorder: preprocessing > alt_preprocessing
-    ruleorder: segmentation > alt_segmentation
 
 #
 # Snakemake for overall targets (either with or without behavior)
@@ -240,31 +259,55 @@ rule alt_preprocessing:
 #
 # Segmentation
 #
-rule segmentation:
-    input:
-        cfg=project_cfg_fname,
-        files=os.path.join(project_dir, "dat/bounding_boxes.pickle")
-    output:
-        metadata=metadata_output,
-        masks=raw_masks_zip,
-        identity=reference_outputs,
-        manifest=reference_manifest
-    threads: 56
-    run:
-        _run_helper("1-segment_video", str(input.cfg))
+if owns_segmentation:
+    rule segmentation:
+        input:
+            cfg=project_cfg_fname,
+            files=os.path.join(project_dir, "dat/bounding_boxes.pickle")
+        output:
+            metadata=metadata_output,
+            masks=raw_masks_zip,
+            identity=local_reference_outputs,
+            manifest=reference_manifest
+        threads: 56
+        run:
+            _run_helper("1-segment_video", str(input.cfg))
 
-# No input version, i.e. remote preprocessing
-rule alt_segmentation:
-    input: cfg=project_cfg_fname
-    output:
-        metadata=metadata_output,
-        masks=raw_masks_zip,
-        identity=reference_outputs,
-        manifest=reference_manifest
-    threads: 56
-    run:
-        _run_helper("1-segment_video", str(input.cfg))
-    
+    # No input version, i.e. remote preprocessing
+    rule alt_segmentation:
+        input: cfg=project_cfg_fname
+        output:
+            metadata=metadata_output,
+            masks=raw_masks_zip,
+            identity=local_reference_outputs,
+            manifest=reference_manifest
+        threads: 56
+        run:
+            _run_helper("1-segment_video", str(input.cfg))
+elif local_reference_outputs:
+    if reference_manifest:
+        track_sources = [str(refdir / 'tracks_stitched.h5')]
+    else:
+        from wbfm.utils.segmentation.util.utils_reference_segmentation import reference_labels_path
+        labels = reference_labels_path(refdir / 'masks_ref_propagated')
+        if not labels.is_file():
+            labels = reference_labels_path(refdir / 'masks_ref')
+        track_sources = [str(labels), str(refdir / 'motion.npz'), str(refdir / 'mask_shifts.npz')]
+
+    rule restore_reference_tracks:
+        input:
+            cfg=project_cfg_fname,
+            masks=_raw_segmentation_masks(),
+            metadata=metadata_output,
+            manifest=reference_manifest,
+            borrowed_identity=[path for path in reference_outputs if not _owned(path)],
+            tracks=track_sources
+        output:
+            local_reference_outputs
+        run:
+            from wbfm.utils.segmentation.util.utils_reference_segmentation import restore_reference_tracks_using_config
+            restore_reference_tracks_using_config(project_config, output)
+
 
 #
 # Tracklets
@@ -307,7 +350,9 @@ rule postprocess_matches_to_tracklets:
 
 # No input version, e.g. from nwb or remote segmentation
 rule alt_build_frame_objects:
-    input: cfg=project_cfg_fname
+    input:
+        cfg=project_cfg_fname,
+        segmentation=[] if owns_segmentation else [_raw_segmentation_masks(), metadata_output]
     output:
         os.path.join(project_dir, "2-training_data/raw/frame_dat.pickle")
     threads: 56
@@ -365,7 +410,9 @@ rule barlow_tracking:
 
 # No input version, e.g. from nwb or remote segmentation
 rule alt_barlow_embedding:
-    input: cfg=project_cfg_fname
+    input:
+        cfg=project_cfg_fname,
+        metadata=[] if owns_segmentation else metadata_output
     output:
         embedding=os.path.join(project_dir, "3-tracking/barlow_tracker/worm_tracker_barlow.pickle"),
     threads: 48
@@ -380,7 +427,7 @@ rule extract_full_traces:
     input:
         cfg=project_cfg_fname,
         tracks_combined=_choose_tracker(),
-        reference_segmentation=[_raw_segmentation_masks(), metadata_output] if write_reference_tracks else [],
+        reference_segmentation=[_raw_segmentation_masks(), metadata_output] if write_reference_tracks or not owns_segmentation else [],
         manifest=reference_manifest,
     output:
         os.path.join(project_dir, "4-traces/all_matches.pickle"),

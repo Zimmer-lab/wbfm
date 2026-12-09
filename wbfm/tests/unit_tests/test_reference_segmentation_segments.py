@@ -324,6 +324,66 @@ def test_segments_end_to_end(tmp_path, fake_stardist):
     assert linked_names and all(len(g2t[n]) >= 2 for n in linked_names)
 
 
+def test_direct_step1_rerun_reuses_runs_and_replaces_only_verified_masks(tmp_path, fake_stardist, monkeypatch):
+    from pathlib import Path
+    from zipfile import ZipFile
+    import pandas as pd
+    from wbfm.tests.fixtures.synthetic_project import make_synthetic_project
+    from wbfm.utils.external.utils_zarr import zarr_reader_folder_or_zipstore
+    from wbfm.utils.projects.project_config_classes import ModularProjectConfig
+    from wbfm.utils.segmentation.util import utils_reference_segmentation as ref
+
+    sp = make_synthetic_project(tmp_path, single_channel=True, num_frames=12)
+    cfg = ModularProjectConfig(str(sp.project_config_fname))
+    prep = cfg.get_preprocessing_config()
+    prep.config['bounding_boxes_fname'] = None
+    seg = cfg.get_segmentation_config()
+    seg.config.update(segmentation_type='reference_propagation',
+                      reference_segmentation_params=dict(segment_volumes=6, segment_overlap=4, n_workers=1,
+                                                         tile_size=32, tile_stride=16, z_block=4))
+    seg.update_self_on_disk()
+    ref.segment_video_using_reference(prep, seg, cfg)
+    archive = Path(seg.resolve_relative_path_from_config('output_masks'))
+    refdir = ref.reference_segmentation_dir(seg)
+    with ZipFile(archive, 'a') as previous:
+        previous.writestr('.zattrs', '{"prior_run": true}')
+    original = archive.read_bytes()
+    seg.config['reference_segmentation_params']['segment_shared_centre'] = 'own'
+    seg.update_self_on_disk()
+
+    def unexpected_first_pass(*args, **kwargs):
+        pytest.fail('A change to shared centres should reuse both cached runs')
+    monkeypatch.setattr(ref, 'run_reference_segmentation', unexpected_first_pass)
+    verify = ZipFile.testzip
+    def reject_stitched_zip(store):
+        path = Path(store.filename)
+        if path.name == archive.name + '.partial':
+            assert path.parent != archive.parent
+            assert archive.read_bytes() == original
+            assert not (refdir / 'segments.npz').exists()
+            return '.zarray'
+        return verify(store)
+
+    with monkeypatch.context() as failed:
+        failed.setattr(ZipFile, 'testzip', reject_stitched_zip)
+        with pytest.raises(IOError, match='CRC check'):
+            ref.segment_video_using_reference(prep, seg, cfg)
+    assert archive.read_bytes() == original
+    assert Path(cfg.get_segmentation_config().resolve_relative_path_from_config('output_masks')) == archive
+    assert not (refdir / 'segments.npz').exists()
+
+    ref.segment_video_using_reference(prep, seg, cfg)
+    masks = zarr_reader_folder_or_zipstore(archive)
+    try:
+        assert 'prior_run' not in masks.attrs
+        assert masks.shape == sp.masks.shape and masks[:].any()
+    finally:
+        masks.store.close()
+    with np.load(refdir / 'segments.npz') as manifest:
+        assert manifest['shared_centre'] == 'own'
+    assert list(pd.read_csv(refdir / 'qc_runs.csv').cached) == [True, True]
+
+
 def test_segments_through_steps_1_and_4(tmp_path, fake_stardist, monkeypatch):
     """The real step-1 entry point with segment_volumes set, then step 4 and loading like the GUI."""
     from pathlib import Path

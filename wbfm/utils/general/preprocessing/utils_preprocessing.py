@@ -545,7 +545,7 @@ class PreprocessingSettings(RawFluorescenceData):
         green_dat = self.open_raw_data_as_4d_dask(red_not_green=False)
         num_frames = red_dat.shape[0]
 
-        tspan = np.arange(10, num_frames, 50, dtype=int)
+        tspan = np.arange(min(10, num_frames - 1), num_frames, 50, dtype=int)
 
         # Max project across z
         red_vol_subset = np.array(np.max(red_dat[tspan], axis=1))
