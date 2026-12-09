@@ -98,7 +98,8 @@ def match_segmentation_and_tracks_using_config(project_data: ProjectData,
                                                       project_data, DEBUG=DEBUG)
 
     relative_fname = traces_cfg.config['all_matches']
-    project_cfg.pickle_data_in_local_project(all_matches, relative_fname)
+    temporary = project_cfg.pickle_data_in_local_project(all_matches, relative_fname + '.partial.pickle')
+    Path(temporary).replace(project_cfg.resolve_relative_path(relative_fname))
 
 
 def _check_reference_step1(project_data):
@@ -120,7 +121,7 @@ def _check_reference_step1(project_data):
 
 def extract_traces_using_config(project_data: ProjectData,
                                 name_mode='neuron',
-                                DEBUG=False):
+                                DEBUG=False, green_output=None):
     """
     Final step that loops through original data and extracts traces using labeled masks
 
@@ -166,7 +167,7 @@ def extract_traces_using_config(project_data: ProjectData,
         traces_cfg.config['traces'].pop('subtracted_offsets', None)
     final_neuron_names = get_names_from_df(df_red)
 
-    _save_traces_as_hdf_and_update_configs(final_neuron_names, df_green, df_red, traces_cfg)
+    _save_traces_as_hdf_and_update_configs(final_neuron_names, df_green, df_red, traces_cfg, green_output)
     if qc:
         pd.DataFrame(qc).to_csv(Path(traces_cfg.absolute_subfolder) / 'qc_blend.csv', index=False)
         project_cfg.logger.info(f"Trace QC: {qc[0]['placement']} / {qc[0]['voxels']}, "
@@ -350,9 +351,10 @@ def _mark_raw_traces_complete(path):
 
 def _write_paper_traces(project_cfg, **project_kwargs):
     traces_cfg = project_cfg.get_traces_config()
+    project_kwargs.update(allow_hybrid_loading=False, require_step4_traces=True)
+    project_data = ProjectData.load_final_project_data(project_cfg, **project_kwargs)
     _remove_published_paper_traces(traces_cfg)
     try:
-        project_data = ProjectData.load_final_project_data(project_cfg, **project_kwargs)
         calc_paper_traces_using_config(project_data)
     except Exception:
         _remove_published_paper_traces(traces_cfg)
@@ -384,7 +386,12 @@ def full_step_4_make_traces_from_config(project_cfg, allow_only_global_tracker=F
     os.environ["BLOSC_NOLOCK"] = "1"
     os.environ["BLOSC_NTHREADS"] = "1"
     with safe_cd(project_dir):
-        marker = Path(project_cfg.get_traces_config().absolute_subfolder) / 'raw_traces_complete.npz'
+        traces_cfg = project_cfg.get_traces_config()
+        marker = Path(traces_cfg.absolute_subfolder) / 'raw_traces_complete.npz'
+        # The traces target requires green. Publish it last so any interruption schedules raw extraction.
+        green = Path(traces_cfg.resolve_relative_path('4-traces/green_traces.h5'))
+        pending_green = green.with_suffix('.partial.h5')
+        green.unlink(missing_ok=True)
         # Distinguish an interrupted extraction with old raw HDFs from a complete, pre-marker project.
         partial = marker.with_suffix('.partial.npz')
         if marker.exists():
@@ -410,9 +417,10 @@ def full_step_4_make_traces_from_config(project_cfg, allow_only_global_tracker=F
 
         # Reads masks from disk, and writes traces
         project_data = ProjectData.load_final_project_data(project_cfg, **project_kwargs)
-        extract_traces_using_config(project_data, name_mode='neuron', DEBUG=DEBUG)
+        extract_traces_using_config(project_data, name_mode='neuron', DEBUG=DEBUG, green_output=pending_green)
 
         _mark_raw_traces_complete(marker)
+        pending_green.replace(green)
         project_cfg.logger.info("raw traces complete")
         if not make_paper_traces:
             try:

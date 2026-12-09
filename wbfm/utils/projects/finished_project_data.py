@@ -72,6 +72,23 @@ PAPER_TRACE_FILENAMES = ('paper_traces.h5', 'paper_traces_red.h5', 'paper_traces
                         'paper_traces_no_interpolation.h5')
 
 
+def read_step4_traces(path, channel):
+    """Read the configured raw measurements before any single-channel or NWB fallback."""
+    try:
+        table = pd.read_hdf(path)
+        if not isinstance(table, pd.DataFrame):
+            raise ValueError("expected a DataFrame")
+        if len(table.columns):
+            columns = table.columns
+            if (columns.nlevels != 2 or not columns.is_unique or
+                    any((name, 'intensity_image') not in columns for name in columns.unique(level=0))):
+                raise ValueError("expected one intensity measurement per neuron")
+        return table
+    except Exception as exc:
+        raise ValueError(f"Cannot read step-4 {channel} raw traces at {path}. "
+                         f"Finish raw extraction before rebuilding paper traces. {exc}") from exc
+
+
 def _nwb_segmentation_to_tzxy(dat, lazy: bool) -> da.Array:
     """NWB segmentation (TXYZ, possibly with trailing singleton axes) to a dask array in TZXY, one chunk per volume.
 
@@ -638,7 +655,7 @@ class ProjectData:
                                 to_load_frames=False,
                                 to_load_segmentation_metadata=False,
                                 initialization_kwargs=None,
-                                verbose=1):
+                                verbose=1, require_step4_traces=False):
         """Load all data (Dataframes, etc.) from disk using filenames defined in config files"""
         # Initialize object in order to use cached properties
         if initialization_kwargs is None:
@@ -653,8 +670,8 @@ class ProjectData:
 
         red_dat_fname = preprocessing_settings.get_path_to_preprocessed_data(red_not_green=True)
         green_dat_fname = preprocessing_settings.get_path_to_preprocessed_data(red_not_green=False)
-        red_traces_fname = traces_cfg.resolve_relative_path(traces_cfg.config['traces']['red'])
-        green_traces_fname = traces_cfg.resolve_relative_path(traces_cfg.config['traces']['green'])
+        red_traces_fname = traces_cfg.resolve_relative_path(traces_cfg.config['traces'].get('red'))
+        green_traces_fname = traces_cfg.resolve_relative_path(traces_cfg.config['traces'].get('green'))
 
         # df_training_tracklets_fname = train_cfg.resolve_relative_path_from_config('df_training_3d_tracks')
         # reindexed_masks_training_fname = train_cfg.resolve_relative_path_from_config('reindexed_masks')
@@ -686,8 +703,15 @@ class ProjectData:
                     ex.submit(obj.load_segmentation_related_properties)
                 red_data = ex.submit(read_if_exists, red_dat_fname, zarr_reader_folder_or_zipstore).result()
                 green_data = ex.submit(read_if_exists, green_dat_fname, zarr_reader_folder_or_zipstore).result()
-                red_traces = ex.submit(read_if_exists, red_traces_fname).result()
-                green_traces = ex.submit(read_if_exists, green_traces_fname).result()
+                if require_step4_traces:
+                    red_traces = read_step4_traces(red_traces_fname, 'red')
+                    green_traces = read_step4_traces(green_traces_fname, 'green')
+                    if not red_traces.index.equals(green_traces.index):
+                        raise ValueError(f"Different volume indices in step-4 raw traces at "
+                                         f"{red_traces_fname} and {green_traces_fname}")
+                else:
+                    red_traces = ex.submit(read_if_exists, red_traces_fname).result()
+                    green_traces = ex.submit(read_if_exists, green_traces_fname).result()
                 raw_segmentation = ex.submit(read_if_exists, seg_fname_raw, zarr_reader_folder_or_zipstore).result()
                 segmentation = ex.submit(read_if_exists, seg_fname, zarr_reader_folder_or_zipstore).result()
 

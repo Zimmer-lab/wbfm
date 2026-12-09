@@ -38,4 +38,4 @@ def cfg(project_path, DEBUG):
 def main(_config, _run):
     sacred.commands.print_config(_run)
 
-    finish_step_4_paper_traces(_config['cfg'], allow_hybrid_loading=True, verbose=0)
+    finish_step_4_paper_traces(_config['cfg'], verbose=0)

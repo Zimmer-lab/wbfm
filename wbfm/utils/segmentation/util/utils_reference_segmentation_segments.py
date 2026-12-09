@@ -1023,9 +1023,46 @@ def check_cached_run(seg_dir, prov: dict):
         logging.info(f"Reusing {seg_dir} (same settings; code {old.get('code')}, now {prov['code']})")
 
 
+def _validate_first_pass(folder, start, end, carry, link_reid, rescue_prob):
+    """Check first-pass inputs to stitching without materializing dense flow fields or reference movies."""
+    from zipfile import ZipFile
+
+    labels = load_reference_labels(folder / 'masks_ref')
+    if labels.ndim != 3 or labels.dtype.kind not in 'iu':
+        raise ValueError(f"Invalid reference labels in {folder}")
+    _validate_run_placement(folder, labels.shape, start, end, first_pass=True)
+    with pd.HDFStore(folder / 'tracks.h5', mode='r') as store:
+        key, = store.keys()
+        if not isinstance(store.select(key, start=0, stop=1), pd.DataFrame):
+            raise ValueError(f"Invalid tracks table in {folder}")
+    if link_reid or rescue_prob:
+        reference = np.load(folder / 'ref_mean.npy', mmap_mode='r')
+        if reference.shape != labels.shape:
+            raise ValueError(f"Invalid reference volume in {folder}")
+    if carry:
+        with ZipFile(folder / 'flow.npz') as flow:
+            for name in ('window_flows', 'slab_flows', 'slabs', 'step', 'window', 'window_starts'):
+                _member_header(flow, name)
+            if flow.testzip() is not None:
+                raise ValueError(f"Corrupt carry flow in {folder}")
+        with ZipFile(folder / 'mask_shifts.npz') as shifts:
+            _member_header(shifts, 'centroids')
+        with ZipFile(folder / 'motion.npz') as motion:
+            for name in ('end', 'global_offsets', 'z_shifts', 'centers', 'active', 'quality', 'residual'):
+                _member_header(motion, name)
+        if rescue_prob and (folder / 'candidates.npz').exists():
+            with np.load(folder / 'candidates.npz') as candidates:
+                if float(candidates['prob_thresh']) == rescue_prob:
+                    for key in ('labels', 'label', 'prob'):
+                        candidates[key]
+
+
 def plan_reference_runs(video_fname, start, end, out_dir, segment_volumes, overlap, link_volumes,
                         carry_runs, link_reid, rescue_prob, kwargs):
     """Check all run boundaries and cache signatures before changing any previous run."""
+    from zipfile import BadZipFile
+    from zlib import error as ZlibError
+    from tables import HDF5ExtError
     bounds = segment_bounds(start, end, segment_volumes, overlap)
     for previous, current in zip(bounds, bounds[1:]):
         available = previous[3] - current[2]
@@ -1050,6 +1087,10 @@ def plan_reference_runs(video_fname, start, end, out_dir, segment_volumes, overl
         if reusable:
             try:
                 check_cached_run(d, prov)
+                try:
+                    _validate_first_pass(d, ra, rb, carry_runs, link_reid, rescue_prob)
+                except (OSError, EOFError, ValueError, KeyError, TypeError, IndexError, BadZipFile, ZlibError, HDF5ExtError) as exc:
+                    raise _StaleInput(f"Unreadable first-pass products in {d}: {exc}") from exc
             except _StaleInput as exc:
                 logging.info(f"Recomputing segment {k}: {exc}")
                 reusable = False
@@ -1159,7 +1200,7 @@ def run_reference_segmentation_in_segments(video_fname: str, start: int, end: in
     (out_dir / 'segments.npz').unlink(missing_ok=True)
     if jobs:
         for job in jobs:
-            for derived in ('run_params.json', 'candidates.npz'):
+            for derived in ('run_params.json', 'candidates.npz', 'tracks.h5'):
                 (Path(job['folder']) / derived).unlink(missing_ok=True)
         compute_first_passes(jobs, parallel, workers, logger)
 
@@ -1376,9 +1417,9 @@ def _member_header(archive, name):
         return _npy_header(stream, member.file_size)
 
 
-def _validate_run_placement(folder, spatial_shape, start, end):
+def _validate_run_placement(folder, spatial_shape, start, end, first_pass=False):
     from zipfile import ZipFile
-    shapes = reference_labels_path(folder / 'masks_ref_shared')
+    shapes = reference_labels_path(folder / ('masks_ref' if first_pass else 'masks_ref_shared'))
     if shapes.suffix == '.npy':
         with shapes.open('rb') as stream:
             shape, dtype = _npy_header(stream, shapes.stat().st_size)
@@ -1390,6 +1431,8 @@ def _validate_run_placement(folder, spatial_shape, start, end):
 
     with ZipFile(folder / 'motion.npz') as motion, motion.open('start.npy') as stream:
         shape, dtype = _npy_header(stream, motion.getinfo('start.npy').file_size)
+        if first_pass and motion.testzip() is not None:
+            raise ValueError(f"Corrupt motion in {folder}")
         if shape != () or dtype.kind not in 'iu' or np.frombuffer(stream.read(), dtype=dtype).item() != start:
             raise ValueError(f"Invalid motion start in {folder}")
     with ZipFile(folder / 'mask_shifts.npz') as shifts:
@@ -1397,8 +1440,13 @@ def _validate_run_placement(folder, spatial_shape, start, end):
         if len(labels) != 1 or dtype.kind not in 'iu':
             raise ValueError(f"Invalid mask labels in {folder}")
         time_masks = (end - start, labels[0])
-        for key, expected, kinds in [('shifts', (*time_masks, 2), 'fiu'), ('ok', time_masks, 'b'),
-                                     ('overlap', time_masks, 'b'), ('shifts_z', time_masks, 'fiu')]:
+        fields = [('shifts', (*time_masks, 2), 'fiu'), ('ok', time_masks, 'b'),
+                  ('overlap', time_masks, 'b'), ('shifts_z', time_masks, 'fiu')]
+        if first_pass:
+            fields.append(('quality', time_masks, 'fiu'))
+            if shifts.testzip() is not None:
+                raise ValueError(f"Corrupt mask shifts in {folder}")
+        for key, expected, kinds in fields:
             if key == 'shifts_z' and 'shifts_z.npy' not in shifts.namelist():
                 continue
             shape, dtype = _member_header(shifts, key)

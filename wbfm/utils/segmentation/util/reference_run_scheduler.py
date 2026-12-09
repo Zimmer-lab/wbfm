@@ -2,10 +2,12 @@
 import json
 import logging
 import os
+import signal
 import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import contextmanager, suppress
 from numbers import Integral
 from pathlib import Path
 
@@ -30,9 +32,19 @@ def first_pass_plan(count, length, shape, params, requested, budget, memory):
     slabs = max(1, params.get('flow_slabs', 6) or 0) if params.get('motion_model') == 'flow' else 1
     field = length * slabs * 2 * y * x * 2
     # Runtime/model, fields and their temporary copies, and float32 volumes in each reference-chunk worker.
-    estimate = 4 * 1024**3 + 4 * field + (workers * 16 + 12) * z * y * x * 4
-    if not isinstance(requested, Integral):
-        parallel = max(1, min(count, budget // workers, int(0.85 * memory) // estimate))
+    volume_bytes = z * y * x * 4
+    fixed = 4 * 1024**3 + 4 * field + 12 * volume_bytes
+    per_worker = 16 * volume_bytes
+    available = int(0.85 * memory)
+    automatic = not isinstance(requested, Integral)
+    if automatic:
+        workers = max(1, min(workers, (available - fixed) // per_worker))
+    estimate = fixed + workers * per_worker
+    if automatic:
+        if estimate > available:
+            logging.warning(f"One first-pass worker exceeds the memory budget "
+                            f"({estimate / 1024**3:.1f} vs {available / 1024**3:.1f} GiB); running one run at a time")
+        parallel = max(1, min(count, budget // workers, available // estimate))
     return parallel, workers, estimate
 
 
@@ -58,25 +70,75 @@ def _json_argument(value):
     raise TypeError(f"Unsupported first-pass setting {value!r}")
 
 
+def _thread_environment(workers):
+    limits = {}
+    for key in ('OMP_NUM_THREADS', 'OPENBLAS_NUM_THREADS', 'MKL_NUM_THREADS', 'TF_NUM_INTRAOP_THREADS'):
+        current = os.environ.get(key, '').split(',')[0]
+        limits[key] = str(min(int(current), workers) if current.isdigit() and int(current) > 0 else workers)
+    return dict(limits, TF_NUM_INTEROP_THREADS='1')
+
+
+@contextmanager
+def limit_native_threads(workers):
+    """Limit loaded native libraries and pass the same budget to newly spawned workers."""
+    from threadpoolctl import threadpool_info, threadpool_limits
+
+    env = _thread_environment(workers)
+    old = {key: os.environ.get(key) for key in env}
+    pools = {p['prefix']: min(p['num_threads'], workers) for p in threadpool_info()}
+    os.environ.update(env)
+    try:
+        with threadpool_limits(limits=pools):
+            yield
+    finally:
+        for key, value in old.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+
 def _isolated_run(job, logger):
     # A fresh interpreter per run keeps TensorFlow out of forked processes and releases its model between runs.
-    env = os.environ.copy()
-    # The controller can be running from an editable checkout or a project-local import path.
+    env = dict(os.environ, **_thread_environment(job['workers']))
     env['PYTHONPATH'] = os.pathsep.join(os.path.abspath(path) for path in sys.path)
-    for key in ('OMP_NUM_THREADS', 'OPENBLAS_NUM_THREADS', 'MKL_NUM_THREADS', 'TF_NUM_INTRAOP_THREADS'):
-        limit = env.get(key, '').split(',')[0]
-        env[key] = str(min(int(limit), job['workers']) if limit.isdigit() and int(limit) > 0 else job['workers'])
-    env['TF_NUM_INTEROP_THREADS'] = '1'
+    payload = json.dumps(job, default=_json_argument)
     with subprocess.Popen([sys.executable, '-u', '-m', __name__], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                          stderr=subprocess.STDOUT, text=True, errors='replace', env=env) as proc:
-        proc.stdin.write(json.dumps(job, default=_json_argument))
-        proc.stdin.close()
-        for line in proc.stdout:
-            line = line.rstrip()
-            if line:
-                logger.info(f"{job['name']}: {line}")
-        if proc.wait():
-            raise RuntimeError(f"{job['name']} exited with status {proc.returncode}; see the preceding run log")
+                          stderr=subprocess.STDOUT, text=True, errors='replace', env=env,
+                          start_new_session=os.name == 'posix') as proc:
+        def drain_log():
+            for line in proc.stdout:
+                line = line.rstrip()
+                if line:
+                    logger.info(f"{job['name']}: {line}")
+
+        with ThreadPoolExecutor(1) as reader:
+            log = reader.submit(drain_log)
+            try:
+                with proc.stdin:
+                    proc.stdin.write(payload)
+                if proc.wait():
+                    raise RuntimeError(f"{job['name']} exited with status {proc.returncode}; see the preceding run log")
+            except BaseException:
+                # A dead run's pool can still hold stdout open. Stop it before joining the log reader.
+                if os.name == 'posix':
+                    with suppress(ProcessLookupError):
+                        os.killpg(proc.pid, signal.SIGKILL)
+                else:
+                    # Windows retains the creating parent's pid on orphaned processes.
+                    import psutil
+                    children = {}
+                    for child in psutil.process_iter(['ppid']):
+                        children.setdefault(child.info['ppid'], []).append(child)
+                    proc.kill()
+                    pending = children.get(proc.pid, [])
+                    while pending:
+                        child = pending.pop()
+                        with suppress(psutil.NoSuchProcess):
+                            child.kill()
+                        pending.extend(children.pop(child.pid, []))
+                raise
+            log.result()
 
 
 def compute_first_passes(jobs, parallel, workers, logger):
@@ -98,7 +160,8 @@ def compute_first_passes(jobs, parallel, workers, logger):
         begin = time.monotonic()
         try:
             if parallel == 1:
-                compute_run(job, logger)
+                with limit_native_threads(workers):
+                    compute_run(job, logger)
             else:
                 _isolated_run(job, logger)
         except Exception as exc:

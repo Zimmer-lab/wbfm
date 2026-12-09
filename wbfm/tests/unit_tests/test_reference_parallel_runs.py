@@ -1,5 +1,6 @@
 """First-pass scheduling, independent of the installed StarDist weights."""
 import json
+import os
 from pathlib import Path
 
 import numpy as np
@@ -123,8 +124,11 @@ def test_failed_run_keeps_successful_signature(tmp_path, monkeypatch):
             raise ValueError('bad volume')
         folder = Path(job['folder'])
         folder.mkdir(exist_ok=True)
-        for file in ('masks_ref.npy', 'motion.npz', 'mask_shifts.npz', 'tracks.h5'):
-            (folder / file).touch()
+        from wbfm.tests.unit_tests.test_reference_segmentation_subpixel import _write_run
+        mask = np.ones((1, 4, 4), dtype=np.uint16)
+        _write_run(folder, mask, np.zeros((job['provenance']['end'], 1, 2)))
+        np.save(folder / 'masks_ref.npy', mask)
+        pd.DataFrame(index=range(job['n_total'])).to_hdf(folder / 'tracks.h5', key='df')
         from wbfm.utils.segmentation.util.utils_reference_segmentation_segments import write_run_provenance
         write_run_provenance(folder, job['provenance'])
         completed.append(folder)
@@ -140,3 +144,53 @@ def test_failed_run_keeps_successful_signature(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match=r'run 2/2 .*bad volume'):
         run_reference_segmentation_in_segments(str(movie), 0, 8, out, **opts)
     assert completed == [out / 'segment_00']
+
+
+def test_auto_reduces_workers_to_fit_memory(caplog):
+    args = (3, 300, (22, 650, 900), {'motion_model': 'flow'}, 'auto', 12)
+    memory = 26 * 1024**3
+    runs, workers, size = scheduler.first_pass_plan(*args, memory)
+    assert runs == 1 and 1 <= workers < 4 and size <= 0.85 * memory
+    assert scheduler.first_pass_plan(*args, 1024**3)[:2] == (1, 1)
+    assert 'exceeds' in caplog.text
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='uses SIGKILL to simulate an OOM kill')
+def test_failed_run_with_inherited_stdout(tmp_path, monkeypatch):
+    import logging
+    import subprocess
+    import sys
+    import time
+    import psutil
+
+    # A finite timeout also lets the old implementation fail without hanging pytest.
+    pidfile = tmp_path / 'grandchild.pid'
+    child = ("import os, signal, subprocess, sys\n"
+             "sys.stdin.read()\n"
+             "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(8)'])\n"
+             f"open({str(pidfile)!r}, 'w').write(str(p.pid))\n"
+             "print('last log line', flush=True)\n"
+             "os.kill(os.getpid(), signal.SIGKILL)")
+    popen = subprocess.Popen
+    monkeypatch.setattr(subprocess, 'Popen', lambda args, **kw: popen([sys.executable, '-c', child], **kw))
+    started = time.monotonic()
+    with pytest.raises(RuntimeError, match='exited with status'):
+        scheduler._isolated_run({'name': 'failed run', 'workers': 1}, logging.getLogger(__name__))
+    assert time.monotonic() - started < 5
+    pid = int(pidfile.read_text())
+    assert not psutil.pid_exists(pid) or psutil.Process(pid).status() == psutil.STATUS_ZOMBIE
+
+
+def test_sequential_first_pass_limits_native_threads(monkeypatch):
+    import logging
+    from threadpoolctl import threadpool_info
+
+    monkeypatch.setenv('OMP_NUM_THREADS', '4')
+    def check(job, logger):
+        assert job['workers'] == 1
+        assert os.environ['OMP_NUM_THREADS'] == '1'
+        assert all(pool['num_threads'] == 1 for pool in threadpool_info())
+    monkeypatch.setattr(scheduler, 'compute_run', check)
+    scheduler.compute_first_passes([dict(name='run', folder='.', provenance=dict(start=0, end=3))],
+                                   1, 1, logging.getLogger(__name__))
+    assert os.environ['OMP_NUM_THREADS'] == '4'

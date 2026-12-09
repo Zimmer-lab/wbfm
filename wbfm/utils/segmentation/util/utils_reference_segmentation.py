@@ -1612,6 +1612,20 @@ def check_removed_params(params: dict):
             raise ValueError(f"{key} must be a YAML boolean (true or false), got {v!r}")
 
 
+def reference_preprocessed_paths(project_cfg):
+    """On-disk stores step 1 needs, including the other channel's alias on a single-channel project."""
+    prep = project_cfg.get_preprocessing_class()
+    paths = {}
+    for color in ('red', 'green'):
+        fname = prep.get_path_to_preprocessed_data(red_not_green=color == 'red')
+        paths[color] = Path(project_cfg.project_dir) / fname if fname else None
+    if project_cfg.is_single_channel:
+        for color, other in [('red', 'green'), ('green', 'red')]:
+            if paths[color] is None or not paths[color].exists():
+                paths[color] = paths[other]
+    return paths
+
+
 def preflight_reference_segmentation(segment_cfg, project_cfg, debug=False):
     """Validate the step 1/4 contract before preparing any output. Read at most three reference volumes."""
     from difflib import get_close_matches
@@ -1700,17 +1714,9 @@ def preflight_reference_segmentation(segment_cfg, project_cfg, debug=False):
                              "segment_and_track_on_green_channel / segment_on_green. Turn one off.")
         raise NotImplementedError("sum_red_and_green_channels is not supported for reference_propagation in this version")
 
-    preprocessing = project_cfg.get_preprocessing_class()
     channel = 'green' if green else 'red'
     channels = {}
-    paths = {}
-    for color in ('red', 'green'):
-        fname = preprocessing.get_path_to_preprocessed_data(red_not_green=color == 'red')
-        paths[color] = Path(project_cfg.project_dir) / fname if fname else None
-    if project_cfg.is_single_channel:
-        other = 'red' if green else 'green'
-        if paths[channel] is None or not paths[channel].exists():
-            paths[channel] = paths[other]
+    paths = reference_preprocessed_paths(project_cfg)
     for color in ((channel,) if project_cfg.is_single_channel else ('red', 'green')):
         path = paths[color]
         if path is None or not path.exists():
@@ -1927,10 +1933,7 @@ def segment_video_using_reference(preprocessing_cfg, segment_cfg, project_cfg, c
     run_kw['logger'] = project_cfg.logger
     manifest_name = 'segments.pending.npz'
     segment_volumes = params.get('segment_volumes', DEFAULT_SEGMENT_VOLUMES)
-    out_dir.mkdir(parents=True, exist_ok=True)
     incomplete = out_dir / STEP1_INCOMPLETE
-    if not segment_volumes:
-        incomplete.touch()
     with _reference_mask_output(segment_cfg, mask_zip) as abs_mask_fname:
         run_kw['masks_out_fname'] = abs_mask_fname
         if segment_volumes:
@@ -1964,7 +1967,17 @@ def segment_video_using_reference(preprocessing_cfg, segment_cfg, project_cfg, c
                                                    **run_kw)
         else:
             run_kw['tracks_out_fname'] = tracks_fname or out_dir / 'tracks_propagated.h5'
-            run_reference_segmentation(video_fname, 0, num_frames, out_dir, n_total=num_frames, **run_kw)
+            from wbfm.utils.general.compute_resources import usable_cpus
+            from wbfm.utils.segmentation.util.reference_run_scheduler import limit_native_threads
+            cpus = usable_cpus()
+            workers = min(run_kw['n_workers'], cpus, cpus if cpu_limit is None else cpu_limit)
+            if workers < 1:
+                raise ValueError("The allocated CPU count must be positive")
+            run_kw['n_workers'] = workers
+            with limit_native_threads(workers):
+                out_dir.mkdir(parents=True, exist_ok=True)
+                incomplete.touch()
+                run_reference_segmentation(video_fname, 0, num_frames, out_dir, n_total=num_frames, **run_kw)
         # Metadata exactly as for the 3d segmentation (on the red channel)
         red_fname = video_fname if project_cfg.is_single_channel else \
             project_cfg.get_preprocessing_class().get_path_to_preprocessed_data(red_not_green=True)

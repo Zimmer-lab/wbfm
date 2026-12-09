@@ -60,7 +60,8 @@ def test_reference_traces_dag(tmp_path, monkeypatch, identity_tracks, single_ref
     assert snakemake.snakemake(str(snake_dir / 'pipeline.smk'), targets=['traces'], cores=1,
                                dryrun=True, log_handler=[record])
     assert 'extract_full_traces' in jobs
-    assert {'segmentation', 'alt_segmentation'}.intersection(jobs)
+    assert 'alt_segmentation' in jobs
+    assert 'alt_preprocessing' not in jobs and 'preprocessing' not in jobs
     legacy = {'match_frame_pairs', 'postprocess_matches_to_tracklets', 'combine_tracking_and_tracklets', 'tracking'}
     assert legacy.intersection(jobs) == (set() if identity_tracks else legacy)
 
@@ -147,8 +148,8 @@ def test_borrowed_segmentation_is_only_an_input(tmp_path, monkeypatch, storage, 
         assert all(Path(path).is_file() for path in jobs['restore_reference_tracks']['output'])
 
 
-@pytest.mark.parametrize('rule', ['segmentation', 'alt_segmentation', 'extract_full_traces'])
-def test_scheduled_recovery_checks_before_output_removal(tmp_path, monkeypatch, rule):
+@pytest.mark.parametrize('rule', ['segmentation', 'alt_segmentation', 'extract_full_traces', 'missing_preprocessing'])
+def test_scheduled_recovery_checks_before_output_removal(tmp_path, monkeypatch, caplog, rule):
     import pickle
     import pandas as pd
     from wbfm.tests.unit_tests.test_reference_segmentation_subpixel import _two_runs
@@ -195,6 +196,19 @@ def test_scheduled_recovery_checks_before_output_removal(tmp_path, monkeypatch, 
     defaults = Path(utils_hardcoded.__file__).parents[1] / 'projects' / 'wbfm_config.yaml'
     monkeypatch.setattr(utils_hardcoded, 'load_hardcoded_neural_network_paths', lambda: YAML().load(defaults))
     messages = []
+    if rule == 'missing_preprocessing':
+        import sys
+        from unittest.mock import Mock
+        shutil.rmtree(video)
+        (sp.project_dir / 'dat/bounding_boxes.pickle').unlink()
+        preprocessing = Mock()
+        preprocessing.ex.run.side_effect = RuntimeError('preprocessing started')
+        monkeypatch.setitem(sys.modules, 'wbfm.scripts.0b-preprocess_working_copy_of_data', preprocessing)
+        assert not snakemake.snakemake(str(snake_dir / 'pipeline.smk'), targets=['segmentation'],
+                                       forcerun=['segmentation'], cores=1, force_use_threads=True)
+        preprocessing.ex.run.assert_called_once()
+        assert 'Skipping reference run cache check' in caplog.text
+        return
     assert not snakemake.snakemake(str(snake_dir / 'pipeline.smk'), targets=[rule], forcerun=[rule],
                                    cores=1, force_use_threads=True, log_handler=[messages.append])
     assert all(p.is_file() and p.read_bytes() == data for p, data in originals.items())

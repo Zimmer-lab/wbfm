@@ -105,6 +105,21 @@ def test_carried_mask_needs_axial_evidence_at_its_own_location(tmp_path):
     np.testing.assert_equal(result['ok'][:, 0], [False, True])
 
 
+def _write_empty_first_pass(folder, start, end, total):
+    import pandas as pd
+    folder.mkdir(parents=True)
+    mask = np.zeros((3, 5, 5), np.uint16)
+    np.savez_compressed(folder / 'masks_ref.npz', labels=mask)
+    np.save(folder / 'ref_mean.npy', np.zeros(mask.shape))
+    gate = np.zeros((end - start, 0), bool)
+    np.savez(folder / 'mask_shifts.npz', labels=np.array([], int), shifts=np.zeros((*gate.shape, 2)),
+             centroids=np.zeros((0, 2)), ok=gate, overlap=gate, quality=gate.astype(float))
+    np.savez(folder / 'motion.npz', start=start, end=end, global_offsets=[], z_shifts=[], centers=[], active=[],
+             quality=[], residual=[])
+    np.savez(folder / 'flow.npz', window_flows=[], slab_flows=[], slabs=[], step=4, window=1, window_starts=[0])
+    pd.DataFrame(index=range(total)).to_hdf(folder / 'tracks.h5', key='df')
+
+
 def test_cached_segment_rescue_reuses_the_configured_stardist_model(tmp_path, monkeypatch):
     from wbfm.utils.segmentation.util import utils_pipeline, utils_reference_segmentation_segments as segments
     store = tmp_path / 'video'
@@ -113,14 +128,7 @@ def test_cached_segment_rescue_reuses_the_configured_stardist_model(tmp_path, mo
     kw = dict(stardist_model_name='custom')
     for k, (start, end) in enumerate([(0, 7), (4, 8)]):
         d = out / f'segment_{k:02d}'
-        d.mkdir(parents=True)
-        np.save(d / 'masks_ref.npy', np.zeros((3, 5, 5), np.uint16))
-        np.save(d / 'ref_mean.npy', np.zeros((3, 5, 5)))
-        np.savez(d / 'mask_shifts.npz', labels=np.array([], int), shifts=np.zeros((end-start, 0, 2)),
-                 ok=np.zeros((end-start, 0), bool))
-        np.savez(d / 'motion.npz', start=start)
-        np.savez(d / 'flow.npz')
-        (d / 'tracks.h5').touch()
+        _write_empty_first_pass(d, start, end, 8)
         np.savez(d / 'candidates.npz', prob_thresh=.2)
         segments.write_run_provenance(d, segments.run_provenance(str(store), start, end, kw))
     class ModelRequested(Exception):
@@ -234,7 +242,8 @@ def test_stitch_empty_runs_and_recompute_after_input_replacement(tmp_path, monke
         mask = np.zeros((1, 2, 2), np.uint16)
         np.save(folder / 'masks_ref.npy', mask)
         np.savez(folder / 'mask_shifts.npz', labels=np.zeros(0, int), ok=np.zeros((end - start, 0), bool),
-                 shifts=np.zeros((end - start, 0, 2)))
+                 shifts=np.zeros((end - start, 0, 2)), overlap=np.zeros((end - start, 0), bool),
+                 quality=np.zeros((end - start, 0)))
         np.savez(folder / 'motion.npz', start=start)
         pd.DataFrame(index=range(end - start)).to_hdf(kwargs['tracks_out_fname'], key='df_with_missing')
 
@@ -269,7 +278,7 @@ def test_stitch_empty_runs_and_recompute_after_input_replacement(tmp_path, monke
     movie[5] = 3
     stitch()
     assert calls == first_build + [(4, 8)] + first_build
-    (args[-1] / 'segment_00' / 'mask_shifts.npz').unlink()
+    (args[-1] / 'segment_00' / 'mask_shifts.npz').write_bytes(b'truncated')
     (args[-1] / 'segment_01' / 'run_params.json').write_text('{')
     stitch()
     assert calls == first_build + [(4, 8)] + first_build * 2
@@ -1046,3 +1055,22 @@ def test_removed_params_are_refused():
                 dict(segment_link_gated=False), dict(segment_blend_traces=False)):
         with pytest.raises(ValueError, match=next(iter(bad))):
             check_removed_params(bad)
+
+
+@pytest.mark.parametrize('product', ['motion.npz', 'mask_shifts.npz', 'tracks.h5', 'masks_ref.npz',
+                                     'flow.npz', 'ref_mean.npy'])
+def test_reuse_plan_recomputes_damaged_first_pass(tmp_path, product):
+    import zarr
+    from wbfm.utils.segmentation.util.utils_reference_segmentation_segments import (
+        plan_reference_runs, run_provenance, write_run_provenance)
+    movie = str(tmp_path / 'movie.zarr')
+    zarr.save(movie, np.ones((4, 1, 2, 2), np.uint16))
+    folder = tmp_path / 'segment_00'
+    _write_empty_first_pass(folder, 0, 4, 4)
+    carry = product == 'flow.npz'
+    reid = product == 'ref_mean.npy'
+    write_run_provenance(folder, run_provenance(movie, 0, 4, {}))
+    args = (movie, 0, 4, tmp_path, 4, 3, 3, carry, reid, None, {})
+    assert plan_reference_runs(*args)[1][0][2]
+    (folder / product).write_bytes(b'truncated')
+    assert not plan_reference_runs(*args)[1][0][2]

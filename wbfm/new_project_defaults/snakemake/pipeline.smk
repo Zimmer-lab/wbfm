@@ -135,19 +135,23 @@ def _remove_raw_masks_folder():
 # Note that this is needed instead of ruleorder because the output files are different
 # https://stackoverflow.com/questions/40510347/can-snakemake-avoid-ambiguity-when-two-different-rule-paths-can-generate-a-given
 reference_params = segment_config.get('reference_segmentation_params') or {}
-write_reference_tracks = (segment_config.get('segmentation_type') == 'reference_propagation'
-                          and reference_params.get('write_identity_tracks', True))
+reference_project = segment_config.get('segmentation_type') == 'reference_propagation'
+write_reference_tracks = reference_project and reference_params.get('write_identity_tracks', True)
 
 
 # Step 1 writes masks and metadata together, and updates the run cache and manifest in place.
 segmentation_paths = [raw_masks_folder, raw_masks_zip, metadata_output, segmentation_cfg.absolute_self_path]
 reference_manifest = []
-if segment_config.get('segmentation_type') == 'reference_propagation':
-    from wbfm.utils.segmentation.util.utils_reference_segmentation import has_reference_runs, reference_segmentation_dir
+if reference_project:
+    from wbfm.utils.segmentation.util.utils_reference_segmentation import (
+        has_reference_runs, reference_preprocessed_paths, reference_segmentation_dir)
+    preprocessing_ready = all(path and path.exists() for path in reference_preprocessed_paths(project_config).values())
     refdir = reference_segmentation_dir(segmentation_cfg)
     segmentation_paths.append(refdir)
     if has_reference_runs(segment_config):
         reference_manifest = [str(refdir / 'segments.npz')]
+else:
+    preprocessing_ready = project_data.check_preprocessed_data()
 owns_segmentation = all(project_owns_path(project_dir, path) for path in segmentation_paths + reference_manifest)
 
 reference_outputs, local_reference_outputs = reference_tracking_outputs(project_config) if write_reference_tracks else ([], [])
@@ -155,10 +159,12 @@ reference_outputs, local_reference_outputs = reference_tracking_outputs(project_
 
 onstart:
     # Snakemake 7.32 prepares jobs by deleting their declared outputs, before the run block.
-    if segment_config.get('segmentation_type') == 'reference_propagation':
+    if reference_project:
         scheduled = {job.rule.name for job in workflow.persistence.dag.needrun_jobs()}
         if scheduled.intersection({'segmentation', 'alt_segmentation'}):
-            if os.path.exists(raw_masks_zip) or os.path.exists(metadata_output) or refdir.exists():
+            if not preprocessing_ready:
+                logging.warning("Skipping reference run cache check until preprocessing recreates the missing Zarr")
+            elif os.path.exists(raw_masks_zip) or os.path.exists(metadata_output) or refdir.exists():
                 from wbfm.utils.segmentation.util.utils_reference_segmentation import check_reference_run_cache
                 check_reference_run_cache(segmentation_cfg, project_config)
         elif 'extract_full_traces' in scheduled:
@@ -190,14 +196,14 @@ else:
     ruleorder: build_frame_objects > alt_build_frame_objects
     ruleorder: barlow_embedding > alt_barlow_embedding
 
-if project_data.check_preprocessed_data():
+if preprocessing_ready:
     print("Detected completed preprocessing; allowing rules that skip preprocessing")
     ruleorder: alt_preprocessing > preprocessing
 else:
     ruleorder: preprocessing > alt_preprocessing
 
 if owns_segmentation:
-    if project_data.check_preprocessed_data() and project_data.check_segmentation_metadata():
+    if preprocessing_ready and (reference_project or project_data.check_segmentation_metadata()):
         ruleorder: alt_segmentation > segmentation
     else:
         ruleorder: segmentation > alt_segmentation

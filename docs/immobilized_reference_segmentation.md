@@ -114,6 +114,8 @@ python wbfm/scripts/postprocessing/3b+update_after_manual_annotation.py with pro
 python wbfm/scripts/4-make_final_traces.py with project_path="$cfg"
 ```
 
+Copying a newer `pipeline.smk` into a finished project changes Snakemake’s code fingerprints. On the first run after copying, pass `--rerun-triggers mtime params software-env` or expect finished rules to rerun.
+
 After a timeout, confirm the previous job has stopped. If a finished mask ZIP already exists, rerun step 1 directly. To recover from a backup, restore the mask ZIP, metadata, `reference_segmentation/` directory and automatic tracking products from the same completed run. Snakemake 7.32 removes declared outputs before a scheduled rule starts. The direct script keeps the existing ZIP until its replacement passes verification. It reuses first-pass runs with matching signatures. For a cache-settings mismatch, archive the affected run directory named in the error before retrying.
 
 ```bash
@@ -123,8 +125,8 @@ python "$repo/wbfm/scripts/4-make_final_traces.py" with project_path="$cfg"
 
 An interrupted reference rerun leaves `reference_segmentation/step1.incomplete`. A successful step-1 retry clears it and allows extraction. For a verified older recording processed as a single reference, retain `segment_volumes: null` in its segment config. Step 4 logs its compatibility mode and measures the stitched masks. For empty runs, inspect channel, z planes and reference contrast before retuning. Use a fresh project when retuning curated data, since earlier manual matches may refer to different neuron numbers.
 
-If only paper traces fail, the raw HDFs remain usable. Correct the logged error and retry from the checkout with the command below. When `raw_traces_complete.npz` exists, the retry uses its saved NumPy random state to reproduce the in-process PPCA initialization. Projects that predate the marker can run the same command using their completed raw HDFs.
+If only paper traces fail, the raw HDFs remain usable. Correct the logged error and retry from the checkout with the command below. When `raw_traces_complete.npz` exists, the retry uses its saved NumPy random state to reproduce the in-process PPCA initialization. Bitwise reproduction of the paper residual and global caches also requires the same BLAS thread count. Changing it can introduce differences around `1e-14`. Projects that predate the marker can run the same command using their completed raw HDFs.
 
 ```bash
-python "$repo/wbfm/scripts/postprocessing/4+export_paper_traces.py with project_path="$cfg"
+python "$repo/wbfm/scripts/postprocessing/4+export_paper_traces.py" with project_path="$cfg"
 ```

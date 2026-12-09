@@ -280,6 +280,14 @@ def test_paper_cleanup_preserves_user_saved_traces(tmp_path, monkeypatch, fail_c
             return
         (folder / 'paper_traces.h5').write_bytes(b'interrupted copy')
         raise RuntimeError('paper cache unavailable')
+    mark_complete = traces._mark_raw_traces_complete
+    def check_publication(marker):
+        # A kill here used to leave all the targets present while raw publication was still in progress.
+        assert not (folder / 'green_traces.h5').exists()
+        pd.testing.assert_frame_equal(pd.read_hdf(folder / 'red_traces.h5'),
+                                      pd.read_hdf(folder / 'green_traces.partial.h5'))
+        mark_complete(marker)
+    monkeypatch.setattr(traces, '_mark_raw_traces_complete', check_publication)
     monkeypatch.setattr(traces, 'calc_paper_traces_using_config', copy)
     monkeypatch.setattr(traces, 'make_default_summary_plots_using_config', lambda _: None)
     traces.full_step_4_make_traces_from_config(cfg, allow_only_global_tracker=True)
@@ -339,6 +347,86 @@ def test_paper_retry_replays_rng_and_preserves_raw_outputs(tmp_path, monkeypatch
     monkeypatch.setattr(traces, 'match_segmentation_and_tracks_using_config', interrupt)
     with pytest.raises(RuntimeError, match='interrupted raw extraction'):
         traces.full_step_4_make_traces_from_config(cfg, make_paper_traces=False)
+    assert not (folder / 'green_traces.h5').exists()  # Snakemake's traces target
     assert not (folder / 'raw_traces_complete.npz').exists()
     with pytest.raises(RuntimeError, match='Raw trace extraction is incomplete'):
         traces.finish_step_4_paper_traces(cfg)
+
+
+@pytest.mark.parametrize('marker,channel,damage', [(True, 'red', 'missing'), (False, 'green', 'missing'),
+                                                   (True, 'green', 'corrupt'), (False, 'red', 'schema')])
+def test_paper_retry_requires_both_configured_tables(tmp_path, marker, channel, damage):
+    from wbfm.pipeline import traces
+    from wbfm.tests.fixtures.synthetic_project import make_synthetic_project
+    from wbfm.utils.projects.project_config_classes import ModularProjectConfig
+    sp = make_synthetic_project(tmp_path, single_channel=True, num_frames=3)
+    cfg = ModularProjectConfig(str(sp.project_config_fname))
+    tc = cfg.get_traces_config()
+    folder = sp.project_dir / '4-traces'
+    for color in ('red', 'green'):
+        path = folder / f'custom_{color}.h5'
+        tc.config['traces'][color] = str(path)
+        if color != channel:
+            pd.DataFrame(index=range(3)).to_hdf(path, key='df')
+        elif damage == 'corrupt':
+            path.write_bytes(b'broken')
+        elif damage == 'schema':
+            pd.DataFrame({'wrong': [1]}).to_hdf(path, key='df')
+    tc.update_self_on_disk()
+    if marker:
+        traces._mark_raw_traces_complete(folder / 'raw_traces_complete.npz')
+    paper = folder / 'paper_traces.h5'
+    paper.write_bytes(b'published')
+    with pytest.raises(ValueError, match=f'step-4 {channel}.*custom_{channel}'):
+        traces.finish_step_4_paper_traces(cfg, allow_hybrid_loading=True)
+    assert paper.read_bytes() == b'published'
+
+
+def test_single_reference_checks_snakefile_before_marker_and_caps_workers(tmp_path, monkeypatch):
+    import os
+    from wbfm.tests.fixtures.synthetic_project import make_synthetic_project
+    from wbfm.utils.projects.project_config_classes import ModularProjectConfig
+    sp = make_synthetic_project(tmp_path, single_channel=True, num_frames=3)
+    cfg = ModularProjectConfig(str(sp.project_config_fname))
+    seg = cfg.get_segmentation_config()
+    seg.config.update(segmentation_type='reference_propagation', reference_segmentation_params={'segment_volumes': None})
+    snake = sp.project_dir / 'snakemake/pipeline.smk'
+    original = snake.read_text()
+    snake.write_text('masks=directory("1-segmentation/masks.zarr")')
+    marker = sp.project_dir / '1-segmentation/reference_segmentation' / ref.STEP1_INCOMPLETE
+    from wbfm.utils.projects.utils_snakemake_compatibility import OutdatedSnakefileError
+    with pytest.raises(OutdatedSnakefileError, match='[Ss]nakefile'):
+        ref.segment_video_using_reference(cfg.get_preprocessing_config(), seg, cfg, cpu_limit=1)
+    assert not marker.exists()
+    snake.write_text(original)
+    monkeypatch.setenv('OMP_NUM_THREADS', '4')
+    def check(*args, **kwargs):
+        assert marker.exists() and kwargs['n_workers'] == 1 and os.environ['OMP_NUM_THREADS'] == '1'
+        raise RuntimeError('checked single reference')
+    monkeypatch.setattr(ref, 'run_reference_segmentation', check)
+    with pytest.raises(RuntimeError, match='checked single reference'):
+        ref.segment_video_using_reference(cfg.get_preprocessing_config(), seg, cfg, cpu_limit=1)
+
+
+def test_paper_retry_uses_configured_step4_measurements(tmp_path, monkeypatch):
+    from wbfm.pipeline import traces
+    from wbfm.tests.fixtures.synthetic_project import make_synthetic_project
+    from wbfm.utils.projects.project_config_classes import ModularProjectConfig
+    sp = make_synthetic_project(tmp_path, num_frames=3)
+    cfg = ModularProjectConfig(str(sp.project_config_fname))
+    tc = cfg.get_traces_config()
+    for channel, intensity in [('red', 12.), ('green', 34.)]:
+        relative = f'4-traces/custom_{channel}.h5'
+        df = pd.DataFrame({('neuron_001', 'intensity_image'): [intensity] * 3})
+        df.to_hdf(sp.project_dir / relative, key='df_with_missing')
+        tc.config['traces'][channel] = relative
+    tc.update_self_on_disk()
+    nwb = cfg.get_nwb_config()
+    nwb.config['nwb_filename'] = 'nwb/recording.nwb'
+    (sp.project_dir / nwb.config['nwb_filename']).touch()
+    nwb.update_self_on_disk()
+    def check(p):
+        assert (p.red_traces['neuron_001', 'intensity_image'] == 12.).all()
+        assert (p.green_traces['neuron_001', 'intensity_image'] == 34.).all()
+    monkeypatch.setattr(traces, 'calc_paper_traces_using_config', check)
+    traces.finish_step_4_paper_traces(cfg, allow_hybrid_loading=True)

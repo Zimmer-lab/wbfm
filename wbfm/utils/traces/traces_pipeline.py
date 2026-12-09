@@ -1,6 +1,7 @@
 import os
 from collections import defaultdict
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Callable
 
 import numpy as np
@@ -11,7 +12,7 @@ from tqdm.auto import tqdm
 from wbfm.utils.external.utils_neuron_names import name2int_neuron_and_tracklet
 from wbfm.utils.general.high_performance_pandas import get_names_from_df
 from wbfm.utils.neuron_matching.utils_matching import calc_nearest_neighbor_matches
-from wbfm.utils.projects.finished_project_data import ProjectData
+from wbfm.utils.projects.finished_project_data import ProjectData, read_step4_traces
 from wbfm.utils.projects.project_config_classes import SubfolderConfigFile, ModularProjectConfig
 from wbfm.utils.tracklets.training_data_from_tracklets import build_subset_df_from_tracklets
 
@@ -37,16 +38,24 @@ def extract_traces_of_training_data_from_config(project_cfg: SubfolderConfigFile
 def _save_traces_as_hdf_and_update_configs(final_neuron_names: list,
                                            df_green: pd.DataFrame,
                                            df_red: pd.DataFrame,
-                                           traces_cfg: SubfolderConfigFile) -> None:
+                                           traces_cfg: SubfolderConfigFile, green_output=None) -> None:
     # Save traces (red and green) and neuron names
     # Note: both files are always written (snakemake targets and status checks need them); for single-channel
     # projects they are identical
     # csv doesn't work well when some entries are lists
-    red_fname = Path('4-traces').joinpath('red_traces.h5')
-    traces_cfg.save_data_in_local_project(df_red, str(red_fname))
-
-    green_fname = Path('4-traces').joinpath('green_traces.h5')
-    traces_cfg.save_data_in_local_project(df_green, str(green_fname))
+    red_fname = Path('4-traces/red_traces.h5')
+    green_fname = Path('4-traces/green_traces.h5')
+    red_path = Path(traces_cfg.resolve_relative_path(str(red_fname)))
+    green_path = green_output or Path(traces_cfg.resolve_relative_path(str(green_fname)))
+    red_path.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=red_path.parent) as tmp:
+        staged = Path(tmp)
+        for channel, df in [('red', df_red), ('green', df_green)]:
+            path = staged / f'{channel}.h5'
+            df.to_hdf(path, key='df_with_missing')
+            read_step4_traces(path, channel)
+        (staged / 'red.h5').replace(red_path)
+        (staged / 'green.h5').replace(green_path)
 
     # Save the output filenames
     traces_cfg.config['traces']['green'] = str(green_fname)
