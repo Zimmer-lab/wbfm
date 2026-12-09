@@ -107,6 +107,21 @@ def _describe(changes: List[str], dryrun: bool) -> str:
     return f" ({'would change' if dryrun else 'changed'}: {', '.join(changes)})"
 
 
+def _configured_entries(segment_cfg, configured: str) -> List[str]:
+    """_configured_entry, plus (on Linux/macOS) the entry with only native trailing separators removed"""
+    entry = _configured_entry(segment_cfg, configured)
+    if entry is None:
+        return []
+    entries = [entry]
+    if os.name != 'nt' and configured.rstrip('/') != configured.rstrip('/\\'):
+        # A backslash is a valid filename character here, so the literal name is an entry of its own
+        literal = configured.rstrip('/')
+        parent, name = literal[:literal.rfind('/') + 1], literal[literal.rfind('/') + 1:]
+        resolved_parent = segment_cfg.resolve_relative_path(parent) if parent else str(segment_cfg.project_dir)
+        entries.append(os.path.join(resolved_parent, name))
+    return entries
+
+
 def _configured_entry(segment_cfg, configured: str) -> Optional[str]:
     """
     For a relative output_masks, the configured entry without following a symlink at its last component: the parent
@@ -142,10 +157,10 @@ def zip_raw_segmentation_of_project(project_config_fname, dryrun=False) -> str:
     mask_fname = os.path.normpath(mask_fname.replace('\\', '/'))
     # resolve_relative_path follows a symlink at the last component, so the unresolved entry is also checked below
     try:
-        configured_entry = _configured_entry(segment_cfg, str(segment_cfg.config['output_masks']))
+        configured_entries = _configured_entries(segment_cfg, str(segment_cfg.config['output_masks']))
         entry_problem = None
     except ValueError as e:
-        configured_entry, entry_problem = None, str(e)
+        configured_entries, entry_problem = [], str(e)
     mask_dir, mask_zip = get_unzipped_zarr_path(mask_fname), get_zipped_zarr_path(mask_fname)
 
     # Note: for remote segmentation (config in another project), the masks belong to the other project
@@ -192,9 +207,9 @@ def zip_raw_segmentation_of_project(project_config_fname, dryrun=False) -> str:
         return f"skipped: no segmentation found ({mask_fname})"
     if entry_problem is not None:
         return f"skipped, PROBLEM: {entry_problem}"
-    if os.path.islink(mask_fname) or (configured_entry is not None and os.path.islink(configured_entry)):
-        return f"skipped, PROBLEM: masks folder is a symlink ({configured_entry or mask_fname} -> " \
-               f"{os.path.realpath(mask_fname)})"
+    linked = [path for path in [mask_fname] + configured_entries if os.path.islink(path)]
+    if linked:
+        return f"skipped, PROBLEM: masks folder is a symlink ({linked[0]} -> {os.path.realpath(mask_fname)})"
     if not is_zarr_folder(mask_fname):
         return f"skipped, PROBLEM: not a zarr folder ({mask_fname})"
     if metadata_fname is None or not os.path.exists(metadata_fname):
