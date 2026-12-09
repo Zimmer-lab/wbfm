@@ -42,10 +42,12 @@ Example:
 
 import argparse
 import os
+import re
 import shutil
 from typing import List, Optional
 
 from wbfm.utils.external.utils_zarr import get_zipped_zarr_path, get_unzipped_zarr_path, is_zarr_folder
+from wbfm.utils.general.utils_filenames import is_absolute_in_any_os
 from wbfm.utils.projects.project_config_classes import ModularProjectConfig
 from wbfm.utils.projects.utils_project import iter_project_configs
 from wbfm.utils.projects.utils_snakemake_records import _get_snakemake_mtime, _set_mtime, _get_record_fname, \
@@ -107,24 +109,20 @@ def _describe(changes: List[str], dryrun: bool) -> str:
 
 def _configured_entry(segment_cfg, configured: str) -> Optional[str]:
     """
-    The configured masks entry without following a symlink at its last component: the parent is resolved with the
-    config's own resolver (same semantics for relative, absolute, mounted and Windows spellings), the name is appended.
-    Trailing separators (either kind, as the migration normalizes both) and '.' components are dropped. None if the
-    last component is '..' (then the entry cannot be named).
+    For a relative output_masks, the configured entry without following a symlink at its last component: the parent
+    is resolved with the config's own resolver (which follows symlinks for relative paths), the name is appended.
+    Absolute paths return None: their mount translation does not follow symlinks, so the resolved path is the entry.
+    Raises ValueError for '.' or '..' components, which wbfm never writes and which would make the entry ambiguous.
     """
+    if is_absolute_in_any_os(configured):
+        return None
+    parts = [p for p in re.split(r'[\\/]+', configured) if p]
+    if not parts or any(p in ('.', '..') for p in parts):
+        raise ValueError(f"output_masks contains '.' or '..' ({configured}); set it to the folder's direct path")
     separators = '/\\' if os.name == 'nt' else '/'
-    stripped = configured
-    while True:
-        previous = stripped
-        stripped = stripped.rstrip('/\\')
-        if stripped.endswith(('/.', '\\.')) or stripped == '.':
-            stripped = stripped[:-1]
-        if stripped == previous:
-            break
+    stripped = configured.rstrip('/\\')
     cut = max(stripped.rfind(sep) for sep in separators)
     parent, name = stripped[:cut + 1], stripped[cut + 1:]
-    if name in ('', '..'):
-        return None
     resolved_parent = segment_cfg.resolve_relative_path(parent) if parent else str(segment_cfg.project_dir)
     return os.path.join(resolved_parent, name)
 
@@ -143,7 +141,11 @@ def zip_raw_segmentation_of_project(project_config_fname, dryrun=False) -> str:
     # E.g. a trailing slash would make the symlink check below follow the link; also configs written on Windows
     mask_fname = os.path.normpath(mask_fname.replace('\\', '/'))
     # resolve_relative_path follows a symlink at the last component, so the unresolved entry is also checked below
-    configured_entry = _configured_entry(segment_cfg, str(segment_cfg.config['output_masks']))
+    try:
+        configured_entry = _configured_entry(segment_cfg, str(segment_cfg.config['output_masks']))
+        entry_problem = None
+    except ValueError as e:
+        configured_entry, entry_problem = None, str(e)
     mask_dir, mask_zip = get_unzipped_zarr_path(mask_fname), get_zipped_zarr_path(mask_fname)
 
     # Note: for remote segmentation (config in another project), the masks belong to the other project
@@ -188,11 +190,11 @@ def zip_raw_segmentation_of_project(project_config_fname, dryrun=False) -> str:
             return f"{'DRYRUN: would update' if dryrun else 'updated'} config: {mask_zip} (the folder no longer " \
                    f"exists){changes}{owner_note}"
         return f"skipped: no segmentation found ({mask_fname})"
-    if configured_entry is None:
-        return f"skipped, PROBLEM: output_masks ends in '..', so it cannot be checked for a symlink " \
-               f"({segment_cfg.config['output_masks']})"
-    if os.path.islink(mask_fname) or os.path.islink(configured_entry):
-        return f"skipped, PROBLEM: masks folder is a symlink ({configured_entry} -> {os.path.realpath(mask_fname)})"
+    if entry_problem is not None:
+        return f"skipped, PROBLEM: {entry_problem}"
+    if os.path.islink(mask_fname) or (configured_entry is not None and os.path.islink(configured_entry)):
+        return f"skipped, PROBLEM: masks folder is a symlink ({configured_entry or mask_fname} -> " \
+               f"{os.path.realpath(mask_fname)})"
     if not is_zarr_folder(mask_fname):
         return f"skipped, PROBLEM: not a zarr folder ({mask_fname})"
     if metadata_fname is None or not os.path.exists(metadata_fname):
