@@ -177,6 +177,10 @@ def zip_raw_segmentation_of_project(project_config_fname, dryrun=False) -> str:
         return f"skipped: no segmentation found ({mask_fname})"
     if os.path.islink(mask_fname) or os.path.islink(configured_entry):
         return f"skipped, PROBLEM: masks folder is a symlink ({configured_entry} -> {os.path.realpath(mask_fname)})"
+    if not os.path.lexists(configured_entry):
+        # E.g. a path through a removed folder and '..': the entry cannot be checked for a symlink
+        return f"skipped, PROBLEM: the configured masks path {configured_entry} cannot be inspected " \
+               f"(it resolves to {mask_fname}); set output_masks to the folder's direct path"
     if not is_zarr_folder(mask_fname):
         return f"skipped, PROBLEM: not a zarr folder ({mask_fname})"
     if metadata_fname is None or not os.path.exists(metadata_fname):

@@ -695,7 +695,7 @@ def test_migration_script_keeps_snakemake_from_rerunning_later_steps(tmp_path):
     assert os.stat(mask_zip).st_mtime == 1e9
 
 
-@pytest.mark.parametrize('spelling', ['relative', 'absolute', 'colon', 'dotdot'])
+@pytest.mark.parametrize('spelling', ['relative', 'absolute', 'colon', 'dotdot', 'missing-dotdot'])
 def test_migration_skips_relative_masks_symlink(tmp_path, spelling):
     seg, folder, expected, _ = _make_old_project_with_snakemake_records(tmp_path)
     parent = folder.parent / 'run-12:30' if spelling == 'colon' else folder.parent
@@ -706,12 +706,14 @@ def test_migration_skips_relative_masks_symlink(tmp_path, spelling):
         # 'current/..' is followed by the filesystem (to the link's parent), not collapsed by the guard
         (tmp_path / 'current').symlink_to(parent, target_is_directory=True)
     configured = {'relative': '1-segmentation/linked.zarr/', 'absolute': str(link) + '/',
-                  'colon': '1-segmentation/run-12:30/linked.zarr', 'dotdot': 'current/../1-segmentation/linked.zarr'}
+                  'colon': '1-segmentation/run-12:30/linked.zarr', 'dotdot': 'current/../1-segmentation/linked.zarr',
+                  'missing-dotdot': 'removed/../1-segmentation/linked.zarr'}
     seg.config['output_masks'] = configured[spelling]
     seg.update_self_on_disk()
 
     status = _load_zip_script().zip_raw_segmentation_of_project(tmp_path / 'project_config.yaml')
-    assert status.startswith('skipped') and 'symlink' in status
+    assert status.startswith('skipped, PROBLEM'), status
+    assert ('cannot be inspected' if spelling == 'missing-dotdot' else 'symlink') in status
     assert _load_yaml(seg.absolute_self_path)['output_masks'] == seg.config['output_masks']
     np.testing.assert_array_equal(zarr.open(str(link), mode='r')[:], expected)
     assert not Path(get_zipped_zarr_path(folder)).exists()
