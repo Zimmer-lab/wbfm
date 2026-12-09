@@ -152,6 +152,19 @@ def tracks_from_tracklets_and_matches(df_tracklets: pd.DataFrame, global2trackle
                         columns=pd.MultiIndex.from_tuples(cols, names=[None, 'coords']))
 
 
+def reference_tracking_outputs(project_cfg):
+    """All automatic paths needed by the workflow, and the subset step 1 may write."""
+    from wbfm.utils.segmentation.util.utils_paths import project_owns_path
+    tracking, training = project_cfg.get_tracking_config(), project_cfg.get_training_config()
+    products = [(tracking, DEFAULT_IDENTITY_TRACKS_FNAME), (training, DEFAULT_TRACKLETS_FNAME),
+                (tracking, DEFAULT_GLOBAL2TRACKLET_FNAME)]
+    paths = [cfg.resolve_relative_path(name) for cfg, name in products]
+    owned = [path for (cfg, _), path in zip(products, paths)
+             if project_owns_path(project_cfg.project_dir, cfg.absolute_self_path)
+             and project_owns_path(project_cfg.project_dir, path)]
+    return paths, owned
+
+
 def select_automatic_output_if_unset(cfg, key, automatic_path, labels_source=None):
     """
     Keep the saved project selection, including versioned files produced by manual correction; otherwise select the

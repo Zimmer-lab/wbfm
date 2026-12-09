@@ -329,16 +329,28 @@ def test_direct_step1_rerun_reuses_runs_and_replaces_only_verified_masks(tmp_pat
     from wbfm.utils.projects.project_config_classes import ModularProjectConfig
     from wbfm.utils.segmentation.util import utils_reference_segmentation as ref
 
+    from wbfm.utils.tracklets.utils_identity_tracklets import reference_tracking_outputs
+
     sp = make_synthetic_project(tmp_path, single_channel=True, num_frames=12)
     cfg = ModularProjectConfig(str(sp.project_config_fname))
     prep = cfg.get_preprocessing_config()
     prep.config['bounding_boxes_fname'] = None
     seg = cfg.get_segmentation_config()
     seg.config.update(segmentation_type='reference_propagation',
-                      reference_segmentation_params=dict(segment_volumes=6, segment_overlap=4, n_workers=1,
+                      reference_segmentation_params=dict(segment_volumes=6, segment_overlap=4, n_workers=2,
+                                                         segment_parallel_runs=2,
                                                          tile_size=32, tile_stride=16, z_block=4))
     seg.update_self_on_disk()
-    ref.segment_video_using_reference(prep, seg, cfg)
+    (tracks, tracklets, matches), _ = reference_tracking_outputs(cfg)
+    previous_tracks = Path(tracks).read_bytes()
+
+    def run_step1():
+        ref.segment_video_using_reference(prep, seg, cfg, cpu_limit=2, outputs=[tracklets])
+
+    run_step1()
+    assert Path(tracks).read_bytes() == previous_tracks
+    assert Path(tracklets).is_file()
+    assert not Path(matches).exists()
     archive = Path(seg.resolve_relative_path_from_config('output_masks'))
     refdir = ref.reference_segmentation_dir(seg)
     with ZipFile(archive, 'a') as previous:
@@ -363,12 +375,14 @@ def test_direct_step1_rerun_reuses_runs_and_replaces_only_verified_masks(tmp_pat
     with monkeypatch.context() as failed:
         failed.setattr(ZipFile, 'testzip', reject_stitched_zip)
         with pytest.raises(IOError, match='CRC check'):
-            ref.segment_video_using_reference(prep, seg, cfg)
+            run_step1()
     assert archive.read_bytes() == original
+    assert (refdir / ref.STEP1_INCOMPLETE).is_file()
     assert Path(cfg.get_segmentation_config().resolve_relative_path_from_config('output_masks')) == archive
     assert not (refdir / 'segments.npz').exists()
 
-    ref.segment_video_using_reference(prep, seg, cfg)
+    run_step1()
+    assert not (refdir / ref.STEP1_INCOMPLETE).exists()
     masks = zarr_reader_folder_or_zipstore(archive)
     try:
         assert 'prior_run' not in masks.attrs

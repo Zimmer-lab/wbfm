@@ -1023,6 +1023,40 @@ def check_cached_run(seg_dir, prov: dict):
         logging.info(f"Reusing {seg_dir} (same settings; code {old.get('code')}, now {prov['code']})")
 
 
+def plan_reference_runs(video_fname, start, end, out_dir, segment_volumes, overlap, link_volumes,
+                        carry_runs, link_reid, rescue_prob, kwargs):
+    """Check all run boundaries and cache signatures before changing any previous run."""
+    bounds = segment_bounds(start, end, segment_volumes, overlap)
+    for previous, current in zip(bounds, bounds[1:]):
+        available = previous[3] - current[2]
+        sampled = min(available, link_volumes) if link_volumes else available
+        if sampled < MIN_LINK_VOLUMES:
+            raise ValueError(f"Adjacent runs need at least {MIN_LINK_VOLUMES} sampled overlap volumes to link "
+                             f"identities. The boundary at {current[2]} has {sampled}; increase segment_overlap "
+                             "or segment_link_volumes.")
+    if len(bounds) > 1 and overlap > segment_volumes:
+        raise ValueError("segment_overlap must be at most segment_volumes for the two-run trace crossfade")
+    base_provenance = run_provenance(video_fname, start, end, kwargs)
+    required = ['tracks.h5', 'motion.npz', 'mask_shifts.npz']
+    if carry_runs:
+        required.append('flow.npz')
+    if link_reid or rescue_prob:
+        required.append('ref_mean.npy')
+    runs = []
+    for k, (_, _, ra, rb) in enumerate(bounds):
+        d = out_dir / f'segment_{k:02d}'
+        prov = dict(base_provenance, start=ra, end=rb)
+        reusable = reference_labels_path(d / 'masks_ref').is_file() and all((d / f).is_file() for f in required)
+        if reusable:
+            try:
+                check_cached_run(d, prov)
+            except _StaleInput as exc:
+                logging.info(f"Recomputing segment {k}: {exc}")
+                reusable = False
+        runs.append((d, prov, reusable))
+    return bounds, runs
+
+
 def run_reference_segmentation_in_segments(video_fname: str, start: int, end: int, out_dir, n_total: Optional[int] = None,
                                            segment_volumes: int = 300, overlap: int = 10, min_iou: float = 0.3,
                                            masks_out_fname: Optional[str] = None,
@@ -1032,7 +1066,8 @@ def run_reference_segmentation_in_segments(video_fname: str, start: int, end: in
                                            shared_cut_overlaps: bool = True, carry_runs: int = 0,
                                            carry_kwargs: Optional[dict] = None, shared_centre: str = DEFAULT_SHARED_CENTRE,
                                            shared_centre_tol: float = DEFAULT_SHARED_CENTRE_TOL, logger=None,
-                                           manifest_name='segments.npz', segment_parallel_runs=None, cpu_limit=None, **kwargs):
+                                           manifest_name='segments.npz', segment_parallel_runs=None, cpu_limit=None,
+                                           incomplete_marker=None, **kwargs):
     """
     See the module docstring. kwargs go to run_reference_segmentation (e.g. max_objects, track_z, motion_model,
     anchor). link_volumes: at most this many (evenly spaced) overlap volumes are used for the IoU.
@@ -1088,46 +1123,21 @@ def run_reference_segmentation_in_segments(video_fname: str, start: int, end: in
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     n_total = end if n_total is None else n_total
-    bounds = segment_bounds(start, end, segment_volumes, overlap)
-    for previous, current in zip(bounds, bounds[1:]):
-        available = previous[3] - current[2]
-        sampled = min(available, link_volumes) if link_volumes else available
-        if sampled < MIN_LINK_VOLUMES:
-            raise ValueError(f"Adjacent runs need at least {MIN_LINK_VOLUMES} sampled overlap volumes to link "
-                             f"identities. The boundary at {current[2]} has {sampled}; increase segment_overlap "
-                             "or segment_link_volumes.")
-    if len(bounds) > 1 and overlap > segment_volumes:
-        raise ValueError("segment_overlap must be at most segment_volumes for the two-run trace crossfade")
+    bounds, planned_runs = plan_reference_runs(video_fname, start, end, out_dir, segment_volumes, overlap,
+                                               link_volumes, carry_runs, link_reid,
+                                               (carry_kwargs or {}).get('rescue_prob'), kwargs)
     anchor = kwargs.get('anchor', 'start')
     ranges = stitch_ranges(bounds, anchor)
     logging.info(f"Reference segmentation in {len(bounds)} segments: {[(b[0], b[1]) for b in bounds]}")
 
     logger = logger or logging.getLogger(__name__)
     started = time.monotonic()
-    seg_dirs = []
+    seg_dirs = [d for d, _, _ in planned_runs]
     qc = []
-    base_provenance = run_provenance(video_fname, start, end, kwargs)
-    required = ['tracks.h5', 'motion.npz', 'mask_shifts.npz']
-    if carry_runs:
-        required.append('flow.npz')
-    if link_reid or (carry_kwargs or {}).get('rescue_prob'):
-        required.append('ref_mean.npy')
     jobs = []
-    cached = []
-    for k, (ca, cb, ra, rb) in enumerate(bounds):
-        d = out_dir / f'segment_{k:02d}'
-        prov = dict(base_provenance, start=int(ra), end=int(rb))
-        reusable = reference_labels_path(d / 'masks_ref').is_file() and all((d / f).is_file() for f in required)
-        if reusable:
-            try:
-                check_cached_run(d, prov)
-            except _StaleInput as exc:
-                logging.info(f"Recomputing segment {k}: {exc}")
-                reusable = False
+    for k, ((_, _, ra, rb), (d, prov, reusable)) in enumerate(zip(bounds, planned_runs)):
         run = f"run {k + 1}/{len(bounds)} (volumes {ra}-{rb - 1})"
         logger.info(f"{run}: {'cached' if reusable else 'computing'}")
-        cached.append(reusable)
-        seg_dirs.append(d)
         if not reusable:
             jobs.append(dict(name=run, folder=str(d), provenance=prov, n_total=int(n_total), params=kwargs))
 
@@ -1143,6 +1153,9 @@ def run_reference_segmentation_in_segments(video_fname: str, start: int, end: in
         logger.info(f"First-pass budget: {budget} CPUs, {memory / 1024**3:.1f} GiB available, "
                     f"estimated {estimate / 1024**3:.1f} GiB per run")
     # Only invalidate the manifest after all cache settings have been checked, before changing any products.
+    if incomplete_marker is not None:
+        # The step-1 caller clears this after publishing the masks, metadata, tracks and manifest.
+        incomplete_marker.touch()
     (out_dir / 'segments.npz').unlink(missing_ok=True)
     if jobs:
         for job in jobs:
@@ -1150,7 +1163,7 @@ def run_reference_segmentation_in_segments(video_fname: str, start: int, end: in
                 (Path(job['folder']) / derived).unlink(missing_ok=True)
         compute_first_passes(jobs, parallel, workers, logger)
 
-    for k, ((ca, cb, ra, rb), d, reusable) in enumerate(zip(bounds, seg_dirs, cached)):
+    for k, ((ca, cb, ra, rb), (d, _, reusable)) in enumerate(zip(bounds, planned_runs)):
         with np.load(d / 'mask_shifts.npz') as shifts, np.load(d / 'motion.npz') as motion:
             after = len(shifts['labels'])
             # Old caches did not record pre-cap counts. Below the cap the count is unambiguous.
@@ -1345,9 +1358,60 @@ def run_reference_segmentation_in_segments(video_fname: str, start: int, end: in
     return masks_out_fname, df_tracks
 
 
+def _npy_header(stream, size):
+    """Read the shape and dtype and check the declared payload fits in the file or NPZ member."""
+    from math import prod
+    from numpy.lib import format
+    version = format.read_magic(stream)
+    reader = {(1, 0): format.read_array_header_1_0, (2, 0): format.read_array_header_2_0}[version]
+    shape, _, dtype = reader(stream)
+    if not dtype.hasobject and stream.tell() + prod(shape) * dtype.itemsize != size:
+        raise ValueError(f"Truncated or inconsistent NPY payload for shape {shape}")
+    return shape, dtype
+
+
+def _member_header(archive, name):
+    member = archive.getinfo(name + '.npy')
+    with archive.open(member) as stream:
+        return _npy_header(stream, member.file_size)
+
+
+def _validate_run_placement(folder, spatial_shape, start, end):
+    from zipfile import ZipFile
+    shapes = reference_labels_path(folder / 'masks_ref_shared')
+    if shapes.suffix == '.npy':
+        with shapes.open('rb') as stream:
+            shape, dtype = _npy_header(stream, shapes.stat().st_size)
+    else:
+        with ZipFile(shapes) as archive:
+            shape, dtype = _member_header(archive, 'labels')
+    if shape != spatial_shape or dtype.kind not in 'iu':
+        raise ValueError(f"Invalid reference labels in {shapes}: {shape}, {dtype}")
+
+    with ZipFile(folder / 'motion.npz') as motion, motion.open('start.npy') as stream:
+        shape, dtype = _npy_header(stream, motion.getinfo('start.npy').file_size)
+        if shape != () or dtype.kind not in 'iu' or np.frombuffer(stream.read(), dtype=dtype).item() != start:
+            raise ValueError(f"Invalid motion start in {folder}")
+    with ZipFile(folder / 'mask_shifts.npz') as shifts:
+        labels, dtype = _member_header(shifts, 'labels')
+        if len(labels) != 1 or dtype.kind not in 'iu':
+            raise ValueError(f"Invalid mask labels in {folder}")
+        time_masks = (end - start, labels[0])
+        for key, expected, kinds in [('shifts', (*time_masks, 2), 'fiu'), ('ok', time_masks, 'b'),
+                                     ('overlap', time_masks, 'b'), ('shifts_z', time_masks, 'fiu')]:
+            if key == 'shifts_z' and 'shifts_z.npy' not in shifts.namelist():
+                continue
+            shape, dtype = _member_header(shifts, key)
+            if key == 'shifts_z' and (shape == (0,) or (shape == () and dtype.hasobject)):
+                continue  # RunPlacement treats an empty array or None as disabled axial shifts.
+            if shape != expected or dtype.kind not in kinds:
+                raise ValueError(f"Invalid {key} in {folder}: {shape}, {dtype}; expected {expected}")
+
+
 def validate_segment_manifest(refseg_dir, n_frames):
     """Check the manifest and the run products needed for step 4, before replacing any trace outputs."""
     from zipfile import BadZipFile
+    from tables import HDF5ExtError
     manifest = Path(refseg_dir) / 'segments.npz'
     try:
         with np.load(manifest) as s:
@@ -1366,8 +1430,15 @@ def validate_segment_manifest(refseg_dir, n_frames):
                 raise ValueError("the stitched run ranges do not cover the recording")
             if not bool(s['blend_traces']):
                 raise ValueError("manifest does not declare blended run outputs")
-            if not (manifest.parent / 'tracks_stitched.h5').is_file():
-                raise FileNotFoundError(manifest.parent / 'tracks_stitched.h5')
+            with pd.HDFStore(manifest.parent / 'tracks_stitched.h5', mode='r') as tracks:
+                keys = tracks.keys()
+                if len(keys) != 1:
+                    raise ValueError("Expected one stitched tracks table")
+                table = tracks.get_storer(keys[0])
+                rows = table.nrows if table.is_table else table.group.axis1.shape[0]
+                columns = tracks.select(keys[0], start=0, stop=0).columns
+                if rows != total or (len(columns) and 'raw_segmentation_id' not in columns.get_level_values(-1)):
+                    raise ValueError("Invalid stitched tracks or frame count")
             for k, name in enumerate(s['segment_masks']):
                 lut = s[f'global_of_{k:02d}']
                 if (lut.ndim != 1 or not len(lut) or lut.dtype.kind not in 'iu' or lut[0] != 0
@@ -1377,16 +1448,15 @@ def validate_segment_manifest(refseg_dir, n_frames):
                 if not path.exists():
                     raise FileNotFoundError(path)
                 masks = zarr_reader_folder_or_zipstore(path)
-                if len(masks.shape) != 4 or masks.shape[0] != total:
+                if len(masks.shape) != 4 or masks.shape[0] != total or min(masks.shape[1:]) < 1:
                     raise ValueError(f"{path} has incompatible shape {masks.shape}")
+                if masks.dtype.kind not in 'iu':
+                    raise ValueError(f"{path} has invalid label dtype {masks.dtype}")
                 if path.name.startswith('masks_shared') and str(s.get('shared_overlap', 'reference')) == 'reference':
-                    for file in (reference_labels_path(path.parent / 'masks_ref_shared'),
-                                 path.parent / 'motion.npz', path.parent / 'mask_shifts.npz'):
-                        if not file.is_file():
-                            raise FileNotFoundError(file)
-    except (OSError, KeyError, ValueError, TypeError, IndexError, BadZipFile, EOFError) as exc:
-        raise ValueError(f"Incomplete reference segmentation at {manifest}: {exc}. Restore the complete step-1 "
-                         "reference_segmentation folder or rerun step 1 before extracting traces.") from exc
+                    _validate_run_placement(path.parent, masks.shape[1:], *bounds[k, 2:])
+    except (OSError, KeyError, ValueError, TypeError, IndexError, AttributeError, BadZipFile, HDF5ExtError, EOFError) as exc:
+        raise ValueError(f"Incomplete reference segmentation at {manifest}. Restore the complete step-1 "
+                         f"reference_segmentation folder or rerun step 1 before extracting traces. {exc}") from exc
 
 
 def segment_split_volumes(refseg_dir, manifest_name='segments.npz') -> Optional[dict]:

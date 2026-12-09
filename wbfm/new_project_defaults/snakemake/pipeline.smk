@@ -1,17 +1,14 @@
 import logging
 import os
 import shutil
-from pathlib import Path
 
 from ruamel.yaml import YAML
-from wbfm.utils.external.utils_zarr import get_unzipped_zarr_path, get_zipped_zarr_path
+from wbfm.utils.segmentation.util.utils_paths import project_owns_path, segmentation_output_paths
 from wbfm.utils.external.custom_errors import NoBehaviorDataError, RawDataFormatError
 from wbfm.utils.projects.finished_project_data import ProjectData
 import snakemake
 
-from wbfm.utils.tracklets.utils_identity_tracklets import (
-    DEFAULT_IDENTITY_TRACKS_FNAME, DEFAULT_TRACKLETS_FNAME, DEFAULT_GLOBAL2TRACKLET_FNAME,
-)
+from wbfm.utils.tracklets.utils_identity_tracklets import reference_tracking_outputs
 
 from wbfm.utils.general.utils_hardcoded import load_hardcoded_neural_network_paths
 
@@ -86,6 +83,8 @@ def _run_helper(script_name, project_path, **kwargs):
     if script_name == "1-segment_video":
         # Note: done here instead of in the rule, so that the rule's code (which snakemake tracks) is unchanged
         _remove_raw_masks_folder()
+        if write_reference_tracks:
+            kwargs['reference_outputs'] = local_reference_outputs
     _module = importlib.import_module(f"wbfm.scripts.{script_name}")
     config_updates = dict(project_path=project_path)
     config_updates.update(kwargs)
@@ -104,13 +103,7 @@ def _cleanup_helper(output_path):
 # Older projects may only have the (finished) unzipped folder, which is also accepted as a finished segmentation
 segmentation_cfg = project_config.get_segmentation_config()
 segment_config = segmentation_cfg.config
-segment_folder = segment_config.get('output_folder') or '1-segmentation'
-mask_output = segmentation_cfg.resolve_relative_path(
-    segment_config.get('output_masks') or os.path.join(segment_folder, 'masks.zarr'))
-metadata_output = segmentation_cfg.resolve_relative_path(
-    segment_config.get('output_metadata') or os.path.join(segment_folder, 'metadata.pickle'))
-raw_masks_folder = get_unzipped_zarr_path(mask_output)
-raw_masks_zip = get_zipped_zarr_path(mask_output)
+raw_masks_folder, raw_masks_zip, metadata_output = segmentation_output_paths(segmentation_cfg)
 
 
 def _raw_segmentation_masks():
@@ -146,10 +139,6 @@ write_reference_tracks = (segment_config.get('segmentation_type') == 'reference_
                           and reference_params.get('write_identity_tracks', True))
 
 
-def _owned(path):
-    return Path(project_dir).resolve() in Path(path).resolve().parents
-
-
 # Step 1 writes masks and metadata together, and updates the run cache and manifest in place.
 segmentation_paths = [raw_masks_folder, raw_masks_zip, metadata_output, segmentation_cfg.absolute_self_path]
 reference_manifest = []
@@ -159,16 +148,23 @@ if segment_config.get('segmentation_type') == 'reference_propagation':
     segmentation_paths.append(refdir)
     if has_reference_runs(segment_config):
         reference_manifest = [str(refdir / 'segments.npz')]
-owns_segmentation = all(_owned(path) for path in segmentation_paths + reference_manifest)
+owns_segmentation = all(project_owns_path(project_dir, path) for path in segmentation_paths + reference_manifest)
 
-reference_outputs = []
-if write_reference_tracks:
-    track_cfg = project_config.get_tracking_config()
-    train_cfg = project_config.get_training_config()
-    reference_outputs = [track_cfg.resolve_relative_path(DEFAULT_IDENTITY_TRACKS_FNAME),
-                         train_cfg.resolve_relative_path(DEFAULT_TRACKLETS_FNAME),
-                         track_cfg.resolve_relative_path(DEFAULT_GLOBAL2TRACKLET_FNAME)]
-local_reference_outputs = [path for path in reference_outputs if _owned(path)]
+reference_outputs, local_reference_outputs = reference_tracking_outputs(project_config) if write_reference_tracks else ([], [])
+
+
+onstart:
+    # Snakemake 7.32 prepares jobs by deleting their declared outputs, before the run block.
+    if segment_config.get('segmentation_type') == 'reference_propagation':
+        scheduled = {job.rule.name for job in workflow.persistence.dag.needrun_jobs()}
+        if scheduled.intersection({'segmentation', 'alt_segmentation'}):
+            if os.path.exists(raw_masks_zip) or os.path.exists(metadata_output) or refdir.exists():
+                from wbfm.utils.segmentation.util.utils_reference_segmentation import check_reference_run_cache
+                check_reference_run_cache(segmentation_cfg, project_config)
+        elif 'extract_full_traces' in scheduled:
+            from wbfm.pipeline.traces import _check_reference_step1
+            _check_reference_step1(project_data)
+
 
 def _choose_tracker():
     if write_reference_tracks:
@@ -300,7 +296,7 @@ elif local_reference_outputs:
             masks=_raw_segmentation_masks(),
             metadata=metadata_output,
             manifest=reference_manifest,
-            borrowed_identity=[path for path in reference_outputs if not _owned(path)],
+            borrowed_identity=[path for path in reference_outputs if path not in local_reference_outputs],
             tracks=track_sources
         output:
             local_reference_outputs

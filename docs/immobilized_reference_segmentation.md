@@ -89,6 +89,8 @@ A later back-to-back check on the shared machine used the same short preset and 
 - **Run QC.** Read `reference_segmentation/qc_runs.csv` in run order. Volume numbers are zero-based. Each run includes its start index and excludes its end index. Compare detections before/after the cap, active tiles and `mean_presence` (fraction of run mask–volume pairs observed). A blank pre-cap count means an older saturated cache lacks that count. A drop in presence or many new identities next to few links warrants inspection. `carried` counts added masks. Check `diagnostics/maxproj.png` and compare low `single_p10` with `floor_p10` in `maxproj_summary.csv` for the same run. Inspect raw planes and masks across the suspect switch.
 - **Step 4.** In `4-traces/`, `all_matches.pickle` records assignments, `reindexed_masks.zarr.zip` contains colored masks and `red_traces.h5` / `green_traces.h5` contain raw measurements. Read `qc_blend.csv` for the actual placement, voxels, and number of neurons excluded by the distance gate at each switch. Those neurons use one run there. Check suspect identities against their raw traces. The separate `paper_traces*.h5` files contain processed traces. Step 4 writes `raw_traces_complete.npz` after closing both raw HDFs, then generates the paper traces in the same process. Look for both completion messages in the step-4 log.
 
+When a local segment config points to another project’s masks and metadata, the default lookup uses the `reference_segmentation/` directory beside the borrowed masks. If the owner stored its runs elsewhere, set `output_folder` to the absolute path of the directory containing `reference_segmentation/`. Track restoration and step 4 both use that location.
+
 ### Why does a voxel sum over the GUI mask differ from my trace?
 
 **By default, step 4 uses one fixed 3-D shape per neuron per recording, shared across runs.** Optical flow places it at its subpixel lateral position in every volume (z defaults to the rounded plane). Step 4 crossfades the two measurements in an overlap where both pass the gate. The GUI raw and colored masks show one stitched run per volume, with the same placements rounded to within about half a pixel per axis. Rounded masks jump a pixel as the neuron drifts. Changes of placement and mask footprint at run switches can put steps into traces.
@@ -112,8 +114,17 @@ python wbfm/scripts/postprocessing/3b+update_after_manual_annotation.py with pro
 python wbfm/scripts/4-make_final_traces.py with project_path="$cfg"
 ```
 
-After a timeout, confirm the previous job has stopped and relaunch the same target. Completed first-pass runs with matching signatures are reused. For a cache-settings mismatch, archive the affected run directory named in the error before restarting. For missing run products, restore the complete step-1 folder or rerun the segmentation rule shown in the dry-run with `bash RUNME.sh -c -R segmentation -s traces` (use `alt_segmentation` if selected). For a verified older recording processed as a single reference, retain `segment_volumes: null` in its segment config. Step 4 logs its compatibility mode and measures the stitched masks. For empty runs, inspect channel, z planes and reference contrast before retuning. Use a fresh project when retuning curated data, since earlier manual matches may refer to different neuron numbers. If only paper traces fail, the raw HDFs remain usable. Correct the logged error and retry from the checkout with the command below. When `raw_traces_complete.npz` exists, the retry uses its saved NumPy random state to reproduce the in-process PPCA initialization. Older projects can run the same command using their completed raw HDFs.
+After a timeout, confirm the previous job has stopped. If a finished mask ZIP already exists, rerun step 1 directly. To recover from a backup, restore the mask ZIP, metadata, `reference_segmentation/` directory and automatic tracking products from the same completed run. Snakemake 7.32 removes declared outputs before a scheduled rule starts. The direct script keeps the existing ZIP until its replacement passes verification. It reuses first-pass runs with matching signatures. For a cache-settings mismatch, archive the affected run directory named in the error before retrying.
 
 ```bash
-python wbfm/scripts/postprocessing/4+export_paper_traces.py with project_path="$cfg"
+python "$repo/wbfm/scripts/1-segment_video.py" with project_path="$cfg"
+python "$repo/wbfm/scripts/4-make_final_traces.py" with project_path="$cfg"
+```
+
+An interrupted reference rerun leaves `reference_segmentation/step1.incomplete`. A successful step-1 retry clears it and allows extraction. For a verified older recording processed as a single reference, retain `segment_volumes: null` in its segment config. Step 4 logs its compatibility mode and measures the stitched masks. For empty runs, inspect channel, z planes and reference contrast before retuning. Use a fresh project when retuning curated data, since earlier manual matches may refer to different neuron numbers.
+
+If only paper traces fail, the raw HDFs remain usable. Correct the logged error and retry from the checkout with the command below. When `raw_traces_complete.npz` exists, the retry uses its saved NumPy random state to reproduce the in-process PPCA initialization. Projects that predate the marker can run the same command using their completed raw HDFs.
+
+```bash
+python "$repo/wbfm/scripts/postprocessing/4+export_paper_traces.py with project_path="$cfg"
 ```

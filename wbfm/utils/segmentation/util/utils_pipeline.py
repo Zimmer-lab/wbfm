@@ -9,7 +9,7 @@ import dask.array as da
 from skimage.measure import regionprops
 from wbfm.utils.external.custom_errors import NoMatchesError
 from wbfm.utils.external.utils_yaml import load_config
-from wbfm.utils.external.utils_zarr import get_unzipped_zarr_path, get_zipped_zarr_path, unzip_zarr, \
+from wbfm.utils.external.utils_zarr import get_unzipped_zarr_path, get_zipped_zarr_path, resolve_zarr_path, unzip_zarr, \
     zarr_reader_folder_or_zipstore, zip_raw_data_zarr
 from wbfm.utils.projects.finished_project_data import ProjectData
 from wbfm.utils.projects.utils_project_status import check_all_needed_data_for_step
@@ -712,12 +712,12 @@ def resplit_masks_in_z_from_config(preprocessing_cfg: ConfigFileWithProjectConte
 
     (mask_fname, metadata_fname, _, verbose, video_path, zero_out_borders,
      all_bounding_boxes, sum_red_and_green_channels, _) = _unpack_config_file(
-        preprocessing_cfg, segment_cfg, project_cfg, DEBUG)
+        preprocessing_cfg, segment_cfg, project_cfg, DEBUG, resplit=True)
 
     # Get data: needs both segmentation and raw video
     check_all_needed_data_for_step(project_cfg, 2)
     mask_fname = segment_cfg.resolve_relative_path(mask_fname)
-    masks_old = zarr_reader_folder_or_zipstore(mask_fname)
+    masks_old = zarr_reader_folder_or_zipstore(resolve_zarr_path(mask_fname))
     # masks_old = np.array(masks_zarr[:num_frames, ...])  # TEST
 
     # Do not overwrite old file
@@ -764,13 +764,15 @@ def resplit_masks_in_z_from_config(preprocessing_cfg: ConfigFileWithProjectConte
     #             future.result()
     #             pbar.update(1)
 
-    # Update metadata
-    segment_cfg.update_self_on_disk()
+    # Keep the original masks paired with their metadata until the new pair is complete.
+    from wbfm.utils.general.utils_filenames import get_sequential_filename
+    new_metadata = get_sequential_filename(segment_cfg.resolve_relative_path(metadata_fname))
+    calc_metadata_full_video(frame_list, masks_zarr, video_dat, new_metadata)
+    segment_cfg.config.update(output_masks=segment_cfg.unresolve_absolute_path(new_fname),
+                              output_metadata=segment_cfg.unresolve_absolute_path(new_metadata))
+    segment_cfg.update_self_on_disk(raise_error_if_failed=True)
     if verbose >= 1:
-        print(f'Done with segmentation pipeline! Mask data saved at {mask_fname}')
-
-    # Same 2d and 3d
-    calc_metadata_full_video(frame_list, masks_zarr, video_dat, metadata_fname)
+        print(f'Done with segmentation pipeline! Mask data saved at {new_fname}')
 
 
 def _only_postprocess2d(i, i_volume, masks_zarr, opt_postprocessing,

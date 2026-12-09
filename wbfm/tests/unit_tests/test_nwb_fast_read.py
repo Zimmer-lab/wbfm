@@ -234,6 +234,11 @@ def test_explorer_selects_and_plots_signal_only_nwb(synthetic_nwb, tmp_path, ser
         viewer.layers, viewer.dims = model.layers, model.dims
         ui, _ = napari_trace_explorer(data, app=app, viewer=viewer)
         try:
+            if series == 'SignalDFoF':
+                assert data.final_tracks is None
+                assert ui.max_time == N_TIMES - 1
+                ui.zoom_next()
+                ui.zoom_previous()
             assert ui.changeChannelDropdown.currentText() == default
             assert 'red' not in ui.trace_channels and 'ratio' not in ui.trace_channels
             assert ui.traces_mode_calculation_options == (['stored'] if series == 'SignalDFoF' else ['integration', 'z'])

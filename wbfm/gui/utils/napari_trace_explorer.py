@@ -1056,7 +1056,7 @@ class NapariTraceExplorer(QtWidgets.QWidget):
 
     @property
     def max_time(self):
-        return len(self.dat.final_tracks) - 1
+        return self.dat.num_frames - 1
 
     def zoom_next(self, viewer=None, dt=1):
         change_viewer_time_point(self.viewer, dt=dt, a_max=self.max_time)

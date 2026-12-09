@@ -953,3 +953,43 @@ def test_custom_reference_snakefile_needs_conversion(tmp_path):
     assert str(tmp_path / segment.config['output_masks']) in get_unfinished_zip_conversion(str(tmp_path))
     with pytest.raises(OutdatedSnakefileError):
         raise_if_project_snakefile_is_outdated(str(tmp_path))
+
+
+def test_postprocessing_reserves_archived_suffixes(tmp_path):
+    from wbfm.utils.segmentation.util.utils_postprocessing import _get_new_masks_folder_name
+    for name in ('masks.zarr', 'masks-1.zarr', 'masks-2.zarr'):
+        _make_masks_folder(tmp_path / name)
+        if name != 'masks-2.zarr':
+            zip_raw_data_zarr(tmp_path / name)
+    assert _get_new_masks_folder_name(tmp_path / 'masks.zarr.zip') == str(tmp_path / 'masks-3.zarr')
+
+
+@pytest.mark.parametrize('explicit_zip', [True, False])
+def test_resplit_publishes_new_masks_and_metadata(tmp_path, monkeypatch, explicit_zip):
+    from wbfm.tests.fixtures.synthetic_project import make_synthetic_project
+    from wbfm.utils.projects.project_config_classes import ModularProjectConfig
+    from wbfm.utils.segmentation.util import utils_pipeline as pipeline
+    import pandas as pd
+    sp = make_synthetic_project(tmp_path, num_frames=3)
+    cfg = ModularProjectConfig(str(sp.project_config_fname))
+    seg, prep = cfg.get_segmentation_config(), cfg.get_preprocessing_config()
+    prep.config['bounding_boxes_fname'] = None
+    mask = Path(seg.resolve_relative_path_from_config('output_masks'))
+    archive = zip_raw_data_zarr(mask)
+    old_metadata = Path(seg.resolve_relative_path_from_config('output_metadata'))
+    original = old_metadata.read_bytes()
+    if explicit_zip:
+        seg.config['output_masks'] = str(archive)
+    seg.update_self_on_disk()
+    monkeypatch.chdir(sp.project_dir)
+    def resplit(i, i_volume, masks_zarr, masks_old, **kwargs):
+        masks_zarr[i] = (masks_old[i_volume] == 1).astype('uint16')
+    monkeypatch.setattr(pipeline, '_only_postprocess2d', resplit)
+    pipeline.resplit_masks_in_z_from_config(prep, seg, cfg)
+    seg = cfg.get_segmentation_config()
+    new_masks = Path(seg.resolve_relative_path_from_config('output_masks'))
+    assert new_masks.is_dir() and new_masks != mask
+    assert zarr.open(str(new_masks), mode='r')[:].max() == 1
+    assert old_metadata.read_bytes() == original
+    metadata = pd.read_pickle(seg.resolve_relative_path_from_config('output_metadata'))
+    assert all(list(frame.index) == [1] for frame in metadata.values())

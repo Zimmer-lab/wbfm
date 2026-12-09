@@ -22,7 +22,7 @@ cgitb.enable(format='text')
 SETTINGS.CONFIG.READ_ONLY_CONFIG = False
 # Initialize sacred experiment
 ex = Experiment(save_git_info=False)
-ex.add_config(project_path=None, continue_from_frame=None, DEBUG=False, cpu_limit=None)
+ex.add_config(project_path=None, continue_from_frame=None, DEBUG=False, cpu_limit=None, reference_outputs=None)
 
 
 @ex.config
@@ -73,7 +73,7 @@ def segment_video(_config, _run):
         elif mode == "reference_propagation":
             # Immobilized recordings: segment a motion-corrected reference once, propagate masks (no tracking needed)
             from wbfm.utils.segmentation.util.utils_reference_segmentation import segment_video_using_reference
-            segment_video_using_reference(**opt, cpu_limit=_config['cpu_limit'])
+            segment_video_using_reference(**opt, cpu_limit=_config['cpu_limit'], outputs=_config['reference_outputs'])
         else:
             raise ValueError(f"Unknown segmentation_type; expected '2d', '3d' or 'reference_propagation' "
                              f"instead of {mode}")
