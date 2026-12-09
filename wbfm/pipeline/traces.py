@@ -2,6 +2,7 @@ import os
 from collections import defaultdict
 
 import numpy as np
+import zarr
 
 from wbfm.utils.external.utils_zarr import zip_raw_data_zarr
 from wbfm.utils.general.postprocessing.utils_metadata import region_props_all_volumes, \
@@ -170,10 +171,13 @@ def full_step_4_make_traces_from_config(project_cfg, allow_only_global_tracker=F
                                                    match_using_indices=match_using_indices,
                                                    DEBUG=DEBUG)
 
-        # Creates segmentations indexed to tracking
-        project_data = ProjectData.load_final_project_data(project_cfg, **project_kwargs)
+        # Reindexing reads the new matches from disk and uses the raw segmentation from this project.
         new_mask_fname = reindex_segmentation_using_config(project_data)
 
+        # On Windows the previous step-4 archive must be closed before its replacement is published.
+        previous_store = getattr(project_data.segmentation, 'store', None)
+        if isinstance(previous_store, zarr.ZipStore):
+            previous_store.close()
         # Zips the reindexed segmentations to shrink requirements
         out_fname_zip = str(zip_raw_data_zarr(new_mask_fname))
         traces_cfg = project_data.project_config.get_traces_config()

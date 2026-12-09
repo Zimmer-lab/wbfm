@@ -5,7 +5,7 @@ import os
 import pickle
 import shutil
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Dict, Tuple, Optional, List
 
 import numpy as np
@@ -244,6 +244,14 @@ class SubfolderConfigFile(ConfigFileWithProjectContext):
 
     def __post_init__(self):
         pass
+
+    def resolve_output_path(self, raw_path: Optional[str]) -> Optional[str]:
+        """Resolve the parent, preserving the configured output's final component for symlink checks."""
+        if raw_path is None:
+            return None
+        # Configs on either OS can use Windows separators and mounted drives.
+        path = PureWindowsPath(raw_path)
+        return os.path.join(self.resolve_relative_path(path.parent.as_posix()), path.name)
 
     def resolve_relative_path(self, raw_path: Optional[str], prepend_subfolder=False) -> Optional[str]:
         if raw_path is None:

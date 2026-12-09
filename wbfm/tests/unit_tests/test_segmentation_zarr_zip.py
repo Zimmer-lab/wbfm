@@ -760,6 +760,73 @@ def test_migration_script_handles_windows_style_config_path(tmp_path):
     assert _load_yaml(segment_cfg.absolute_self_path)['output_masks'] == '1-segmentation/masks.zarr.zip'
 
 
+def test_migration_skips_relative_symlink_to_local_masks(tmp_path):
+    seg, folder, expected, record = _make_old_project_with_snakemake_records(tmp_path)
+    link = folder.with_name('linked.zarr')
+    link.symlink_to(folder.name, target_is_directory=True)
+    seg.config['output_masks'] = '1-segmentation/linked.zarr/'
+    seg.update_self_on_disk()
+    original_record = record.read_bytes()
+
+    status = _load_zip_script().zip_raw_segmentation_of_project(tmp_path / 'project_config.yaml')
+    assert 'symlink' in status, status
+    np.testing.assert_array_equal(zarr.open(str(link), mode='r')[:], expected)
+    assert not folder.with_suffix('.zarr.zip').exists()
+    assert _load_yaml(seg.absolute_self_path)['output_masks'] == '1-segmentation/linked.zarr/'
+    assert record.read_bytes() == original_record
+
+
+def test_step_4_rerun_replaces_existing_zip(tmp_path, monkeypatch):
+    import shutil
+    import weakref
+
+    from wbfm.pipeline import traces
+    from wbfm.utils.projects import finished_project_data
+    from wbfm.utils.projects.project_config_classes import ModularProjectConfig
+
+    root = tmp_path / 'project'
+    shutil.copytree(Path(__file__).parents[2] / 'new_project_defaults', root)
+    cfg = ModularProjectConfig(str(root / 'project_config.yaml'))
+    cfg.config['physical_units']['volumes_per_second'] = 3.5
+    cfg.update_self_on_disk()
+    trace_cfg = cfg.get_traces_config()
+    folder = Path(trace_cfg.resolve_relative_path_from_config('reindexed_masks'))
+    _make_masks_folder(folder)
+    archive = zip_raw_data_zarr(folder)
+    trace_cfg.config['reindexed_masks'] = trace_cfg.unresolve_absolute_path(str(archive))
+    trace_cfg.update_self_on_disk()
+
+    # Model Windows file sharing while using real ProjectData, ZipStores and publication.
+    readers = weakref.WeakSet()
+    def read_masks(path):
+        array = zarr_reader_folder_or_zipstore(path)
+        if Path(path) == archive:
+            readers.add(array.store.zf)
+        return array
+
+    replace = os.replace
+    def windows_replace(src, dst):
+        if Path(dst) == archive and any(reader.fp is not None for reader in readers):
+            raise PermissionError(f'Cannot replace an open archive: {dst}')
+        return replace(src, dst)
+
+    def reindex(project_data):
+        _make_masks_folder(folder, num_frames=2)
+        return str(folder)
+
+    def extract(project_data, **kwargs):
+        assert project_data.segmentation.shape[0] == 2
+
+    monkeypatch.setattr(finished_project_data, 'zarr_reader_folder_or_zipstore', read_masks)
+    monkeypatch.setattr(os, 'replace', windows_replace)
+    monkeypatch.setattr(traces, 'match_segmentation_and_tracks_using_config', lambda *a, **kw: None)
+    monkeypatch.setattr(traces, 'reindex_segmentation_using_config', reindex)
+    monkeypatch.setattr(traces, 'extract_traces_using_config', extract)
+    monkeypatch.setattr(traces, 'calc_paper_traces_using_config', lambda project_data: None)
+    monkeypatch.setattr(traces, 'make_default_summary_plots_using_config', lambda project_data: None)
+    traces.full_step_4_make_traces_from_config(cfg, allow_hybrid_loading=True)
+
+
 def test_migration_script_checks_records_before_updating_config(tmp_path):
     """Folder already zipped (e.g. by hand), config not updated, and a broken snakemake record"""
     zip_script = _load_zip_script()

@@ -111,13 +111,13 @@ def zip_raw_segmentation_of_project(project_config_fname, dryrun=False) -> str:
     # The project that runs snakemake, and so has the snakemake records
     project_dir = os.path.dirname(os.path.abspath(str(project_config_fname)))
     segment_cfg = cfg.get_segmentation_config()
-    mask_fname = segment_cfg.resolve_relative_path_from_config('output_masks')
+    mask_fname = segment_cfg.resolve_output_path(segment_cfg.config.get('output_masks'))
     metadata_fname = segment_cfg.resolve_relative_path_from_config('output_metadata')
 
     if mask_fname is None:
         return "skipped: no output_masks in segmentation config"
-    # E.g. a trailing slash would make the symlink check below follow the link; also configs written on Windows
-    mask_fname = os.path.normpath(mask_fname.replace('\\', '/'))
+    if os.path.islink(mask_fname):
+        return f"skipped, PROBLEM: configured masks are a symlink ({mask_fname} -> {os.path.realpath(mask_fname)})"
     mask_dir, mask_zip = get_unzipped_zarr_path(mask_fname), get_zipped_zarr_path(mask_fname)
 
     # Note: for remote segmentation (config in another project), the masks belong to the other project
@@ -162,8 +162,6 @@ def zip_raw_segmentation_of_project(project_config_fname, dryrun=False) -> str:
             return f"{'DRYRUN: would update' if dryrun else 'updated'} config: {mask_zip} (the folder no longer " \
                    f"exists){changes}{owner_note}"
         return f"skipped: no segmentation found ({mask_fname})"
-    if os.path.islink(mask_fname):
-        return f"skipped, PROBLEM: masks folder is a symlink ({mask_fname} -> {os.path.realpath(mask_fname)})"
     if not is_zarr_folder(mask_fname):
         return f"skipped, PROBLEM: not a zarr folder ({mask_fname})"
     if metadata_fname is None or not os.path.exists(metadata_fname):
