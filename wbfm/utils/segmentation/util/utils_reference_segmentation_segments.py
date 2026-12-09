@@ -39,7 +39,7 @@ runs' own masks (a different measure from the between-run 6.5% above) 18.4% ('ch
 depend on it.
 
 Saved in out_dir: segment_XX/ (the outputs of run_reference_segmentation for each segment, without its own label
-video; masks_shared.zarr: the run's label video with the shared shapes), segments.npz (bounds, links, global neuron
+video; masks_shared.zarr.zip: the run's label video with the shared shapes), segments.npz (bounds, links, global neuron
 of every mask), tracks_stitched.h5 (the final tracks).
 
 The "Why" notes cite experiment scripts as flow_tests/...: these are in the git history under
@@ -52,7 +52,10 @@ from typing import List, Optional, Tuple
 import numpy as np
 import pandas as pd
 
-from wbfm.utils.external.utils_zarr import zarr_reader_folder_or_zipstore
+from wbfm.utils.external.utils_zarr import resolve_zarr_path, zarr_reader_folder_or_zipstore, zip_raw_data_zarr
+from wbfm.utils.segmentation.util.utils_reference_segmentation import (
+    load_reference_labels, reference_labels_path, save_reference_labels,
+)
 
 
 def segment_bounds(start: int, end: int, segment_volumes: int = 300, overlap: int = 10) -> List[Tuple[int, int, int, int]]:
@@ -80,7 +83,7 @@ def ungated_masks(seg_dir, volumes, shape) -> dict:
     seg_dir = Path(seg_dir)
     ms = np.load(seg_dir / 'mask_shifts.npz')
     t0 = int(np.load(seg_dir / 'motion.npz')['start'])
-    props = {p.label: p.coords for p in regionprops(np.load(seg_dir / 'masks_ref.npy'))}
+    props = {p.label: p.coords for p in regionprops(load_reference_labels(seg_dir / 'masks_ref'))}
     shifts, labels = ms['shifts'], ms['labels']
     shifts_z = ms['shifts_z'] if 'shifts_z' in ms.files else None
     out = {}
@@ -112,7 +115,7 @@ def _gated_voxel_sets(seg_dir, volumes, shape):
         ok = ms['ok'][indices]
         shifts = ms['shifts'][indices]
         dz = ms['shifts_z'][indices] if 'shifts_z' in ms else np.zeros(ok.shape)
-    props = {p.label: p.coords for p in regionprops(np.load(seg_dir / 'masks_ref.npy'))}
+    props = {p.label: p.coords for p in regionprops(load_reference_labels(seg_dir / 'masks_ref'))}
     coords = [props[lab] for lab in labels]
     empty = np.empty(0, dtype=np.intp)
 
@@ -457,7 +460,7 @@ class RunFlow:
         self.step = int(fl['step'])
         self.slabs = [tuple(int(v) for v in s) for s in fl['slabs']]
         self.wc = fl['window_starts'] + (int(fl['window']) - 1) / 2
-        self.nz = np.load(seg_dir / 'masks_ref.npy', mmap_mode='r').shape[0]
+        self.nz = load_reference_labels(seg_dir / 'masks_ref').shape[0]
         self._fields = {}
 
     def _field(self, w: int) -> np.ndarray:
@@ -899,7 +902,7 @@ def carried_mask_motion(seg_dir, coords_list, min_mask_quality: float = 0.5, n_q
 def _relabel_chunk(args):
     seg_masks_fname, out_fname, t0, t1, lut = args
     import zarr
-    src = zarr_reader_folder_or_zipstore(seg_masks_fname)
+    src = zarr_reader_folder_or_zipstore(resolve_zarr_path(seg_masks_fname))
     dst = zarr.open(out_fname, mode='r+')
     for t in range(t0, t1):
         v = np.asarray(src[t])
@@ -1032,7 +1035,7 @@ def run_reference_segmentation_in_segments(video_fname: str, start: int, end: in
     (utils_reference_segmentation_reid.reid_links_between_segments; reid_kwargs go there); None: IoU only.
     Every global neuron has one mask shape in all segments (shared_mask_shapes), with conflicts resolved in each
     segment's reference (with contact_gap: the gap cut in each shape's source layout); each run is propagated again
-    with these shapes over its whole run (segment_XX/masks_shared.zarr, masks_ref_shared.npy), and segments.npz is
+    with these shapes over its whole run (segment_XX/masks_shared.zarr.zip, masks_ref_shared.npz), and segments.npz is
     marked so that the traces step crossfades the runs (blend_segment_traces) instead of switching at one volume. The
     runs' own label videos (with their StarDist masks) are not written. Variants that were measured and dropped
     (worm13 / worm1 / L24 worm6, 2026-12-04 / 05): each segment's own StarDist masks (the traces stepped where the
@@ -1087,7 +1090,7 @@ def run_reference_segmentation_in_segments(video_fname: str, start: int, end: in
 
     seg_dirs = []
     base_provenance = run_provenance(video_fname, start, end, kwargs)
-    required = ['tracks.h5', 'motion.npz', 'mask_shifts.npz', 'masks_ref.npy']
+    required = ['tracks.h5', 'motion.npz', 'mask_shifts.npz']
     if carry_runs:
         required.append('flow.npz')
     if link_reid or (carry_kwargs or {}).get('rescue_prob'):
@@ -1095,7 +1098,7 @@ def run_reference_segmentation_in_segments(video_fname: str, start: int, end: in
     for k, (ca, cb, ra, rb) in enumerate(bounds):
         d = out_dir / f'segment_{k:02d}'
         prov = dict(base_provenance, start=ra, end=rb)
-        reusable = all((d / artifact).is_file() for artifact in required)
+        reusable = reference_labels_path(d / 'masks_ref').is_file() and all((d / f).is_file() for f in required)
         if reusable:
             try:
                 check_cached_run(d, prov)
@@ -1125,7 +1128,7 @@ def run_reference_segmentation_in_segments(video_fname: str, start: int, end: in
     for k in range(1, len(bounds)):
         # the overlap volumes: start of run k .. end of run k-1
         shared = link_volume_subset(range(bounds[k][2], bounds[k - 1][3]), link_volumes)
-        vol_shape = np.load(seg_dirs[k] / 'masks_ref.npy', mmap_mode='r').shape
+        vol_shape = load_reference_labels(seg_dirs[k] / 'masks_ref').shape
         la, lb, iou = gated_overlap_iou(seg_dirs[k - 1], seg_dirs[k], shared, vol_shape)
         links = link_masks(la, lb, iou, min_iou)
         if link_reid:
@@ -1151,7 +1154,7 @@ def run_reference_segmentation_in_segments(video_fname: str, start: int, end: in
 
     carry_info = {}
     # Shared mask shapes
-    refs = [np.load(d / 'masks_ref.npy') for d in seg_dirs]
+    refs = [load_reference_labels(d / 'masks_ref') for d in seg_dirs]
     # switch volume between k - 1 and k: the first stitched volume of k (or the one before, if k - 1's run does
     # not reach it); both runs must have shifts there
     switch = [None]
@@ -1215,12 +1218,13 @@ def run_reference_segmentation_in_segments(video_fname: str, start: int, end: in
     # every run over its whole run (the traces step crossfades the overlapping runs)
     seg_masks, seg_tracks = [], []
     for k, d in enumerate(seg_dirs):
-        np.save(d / 'masks_ref_shared.npy', new_refs[k])
-        seg_masks.append(str(d / 'masks_shared.zarr'))
+        save_reference_labels(d / 'masks_ref_shared', new_refs[k])
+        mask_dir = str(d / 'masks_shared.zarr')
         seg_tracks.append(propagate_shared_masks(
-            d, new_refs[k], int(bounds[k][2]), int(bounds[k][3]), n_total, seg_masks[k], n_workers=n_workers,
+            d, new_refs[k], int(bounds[k][2]), int(bounds[k][3]), n_total, mask_dir, n_workers=n_workers,
             max_overlap_fraction=kwargs.get('max_overlap_fraction', 0.5),
             min_kept_fraction=kwargs.get('min_kept_fraction', 0.5), extra=extras[k]))
+        seg_masks.append(zip_raw_data_zarr(mask_dir))
 
     # One label video in global labels: each volume from the segment whose core contains it (or, middle-anchored,
     # whose run middle is nearest)
@@ -1341,8 +1345,8 @@ TRACE_VOXELS = ('per_volume', 'fixed')
 
 class RunPlacement:
     """
-    A run's masks as the traces step measures them without its label video: the propagated shapes (masks_ref_shared.npy,
-    or masks_ref.npy for per-segment shapes; regionprops order = mask_shifts.npz labels), the saved continuous shifts
+    A run's masks as the traces step measures them without its label video: the propagated shapes (masks_ref_shared.npz,
+    or masks_ref.npz for per-segment shapes; regionprops order = mask_shifts.npz labels), the saved continuous shifts
     (mask_shifts.npz shifts (y, x), shifts_z) and the gate (ok | overlap, as propagate_shared_masks), so that each
     volume's sums can be taken with the masks at their continuous (sub-pixel) place (volume_props).
     Only runs propagated from their reference masks (shared_overlap 'reference', the default; no carried masks: their
@@ -1353,7 +1357,7 @@ class RunPlacement:
         from skimage.measure import regionprops
         seg_dir = Path(seg_dir)
         ms = np.load(seg_dir / 'mask_shifts.npz', allow_pickle=True)
-        masks_ref = np.load(seg_dir / shapes_fname)
+        masks_ref = load_reference_labels(seg_dir / shapes_fname)
         props = regionprops(masks_ref)
         self.labels = np.asarray(ms['labels'], dtype=np.int64)
         if [p.label for p in props] != list(self.labels):
@@ -1554,7 +1558,7 @@ def blend_segment_traces(refseg_dir, df_red: pd.DataFrame, df_green: Optional[pd
     in the order of df_red (as step 4 builds them).
 
     In every volume covered by two runs (the overlaps of the middle-anchored runs), each run's masks of a neuron (its
-    shared shape, moved by that run's tracking; segment_XX/masks_shared.zarr over the whole run) give an area, red and
+    shared shape, moved by that run's tracking; segment_XX/masks_shared.zarr.zip over the whole run) give an area, red and
     green sums and weighted centroids; these are averaged with the crossfade weights (segment_blend_weights;
     renormalised where only one run has the neuron). Where two runs place a neuron more than max_dist px apart in the
     plane (median over their crossfade), they disagree on where it is (one may follow a neighbour): there only the run
@@ -1656,7 +1660,7 @@ def blend_segment_traces(refseg_dir, df_red: pd.DataFrame, df_green: Optional[pd
                                       min_kept_fraction=min_kept_fraction)
     for k, b in enumerate(bounds if not from_shifts else []):
         lut = s[f'global_of_{k:02d}'].astype(np.int64)
-        masks = zarr_reader_folder_or_zipstore(str(refseg_dir / str(s['segment_masks'][k])))
+        masks = zarr_reader_folder_or_zipstore(resolve_zarr_path(refseg_dir / str(s['segment_masks'][k])))
         ts = measure_vols[(measure_vols >= b[2]) & (measure_vols < b[3])]
         local = {t: i for i, t in enumerate(ts)}
         acc = {key: np.full((len(ts), n_g + 1) + ((3,) if key.startswith('c') else ()), np.nan) for key in keys}
@@ -1792,9 +1796,9 @@ def _run_props_from_shifts(refseg_dir, s, bounds, vols, keys, n_g, red_video, gr
     for k, b in enumerate(bounds):
         name = str(s['segment_masks'][k])
         if not Path(name).name.startswith('masks_shared'):
-            # per-segment shapes: the run's own propagation may have cut a contact gap after masks_ref.npy was saved
+            # per-segment shapes: the run's own propagation may have cut a contact gap after masks_ref.npz was saved
             raise NotImplementedError(f"Traces from the saved shifts need shared mask shapes, not {name}")
-        places.append(RunPlacement(refseg_dir / Path(name).parent, 'masks_ref_shared.npy'))
+        places.append(RunPlacement(refseg_dir / Path(name).parent, 'masks_ref_shared'))
         luts.append(s[f'global_of_{k:02d}'].astype(np.int64))
         ts = vols[(vols >= b[2]) & (vols < b[3])]
         local.append({t: i for i, t in enumerate(ts)})

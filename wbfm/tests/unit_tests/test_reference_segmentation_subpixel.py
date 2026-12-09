@@ -803,6 +803,9 @@ def test_centroid_matching_uses_final_ids_with_gaps(edited_reference_project):
 
 @pytest.mark.parametrize('name_mode, expected', [('neuron', 'neuron_025'), ('tracklet', 'tracklet_0000025')])
 def test_hand_drawn_raw_mask_beyond_manifest_survives_blending(edited_reference_project, name_mode, expected):
+    import zarr
+    from wbfm.utils.projects.project_config_classes import ModularProjectConfig
+    from wbfm.utils.segmentation.util.utils_pipeline import zip_mask_folder_and_update_config
     from wbfm.pipeline.traces import (extract_traces_using_config, match_segmentation_and_tracks_using_config,
                                       reindex_segmentation_using_config)
     from wbfm.utils.projects.finished_project_data import ProjectData
@@ -810,10 +813,13 @@ def test_hand_drawn_raw_mask_beyond_manifest_survives_blending(edited_reference_
     sp, _, _ = edited_reference_project
     t, name = 3, 'neuron_025'
     with safe_cd(sp.project_dir):
+        # A legacy hand-edited store, migrated before step 4 opens the finished masks read-only.
+        cfg = ModularProjectConfig(str(sp.project_config_fname))
+        segment = cfg.get_segmentation_config()
+        mask_dir = segment.resolve_relative_path_from_config('output_masks')
+        zarr.open(mask_dir, mode='r+')[t, 0, :2, :3] = 1001
+        zip_mask_folder_and_update_config(segment, mask_dir)
         p = ProjectData.load_final_project_data(str(sp.project_config_fname), verbose=0)
-        vol = np.asarray(p.raw_segmentation[t])
-        vol[0, :2, :3] = 1001
-        p.raw_segmentation[t] = vol
         tracks = p.final_tracks.copy()
         for prop in tracks[sp.neuron_names[0]].columns:
             tracks[name, prop] = np.nan

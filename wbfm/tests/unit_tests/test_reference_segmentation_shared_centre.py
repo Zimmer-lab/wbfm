@@ -217,7 +217,7 @@ def test_changing_the_centre_reuses_the_cached_runs(tmp_path, monkeypatch, fake_
     assert str(s['shared_centre']) == 'chain'
     n_runs = len(s['bounds'])
     before = {(k, f): (out / f'segment_{k:02d}' / f).stat().st_mtime_ns
-              for k in range(n_runs) for f in ('tracks.h5', 'mask_shifts.npz', 'masks_ref.npy')}
+              for k in range(n_runs) for f in ('tracks.h5', 'mask_shifts.npz', 'masks_ref.npz')}
 
     def no_run(*args, **kwargs):
         raise AssertionError('the cached runs must be reused')
@@ -227,7 +227,7 @@ def test_changing_the_centre_reuses_the_cached_runs(tmp_path, monkeypatch, fake_
         s = np.load(out / 'segments.npz')
         assert str(s['shared_centre']) == centre and len(tracks.columns)
     assert before == {(k, f): (out / f'segment_{k:02d}' / f).stat().st_mtime_ns
-                      for k in range(n_runs) for f in ('tracks.h5', 'mask_shifts.npz', 'masks_ref.npy')}
+                      for k in range(n_runs) for f in ('tracks.h5', 'mask_shifts.npz', 'masks_ref.npz')}
 
 
 @pytest.fixture

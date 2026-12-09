@@ -7,13 +7,24 @@ from pathlib import Path
 from ruamel.yaml import YAML
 
 
-def edit_config(config_fname: typing.Union[str, pathlib.Path], edits: dict, allow_new_creation=True, DEBUG: bool = False) -> dict:
-    """Generic overwriting of yaml config files. Will create new file if one isn't found"""
+def edit_config(config_fname: typing.Union[str, pathlib.Path], edits: dict, allow_new_creation=True,
+                allow_empty_file=False, DEBUG: bool = False) -> dict:
+    """
+    Generic overwriting of yaml config files. Will create new file if one isn't found
+
+    An existing but empty file (e.g. truncated by a failed write) raises an error, unless allow_empty_file is True. Only
+    set that if edits contains the entire config, otherwise the result would silently be missing all other keys
+    """
 
     if DEBUG:
         print(f"Editing config file at: {config_fname}")
     if Path(config_fname).exists():
         cfg = load_config(config_fname)
+        if cfg is None:
+            if not allow_empty_file:
+                raise ValueError(f"Found empty file at {config_fname}; probably yaml crashed and deleted the file. "
+                                 f"The file must be recreated manually.")
+            cfg = {}
     else:
         if allow_new_creation:
             cfg = {}

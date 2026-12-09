@@ -1,20 +1,77 @@
 import logging
 import os
 import shutil
+import zipfile
 from pathlib import Path
+from typing import Union
+
 import zarr
 
 
+def get_unzipped_zarr_path(fname: Union[str, Path]) -> str:
+    """Path of the zarr folder corresponding to a (possibly) zipped zarr, e.g. masks.zarr.zip -> masks.zarr"""
+    # Normalize e.g. a trailing slash, which would otherwise give 'masks.zarr/.zip' (inside the folder)
+    fname = os.path.normpath(str(fname))
+    if fname.endswith('.zip'):
+        fname = fname[:-len('.zip')]
+    return fname
+
+
+def get_zipped_zarr_path(fname: Union[str, Path]) -> str:
+    """Path of the zip store corresponding to a zarr folder, e.g. masks.zarr -> masks.zarr.zip"""
+    return get_unzipped_zarr_path(fname) + '.zip'
+
+
+def resolve_zarr_path(fname: Union[str, Path]) -> Path:
+    """Find a finished mask store, preferring the verified ZIP over a partly cleaned-up directory."""
+    path = Path(fname)
+    if path.name.endswith(('.zarr', '.zarr.zip')):
+        archive = Path(get_zipped_zarr_path(path))
+        if archive.is_file():
+            return archive
+        folder = Path(get_unzipped_zarr_path(path))
+        if folder.is_dir():
+            return folder
+    return path
+
+
+def is_zarr_folder(fname: Union[str, Path]) -> bool:
+    """True if fname is a zarr folder (DirectoryStore) containing an array or a group at its root"""
+    return os.path.isfile(os.path.join(fname, '.zarray')) or os.path.isfile(os.path.join(fname, '.zgroup'))
+
+
 def zip_raw_data_zarr(raw_fname, delete_original=True, verbose=1):
-    out_fname_zip = Path(raw_fname).with_suffix('.zarr.zip')
-    assert os.path.exists(raw_fname), f"Did not find original zarr at {raw_fname}"
+    """
+    Copies a zarr folder (DirectoryStore) into a single-file zarr ZipStore next to it, i.e. foo.zarr -> foo.zarr.zip
+
+    The zip is first written to a temporary file and then renamed, so a crash never leaves a partial zip at the
+    final path (which would look like a finished file to snakemake and the status checks).
+    """
+    out_fname_zip = Path(get_zipped_zarr_path(raw_fname))
+    assert os.path.isdir(raw_fname), f"Did not find original zarr folder at {raw_fname}"
     if verbose >= 1:
         print(f"Zipping zarr file {raw_fname} to {out_fname_zip}")
 
-    with zarr.ZipStore(str(out_fname_zip), mode='w') as target_data_store:
+    tmp_fname_zip = out_fname_zip.with_name(out_fname_zip.name + '.partial')
+    try:
         raw_data_store = zarr.DirectoryStore(str(raw_fname))
-        # Copy the data to the zip store
-        zarr.copy_store(raw_data_store, target_data_store)
+        with zarr.ZipStore(str(tmp_fname_zip), mode='w') as target_data_store:
+            # Copy the data to the zip store
+            zarr.copy_store(raw_data_store, target_data_store)
+        # Check that everything was copied before the original can be deleted
+        with zarr.ZipStore(str(tmp_fname_zip), mode='r') as written_store:
+            missing_keys = set(raw_data_store.keys()) - set(written_store.keys())
+        if missing_keys:
+            raise IOError(f"Zipping {raw_fname} failed: {len(missing_keys)} keys are missing from the zip, "
+                          f"e.g. {sorted(missing_keys)[:5]}")
+        with zipfile.ZipFile(str(tmp_fname_zip), mode='r') as written_zip:
+            first_bad_file = written_zip.testzip()
+        if first_bad_file is not None:
+            raise IOError(f"Zipping {raw_fname} failed: {first_bad_file} is corrupted in the zip (CRC check)")
+        os.replace(tmp_fname_zip, out_fname_zip)
+    finally:
+        if tmp_fname_zip.exists():
+            tmp_fname_zip.unlink()
 
     if delete_original:
         if verbose >= 1:
@@ -24,14 +81,42 @@ def zip_raw_data_zarr(raw_fname, delete_original=True, verbose=1):
     return out_fname_zip
 
 
-def zarr_reader_folder_or_zipstore(fname: str, depth: int = 0):
+def unzip_zarr(zip_fname, out_fname=None, verbose=1) -> str:
+    """
+    Inverse of zip_raw_data_zarr: copies a zarr ZipStore into a zarr folder (DirectoryStore). Does not delete the zip
+
+    The folder is first written to a temporary location and then renamed, so a crash never leaves a partial folder.
+    """
+    if out_fname is None:
+        out_fname = get_unzipped_zarr_path(zip_fname)
+    assert os.path.isfile(zip_fname), f"Did not find zipped zarr at {zip_fname}"
+    assert not os.path.exists(out_fname), f"Refusing to overwrite existing {out_fname}"
+    if verbose >= 1:
+        print(f"Unzipping zarr file {zip_fname} to {out_fname}")
+
+    tmp_fname = str(out_fname) + '.partial'
+    if os.path.exists(tmp_fname):
+        shutil.rmtree(tmp_fname)
+    try:
+        with zarr.ZipStore(str(zip_fname), mode='r') as source_store:
+            zarr.copy_store(source_store, zarr.DirectoryStore(tmp_fname))
+        os.replace(tmp_fname, out_fname)
+    finally:
+        if os.path.exists(tmp_fname):
+            shutil.rmtree(tmp_fname)
+
+    return str(out_fname)
+
+
+def zarr_reader_folder_or_zipstore(fname: Union[str, Path], depth: int = 0):
     """Enforces readonly access"""
+    fname = str(fname)
     try:
         if Path(fname).is_dir():
             dat = zarr.open(fname, mode='r')
-        elif fname.endswith('.zarr.zip'):
+        elif fname.endswith('.zip'):
             store = zarr.ZipStore(fname, mode='r')
-            dat = zarr.open(store)
+            dat = zarr.open(store, mode='r')
         else:
             raise NotImplementedError(f"Not a zarr directory or zip store: {fname}")
     except OSError as e:

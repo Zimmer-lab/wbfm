@@ -20,10 +20,10 @@ do_mirroring: false
 
 # Rigid alignment (slices to each other, within a volume)
 do_rigid_alignment: true # not needed for immobilized projects
-camera_alignment_method: 'data' # Currently only working method; dots and grid are also options
+camera_alignment_method: 'data' # From the data: similarity transform fit to local tile shifts, with a quality check (warns if implausible). 'data_ecc': the previous single ECC affine fit; dots and grid are also options
 align_green_red_cameras: true # Not always saved
-gauss_filt_sigma: null # Gaussian blur parameter (Applied before calculating camera alignment, if not null)
-max_project_across_time: true # If true, max project across time before calculating camera alignment
+gauss_filt_sigma: null # Only for 'data_ecc': Gaussian blur of both images before the ECC fit, if not null
+max_project_across_time: true # Only for 'data_ecc': if true, max project across time before the ECC fit
 
 # More complex preprocessing steps (all off by default)
 do_deconvolution: false

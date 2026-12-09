@@ -49,7 +49,7 @@ def test_reference_traces_dag(tmp_path, monkeypatch, identity_tracks, custom_mas
             if msg['name'] == 'extract_full_traces' and selected is not None:
                 assert str(selected) in msg['input']
             if msg['name'] in ('segmentation', 'alt_segmentation'):
-                assert seg.resolve_relative_path_from_config('output_masks') in msg['output']
+                assert seg.resolve_relative_path_from_config('output_masks') + '.zip' in msg['output']
                 assert seg.resolve_relative_path_from_config('output_metadata') in msg['output']
     assert snakemake.snakemake(str(snake_dir / 'pipeline.smk'), targets=['traces'], cores=1,
                                dryrun=True, log_handler=[record])

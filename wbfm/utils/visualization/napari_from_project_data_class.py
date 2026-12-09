@@ -216,12 +216,13 @@ class NapariLayerInitializer:
         if 'Raw segmentation' in which_layers:
             if project_data.raw_segmentation is not None:
                 layer_name = 'Raw segmentation'
-                viewer.add_labels(project_data.raw_segmentation, name=layer_name,
-                                  scale=scale, opacity=0.8, visible=force_all_visible,
-                                  rendering='translucent')
+                layer = viewer.add_labels(project_data.raw_segmentation, name=layer_name,
+                                          scale=scale, opacity=0.8, visible=force_all_visible,
+                                          rendering='translucent')
+                layer.editable = False
                 layers_actually_added.append(layer_name)
                 # The rendering cannot be initialized to translucent_no_depth, so we do it here
-                viewer.layers[layer_name].blending = 'translucent_no_depth'
+                layer.blending = 'translucent_no_depth'
         if 'Colored segmentation' in which_layers:
             layer_name = 'Colored segmentation'
             if project_data.segmentation is None:

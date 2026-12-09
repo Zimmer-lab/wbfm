@@ -1,15 +1,19 @@
 import logging
 import os
+import shutil
 import threading
-from typing import Union
+from typing import Callable, Optional, Union
 
 import cv2
 import dask.array as da
 from skimage.measure import regionprops
 from wbfm.utils.external.custom_errors import NoMatchesError
+from wbfm.utils.external.utils_yaml import load_config
+from wbfm.utils.external.utils_zarr import get_unzipped_zarr_path, get_zipped_zarr_path, unzip_zarr, \
+    zarr_reader_folder_or_zipstore, zip_raw_data_zarr
 from wbfm.utils.projects.finished_project_data import ProjectData
-from wbfm.utils.general.utils_filenames import add_name_suffix
 from wbfm.utils.projects.utils_project_status import check_all_needed_data_for_step
+from wbfm.utils.projects.utils_snakemake_compatibility import raise_if_project_snakefile_is_outdated
 from numcodecs import blosc
 
 import wbfm.utils.segmentation.util.utils_postprocessing as post
@@ -49,6 +53,7 @@ def segment_video_using_config_3d(preprocessing_cfg: ConfigFileWithProjectContex
     (mask_fname, metadata_fname, stardist_model_name, verbose, video_path, _,
      all_bounding_boxes, sum_red_and_green_channels, segment_on_green_channel) = _unpack_config_file(
         preprocessing_cfg, segment_cfg, project_cfg, DEBUG)
+    mask_fname = _prepare_unzipped_mask_folder(segment_cfg, mask_fname, continue_from_frame)
 
     # Open the file
     project_dat = ProjectData.load_final_project_data_from_config(project_cfg)
@@ -92,6 +97,8 @@ def segment_video_using_config_3d(preprocessing_cfg: ConfigFileWithProjectContex
 
     # Note that metadata is calculated on the red channel only
     calc_metadata_full_video(frame_list, masks_zarr, red_dat, metadata_fname)
+
+    zip_mask_folder_and_update_config(segment_cfg, mask_fname)
 
 
 def _segment_full_video_3d(segment_cfg: ConfigFileWithProjectContext,
@@ -149,8 +156,9 @@ def segment_video_using_config_2d(preprocessing_cfg: ConfigFileWithProjectContex
     """
 
     (mask_fname, metadata_fname, stardist_model_name, verbose, video_path, zero_out_borders,
-     all_bounding_boxes, sum_red_and_green_channels) = _unpack_config_file(
+     all_bounding_boxes, sum_red_and_green_channels, _) = _unpack_config_file(
         preprocessing_cfg, segment_cfg, project_cfg, DEBUG)
+    mask_fname = _prepare_unzipped_mask_folder(segment_cfg, mask_fname, continue_from_frame)
 
     # Open the file
     project_dat = ProjectData.load_final_project_data_from_config(project_cfg)
@@ -191,6 +199,126 @@ def segment_video_using_config_2d(preprocessing_cfg: ConfigFileWithProjectContex
 
     # Same 2d and 3d
     calc_metadata_full_video(frame_list, masks_zarr, video_dat, metadata_fname)
+
+    zip_mask_folder_and_update_config(segment_cfg, mask_fname)
+
+
+def _prepare_unzipped_mask_folder(segment_cfg: ConfigFileWithProjectContext, mask_fname: str,
+                                  continue_from_frame: Optional[int]) -> str:
+    """
+    Segmentation writes volumes in parallel into a zarr folder, which is zipped only once segmentation is finished
+    (see zip_mask_folder_and_update_config). Zip stores cannot be safely written in parallel or overwritten in place.
+
+    Returns the path of the zarr folder to write into, and points the config at it until the zip exists.
+    'mask_fname' may be either the folder or the zip, depending on whether segmentation was previously finished.
+    """
+    raise_if_project_snakefile_is_outdated(segment_cfg.project_dir)
+    mask_dir = get_unzipped_zarr_path(segment_cfg.resolve_relative_path(mask_fname))
+    mask_zip = get_zipped_zarr_path(mask_dir)
+    if continue_from_frame is None:
+        if os.path.exists(mask_zip):
+            raise FileExistsError(f"Finished segmentation already exists at {mask_zip}; "
+                                  f"delete it to re-run segmentation, or pass continue_from_frame")
+    elif os.path.exists(mask_zip):
+        # Continuing a finished (zipped) segmentation: it needs to be writable again
+        # The zip is always complete, but a folder next to it may be partially deleted (crash while cleaning up)
+        if os.path.exists(mask_dir):
+            segment_cfg.logger.warning(f"Removing {mask_dir}, which may be incomplete; using {mask_zip} instead")
+            shutil.rmtree(mask_dir)
+        segment_cfg.logger.info(f"Unzipping {mask_zip} in order to continue segmentation")
+        unzip_zarr(mask_zip, mask_dir)
+    # Point the config at the folder before removing any zip, so that the config on disk always points to a file
+    update_output_masks_in_config(segment_cfg, mask_dir)
+    if continue_from_frame is not None and os.path.exists(mask_zip):
+        # The folder becomes the only copy, so that a crash does not leave an outdated zip that looks finished
+        os.remove(mask_zip)
+    return mask_dir
+
+
+def update_output_masks_in_config(segment_cfg: ConfigFileWithProjectContext, mask_fname: str) -> None:
+    """
+    Points output_masks in the segmentation config to mask_fname, saves it, and checks that it was really saved
+
+    Some save failures are otherwise silent, e.g. no permission for the config of another project (remote segmentation)
+    On failure, the in-memory config is unchanged and an error is raised
+    """
+    had_output_masks = 'output_masks' in segment_cfg.config
+    old_output_masks = segment_cfg.config.get('output_masks')
+    new_output_masks = segment_cfg.unresolve_absolute_path(mask_fname)
+    segment_cfg.config['output_masks'] = new_output_masks
+    try:
+        segment_cfg.update_self_on_disk(raise_error_if_failed=True)
+        output_masks_on_disk = load_config(segment_cfg.absolute_self_path).get('output_masks')
+        if output_masks_on_disk != new_output_masks:
+            raise IOError(f"Config file {segment_cfg.absolute_self_path} was not updated: output_masks is "
+                          f"{output_masks_on_disk} instead of {new_output_masks}")
+    except Exception:
+        if had_output_masks:
+            segment_cfg.config['output_masks'] = old_output_masks
+        else:
+            segment_cfg.config.pop('output_masks', None)
+        # The file on disk may now be truncated or point to the new path, so try to restore it
+        try:
+            segment_cfg.update_self_on_disk(raise_error_if_failed=True)
+        except Exception as e:
+            # Often the file is unchanged, e.g. if it could not be opened for writing at all
+            segment_cfg.logger.warning(f"Could not re-save {segment_cfg.absolute_self_path} after a failed update; "
+                                       f"if it was changed, output_masks should be {old_output_masks}. Error: {e}")
+        raise
+
+
+def _config_on_disk_points_to(segment_cfg: ConfigFileWithProjectContext, mask_fname: str) -> Optional[bool]:
+    """Whether output_masks in the config file on disk is mask_fname; None if the file can't be read"""
+    try:
+        output_masks_on_disk = load_config(segment_cfg.absolute_self_path).get('output_masks')
+        if output_masks_on_disk is None:
+            return False
+        return (os.path.realpath(segment_cfg.resolve_relative_path(output_masks_on_disk)) ==
+                os.path.realpath(segment_cfg.resolve_relative_path(mask_fname)))
+    except Exception:
+        return None
+
+
+def zip_mask_folder_and_update_config(segment_cfg: ConfigFileWithProjectContext, mask_dir: str,
+                                      before_deleting_folder: Optional[Callable[[str], None]] = None) -> str:
+    """
+    Zips the finished segmentation (replacing any previous zip), saves the new config, and then deletes the folder
+
+    The order means that the path in the config on disk always exists, even if this crashes partway through
+    before_deleting_folder, if passed, is called with the path of the zip after the config was saved; if it raises,
+    the folder is kept (next to the zip, which the config points to)
+    """
+    try:
+        mask_zip = str(zip_raw_data_zarr(mask_dir, delete_original=False))
+    except Exception as e:
+        segment_cfg.logger.error(f"Zipping the finished segmentation failed (e.g. not enough disk space). The "
+                                 f"unzipped segmentation at {mask_dir} is complete and can be zipped manually using "
+                                 f"wbfm.utils.external.utils_zarr.zip_raw_data_zarr. However, if running via "
+                                 f"snakemake, the outputs of this failed job (including the metadata) are deleted, "
+                                 f"and re-running will redo segmentation from scratch. Error: {e}")
+        raise
+    try:
+        update_output_masks_in_config(segment_cfg, mask_zip)
+    except Exception:
+        if _config_on_disk_points_to(segment_cfg, mask_dir) is True:
+            # Keep the folder as the only copy, because the config on disk still points to it
+            try:
+                os.remove(mask_zip)
+            except OSError as e:
+                segment_cfg.logger.error(f"Could not remove {mask_zip}: {e}")
+            segment_cfg.logger.error(f"Could not update the config to point to {mask_zip}; removed the zip and kept "
+                                     f"the unzipped segmentation at {mask_dir}")
+        else:
+            # The config on disk may point to the zip (or can't be read), so keep both copies
+            segment_cfg.logger.error(f"Could not update the config {segment_cfg.absolute_self_path} to point to "
+                                     f"{mask_zip}; kept both the zip and the unzipped segmentation at {mask_dir}. "
+                                     f"Check output_masks in the config, then delete the copy it does not point to")
+        raise
+    if before_deleting_folder is not None:
+        before_deleting_folder(mask_zip)
+    segment_cfg.logger.info(f"Saved zipped segmentation at {mask_zip}; deleting unzipped folder {mask_dir}")
+    shutil.rmtree(mask_dir)
+    return mask_zip
 
 
 def initialize_stardist_model(stardist_model_name, verbose):
@@ -583,16 +711,17 @@ def resplit_masks_in_z_from_config(preprocessing_cfg: ConfigFileWithProjectConte
     """
 
     (mask_fname, metadata_fname, _, verbose, video_path, zero_out_borders,
-     all_bounding_boxes, sum_red_and_green_channels) = _unpack_config_file(
+     all_bounding_boxes, sum_red_and_green_channels, _) = _unpack_config_file(
         preprocessing_cfg, segment_cfg, project_cfg, DEBUG)
 
     # Get data: needs both segmentation and raw video
     check_all_needed_data_for_step(project_cfg, 2)
-    masks_old = zarr.open(mask_fname, mode='r')
+    mask_fname = segment_cfg.resolve_relative_path(mask_fname)
+    masks_old = zarr_reader_folder_or_zipstore(mask_fname)
     # masks_old = np.array(masks_zarr[:num_frames, ...])  # TEST
 
     # Do not overwrite old file
-    new_fname = str(add_name_suffix(mask_fname, '1'))
+    new_fname = post._get_new_masks_folder_name(mask_fname)
     masks_zarr = zarr.open_like(masks_old, path=new_fname)
     video_dat = zarr.open(video_path, mode='r')
 

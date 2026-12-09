@@ -2,6 +2,7 @@
 import numpy as np
 import pytest
 
+from wbfm.utils.segmentation.util.utils_reference_segmentation import load_reference_labels
 from wbfm.utils.segmentation.util.utils_reference_segmentation_segments import (
     LABEL_VIDEO_TRACES, link_masks, run_reference_segmentation_in_segments, segment_bounds, segment_split_volumes)
 
@@ -258,13 +259,19 @@ def test_stitch_empty_runs_and_recompute_after_input_replacement(tmp_path, monke
     assert calls == [(0, 7), (4, 8)]
     stitch()
     assert len(calls) == 2
+    # Legacy .npy files suffice even after the per-run stores have been packaged.
+    assert not list(args[-1].glob('segment_*/masks_shared.zarr'))
+    (args[-1] / 'segment_01' / 'masks_ref.npy').unlink()
+    stitch()
+    first_build = [(0, 7), (4, 8)]
+    assert calls == first_build + [(4, 8)]
     movie[5] = 3
     stitch()
-    assert calls == [(0, 7), (4, 8)] * 2
+    assert calls == first_build + [(4, 8)] + first_build
     (args[-1] / 'segment_00' / 'mask_shifts.npz').unlink()
     (args[-1] / 'segment_01' / 'run_params.json').write_text('{')
     stitch()
-    assert calls == [(0, 7), (4, 8)] * 3
+    assert calls == first_build + [(4, 8)] + first_build * 2
 
 
 @pytest.fixture
@@ -289,6 +296,10 @@ def test_segments_end_to_end(tmp_path, fake_stardist):
     masks_fname, tracks = run_reference_segmentation_in_segments(video, 0, 40, out, segment_volumes=20, overlap=4,
                                                                  n_workers=2)
     s = np.load(out / 'segments.npz')
+    assert s['segment_masks'].tolist() == [f'segment_{k:02d}/masks_shared.zarr.zip' for k in range(2)]
+    assert all((out / str(name)).is_file() for name in s['segment_masks'])
+    assert not list(out.glob('segment_*/masks_shared.zarr'))
+    assert not list(out.glob('segment_*/ref_wmax.npy'))
     assert s['bounds'].tolist() == [[0, 20, 0, 24], [20, 40, 20, 40]]
     n0 = len(np.load(out / 'segment_00' / 'mask_shifts.npz')['labels'])
     links = s['links_01']
@@ -342,6 +353,10 @@ def test_segments_through_steps_1_and_4(tmp_path, fake_stardist):
     refdir = Path(sp.project_dir) / '1-segmentation' / 'reference_segmentation'
     assert (refdir / 'segments.npz').exists() and (refdir / 'segment_01').exists()
     p = ProjectData.load_final_project_data(str(sp.project_config_fname), verbose=0)
+    mask_path = Path(p.project_config.get_segmentation_config().resolve_relative_path_from_config('output_masks'))
+    assert mask_path.name == 'masks.zarr.zip' and mask_path.is_file()
+    assert not mask_path.with_suffix('').exists()
+    assert p.raw_segmentation.read_only
     assert p.has_tracklets()
     tracks = p.final_tracks
     names = sorted({c[0] for c in tracks.columns})
@@ -519,7 +534,7 @@ def test_shared_shapes_keep_mask_sizes_across_switches(tmp_path, fake_stardist):
     # (a few still change, as within a segment: the overlap check with neighbours differs from volume to volume)
     assert len(changes) > 100 and np.mean(changes > 0) < 0.03
     # the fake segmentation's own masks differ between segments (each its own reference) ...
-    own = [np.load(out / f'segment_{k:02d}' / 'masks_ref.npy') for k in range(2)]
+    own = [load_reference_labels(out / f'segment_{k:02d}' / 'masks_ref') for k in range(2)]
     assert not np.array_equal(own[0] > 0, own[1] > 0)
     # ... but the shared shapes stay on the same voxels at the switches (a static synthetic worm; the few that move:
     # re-anchored on their own mask, more than max_dev from the continuous placement)
@@ -895,7 +910,7 @@ def test_carry_through_the_segment_runner(tmp_path, fake_stardist):
     for k in range(len(s['bounds'])):
         if f'carried_{k:02d}' in s.files:
             c = s[f'carried_{k:02d}']
-            labs = np.load(out / f'segment_{k:02d}' / 'masks_ref_shared.npy')
+            labs = load_reference_labels(out / f'segment_{k:02d}' / 'masks_ref_shared')
             assert set(c[:, 0]) <= set(np.unique(labs)) and np.array_equal(s[f'global_of_{k:02d}'][c[:, 0]], c[:, 1])
             assert set(c[:, 2]) <= {1, 2}
 

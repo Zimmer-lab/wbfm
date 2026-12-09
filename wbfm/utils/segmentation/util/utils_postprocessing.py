@@ -3,6 +3,7 @@ Postprocessing functions for segmentation pipeline
 """
 import concurrent
 import logging
+import os
 from typing import List, Tuple, Union
 import numpy as np
 from collections import defaultdict
@@ -14,10 +15,10 @@ from skimage.segmentation import find_boundaries
 from tqdm.auto import tqdm
 import skimage
 from scipy.optimize import curve_fit
-from wbfm.utils.external.utils_zarr import zarr_reader_folder_or_zipstore
+from wbfm.utils.external.utils_zarr import zarr_reader_folder_or_zipstore, get_unzipped_zarr_path
 from wbfm.utils.general.utils_networkx import calc_bipartite_from_candidates
 from wbfm.utils.projects.project_config_classes import ModularProjectConfig
-from wbfm.utils.general.utils_filenames import get_sequential_filename
+from wbfm.utils.general.utils_filenames import get_sequential_filename, add_name_suffix
 from wbfm.utils.tracklets.utils_tracklets import build_tracklets_dfs
 from scipy.signal import find_peaks
 from skimage.measure import regionprops
@@ -1093,6 +1094,19 @@ def get_split_point_from_centroids(sum_of_grads, threshold=4):
         return None
 
 
+def _get_new_masks_folder_name(old_seg_fname: str) -> str:
+    """
+    New masks are written as a zarr folder next to the old ones, e.g. masks.zarr -> masks-1.zarr
+
+    If the old masks are zipped (masks.zarr.zip), masks.zarr itself is not used, because that is the name the
+    segmentation step uses for its unfinished output
+    """
+    old_dir = get_unzipped_zarr_path(old_seg_fname)
+    if not os.path.exists(old_dir):
+        old_dir = str(add_name_suffix(old_dir, '-1'))
+    return get_sequential_filename(old_dir)
+
+
 def zero_out_borders_using_config(project_config: ModularProjectConfig):
     """
     Modifies the segmentation to remove all boundaries (touching masks)
@@ -1114,7 +1128,7 @@ def zero_out_borders_using_config(project_config: ModularProjectConfig):
     num_frames = old_masks.shape[0]
     do_full_erosion = segment_cfg.config['segmentation_params'].get('full_erosion', False)
 
-    new_seg_fname = get_sequential_filename(old_seg_fname)
+    new_seg_fname = _get_new_masks_folder_name(old_seg_fname)
     new_masks = zarr.zeros_like(old_masks, store=new_seg_fname)
     # new_masks = zarr.open(new_seg_fname, mode='a',
     #                       shape=old_masks.shape, chunks=old_masks.chunks, dtype=np.uint16,
@@ -1165,7 +1179,7 @@ def create_crop_masks_using_config(project_config: ModularProjectConfig, target_
     num_frames = old_masks.shape[0]
     dz, dx, dy = (np.array(target_sz) / 2.0).astype(int)
 
-    new_seg_fname = get_sequential_filename(old_seg_fname)
+    new_seg_fname = _get_new_masks_folder_name(old_seg_fname)
     new_masks = zarr.open(new_seg_fname, chunks=old_masks.chunks, shape=old_masks.shape, fill_value=0, dtype=int)
     # new_masks = zarr.zeros_like(old_masks, store=new_seg_fname)
 

@@ -31,9 +31,9 @@ import numpy as np
 import pandas as pd
 from scipy import ndimage
 
-from wbfm.utils.external.utils_zarr import zarr_reader_folder_or_zipstore
+from wbfm.utils.external.utils_zarr import resolve_zarr_path, zarr_reader_folder_or_zipstore
 from wbfm.utils.segmentation.util.utils_reference_segmentation import (build_registered_reference, dog_filter,
-                                                                       fill_tile_shifts)
+                                                                       fill_tile_shifts, load_reference_labels)
 
 
 def load_motion_model(refseg_dir, min_tile_quality: Optional[float] = None):
@@ -91,7 +91,7 @@ def mask_placement_contrast(video_fname: str, masks_fname: str, times, shell: in
     it; the ratio falling over time means that the masks drift off the neurons.
     """
     video = zarr_reader_folder_or_zipstore(video_fname)
-    masks = zarr_reader_folder_or_zipstore(masks_fname)
+    masks = zarr_reader_folder_or_zipstore(resolve_zarr_path(masks_fname))
     rows = []
     fp = np.ones((1, 2 * shell + 1, 2 * shell + 1), dtype=bool)
     for t in times:
@@ -142,7 +142,7 @@ def save_reference_diagnostics(refseg_dir, video_fname: str, masks_fname: Option
     s3, use, grid, active, start, end = mm['shifts'], mm['use'], mm['grid'], mm['active'], mm['start'], mm['end']
     tiles = grid.tiles
     ref_full = _fill(np.load(refseg_dir / 'ref_mean.npy'))
-    masks_ref = np.load(refseg_dir / 'masks_ref.npy')
+    masks_ref = load_reference_labels(refseg_dir / 'masks_ref')
 
     def ref_of(a, b, shifts=None, use_=None):
         sh = s3[a - start:b - start] if shifts is None else shifts
@@ -231,7 +231,7 @@ def save_reference_diagnostics(refseg_dir, video_fname: str, masks_fname: Option
 
     # mask placement over time
     placement = None
-    if masks_fname is not None and Path(masks_fname).exists() and np.any(masks_ref):
+    if masks_fname is not None and resolve_zarr_path(masks_fname).exists() and np.any(masks_ref):
         times = np.linspace(start, end - 1, n_placement_volumes).round().astype(int)
         placement = mask_placement_contrast(video_fname, str(masks_fname), times)
         placement.to_csv(out_dir / 'mask_placement.csv', index=False)

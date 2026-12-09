@@ -277,24 +277,11 @@ Currently, the gui will not allow you to save a tracklet if there are time point
 Thus, you must either a) shorten the current tracklet to fit, or b) remove conflicting tracklets.
 Use the shortcut and buttons to do so, then save.
 
-#### Segmentation workflow
+#### Segmentation
 
-This is designed to correct segmentation, and does not need to be related to the current neuron.
-However, to keep track of which segmentations you have corrected, it makes sense to correct each neuron across time before moving to the next one.
-In that case, the following workflow is suggested:
+The raw segmentation is read-only in the GUI; segmentations can be selected (control-click) and attached to or removed from tracklets, but the masks themselves cannot be modified.
+To change the segmentation, re-run the segmentation step with different parameters.
 
-1. While correcting a neuron, find a segmentation problem
-2. Control-click to attempt an automatic segmentation
-   1. This will create a new window showing information about the splitting algorithm
-3. Case 1: the automatic segmentation is good
-   1. Simply save the candidate mask to RAM (button)
-4. Case 2: the automatic segmentation is bad
-   1. Using the pop-up or other information, choose where the neuron should actually be segmented
-   2. Then alt-click to apply the manual segmentation
-   3. Check that it is correct, and save to RAM (button)
-5. As often as possible, Save to disk
-   1. Note that this can take some time (~20 seconds)
-   
 ## Napari tips and tricks
 
 In the 3d view, shift-drag (mouse drag) will translate the view.

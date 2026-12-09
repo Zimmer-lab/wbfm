@@ -232,11 +232,13 @@ def test_single_run_replaces_obsolete_outputs_before_tracklet_rebuild(tmp_path, 
     zarr.save(video, np.stack([v] * 6))
     kw = dict(tile_size=64, tile_stride=32, n_workers=1, track_z=False, min_mask_quality=0.)
     R.run_reference_segmentation(video, 0, 6, out, contact_gap=True, motion_model='flow', flow_slabs=0, **kw)
-    assert (out / 'masks_ref_propagated.npy').exists()
+    assert (out / 'masks_ref_propagated.npz').is_file()
+    np.save(out / 'masks_ref_propagated.npy', masks)  # legacy copy from a previous run
     np.savez(out / 'segments.npz', ranges=[[0, 6]])
     pd.DataFrame({'old': [1]}).to_hdf(out / 'tracks_stitched.h5', 'old')
     R.run_reference_segmentation(video, 0, 6, out, contact_gap=False, motion_model='tiles', **kw)
-    assert not any((out / f).exists() for f in ('segments.npz','masks_ref_propagated.npy','flow.npz','maxproj.npz'))
+    assert not any((out / f).exists() for f in ('segments.npz', 'masks_ref_propagated.npy',
+                                               'masks_ref_propagated.npz', 'flow.npz', 'maxproj.npz'))
     pd.testing.assert_frame_equal(R.identity_tracks_from_saved_outputs(out), pd.read_hdf(out / 'tracks_propagated.h5'))
 
 

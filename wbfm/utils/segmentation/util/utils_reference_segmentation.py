@@ -53,6 +53,7 @@ import logging
 import time
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
+from pathlib import Path
 from typing import List, Optional, Tuple
 
 import numpy as np
@@ -1061,6 +1062,32 @@ def propagate_masks_to_zarr(masks_ref: np.ndarray, shifts: np.ndarray, ok: np.nd
     return dropped, n_vox
 
 
+def reference_labels_path(path: Path) -> Path:
+    """Prefer the compressed label volume, falling back to an existing legacy NumPy array."""
+    archive = path.with_suffix('.npz')
+    legacy = path.with_suffix('.npy')
+    return legacy if not archive.is_file() and legacy.is_file() else archive
+
+
+def load_reference_labels(path: Path) -> np.ndarray:
+    path = reference_labels_path(path)
+    if path.suffix == '.npy':
+        return np.load(path, mmap_mode='r')
+    with np.load(path) as archive:
+        return archive['labels']
+
+
+def save_reference_labels(path: Path, labels: np.ndarray) -> None:
+    path = path.with_suffix('.npz')
+    partial = path.with_suffix('.npz.partial')
+    try:
+        with partial.open('wb') as stream:
+            np.savez_compressed(stream, labels=labels)
+        partial.replace(path)
+    finally:
+        partial.unlink(missing_ok=True)
+
+
 def run_reference_segmentation(video_fname: str, start: int, end: int, out_dir, n_total: Optional[int] = None,
                                stardist_model_name: str = 'students_and_lukas_3d_zarr', max_objects: int = 220,
                                window: int = 5, tile_size: int = 128, tile_stride: int = 64,
@@ -1110,7 +1137,7 @@ def run_reference_segmentation(video_fname: str, start: int, end: int, out_dir, 
     chained forward and backward from it and the z template is taken there, so with 'middle' no volume is more than
     half the run away from the reference (half the accumulated drift at the ends).
     contact_gap: propagate the masks with a 1-px gap between touching masks (remove_contact_voxels; saved as
-    masks_ref_propagated.npy), so that rounding differences between neighbours do not change their voxels.
+    masks_ref_propagated.npz), so that rounding differences between neighbours do not change their voxels.
     flow_chain ('flow' only): 'time' (default: chain consecutive windows) or 'tree' (chain along a minimum spanning
     tree of the windows by similarity, utils_reference_segmentation_flow.window_tree); flow_refine: then match every
     window directly to the anchor window (refine_to_anchor). Why (2026-12-05, flow_tests/flow_variants.py, MIPs of tail
@@ -1130,7 +1157,6 @@ def run_reference_segmentation(video_fname: str, start: int, end: int, out_dir, 
     percentile 0.97 in all of them (as single volumes everywhere), with half the flow nodes on the tail runs and none
     split in a calm run.
     """
-    from pathlib import Path
     from skimage.measure import regionprops
     if motion_model not in ('tiles', 'flow'):
         raise ValueError(f"motion_model must be 'tiles' or 'flow', not {motion_model}")
@@ -1234,12 +1260,11 @@ def run_reference_segmentation(video_fname: str, start: int, end: int, out_dir, 
                                                 z_edge=flow_z_edge)
     else:
         res = build_registered_reference(video_fname, start, end, grid, s3, use, n_workers=n_workers, chunk=chunk)
-    ref_mean, ref_wmax = res[0], res[1]
+    ref_mean = res[0]
     has_reference = np.isfinite(ref_mean).any()
     fill_value = float(np.nanmedian(ref_mean)) if has_reference else float(np.median(mips))
     ref_mean = np.nan_to_num(ref_mean, nan=fill_value)
     np.save(out_dir / 'ref_mean.npy', ref_mean.astype(np.float32))
-    np.save(out_dir / 'ref_wmax.npy', ref_wmax.astype(np.float32))
     if motion_model == 'flow':
         # is the motion fully corrected? max projections of the corrected / uncorrected / middle means + blur map
         from wbfm.utils.segmentation.util.reference_segmentation_diagnostics import maxproj_check
@@ -1268,7 +1293,7 @@ def run_reference_segmentation(video_fname: str, start: int, end: int, out_dir, 
     else:
         logging.warning("No usable tiles contributed to this reference; recording an empty run")
         masks = np.zeros(ref_mean.shape, np.uint16)
-    np.save(out_dir / 'masks_ref.npy', masks)
+    save_reference_labels(out_dir / 'masks_ref', masks)
     props = regionprops(masks)
     labels = np.array([p.label for p in props], dtype=int)
     cents_zyx = np.array([p.centroid for p in props], dtype=float).reshape(-1, 3)
@@ -1318,7 +1343,7 @@ def run_reference_segmentation(video_fname: str, start: int, end: int, out_dir, 
     masks_prop = masks
     if contact_gap:
         masks_prop = remove_contact_voxels(masks)
-        np.save(out_dir / 'masks_ref_propagated.npy', masks_prop)
+        save_reference_labels(out_dir / 'masks_ref_propagated', masks_prop)
         logging.info(f"Contact gap: {int(((masks > 0) & (masks_prop == 0)).sum())} of {int((masks > 0).sum())} mask "
                      f"voxels removed")
     overlap, n_voxels = propagate_masks_to_zarr(masks_prop, shifts, ok, masks_out_fname, start, n_total,
@@ -1338,10 +1363,10 @@ def run_reference_segmentation(video_fname: str, start: int, end: int, out_dir, 
                                         shifts_z=shifts_z, n_voxels=n_voxels)
     tracks_out_fname = out_dir / 'tracks_propagated.h5' if tracks_out_fname is None else Path(tracks_out_fname)
     tracks_out_fname.parent.mkdir(parents=True, exist_ok=True)
-    df_tracks.to_hdf(tracks_out_fname, key='df_with_missing')
+    df_tracks.to_hdf(tracks_out_fname, key='df_with_missing', complevel=5, complib='zlib')
     obsolete = ['segments.npz']
     if not contact_gap:
-        obsolete.append('masks_ref_propagated.npy')
+        obsolete.extend(['masks_ref_propagated.npy', 'masks_ref_propagated.npz'])
     if motion_model != 'flow':
         obsolete.extend(['flow.npz', 'maxproj.npz'])
     for name in obsolete:
@@ -1396,21 +1421,20 @@ def tracks_from_propagation(masks_ref: np.ndarray, labels: np.ndarray, shifts: n
 def identity_tracks_from_saved_outputs(refseg_dir, n_total: Optional[int] = None):
     """
     Rebuild the final-tracks table of `run_reference_segmentation` from its saved intermediate results in refseg_dir
-    (masks_ref.npy, mask_shifts.npz, motion.npz), i.e. exactly what step 1 wrote as final tracks, independently of
+    (masks_ref.npz, mask_shifts.npz, motion.npz), i.e. exactly what step 1 wrote as final tracks, independently of
     any later change to the project's final tracks (e.g. after manual correction).
 
     Older mask_shifts.npz files lack the per-volume quality; it is then recomputed from window_quality and the window
     starts in motion.npz, as run_reference_segmentation did when it wrote them (next window, searchsorted).
     n_total: number of volumes of the table (default: start + number of propagated volumes, as in the pipeline step)
     """
-    from pathlib import Path
     import pandas as pd
     refseg_dir = Path(refseg_dir)
     if (refseg_dir / 'segments.npz').exists():   # segment-wise run: the stitched tracks are saved as such
         return pd.read_hdf(refseg_dir / 'tracks_stitched.h5')
     ms = np.load(refseg_dir / 'mask_shifts.npz')
-    masks_ref = np.load(refseg_dir / ('masks_ref_propagated.npy' if (refseg_dir / 'masks_ref_propagated.npy').exists()
-                                      else 'masks_ref.npy'))
+    propagated = reference_labels_path(refseg_dir / 'masks_ref_propagated')
+    masks_ref = load_reference_labels(propagated if propagated.is_file() else refseg_dir / 'masks_ref')
     motion = np.load(refseg_dir / 'motion.npz')
     shifts, ok, labels = ms['shifts'], ms['ok'], ms['labels']
     n_t = shifts.shape[0]
@@ -1433,7 +1457,6 @@ def identity_tracks_from_saved_outputs(refseg_dir, n_total: Optional[int] = None
 
 def reference_segmentation_dir(segment_cfg):
     """Folder with the intermediate results of the reference segmentation (<output_folder>/reference_segmentation)."""
-    from pathlib import Path
     out_dir = segment_cfg.resolve_relative_path(segment_cfg.config['output_folder'], prepend_subfolder=False)
     return Path(out_dir) / 'reference_segmentation'
 
@@ -1478,7 +1501,6 @@ def write_reference_tracklets_using_config(project_cfg, df_tracks=None, check_fi
 
 def _compare_with_final_tracks(project_cfg, df_tracks) -> Optional[bool]:
     import pandas as pd
-    from pathlib import Path
     fname = project_cfg.get_tracking_config().resolve_relative_path_from_config('final_3d_tracks_df')
     if fname is None or not Path(fname).exists():
         project_cfg.logger.info("No final tracks to compare the rebuilt identity tracks with")
@@ -1581,8 +1603,9 @@ def segment_video_using_reference(preprocessing_cfg, segment_cfg, project_cfg, c
     Removed options (REMOVED_PARAMS) are refused unless set to the behaviour that remains.
     postprocessing_params.max_number_of_objects is not used here: its default (180) is meant for moving recordings.
     """
-    from pathlib import Path
-    import zarr
+    from wbfm.utils.segmentation.util.utils_pipeline import (
+        _prepare_unzipped_mask_folder, zip_mask_folder_and_update_config,
+    )
     from wbfm.utils.segmentation.util.utils_config_files import _unpack_config_file
     from wbfm.utils.segmentation.util.utils_metadata import calc_metadata_full_video
     from wbfm.utils.projects.finished_project_data import ProjectData
@@ -1609,7 +1632,7 @@ def segment_video_using_reference(preprocessing_cfg, segment_cfg, project_cfg, c
 
     out_dir = Path(segment_cfg.resolve_relative_path(segment_cfg.config['output_folder'], prepend_subfolder=False))
     out_dir = out_dir / 'reference_segmentation'
-    abs_mask_fname = segment_cfg.resolve_relative_path(mask_fname, prepend_subfolder=False)
+    abs_mask_fname = _prepare_unzipped_mask_folder(segment_cfg, mask_fname, continue_from_frame)
     tracks_fname = None
     if params.get('write_identity_tracks', True):
         tracking_cfg = project_cfg.get_tracking_config()
@@ -1669,7 +1692,6 @@ def segment_video_using_reference(preprocessing_cfg, segment_cfg, project_cfg, c
                                                **run_kw)
     else:
         run_reference_segmentation(video_fname, 0, num_frames, out_dir, n_total=num_frames, **run_kw)
-    segment_cfg.update_self_on_disk()
     try:
         from wbfm.utils.segmentation.util.reference_segmentation_diagnostics import save_maxproj_diagnostic
         save_maxproj_diagnostic(out_dir, title=Path(project_cfg.project_dir).name)
@@ -1678,9 +1700,11 @@ def segment_video_using_reference(preprocessing_cfg, segment_cfg, project_cfg, c
 
     # Metadata exactly as for the 3d segmentation (on the red channel)
     project_dat = ProjectData.load_final_project_data_from_config(project_cfg)
-    masks_zarr = zarr.open(abs_mask_fname, mode='r')
+    masks_zarr = zarr_reader_folder_or_zipstore(abs_mask_fname)
     calc_metadata_full_video(list(range(num_frames)), masks_zarr, project_dat.red_data,
                              segment_cfg.resolve_relative_path(metadata_fname, prepend_subfolder=False))
+
+    mask_zip = zip_mask_folder_and_update_config(segment_cfg, abs_mask_fname)
 
     # Tracklets + matches for the GUI and manual correction (they need the metadata written just above)
     if tracks_fname is not None:
@@ -1688,5 +1712,5 @@ def segment_video_using_reference(preprocessing_cfg, segment_cfg, project_cfg, c
         from wbfm.utils.tracklets.utils_identity_tracklets import select_automatic_output_if_unset
         select_automatic_output_if_unset(tracking_cfg, 'final_3d_tracks_df', DEFAULT_IDENTITY_TRACKS_FNAME)
         write_reference_tracklets_using_config(project_cfg, df_tracks=pd.read_hdf(tracks_fname))
-    project_cfg.logger.info(f"Done with reference segmentation: {abs_mask_fname}"
+    project_cfg.logger.info(f"Done with reference segmentation: {mask_zip}"
                             + (f"; identity tracks and tracklets: {tracks_fname}" if tracks_fname else ""))

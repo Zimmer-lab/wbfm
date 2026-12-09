@@ -1,7 +1,9 @@
 import logging
 import os
+import shutil
 
 from ruamel.yaml import YAML
+from wbfm.utils.external.utils_zarr import get_unzipped_zarr_path, get_zipped_zarr_path
 from wbfm.utils.external.custom_errors import NoBehaviorDataError, RawDataFormatError
 from wbfm.utils.projects.finished_project_data import ProjectData
 import snakemake
@@ -80,6 +82,9 @@ def _run_helper(script_name, project_path, **kwargs):
     """Runs a script with a given name that can't be imported directly (e.g. because it starts with a number)"""
     import importlib
     print("Running script: ", script_name)
+    if script_name == "1-segment_video":
+        # Note: done here instead of in the rule, so that the rule's code (which snakemake tracks) is unchanged
+        _remove_raw_masks_folder()
     _module = importlib.import_module(f"wbfm.scripts.{script_name}")
     config_updates = dict(project_path=project_path)
     config_updates.update(kwargs)
@@ -93,12 +98,9 @@ def _cleanup_helper(output_path):
     else:
         return output_path
 
-# See this for branching function: https://snakemake.readthedocs.io/en/stable/snakefiles/rules.html#snakefiles-branch-function
-# Note that branch was only added in version 8+ of snakemake, which requires python 3.9 for 8.0 and 3.11 for others :(
 
-# Alternate: function to split the branches
-# Note that this is needed instead of ruleorder because the output files are different
-# https://stackoverflow.com/questions/40510347/can-snakemake-avoid-ambiguity-when-two-different-rule-paths-can-generate-a-given
+# Raw segmentation masks: written as a zarr folder during segmentation, which is zipped once segmentation finishes
+# Older projects may only have the (finished) unzipped folder, which is also accepted as a finished segmentation
 segmentation_cfg = project_config.get_segmentation_config()
 segment_config = segmentation_cfg.config
 segment_folder = segment_config.get('output_folder') or '1-segmentation'
@@ -106,6 +108,38 @@ mask_output = segmentation_cfg.resolve_relative_path(
     segment_config.get('output_masks') or os.path.join(segment_folder, 'masks.zarr'))
 metadata_output = segmentation_cfg.resolve_relative_path(
     segment_config.get('output_metadata') or os.path.join(segment_folder, 'metadata.pickle'))
+raw_masks_folder = get_unzipped_zarr_path(mask_output)
+raw_masks_zip = get_zipped_zarr_path(mask_output)
+
+
+def _raw_segmentation_masks():
+    """Path to the finished raw segmentation masks: the zip, unless only a finished (old-style) folder exists"""
+    if not os.path.exists(raw_masks_zip) and os.path.isdir(raw_masks_folder) and os.path.exists(metadata_output):
+        return raw_masks_folder
+    return raw_masks_zip
+
+
+def _remove_raw_masks_folder():
+    """Snakemake only removes the declared output (the zip) before rerunning, so also remove any leftovers"""
+    if os.path.isdir(raw_masks_folder):
+        logging.warning(f"Removing previous unzipped segmentation at {raw_masks_folder} before re-running segmentation. "
+                        f"Note: if this was a finished segmentation from an older version of wbfm, the next snakemake "
+                        f"run may re-run the steps after segmentation once more, because their input changes from "
+                        f"masks.zarr to masks.zarr.zip; to avoid that, run snakemake with: "
+                        f"--rerun-triggers mtime params software-env code")
+        shutil.rmtree(raw_masks_folder)
+    # Unfinished zip or unzip from a killed job
+    if os.path.exists(raw_masks_zip + ".partial"):
+        os.remove(raw_masks_zip + ".partial")
+    if os.path.isdir(raw_masks_folder + ".partial"):
+        shutil.rmtree(raw_masks_folder + ".partial")
+
+# See this for branching function: https://snakemake.readthedocs.io/en/stable/snakefiles/rules.html#snakefiles-branch-function
+# Note that branch was only added in version 8+ of snakemake, which requires python 3.9 for 8.0 and 3.11 for others :(
+
+# Alternate: function to split the branches
+# Note that this is needed instead of ruleorder because the output files are different
+# https://stackoverflow.com/questions/40510347/can-snakemake-avoid-ambiguity-when-two-different-rule-paths-can-generate-a-given
 reference_params = segment_config.get('reference_segmentation_params') or {}
 write_reference_tracks = (segment_config.get('segmentation_type') == 'reference_propagation'
                           and reference_params.get('write_identity_tracks', True))
@@ -207,7 +241,7 @@ rule segmentation:
         files=os.path.join(project_dir, "dat/bounding_boxes.pickle")
     output:
         metadata=metadata_output,
-        masks=directory(mask_output),
+        masks=raw_masks_zip,
         identity=reference_outputs
     threads: 56
     run:
@@ -218,7 +252,7 @@ rule alt_segmentation:
     input: cfg=project_cfg_fname
     output:
         metadata=metadata_output,
-        masks=directory(mask_output),
+        masks=raw_masks_zip,
         identity=reference_outputs
     threads: 56
     run:
@@ -231,7 +265,7 @@ rule alt_segmentation:
 rule build_frame_objects:
     input:
         cfg=project_cfg_fname,
-        masks=mask_output,
+        masks=_raw_segmentation_masks(),
         metadata=metadata_output
     output:
         os.path.join(project_dir, "2-training_data/raw/frame_dat.pickle")
@@ -339,7 +373,7 @@ rule extract_full_traces:
     input:
         cfg=project_cfg_fname,
         tracks_combined=_choose_tracker(),
-        reference_segmentation=[mask_output, metadata_output] if write_reference_tracks else [],
+        reference_segmentation=[_raw_segmentation_masks(), metadata_output] if write_reference_tracks else [],
     output:
         os.path.join(project_dir, "4-traces/all_matches.pickle"),
         os.path.join(project_dir, "4-traces/red_traces.h5"),

@@ -511,21 +511,9 @@ class NapariTraceExplorer(QtWidgets.QWidget):
         self.groupBox6SegmentationCorrection = QtWidgets.QGroupBox("Segmentation Correction", self.verticalLayoutWidget)
         self.formlayout6 = QtWidgets.QFormLayout(self.groupBox6SegmentationCorrection)
 
-        self.candidateMaskButton = QtWidgets.QPushButton("Make copy of segmentation")
-        self.candidateMaskButton.pressed.connect(self.add_candidate_mask_layer)
-        self.formlayout6.addRow("Produce candidate mask: ", self.candidateMaskButton)
-
-        self.mergeSegmentationButton = QtWidgets.QPushButton("Try to merge selected")
-        self.mergeSegmentationButton.pressed.connect(self.merge_segmentation)
-        self.formlayout6.addRow("Produce candidate mask: ", self.mergeSegmentationButton)
-
         self.clearSelectedSegmentationsButton = QtWidgets.QPushButton("Clear (r)")
         self.clearSelectedSegmentationsButton.pressed.connect(self.clear_current_segmentations)
         self.formlayout6.addRow("Remove selected segmentations: ", self.clearSelectedSegmentationsButton)
-
-        self.splitSegmentationSaveButton1 = QtWidgets.QPushButton("Save to RAM")
-        self.splitSegmentationSaveButton1.pressed.connect(self.modify_segmentation_using_manual_correction)
-        self.formlayout6.addRow("Save candidate mask: ", self.splitSegmentationSaveButton1)
 
         self.saveSegmentationStatusLabel = QtWidgets.QLabel("No segmentation loaded")
         self.formlayout6.addRow("STATUS: ", self.saveSegmentationStatusLabel)
@@ -538,9 +526,6 @@ class NapariTraceExplorer(QtWidgets.QWidget):
             self.clearSelectedSegmentationsButton,
             # self.splitSegmentationManualButton,
             # self.splitSegmentationAutomaticButton,
-            self.candidateMaskButton,
-            self.mergeSegmentationButton,
-            self.splitSegmentationSaveButton1,
             # self.mainSaveButton,
         ]
 
@@ -727,17 +712,9 @@ class NapariTraceExplorer(QtWidgets.QWidget):
         for widget in self.list_of_gt_correction_widgets:
             widget.setEnabled(to_be_interactive)
 
-    def modify_segmentation_using_manual_correction(self):
-        """Uses candidate mask layer to modify the segmentation in the GUI, but not on disk"""
-        self.dat.modify_segmentation_using_manual_correction()
-        self.dat.tracklet_annotator.update_segmentation_layer_using_buffer(self.raw_seg_layer)
-        self.dat.tracklet_annotator.clear_currently_selected_segmentations()
-        self.remove_layer_of_candidate_segmentation()
-        self.set_segmentation_layer_visible()
-
     def save_everything_to_disk(self):
         """
-        Uses segmentation as modified previously by candidate mask layer, tracklet dataframe, and manual IDs
+        Saves the tracklet dataframe, segmentation metadata, and manual IDs (the segmentation itself is read-only)
         """
         # For some reason the progress bar doesn't show up until after the first segmentation_metadata call,
         # ... even if I add sleep and etc.
@@ -745,7 +722,6 @@ class NapariTraceExplorer(QtWidgets.QWidget):
             dict_of_saving_callbacks = {
                 'segmentation_metadata': self.dat.segmentation_metadata.overwrite_original_detection_file,
                 'tracklets': self.dat.tracklet_annotator.save_manual_matches_to_disk,
-                'segmentation': self.dat.modify_segmentation_on_disk_using_buffer
             }
         else:
             dict_of_saving_callbacks = {}
@@ -788,31 +764,6 @@ class NapariTraceExplorer(QtWidgets.QWidget):
                 self.logger.info("Saving successful!")
                 self.logger.info("================================================================")
             progress.setValue(len(all_flags))
-
-    def split_segmentation_manual(self):
-        # Produces candidate mask layer
-        self.remove_layer_of_candidate_segmentation()
-        self.dat.tracklet_annotator.split_current_neuron_and_add_napari_layer(self.viewer, split_method="Manual")
-        self.set_segmentation_layer_invisible()
-
-    def split_segmentation_automatic(self):
-        # Produces candidate mask layer
-        self.remove_layer_of_candidate_segmentation()
-        self.dat.tracklet_annotator.split_current_neuron_and_add_napari_layer(self.viewer, split_method="Gaussian")
-        self.set_segmentation_layer_invisible()
-
-    def merge_segmentation(self):
-        # Produces candidate mask layer
-        self.remove_layer_of_candidate_segmentation()
-        self.dat.tracklet_annotator.merge_current_neurons(self.viewer)
-        self.set_segmentation_layer_invisible()
-
-    def add_candidate_mask_layer(self):
-        # Produces simple copy of segmentation as candidate mask layer
-        self.remove_layer_of_candidate_segmentation()
-        self.dat.tracklet_annotator.update_time_of_candidate_mask(self.t)
-        self.dat.tracklet_annotator.add_candidate_mask_layer(self.viewer, new_full_mask=None)
-        self.set_segmentation_layer_invisible()
 
     def clear_current_segmentations(self):
         self.remove_layer_of_candidate_segmentation()

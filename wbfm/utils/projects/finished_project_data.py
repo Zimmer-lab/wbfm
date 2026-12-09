@@ -445,7 +445,6 @@ class ProjectData:
             tracking_cfg=tracking_cfg,
             training_cfg=training_cfg,
             z_to_xy_ratio=self.physical_unit_conversion.z_to_xy_ratio,
-            buffer_masks=zarr.zeros_like(self.raw_segmentation),
             to_setup_interactivity=self.set_up_tracklet_interactivity,
             logger=self.logger,
             verbose=self.verbose,
@@ -663,7 +662,6 @@ class ProjectData:
 
         # Read ahead of time because they may be needed for classes in the threading environment
         _ = obj.final_tracks
-        zarr_reader_readwrite = lambda fname: zarr.open(fname, mode='r+')
         cfg.logger.debug("Starting threads to read data...")
 
         with safe_cd(cfg.project_dir):
@@ -680,7 +678,7 @@ class ProjectData:
                 green_data = ex.submit(read_if_exists, green_dat_fname, zarr_reader_folder_or_zipstore).result()
                 red_traces = ex.submit(read_if_exists, red_traces_fname).result()
                 green_traces = ex.submit(read_if_exists, green_traces_fname).result()
-                raw_segmentation = ex.submit(read_if_exists, seg_fname_raw, zarr_reader_readwrite).result()
+                raw_segmentation = ex.submit(read_if_exists, seg_fname_raw, zarr_reader_folder_or_zipstore).result()
                 segmentation = ex.submit(read_if_exists, seg_fname, zarr_reader_folder_or_zipstore).result()
 
             for traces in (red_traces, green_traces):
@@ -780,9 +778,25 @@ class ProjectData:
             nwb_filename = cfg_nwb.resolve_relative_path_from_config('nwb_filename')
             if nwb_filename is not None and os.path.exists(nwb_filename):
                 project_data.logger.info(f"Found nwb file at {nwb_filename}; attempting to load additional data or analysis")
-                initialization_kwargs = kwargs.get('initialization_kwargs', dict())
+                initialization_kwargs = dict(kwargs.get('initialization_kwargs') or {})
+                if project_data.segmentation is not None and project_data.raw_segmentation is not None:
+                    # The nwb segmentations are only copied over if the project lacks them (fields_to_load below);
+                    # do not read them into memory just to discard them (2 x ~20 GB for a 1667-volume Zimmer file)
+                    initialization_kwargs['lazy_segmentation'] = True
+                have_local_traces = all(getattr(project_data, f) is not None
+                                        for f in ('red_traces', 'green_traces', 'final_tracks'))
+                load_normalized_only = have_local_traces and initialization_kwargs.get('load_traces', True)
+                if have_local_traces:
+                    # Same for the traces: they would be discarded. intermediate_global_tracks (the nwb centroids)
+                    # does not depend on them
+                    initialization_kwargs['load_traces'] = False
                 project_data_nwb = ProjectData.load_final_project_data_from_nwb(nwb_filename, **initialization_kwargs)
-                
+
+                if load_normalized_only:
+                    # SignalDFoF is NWB-only. Keep it even when the local fluorescence and positions suffice.
+                    from wbfm.utils.nwb.utils_nwb_export import read_nwb_dff_traces
+                    project_data_nwb.nwb_dff_traces = read_nwb_dff_traces(project_data_nwb._nwb_obj)
+
                 # First: raw data loaded from the nwb file
                 nwb_preprocessing_class = project_data_nwb.project_config.get_preprocessing_class()
                 preprocessing_class = project_data.project_config.get_preprocessing_class()
@@ -884,7 +898,7 @@ class ProjectData:
 
     @staticmethod
     def load_final_project_data_from_nwb(nwb_path: Union[str, os.PathLike], lazy_segmentation: Optional[bool] = None,
-                                         **kwargs):
+                                         full_pynwb_read: Optional[bool] = None, load_traces: bool = True, **kwargs):
         """
         Like load_final_project_data_from_config, but for NWB files
 
@@ -897,24 +911,32 @@ class ProjectData:
             on load (tens of GB for long recordings). If None, read the environment variable
             WBFM_NWB_LAZY_SEGMENTATION ('1'/'true' to enable).
             Lazy image data has crashed napari before (2f409136), so this stays opt-in.
+        full_pynwb_read: True (default) uses the standard PyNWB reader and constructs the complete NWBFile.
+            False enables the experimental WBFM reader, which patches the type map, substitutes an h5py file,
+            and omits unreferenced per-time-point centroid tables from the raw NWBFile.
+            If None, WBFM_NWB_FULL_READ overrides the default ('0'/'false'/'no' selects the experimental reader).
+        load_traces: if False, do not build red_traces / green_traces (and final_tracks falls back to the centroids
+            only). Used by hybrid loading when the project already has its own traces.
         """
         if lazy_segmentation is None:
             lazy_segmentation = os.environ.get('WBFM_NWB_LAZY_SEGMENTATION', '').strip().lower() in ('1', 'true', 'yes')
+        if full_pynwb_read is None:
+            full_pynwb_read = os.environ.get('WBFM_NWB_FULL_READ', '').strip().lower() not in ('0', 'false', 'no')
 
         # Do not use a with block in order to keep the file open
         # This allows "weak" closing of the file
         # https://docs.h5py.org/en/stable/high/file.html#closing-files
 
-        from pynwb import NWBHDF5IO, NWBFile
+        from pynwb import NWBHDF5IO
         from wbfm.utils.general.preprocessing.utils_preprocessing import PreprocessingSettings
         from wbfm.utils.nwb.utils_nwb_export import convert_nwb_to_trace_dataframe
 
-        nwb_io = NWBHDF5IO(nwb_path, mode='r', load_namespaces=True)
-        if isinstance(nwb_io, NWBFile):
-            obj.logger.debug('NWB file loaded successfully')
-            nwb_obj = nwb_io
-        else:
+        if full_pynwb_read:
+            nwb_io = NWBHDF5IO(nwb_path, mode='r', load_namespaces=True)
             nwb_obj = nwb_io.read()
+        else:
+            from wbfm.utils.nwb.utils_nwb_read import read_experimental_nwb
+            nwb_io, nwb_obj = read_experimental_nwb(nwb_path)
 
         # Dummy project_config class (will give warnings)
         project_config = ModularProjectConfig(None)
@@ -946,16 +968,17 @@ class ProjectData:
 
         # Traces
         try:
-            # Load the traces, and the tracks using the same dataframes (they should all have xyz info)
-            both_df_traces = convert_nwb_to_trace_dataframe(nwb_obj)
-            obj.nwb_dff_traces = both_df_traces.get('SignalDFoF')
-            obj.green_traces = both_df_traces.get('Signal')
-            obj.red_traces = both_df_traces.get('Reference')
-            if obj.is_single_channel and obj.green_traces is not None and obj.red_traces is None:
-                obj.red_traces = obj.green_traces.copy()
-            positions = obj.red_traces if obj.red_traces is not None else obj.green_traces
-            if positions is not None:
-                obj.final_tracks = positions.copy()
+            if load_traces:
+                # Load the traces, and the tracks using the same dataframes (they should all have xyz info)
+                both_df_traces = convert_nwb_to_trace_dataframe(nwb_obj)
+                obj.nwb_dff_traces = both_df_traces.get('SignalDFoF')
+                obj.green_traces = both_df_traces.get('Signal')
+                obj.red_traces = both_df_traces.get('Reference')
+                if obj.is_single_channel and obj.green_traces is not None and obj.red_traces is None:
+                    obj.red_traces = obj.green_traces.copy()
+                positions = obj.red_traces if obj.red_traces is not None else obj.green_traces
+                if positions is not None:
+                    obj.final_tracks = positions.copy()
 
         except KeyError as e:
             obj.logger.info(f"Could not load traces from NWB file: {e}")
@@ -1736,91 +1759,6 @@ class ProjectData:
         for pair, obj in frame_matches.items():
             matches = obj.modify_confidences_using_image_features(**opt)
             obj.final_matches = matches
-
-    def modify_segmentation_using_manual_correction(self, t=None, new_mask=None):
-        """
-        Modifies single segmentation, but does NOT update the disk, but rather a buffer zarr array in the
-        tracklet_annotator class
-
-        NOTE: will invalidate raw_frames and raw_matches if a new mask is created (not if one is just modified)
-
-        Parameters
-        ----------
-        t
-        new_mask
-
-        Returns
-        -------
-
-        """
-        if new_mask is None or t is None:
-            new_mask = self.tracklet_annotator.candidate_mask
-            t = self.tracklet_annotator.time_of_candidate
-        if new_mask is None:
-            self.logger.warning("Modification attempted, but no valid candidate mask exists; aborting")
-            self.logger.warning("HINT: if you produce a mask but then click different neurons, it invalidates the mask!")
-            self.logger.warning("===================================================================")
-            self.logger.warning("DID NOT SAVE ANYTHING!!!")
-            self.logger.warning("===================================================================")
-            return
-        if t is None:
-            self.logger.warning("Modification attempted, but no valid time exists; aborting")
-            self.logger.warning("===================================================================")
-            self.logger.warning("DID NOT SAVE ANYTHING!!!")
-            self.logger.warning("===================================================================")
-            return
-
-        affected_masks = self.tracklet_annotator.indices_of_original_neurons
-        if len(affected_masks) == 0:
-            self.logger.info("No saved affected masks found; this is fine if masks were changed manually")
-            this_seg = self.raw_segmentation[t, ...]
-            affected_ind = (this_seg - new_mask) != 0
-            affected_masks = np.hstack([np.unique(this_seg[affected_ind]),np.unique(new_mask[affected_ind])])
-
-        self.logger.info(f"Updating raw segmentation at t = {t}; affected masks={affected_masks}")
-        self.tracklet_annotator.modify_buffer_segmentation(t, new_mask)
-        # self.raw_segmentation[t, ...] = new_mask
-
-        self.logger.info(f"Updating metadata at t, but NOT writing to disk...")
-        red_volume = self.red_data[t, ...]
-        self.segmentation_metadata.modify_segmentation_metadata(t, new_mask, red_volume)
-
-        self.logger.info("Updating affected tracklets, but NOT writing to disk")
-        for m in affected_masks:
-            if m == 0:
-                continue
-            # Explicitly check to see if there actually was a tracklet before the segmentation was changed
-            # Note that this metadata refers to the old masks, even if the mask is deleted above
-            tracklet_name = self.tracklets_and_neurons_class.get_tracklet_from_segmentation_index(t, m)
-            if tracklet_name is not None:
-                self.tracklets_and_neurons_class.update_tracklet_metadata_using_segmentation_metadata(
-                    t, tracklet_name=tracklet_name, mask_ind=m, likelihood=1.0, verbose=1
-                )
-                self.logger.info(f"Updating {tracklet_name} corresponding to segmentation {m}")
-            else:
-                self.logger.info(f"No tracklet corresponding to segmentation {m}; not updated")
-        self.logger.debug("Segmentation and tracklet metadata modified successfully")
-
-    def modify_segmentation_on_disk_using_buffer(self):
-        """
-        Modifies single segmentation ON DISK using tracklet_annotator class
-
-        NOTE: invalidates raw_frames and raw_matches!!
-
-        See: modify_segmentation_using_manual_correction
-
-        """
-
-        if self.tracklet_annotator.segmentation_updated:
-            self.logger.info(f"Updating masks at t = {self.tracklet_annotator.t_buffer_masks}")
-            self.logger.warning(f"Invalidates raw_frames and raw_matches; if tracking is needed, re-run all steps after"
-                                f" segmentation")
-            for t in self.tracklet_annotator.t_buffer_masks:
-                self.raw_segmentation[t, ...] = self.tracklet_annotator.buffer_masks[t, ...]
-            return True
-        else:
-            self.logger.info("No segmentation changes to save")
-            return None
 
     def shade_axis_using_behavior(self, ax=None, plotly_fig=None, **kwargs):
         """

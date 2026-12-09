@@ -1,5 +1,6 @@
 import logging
 import os
+import shutil
 
 from ruamel.yaml import YAML
 from wbfm.utils.external.custom_errors import NoBehaviorDataError, RawDataFormatError
@@ -67,6 +68,9 @@ def _run_helper(script_name, project_path, **kwargs):
     """Runs a script with a given name that can't be imported directly (e.g. because it starts with a number)"""
     import importlib
     print("Running script: ", script_name)
+    if script_name == "1-segment_video":
+        # Note: done here instead of in the rule, so that the rule's code (which snakemake tracks) is unchanged
+        _remove_raw_masks_folder()
     _module = importlib.import_module(f"wbfm.scripts.{script_name}")
     config_updates = dict(project_path=project_path)
     config_updates.update(kwargs)
@@ -79,6 +83,36 @@ def _cleanup_helper(output_path):
         return temporary(output_path)
     else:
         return output_path
+
+
+# Raw segmentation masks: written as a zarr folder during segmentation, which is zipped once segmentation finishes
+# Older projects may only have the (finished) unzipped folder, which is also accepted as a finished segmentation
+raw_masks_zip = os.path.join(project_dir, "1-segmentation/masks.zarr.zip")
+raw_masks_folder = os.path.join(project_dir, "1-segmentation/masks.zarr")
+raw_masks_metadata = os.path.join(project_dir, "1-segmentation/metadata.pickle")
+
+
+def _raw_segmentation_masks():
+    """Path to the finished raw segmentation masks: the zip, unless only a finished (old-style) folder exists"""
+    if not os.path.exists(raw_masks_zip) and os.path.isdir(raw_masks_folder) and os.path.exists(raw_masks_metadata):
+        return raw_masks_folder
+    return raw_masks_zip
+
+
+def _remove_raw_masks_folder():
+    """Snakemake only removes the declared output (the zip) before rerunning, so also remove any leftovers"""
+    if os.path.isdir(raw_masks_folder):
+        logging.warning(f"Removing previous unzipped segmentation at {raw_masks_folder} before re-running segmentation. "
+                        f"Note: if this was a finished segmentation from an older version of wbfm, the next snakemake "
+                        f"run may re-run the steps after segmentation once more, because their input changes from "
+                        f"masks.zarr to masks.zarr.zip; to avoid that, run snakemake with: "
+                        f"--rerun-triggers mtime params software-env code")
+        shutil.rmtree(raw_masks_folder)
+    # Unfinished zip or unzip from a killed job
+    if os.path.exists(raw_masks_zip + ".partial"):
+        os.remove(raw_masks_zip + ".partial")
+    if os.path.isdir(raw_masks_folder + ".partial"):
+        shutil.rmtree(raw_masks_folder + ".partial")
 
 # See this for branching function: https://snakemake.readthedocs.io/en/stable/snakefiles/rules.html#snakefiles-branch-function
 # Note that branch was only added in version 8+ of snakemake, which requires python 3.9 for 8.0 and 3.11 for others :(
@@ -137,7 +171,7 @@ rule segmentation:
         files=os.path.join(project_dir, "dat/bounding_boxes.pickle")
     output:
         metadata=os.path.join(project_dir, "1-segmentation/metadata.pickle"),
-        masks=directory(os.path.join(project_dir, "1-segmentation/masks.zarr"))
+        masks=raw_masks_zip
     threads: 56
     run:
         _run_helper("1-segment_video", str(input.cfg))
@@ -149,7 +183,7 @@ rule segmentation:
 rule build_frame_objects:
     input:
         cfg=project_cfg_fname,
-        masks=os.path.join(project_dir, "1-segmentation/masks.zarr"),
+        masks=_raw_segmentation_masks(),
         metadata=os.path.join(project_dir, "1-segmentation/metadata.pickle")
     output:
         os.path.join(project_dir, "2-training_data/raw/frame_dat.pickle")
@@ -161,7 +195,7 @@ rule build_frame_objects:
 rule match_frame_pairs:
     input:
         cfg=project_cfg_fname,
-        masks=ancient(os.path.join(project_dir, "1-segmentation/masks.zarr")),
+        masks=ancient(_raw_segmentation_masks()),
         metadata=os.path.join(project_dir, "1-segmentation/metadata.pickle"),
         frames=os.path.join(project_dir, "2-training_data/raw/frame_dat.pickle")
     output:
