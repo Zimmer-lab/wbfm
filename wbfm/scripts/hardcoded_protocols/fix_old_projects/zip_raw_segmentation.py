@@ -107,6 +107,19 @@ def _describe(changes: List[str], dryrun: bool) -> str:
     return f" ({'would change' if dryrun else 'changed'}: {', '.join(changes)})"
 
 
+def _first_symlink_along(project_dir: str, path: str) -> Optional[str]:
+    """The first symlink among the components of path below project_dir, walked as written (no resolving)"""
+    rel = os.path.relpath(path, project_dir) if path.startswith(project_dir) else path
+    current = project_dir
+    for part in Path(rel).parts:
+        if part in ('', '.'):
+            continue
+        current = os.path.join(current, part)
+        if part != '..' and os.path.islink(current):
+            return current
+    return None
+
+
 def zip_raw_segmentation_of_project(project_config_fname, dryrun=False) -> str:
     """Returns a short status string"""
     cfg = ModularProjectConfig(str(project_config_fname))
@@ -131,7 +144,11 @@ def zip_raw_segmentation_of_project(project_config_fname, dryrun=False) -> str:
         configured_entry = os.path.join(str(segment_cfg.project_dir), configured_masks)
         if os.name != 'nt':
             configured_entry = configured_entry.replace('\\', '/')
-        configured_entry = configured_entry.rstrip('/\\')
+        # Any symlink along the configured relative path (including '.'/'..' spellings) means the folder that would
+        # be converted is reached through a link: refuse rather than reason about which entry is the link
+        linked = _first_symlink_along(str(segment_cfg.project_dir), configured_entry)
+        if linked is not None:
+            return f"skipped, PROBLEM: masks path goes through a symlink ({linked} -> {os.path.realpath(linked)})"
     mask_dir, mask_zip = get_unzipped_zarr_path(mask_fname), get_zipped_zarr_path(mask_fname)
 
     # Note: for remote segmentation (config in another project), the masks belong to the other project
