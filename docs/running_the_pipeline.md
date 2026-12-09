@@ -22,7 +22,7 @@ Creating a project will take about 1 minute, and the scripts are:
 
 ```commandline
 cd /PATH_TO_THIS_CODE/wbfm/scripts
-python 0-create_new_project_from_nwb.py with project_dir=PATH_TO_NEW_PROJECT_LOCATION nwb_file=FULL_PATH_TO_NWB_FILE copy_nwb_file=True, unpack_nwb=True
+python 0-create_new_project_from_nwb.py with project_dir=PATH_TO_NEW_PROJECT_LOCATION nwb_file=FULL_PATH_TO_NWB_FILE copy_nwb_file=True unpack_nwb=True
 ```
 
 This will create a new project from the nwb file, copy the nwb file, and unpack any analysis steps that it can find.
@@ -47,10 +47,7 @@ Note that these yaml files are project-specific; in order to change project-wide
 To change parameters of existing projects (also of many projects at once), or to update the snakemake folder of an old project, see [Updating and migrating existing projects](updating_existing_projects.md).
 
 
-For immobilized recordings using `segmentation_type: reference_propagation`, step 1 writes the identity
-tracks, tracklets, and matches by default. The `traces` target can then run step 4 directly. A step-1 rerun
-refreshes the automatic outputs and preserves selected correction files. Projects created with an older
-workflow can update their local copy with `wbfm.utils.projects.utils_project.refresh_snakemake_folder(project_dir)`.
+For immobilized recordings, follow the production preset, launch and QC instructions in [Immobilized reference segmentation](immobilized_reference_segmentation.md).
 
 ### Important parameters to check
 

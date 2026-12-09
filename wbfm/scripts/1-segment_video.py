@@ -28,12 +28,14 @@ ex.add_config(project_path=None, continue_from_frame=None, DEBUG=False)
 @ex.config
 def cfg(project_path, DEBUG):
     # Manually load yaml files
-    cfg = ModularProjectConfig(project_path)
+    cfg = ModularProjectConfig(project_path, log_to_file=True)
     cfg.setup_logger('step_1.log')
-    check_all_needed_data_for_step(cfg, 1)
     project_dir = cfg.project_dir
 
     segment_cfg = cfg.get_segmentation_config()
+    # Reference preflight diagnoses the missing channel and handles single-channel projects.
+    if segment_cfg.config.get('segmentation_type') != 'reference_propagation':
+        check_all_needed_data_for_step(cfg, 1)
     preprocessing_cfg = cfg.get_preprocessing_config()
 
     if not DEBUG:
@@ -57,10 +59,10 @@ def segment_video(_config, _run):
     segment_cfg = _config['segment_cfg']
     preprocessing_cfg = _config['preprocessing_cfg']
     project_cfg = _config['cfg']
-    if _config['DEBUG']:
+    mode = segment_cfg.config['segmentation_type']
+    if _config['DEBUG'] and mode != 'reference_propagation':
         project_cfg.config['dataset_params']['num_frames'] = 3
 
-    mode = segment_cfg.config['segmentation_type']
     opt = dict(preprocessing_cfg=preprocessing_cfg, segment_cfg=segment_cfg, project_cfg=project_cfg,
                continue_from_frame=_config['continue_from_frame'], DEBUG=_config['DEBUG'])
     with safe_cd(project_cfg.project_dir):

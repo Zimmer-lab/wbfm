@@ -6,12 +6,14 @@ self_path: 1-segmentation/segment_config.yaml
 segmentation_type: reference_propagation # '3d', '2d', or 'reference_propagation' (immobilized recordings: segment a motion-corrected
                       # reference once and propagate the masks; also writes identity tracks, so steps 2-3 can be skipped)
 
-# reference_propagation options (see segment_video_using_reference); unset options take the final-pipeline defaults.
-# Integration test on a short (62-volume) recording: runs of 20 volumes overlapping by 20 (runs of 40 every 20), so
-# that several runs are linked and crossfaded. Real recordings: leave segment_volumes / segment_overlap at 150.
+# One reference per core interval, extended into the next core for linking and crossfading.
 reference_segmentation_params:
-  segment_volumes: 20
-  segment_overlap: 20
+  segment_volumes: 150
+  segment_overlap: 150
+  segment_shared_centre: chain_tight
+  segment_shared_centre_tol: 0.75  # Maximum chained z offset from the run's own centroid, in planes
+  max_number_of_objects: 220       # Brightest detections per run; inspect dim cells before raising
+  segment_carry_runs: 0            # Try 2 when neurons disappear between runs
 
 # Segmentation and image preprocessing
 segmentation_params:

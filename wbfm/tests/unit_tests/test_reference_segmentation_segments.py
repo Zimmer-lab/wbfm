@@ -258,6 +258,7 @@ def test_stitch_empty_runs_and_recompute_after_input_replacement(tmp_path, monke
     assert not np.any(zarr.open(mask_path, mode='r')[:])
     assert calls == [(0, 7), (4, 8)]
     stitch()
+    assert pd.read_csv(args[-1] / 'qc_runs.csv').cached.all()
     assert len(calls) == 2
     # Legacy .npy files suffice even after the per-run stores have been packaged.
     assert not list(args[-1].glob('segment_*/masks_shared.zarr'))
@@ -323,7 +324,7 @@ def test_segments_end_to_end(tmp_path, fake_stardist):
     assert linked_names and all(len(g2t[n]) >= 2 for n in linked_names)
 
 
-def test_segments_through_steps_1_and_4(tmp_path, fake_stardist):
+def test_segments_through_steps_1_and_4(tmp_path, fake_stardist, monkeypatch):
     """The real step-1 entry point with segment_volumes set, then step 4 and loading like the GUI."""
     from pathlib import Path
     from wbfm.pipeline.traces import full_step_4_make_traces_from_config
@@ -347,10 +348,28 @@ def test_segments_through_steps_1_and_4(tmp_path, fake_stardist):
     track_cfg.config['final_3d_tracks_df'] = None
     track_cfg.update_self_on_disk()
     cfg = ModularProjectConfig(str(sp.project_config_fname))
+    # Until metadata, zipped masks and automatic tracks are finalized, step 4 must see an incomplete project.
+    from wbfm.utils.segmentation.util import utils_pipeline
+    zip_masks = utils_pipeline.zip_mask_folder_and_update_config
+    refdir = Path(sp.project_dir) / '1-segmentation' / 'reference_segmentation'
+
+    def finish_masks(*args):
+        assert (refdir / 'segments.pending.npz').is_file() and not (refdir / 'segments.npz').exists()
+        return zip_masks(*args)
+    monkeypatch.setattr(utils_pipeline, 'zip_mask_folder_and_update_config', finish_masks)
     refseg.segment_video_using_reference(cfg.get_preprocessing_config(), cfg.get_segmentation_config(), cfg)
     full_step_4_make_traces_from_config(ModularProjectConfig(str(sp.project_config_fname)))
 
-    refdir = Path(sp.project_dir) / '1-segmentation' / 'reference_segmentation'
+    assert not (refdir / 'segments.pending.npz').exists()
+    import pandas as pd
+    qc = pd.read_csv(refdir / 'qc_runs.csv')
+    assert list(qc.run) == [1, 2] and not qc.cached.any()
+    assert (qc.detections_before_cap >= qc.detections_after_cap).all()
+    assert (qc.linked_previous + qc.new_identities == qc.detections_after_cap).all()
+    assert qc.mean_presence.between(0, 1).all() and (qc.active_tiles >= 0).all()
+    assert not qc.carried.any()
+    blend = pd.read_csv(sp.project_dir / '4-traces/qc_blend.csv')
+    assert list(blend.placement) == ['subpixel'] and list(blend.voxels) == ['fixed']
     assert (refdir / 'segments.npz').exists() and (refdir / 'segment_01').exists()
     p = ProjectData.load_final_project_data(str(sp.project_config_fname), verbose=0)
     mask_path = Path(p.project_config.get_segmentation_config().resolve_relative_path_from_config('output_masks'))
@@ -363,7 +382,6 @@ def test_segments_through_steps_1_and_4(tmp_path, fake_stardist):
     # final tracks = tracklets + matches; every neuron present on both sides of the boundary has >= 2 tracklets
     df_rebuilt = tracks_from_tracklets_and_matches(p.df_all_tracklets, p.global2tracklet)
     pd_cols = df_rebuilt.columns
-    import pandas as pd
     pd.testing.assert_frame_equal(df_rebuilt, tracks[pd_cols], check_names=False)
     both = [n for n in names if tracks[n]['z'].iloc[:15].notna().any() and tracks[n]['z'].iloc[15:].notna().any()]
     assert both and all(len(p.global2tracklet[n]) >= 2 for n in both)
@@ -475,13 +493,13 @@ def test_shared_mask_shapes():
     f[1:4, 2:8, 2:8] = 1
     out, _ = shared_mask_shapes([d, e, f], [np.array([1]), np.array([1, 2]), np.array([1])],
                              [g({1: 1}), g({1: 1, 2: 2}), g({1: 1})])
-    assert (out[1] == 2).sum() == 27 and (out[1] == 1).sum() == 108 - 18 and set(np.unique(out[1])) == {0, 1, 2}
+    assert (out[1] == 2).sum() == 27 - 9 and (out[1] == 1).sum() == 108 - 9 and set(np.unique(out[1])) == {0, 1, 2}
     # the full placed shapes (return_shapes, for carrying neurons), before any conflict rule
     out2, shapes, _ = shared_mask_shapes([d, e, f], [np.array([1]), np.array([1, 2]), np.array([1])],
                                          [g({1: 1}), g({1: 1, 2: 2}), g({1: 1})], return_shapes=True)
     assert all(np.array_equal(o, o2) for o, o2 in zip(out, out2))
     assert len(shapes[1][1]) == 108 and len(shapes[1][2]) == 27 and len(shapes[0][1]) == 108
-    assert len(set(map(tuple, shapes[1][2])) & set(map(tuple, shapes[1][1]))) == 18
+    assert len(set(map(tuple, shapes[1][2])) & set(map(tuple, shapes[1][1]))) == 9
 
 
 def test_shared_shapes_placed_continuously_at_the_switch():
@@ -491,7 +509,7 @@ def test_shared_shapes_placed_continuously_at_the_switch():
     shape = (6, 30, 30)
     a, b = np.zeros(shape, np.uint16), np.zeros(shape, np.uint16)
     a[1:4, 9:12, 9:12] = 1      # neuron 1, centre (2, 10, 10)
-    b[2:5, 9:12, 10:13] = 1     # neuron 1 in segment 1: own centre (3, 10, 11)
+    b[1:4, 9:12, 10:13] = 1     # neuron 1 in segment 1: own centre (2, 10, 11)
     a[1:4, 20:23, 20:23] = 2    # neuron 2, centre (2, 21, 21)
     b[1:4, 23:26, 20:23] = 2    # own centre (2, 24, 21): 3 px away from the continuous placement
     g = np.array([0, 1, 2])
@@ -549,15 +567,15 @@ def test_shared_shapes_overlaps_cut_in_all_segments():
     a, b = np.zeros(shape, np.uint16), np.zeros(shape, np.uint16)
     a[1, 4:8, 2:8] = 1           # wide masks in segments 0 and 2 (the median shapes) ...
     a[1, 4:8, 12:18] = 2
-    b[1, 4:8, 4:8] = 1           # ... narrow and closer in segment 1, where the wide shapes overlap by 2 columns
+    b[1, 4:8, 4:8] = 1           # ... narrow and closer in segment 1, where the wide shapes overlap by 1 column
     b[1, 4:8, 9:13] = 2
     g = np.array([0, 1, 2])
     labs = [np.array([1, 2])] * 3
     out0, _ = shared_mask_shapes([a, b, a.copy()], labs, [g, g, g])
     out1, _ = shared_mask_shapes([a, b, a.copy()], labs, [g, g, g], cut_overlaps_all_segments=True)
     n = lambda out, lab: [int((o == lab).sum()) for o in out]
-    assert n(out0, 1) == [24, 16, 24] and n(out0, 2) == [24, 16, 24]     # per segment: the count changes
-    assert n(out1, 1) == [16, 16, 16] and n(out1, 2) == [16, 16, 16]
+    assert n(out0, 1) == [24, 20, 24] and n(out0, 2) == [24, 20, 24]     # per segment: the count changes
+    assert n(out1, 1) == [20, 20, 20] and n(out1, 2) == [20, 20, 20]
 
 
 def test_shared_shapes_with_the_gap_at_the_source():
@@ -686,8 +704,11 @@ def test_blend_segment_traces_gate(tmp_path):
     from wbfm.utils.segmentation.util.utils_reference_segmentation_segments import blend_segment_traces
     d, red, df, b, r = _blend_fixture(tmp_path, gap=5)
     green = red[:, :, ::-1, :].copy()
+    qc = []
     df_red, df_green = blend_segment_traces(d, df.copy(), df.copy(), red, green, max_dist=3.0, n_workers=2,
-                                            **LABEL_VIDEO_TRACES)
+                                            qc=qc, **LABEL_VIDEO_TRACES)
+    assert len(qc) == 1 and qc[0]['neurons_not_blended'] == 1 and qc[0]['switch_volume'] == r[1][0]
+    assert qc[0]['placement'] == 'rounded' and qc[0]['voxels'] == 'per_volume'
     s0 = red[:, :, 10:13, 10:13].sum((1, 2, 3))
     s1 = red[:, :, 10:13, 15:18].sum((1, 2, 3))
     got = df_red[('neuron_002', 'intensity_image')].to_numpy()

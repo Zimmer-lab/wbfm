@@ -2,6 +2,8 @@
 
 Most of this information is only relevant to the Zimmer lab, and uses internal formatting and paths.
 
+For nearly immobilized recordings, follow the [reference segmentation guide](immobilized_reference_segmentation.md).
+
 ## Legacy data preparation
 
 See expected folder structure [here](data_folder_organization.md).
@@ -56,7 +58,7 @@ You should check that the correct files were found, and that the z-metadata is c
    1. raw_number_of_planes (before any removal)
    2. starting_plane (set 1 to remove a single plane)
 3. segment_config.yaml
-   1. max_number_of_objects (increase for immobilized projects)
+   1. For reference propagation, tune `reference_segmentation_params.max_number_of_objects` after inspecting the reference masks.
 
 For all other settings, the defaults should work well.
 

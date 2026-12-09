@@ -56,20 +56,19 @@ def _offsets(refs, labels_of, shapes):
 @pytest.mark.parametrize('seed', [0, 1, 2])
 @pytest.mark.parametrize('contact_gap, cut', [(False, False), (True, True), (False, True)])
 def test_chain_reproduces_the_parent(seed, contact_gap, cut):
-    """'chain' (the default) gives the masks, placed shapes and counts of 95a50337, also with touching neurons."""
+    """Explicit 'chain' gives the masks, placed shapes and counts of 95a50337, also with touching neurons."""
     args = _segments(seed, spacing=4)
     refs, labels_of, global_of, switch = args
     kw = dict(switch_shifts=switch, contact_gap=contact_gap, cut_overlaps_all_segments=cut, return_shapes=True)
     old, old_shapes, old_n = _parent_shared_mask_shapes(refs, labels_of, global_of, **kw)
-    for centre_kw in ({}, dict(centre='chain')):
-        new, new_shapes, new_n = shared_mask_shapes(refs, labels_of, global_of, **kw, **centre_kw)
-        assert new_n == old_n and old_n[0] > 0
-        for a, b, sa, sb in zip(old, new, old_shapes, new_shapes):
-            np.testing.assert_array_equal(a, b)
-            assert sa.keys() == sb.keys() and all(np.array_equal(sa[l], sb[l]) for l in sa)
+    new, new_shapes, new_n = shared_mask_shapes(refs, labels_of, global_of, **kw, centre='chain')
+    assert new_n == old_n and old_n[0] > 0
+    for a, b, sa, sb in zip(old, new, old_shapes, new_shapes):
+        np.testing.assert_array_equal(a, b)
+        assert sa.keys() == sb.keys() and all(np.array_equal(sa[l], sb[l]) for l in sa)
     # without switch shifts, too
     old, old_n = _parent_shared_mask_shapes(refs, labels_of, global_of)
-    new, new_n = shared_mask_shapes(refs, labels_of, global_of)
+    new, new_n = shared_mask_shapes(refs, labels_of, global_of, centre='chain')
     assert old_n == new_n and all(np.array_equal(a, b) for a, b in zip(old, new))
 
 
@@ -145,7 +144,8 @@ def test_a_drifting_chain(seed):
     def max_dz(**kw):
         _, shapes, _ = shared_mask_shapes(refs, labels_of, global_of, switch_shifts=switch, return_shapes=True, **kw)
         return max(abs(v[0]) for d in _offsets(refs, labels_of, shapes) for v in d.values())
-    assert max_dz() > 1.2
+    assert max_dz(centre='chain') > 1.2
+    assert max_dz() == max_dz(centre='chain_tight')
     assert max_dz(centre='own') <= 0.5 + 1e-9
     assert max_dz(centre='chain_tight', centre_tol=0.75) <= 0.75 + 1e-9
 
@@ -171,7 +171,7 @@ def test_unknown_centre_is_refused(tmp_path, monkeypatch):
 
 
 def test_option_reaches_the_runner_outside_the_runs_cache_key(tmp_path, monkeypatch):
-    """segment_video_using_reference passes segment_shared_centre / _tol (defaults 'chain', 0.75) as arguments of the
+    """segment_video_using_reference passes segment_shared_centre / _tol (defaults 'chain_tight', 0.75) as arguments of the
     segment runner, not as run arguments (which are the runs' cache key, run_params.json)."""
     from wbfm.tests.fixtures.synthetic_project import make_synthetic_project
     from wbfm.utils.projects.project_config_classes import ModularProjectConfig
@@ -196,13 +196,16 @@ def test_option_reaches_the_runner_outside_the_runs_cache_key(tmp_path, monkeypa
         with pytest.raises(SettingsCaptured):
             R.segment_video_using_reference(prep, seg, cfg)
     default, changed = captured
-    assert (default['shared_centre'], default['shared_centre_tol']) == ('chain', 0.75)
+    assert (default['shared_centre'], default['shared_centre_tol']) == ('chain_tight', 0.75)
     assert (changed['shared_centre'], changed['shared_centre_tol']) == ('chain_tight', 0.5)
 
 
-def test_changing_the_centre_reuses_the_cached_runs(tmp_path, monkeypatch, fake_stardist):
+def test_changing_the_centre_reuses_the_cached_runs(tmp_path, monkeypatch, fake_stardist, caplog):
     """Only the shared shapes, their propagation and the stitching are recomputed; segments.npz records the mode."""
+    import logging
+    import pandas as pd
     import zarr
+    caplog.set_level(logging.INFO)
     from wbfm.tests.unit_tests.test_reference_segmentation_z import _volumes
     from wbfm.utils.segmentation.util import utils_reference_segmentation as R
     vols = _volumes(n_t=40, jump_at=1000, activity=0.2)
@@ -211,10 +214,16 @@ def test_changing_the_centre_reuses_the_cached_runs(tmp_path, monkeypatch, fake_
     z[:] = vols.astype(np.uint16)
     out = tmp_path / 'refseg'
     kw = dict(segment_volumes=10, overlap=10, n_workers=2, motion_model='flow', anchor='middle', link_volumes=4,
-              flow_slabs=0)
+              flow_slabs=0, max_objects=1)
     S.run_reference_segmentation_in_segments(video, 0, 40, out, **kw)
     s = np.load(out / 'segments.npz')
-    assert str(s['shared_centre']) == 'chain'
+    assert str(s['shared_centre']) == 'chain_tight'
+    qc = pd.read_csv(out / 'qc_runs.csv')
+    assert qc.cap_hit.all() and (qc.detections_after_cap == 1).all() and (qc.detections_before_cap > 1).any()
+    assert 'run 1/4 (volumes 0-19): computing' in caplog.text
+    for stage in ('motion estimation', 'StarDist detection', 'mask propagation', 'stitching masks and tracks'):
+        assert f'{stage} complete (' in caplog.text
+    assert 'first-pass ETA' in caplog.text and 'Reference runs complete: 4 runs' in caplog.text
     n_runs = len(s['bounds'])
     before = {(k, f): (out / f'segment_{k:02d}' / f).stat().st_mtime_ns
               for k in range(n_runs) for f in ('tracks.h5', 'mask_shifts.npz', 'masks_ref.npz')}
@@ -222,10 +231,11 @@ def test_changing_the_centre_reuses_the_cached_runs(tmp_path, monkeypatch, fake_
     def no_run(*args, **kwargs):
         raise AssertionError('the cached runs must be reused')
     monkeypatch.setattr(R, 'run_reference_segmentation', no_run)
-    for centre in ('own', 'chain_tight'):
+    for centre in ('own', 'chain'):
         _, tracks = S.run_reference_segmentation_in_segments(video, 0, 40, out, shared_centre=centre, **kw)
         s = np.load(out / 'segments.npz')
         assert str(s['shared_centre']) == centre and len(tracks.columns)
+    assert 'run 1/4 (volumes 0-19): cached' in caplog.text
     assert before == {(k, f): (out / f'segment_{k:02d}' / f).stat().st_mtime_ns
                       for k in range(n_runs) for f in ('tracks.h5', 'mask_shifts.npz', 'masks_ref.npz')}
 
@@ -237,7 +247,6 @@ def fake_stardist(monkeypatch):
     monkeypatch.setattr(utils_pipeline, 'initialize_stardist_model', lambda *a, **k: None)
     monkeypatch.setattr(utils_model, 'segment_with_stardist_3d',
                         lambda vol, model: ndimage.label(vol > np.percentile(vol, 99.3))[0])
-    monkeypatch.setattr(utils_pipeline, 'perform_post_processing_3d', lambda masks, *a, **k: masks)
 
 
 def _parent_shared_mask_shapes(refs: List[np.ndarray], labels_of: List[np.ndarray], global_of: List[np.ndarray],

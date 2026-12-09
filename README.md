@@ -79,6 +79,8 @@ crashes with `OutdatedSnakefileError`), see [Updating and migrating existing pro
 
 # FAQ, including fixes for common problems
 
+**Why do immobilized reference traces differ from a GUI mask sum?** Step 4 measures each neuron's fixed 3-D shape at its optical-flow subpixel position and crossfades overlapping runs. The GUI shows one rounded placement per volume (within about half a pixel per axis). Pixel jumps during drift and changes in the mask footprint at run switches can introduce steps. Correct identities or tracklets and rerun step 4. Editing mask voxels leaves the default measurements unchanged. For exact displayed-mask sums, set `reference_traces: {placement: rounded, voxels: per_volume, crossfade: false}` in `4-traces/traces_config.yaml`. This restores those steps. [Production preset, launch and curation guide](docs/immobilized_reference_segmentation.md)
+
 [FAQ](docs/faq.md)
 
 Please also check (via search) the open and closed issues on github.

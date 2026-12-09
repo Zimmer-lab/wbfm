@@ -102,7 +102,7 @@ bash $COMMAND -t "$PROJECT_PATH" -s traces $RUNME_ARGS
 # and linked across runs (step 1 also writes the identity tracks, so snakemake skips steps 2-3); short runs so that the
 # 62-volume test recording has several runs to link and crossfade
 PROJECT_PATH=$PARENT_PROJECT_DIR/"immobilized_reference"
-REFERENCE_SEGMENT_CONFIG=$CODE_DIR/"alternative_project_defaults/immobilized_reference/segment_config.yaml"
+REFERENCE_SEGMENT_CONFIG=$CODE_DIR/"scripts/hardcoded_protocols/tests/immobilized_reference/segment_config.yaml"
 bash $SLURM_UPDATE_COMMAND -t "$PROJECT_PATH" -c "$NEW_CONFIG"
 bash $SLURM_UPDATE_COMMAND -t "$PROJECT_PATH" -c "$REFERENCE_SEGMENT_CONFIG"
 bash $COMMAND -t "$PROJECT_PATH" -s traces $RUNME_ARGS

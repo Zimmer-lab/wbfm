@@ -101,6 +101,17 @@ def match_segmentation_and_tracks_using_config(project_data: ProjectData,
     project_cfg.pickle_data_in_local_project(all_matches, relative_fname)
 
 
+def _check_reference_step1(project_data):
+    project_cfg = project_data.project_config
+    segment_cfg = project_cfg.get_segmentation_config()
+    from wbfm.utils.segmentation.util.utils_reference_segmentation import has_reference_runs, reference_segmentation_dir
+    if has_reference_runs(segment_cfg.config):
+        from wbfm.utils.segmentation.util.utils_reference_segmentation_segments import validate_segment_manifest
+        if project_cfg.start_volume != 0:
+            raise ValueError("Set start_volume to 0 in project_config.yaml for reference segmentation")
+        validate_segment_manifest(reference_segmentation_dir(segment_cfg), project_data.num_frames)
+
+
 def extract_traces_using_config(project_data: ProjectData,
                                 name_mode='neuron',
                                 DEBUG=False):
@@ -111,6 +122,7 @@ def extract_traces_using_config(project_data: ProjectData,
     red and green trace files are written (both are expected by later steps)
     """
     project_cfg = project_data.project_config
+    _check_reference_step1(project_data)
     traces_cfg = project_cfg.get_traces_config()
     coords, reindexed_masks, frame_list, params_start_volume = \
         _unpack_configs_for_extraction(project_cfg, traces_cfg)
@@ -136,8 +148,9 @@ def extract_traces_using_config(project_data: ProjectData,
     else:
         df_green = _convert_nested_dict_to_dataframe(coords, frame_list, green_all_neurons)
 
+    qc = []
     df_red, df_green = _blend_reference_segment_traces(project_data, df_red, df_green, coords, params_start_volume,
-                                                       name_mode=name_mode)
+                                                       name_mode=name_mode, qc=qc)
 
     offsets = {channel: df.attrs['subtracted_offset'] for channel, df in (('red', df_red), ('green', df_green))
                if 'subtracted_offset' in df.attrs}
@@ -148,33 +161,38 @@ def extract_traces_using_config(project_data: ProjectData,
     final_neuron_names = get_names_from_df(df_red)
 
     _save_traces_as_hdf_and_update_configs(final_neuron_names, df_green, df_red, traces_cfg)
+    if qc:
+        pd.DataFrame(qc).to_csv(Path(traces_cfg.absolute_subfolder) / 'qc_blend.csv', index=False)
+        project_cfg.logger.info(f"Trace QC: {qc[0]['placement']} / {qc[0]['voxels']}, "
+                                f"{sum(row['neurons_not_blended'] for row in qc)} neurons x boundaries gated")
 
 
 def _blend_reference_segment_traces(project_data: ProjectData, df_red, df_green, coords, params_start_volume,
-                                    name_mode='neuron'):
+                                    name_mode='neuron', qc=None):
     """
     Reference segmentation in overlapping runs (segment_volumes, the default): crossfade the traces of the
     overlapping runs instead of switching at one volume (utils_reference_segmentation_segments.blend_segment_traces).
-    Anything else (other segmentation types, one reference, older outputs without full-run masks) is returned
-    unchanged.
+    Single-reference recordings retain their original stitched measurements.
     """
     project_cfg = project_data.project_config
     segment_cfg = project_cfg.get_segmentation_config()
     if segment_cfg.config.get('segmentation_type', None) != 'reference_propagation':
         return df_red, df_green
     params = segment_cfg.config.get('reference_segmentation_params', None) or {}
-    from wbfm.utils.segmentation.util.utils_reference_segmentation import DEFAULT_SEGMENT_VOLUMES
-    if not params.get('segment_volumes', DEFAULT_SEGMENT_VOLUMES):
+    from wbfm.utils.segmentation.util.utils_reference_segmentation import has_reference_runs, reference_segmentation_dir
+    if not has_reference_runs(segment_cfg.config):
+        project_cfg.logger.info("Single-reference compatibility mode (segment_volumes disabled): measuring stitched masks")
+        if qc is not None:
+            qc.append(dict(switch_volume=None, neurons_not_blended=0, placement='rounded', voxels='per_volume',
+                           crossfade=False, blend_gate=None))
         return df_red, df_green
-    from wbfm.utils.segmentation.util.utils_reference_segmentation import reference_segmentation_dir
     from wbfm.utils.segmentation.util.utils_reference_segmentation_segments import (
         blend_segment_traces, DEFAULT_REFERENCE_TRACES, LABEL_VIDEO_TRACES)
     refseg_dir = reference_segmentation_dir(segment_cfg)
     if not (refseg_dir / 'segments.npz').exists():
-        return df_red, df_green
+        raise ValueError(f"Missing {refseg_dir / 'segments.npz'}; restore step-1 outputs or rerun step 1")
     if params_start_volume != 0:
-        project_cfg.logger.warning("Not blending the segment traces: start_volume is not 0")
-        return df_red, df_green
+        raise ValueError("Set start_volume to 0 in project_config.yaml for reference segmentation")
     # How the masks are measured (traces config, reference_traces; see blend_segment_traces): placement 'rounded' /
     # 'subpixel', voxels 'per_volume' / 'fixed', subpixel_z, offset (None, a number or 'auto'). Not set: sub-pixel
     # placement with fixed voxels (DEFAULT_REFERENCE_TRACES; 2026-12-06, 5 recordings: steps > 5% -28 to -49%), or the
@@ -188,13 +206,25 @@ def _blend_reference_segment_traces(project_data: ProjectData, df_red, df_green,
         raise ValueError(f"reference_traces in the traces config must be a mapping (e.g. {{placement: subpixel}}), "
                          f"not {given!r}")
     opts = {**DEFAULT_REFERENCE_TRACES, **(given or {})}
+    crossfade = opts.pop('crossfade', True)
     unknown = set(opts) - {'placement', 'voxels', 'subpixel_z', 'offset', 'blend_gate'}
     if unknown:
         raise ValueError(f"Unknown reference_traces options: {sorted(unknown)}")
-    given_measurement = set(given or {}) - {'blend_gate'}
+    if not isinstance(crossfade, bool):
+        raise ValueError("reference_traces.crossfade must be a YAML boolean")
+    if not crossfade:
+        if (opts['placement'] != 'rounded' or opts['voxels'] != 'per_volume'
+                or opts.get('offset') is not None or opts.get('subpixel_z')):
+            raise ValueError("crossfade: false requires placement: rounded, voxels: per_volume and no offset or subpixel_z")
+        project_cfg.logger.info("Measuring displayed stitched masks (rounded / per_volume, crossfade off)")
+        if qc is not None:
+            qc.append(dict(switch_volume=None, neurons_not_blended=0, placement='rounded', voxels='per_volume',
+                           crossfade=False, blend_gate=None))
+        return df_red, df_green
+    given_measurement = set(given or {}) - {'blend_gate', 'crossfade'}
     project_cfg.logger.info(f"Crossfading the traces of the overlapping segment runs ({refseg_dir}); {opts}")
     single_channel = project_data.is_single_channel
-    kw = dict(coords=coords, max_dist=float(params.get('segment_blend_max_dist', 3.0)),
+    kw = dict(coords=coords, qc=qc, max_dist=float(params.get('segment_blend_max_dist', 3.0)),
               n_workers=int(params.get('n_workers', 4) or 4),
               max_overlap_fraction=float(params.get('max_overlap_fraction', 0.5)),
               min_kept_fraction=float(params.get('min_kept_fraction', 0.5)))
@@ -241,6 +271,8 @@ def _blend_reference_segment_traces(project_data: ProjectData, df_red, df_green,
     except NotImplementedError as e:
         if given_measurement:
             raise
+        if qc is not None:
+            qc.clear()
         project_cfg.logger.warning(f"Traces from the label videos (rounded placement): {e}")
         return blend_segment_traces(*args, **kw, **LABEL_VIDEO_TRACES, blend_gate=opts['blend_gate'])
 
@@ -279,13 +311,12 @@ def reindex_segmentation_using_config(project_data: ProjectData, DEBUG=False):
     all_matches, new_masks, min_confidence, out_fname = _unpack_config_reindexing(traces_cfg, raw_seg_masks, project_cfg)
     options = {}
     segment_cfg = project_cfg.get_segmentation_config()
-    if segment_cfg.config.get('segmentation_type') == 'reference_propagation':
-        from wbfm.utils.segmentation.util.utils_reference_segmentation import reference_segmentation_dir
+    from wbfm.utils.segmentation.util.utils_reference_segmentation import has_reference_runs, reference_segmentation_dir
+    if has_reference_runs(segment_cfg.config):
         manifest = reference_segmentation_dir(segment_cfg) / 'segments.npz'
-        if manifest.is_file():
-            with np.load(manifest) as segments:
-                # The stitched video holds global identities, including masks with no surviving final match.
-                options['lut_size'] = int(segments['n_global']) + 1
+        with np.load(manifest) as segments:
+            # The stitched video holds global identities, including masks with no surviving final match.
+            options['lut_size'] = int(segments['n_global']) + 1
     try:
         reindex_segmentation(DEBUG, all_matches, raw_seg_masks, new_masks, min_confidence, **options)
     except OSError as e:
@@ -300,6 +331,7 @@ def full_step_4_make_traces_from_config(project_cfg, allow_only_global_tracker=F
     project_kwargs['verbose'] = project_kwargs.get('verbose', 0)
     project_dir = project_cfg.project_dir
     project_data = ProjectData.load_final_project_data(project_cfg, **project_kwargs)
+    _check_reference_step1(project_data)
     # Set environment variables to (try to) deal with rare blosc decompression errors
     os.environ["BLOSC_NOLOCK"] = "1"
     os.environ["BLOSC_NTHREADS"] = "1"
@@ -325,12 +357,18 @@ def full_step_4_make_traces_from_config(project_cfg, allow_only_global_tracker=F
         project_data = ProjectData.load_final_project_data(project_cfg, **project_kwargs)
         extract_traces_using_config(project_data, name_mode='neuron', DEBUG=DEBUG)
 
+        project_cfg.logger.info("raw traces complete")
+        for paper in Path(traces_cfg.absolute_subfolder).glob('paper_traces*.h5'):
+            paper.unlink()
         try:
             # Also produce the paper-style "final" traces, and copy them to the final traces folder
             project_data = ProjectData.load_final_project_data(project_cfg, **project_kwargs)
             calc_paper_traces_using_config(project_data)
+            project_cfg.logger.info("paper traces complete")
         except Exception as e:
-            project_data.logger.error(f"Encountered error while making paper traces; this step may have failed and need to be rerun, but leaving intermediate products for debugging ({e})")
+            for paper in Path(traces_cfg.absolute_subfolder).glob('paper_traces*.h5'):
+                paper.unlink()
+            project_cfg.logger.exception(f"paper traces FAILED (raw traces are fine): {e}")
 
         try:
             # By default make some visualizations

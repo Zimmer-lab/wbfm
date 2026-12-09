@@ -588,6 +588,7 @@ def edited_reference_project(tmp_path):
         else:
             ok[t_extra - ra, 0] = False  # a natural gap after neuron 1 changed owner
         _write_run(sd, ref, np.zeros((rb - ra, 4, 2)), ok=ok, start=ra)
+        propagate_shared_masks(sd, ref, ra, rb, 16, str(sd / 'masks_shared.zarr'), n_workers=1)
         names.append(f'segment_{k:02d}/masks_shared.zarr')
     np.savez(d / 'segments.npz', bounds=b, ranges=r, n_total=16, n_global=4, global_of_00=np.arange(5),
              global_of_01=np.arange(5), segment_masks=np.array(names), blend_traces=True)
@@ -626,6 +627,24 @@ def test_saved_traces_follow_time_varying_edits_and_retain_secondary_measurement
         assert red.loc[t, (n3, 'area')] == (0 if t >= 9 else (ref == 3).sum())
     assert red.loc[t_extra, (n4, 'intensity_image')] == pytest.approx(movie[t_extra][ref == 4].sum())
     assert red.loc[t_extra, (n4, 'label')] == 4
+
+
+def test_displayed_mask_mode_measures_stitched_voxels_through_overlap(edited_reference_project):
+    from wbfm.pipeline.traces import extract_traces_using_config
+    from wbfm.utils.projects.finished_project_data import ProjectData
+    sp, _, t = edited_reference_project
+    project = ProjectData.load_final_project_data(str(sp.project_config_fname), verbose=0)
+    cfg = project.project_config.get_traces_config()
+    cfg.config['reference_traces'] = dict(placement='rounded', voxels='per_volume', crossfade=False)
+    cfg.update_self_on_disk()
+    extract_traces_using_config(project)
+    sums = pd.read_hdf(sp.project_dir / '4-traces/red_traces.h5').xs('intensity_image', axis=1, level=1)
+    labels = np.asarray(project.segmentation[t])
+    image = np.asarray(project.red_data[t])
+    for name in sums:
+        assert sums.loc[t, name] == pytest.approx(image[labels == int(name.split('_')[-1])].sum())
+    qc = pd.read_csv(sp.project_dir / '4-traces/qc_blend.csv')
+    assert not qc.crossfade.any() and (qc.placement == 'rounded').all()
 
 
 def test_sparse_trace_inherits_curated_owner_across_stitched_gap(edited_reference_project):

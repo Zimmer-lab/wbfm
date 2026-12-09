@@ -63,6 +63,25 @@ from skimage.registration import phase_cross_correlation
 from wbfm.utils.external.utils_zarr import zarr_reader_folder_or_zipstore
 
 
+class StageTimer:
+    """Report each stage to the same project log as the run progress."""
+
+    def __init__(self, logger):
+        self.logger = logger
+        self.stage = None
+
+    def start(self, stage):
+        self.finish()
+        self.stage = stage
+        self.started = time.monotonic()
+        self.logger.info(f"{stage} started")
+
+    def finish(self):
+        if self.stage is not None:
+            self.logger.info(f"{self.stage} complete ({time.monotonic() - self.started:.1f}s)")
+            self.stage = None
+
+
 @dataclass
 class TileGrid:
     shape: Tuple[int, int, int]  # (z, y, x) of the full volume
@@ -215,7 +234,7 @@ def _residual_shift(template, ext, upsample=2):
 
 
 def active_tiles_2d(mean_mip: np.ndarray, grid: TileGrid, min_peaks: int = 2, k_noise: float = 8.0,
-                    k_raw: float = 10.0, border: int = 16) -> np.ndarray:
+                    k_raw: float = 10.0, border: int = 16, intensity_unit: float = 1.0) -> np.ndarray:
     """
     Tiles with enough structure to track: at least min_peaks neuron-like local maxima in the DoG-filtered image
     (above k_noise robust noise levels). Counting peaks rather than bright area keeps thin, sparse structures such as
@@ -224,17 +243,18 @@ def active_tiles_2d(mean_mip: np.ndarray, grid: TileGrid, min_peaks: int = 2, k_
     from skimage.feature import peak_local_max
     d = dog2d(mean_mip)
     noise = 1.4826 * np.median(np.abs(d - np.median(d)))
-    peaks = peak_local_max(d, min_distance=4, threshold_abs=k_noise * max(noise, 1e-6), exclude_border=border)
+    peaks = peak_local_max(d, min_distance=4, threshold_abs=k_noise * max(noise, 1e-6 * intensity_unit),
+                           exclude_border=border)
     # Peaks must also be clearly above background in the raw image (rejects alignment-padding edges, fixed pattern)
     bg = np.median(mean_mip)
     raw_noise = 1.4826 * np.median(np.abs(mean_mip - bg))
-    peaks = peaks[mean_mip[peaks[:, 0], peaks[:, 1]] > bg + k_raw * max(raw_noise, 1.0)]
+    peaks = peaks[mean_mip[peaks[:, 0], peaks[:, 1]] > bg + k_raw * max(raw_noise, intensity_unit)]
     if len(peaks) < min_peaks and len(grid.tiles) == 1:
         # A crop filled by the animal has no background-dominated intensity distribution. Estimate
         # pixel noise from high-frequency residuals and ask for resolved neuron-scale peaks above it.
         residual = mean_mip - ndimage.gaussian_filter(mean_mip.astype(np.float32), 1)
         pixel_noise = 1.4826 * np.median(np.abs(residual - np.median(residual)))
-        peaks = peak_local_max(d, min_distance=4, threshold_abs=k_noise * max(pixel_noise, 1.0),
+        peaks = peak_local_max(d, min_distance=4, threshold_abs=k_noise * max(pixel_noise, intensity_unit),
                                exclude_border=min(border, min(mean_mip.shape) // 8))
     out = []
     for y0, y1, x0, x1 in grid.tiles:
@@ -1101,7 +1121,7 @@ def run_reference_segmentation(video_fname: str, start: int, end: int, out_dir, 
                                flow_adaptive_step: Optional[float] = None, flow_z_interp: str = 'linear',
                                flow_slab_mode: str = 'chain', flow_z_edge: str = 'clamp',
                                z_support_min_quality: Optional[float] = None,
-                               mask_depth_min_corr: Optional[float] = None):
+                               mask_depth_min_corr: Optional[float] = None, intensity_unit: float = 1.0, logger=None):
     """
     Full segmentation-only pipeline (no tracking): motion map -> motion-corrected reference -> StarDist once ->
     per-mask refinement -> propagated label video (labels identical in all volumes, so it doubles as a tracking)
@@ -1172,10 +1192,13 @@ def run_reference_segmentation(video_fname: str, start: int, end: int, out_dir, 
     n_total = end if n_total is None else n_total
     n_t = end - start
 
+    logger = logger or logging.getLogger(__name__)
     nz, ny, nx = zarr_reader_folder_or_zipstore(video_fname).shape[1:]
     if track_z and nz < 3:
         logging.info("With fewer than three planes, axial profile motion cannot be measured; using XY motion only")
         track_z = False
+    timer = StageTimer(logger)
+    timer.start("MIP and active tiles")
     if track_z:
         # A tile needs at least four blocks for its axial profile. On small crops the usual
         # block size can leave a single block that is also the entire plane's background.
@@ -1186,10 +1209,11 @@ def run_reference_segmentation(video_fname: str, start: int, end: int, out_dir, 
     else:
         mips, blocks = compute_mips(video_fname, start, end, n_workers=n_workers), None
     grid = TileGrid((nz,) + mips.shape[1:], size=tile_size, stride=tile_stride)
-    active = active_tiles_2d(mips[:20].astype(np.float32).mean(0), grid)
+    active = active_tiles_2d(mips[:20].astype(np.float32).mean(0), grid, intensity_unit=intensity_unit)
     logging.info(f"{len(grid.tiles)} tiles, {active.sum()} active")
     # Global jumps (stage / sample moves) are removed per volume before the window-based tracking; ws and the mask
     # window shifts below are in that jump-corrected frame, the per-volume shifts include the offsets again
+    timer.start("motion estimation")
     z_window = window
     if motion_model == 'flow':
         from wbfm.utils.segmentation.util import utils_reference_segmentation_flow as F
@@ -1250,6 +1274,7 @@ def run_reference_segmentation(video_fname: str, start: int, end: int, out_dir, 
                             window_starts=starts, window=window, slabs=np.array(slabs if slabs else []),
                             slab_flows=(sflows[..., ::4, ::4] if sflows is not None else np.zeros(0, np.float16)))
 
+    timer.start("registered reference and diagnostics")
     use = (q_full >= min_tile_quality) & z_support
     s3 = np.concatenate([z_full[..., None], s_full], axis=2)
     chunk = 50
@@ -1286,9 +1311,12 @@ def run_reference_segmentation(video_fname: str, start: int, end: int, out_dir, 
 
     from wbfm.utils.segmentation.util.utils_pipeline import initialize_stardist_model, perform_post_processing_3d
     from wbfm.utils.segmentation.util.utils_model import segment_with_stardist_3d
+    timer.start("StarDist detection")
+    detections_before_cap = 0
     if has_reference:
         model = initialize_stardist_model(stardist_model_name, verbose=0)
         masks = segment_with_stardist_3d(ref_mean, model).astype(np.uint16)
+        detections_before_cap = np.count_nonzero(np.bincount(masks.ravel())[1:])
         masks = perform_post_processing_3d(masks, ref_mean, to_remove_dim_slices=True, max_number_of_objects=max_objects)
     else:
         logging.warning("No usable tiles contributed to this reference; recording an empty run")
@@ -1300,6 +1328,7 @@ def run_reference_segmentation(video_fname: str, start: int, end: int, out_dir, 
     cents = cents_zyx[:, 1:]
     logging.info(f"{len(labels)} masks in the reference")
 
+    timer.start("mask propagation")
     if motion_model == 'flow':
         feet = [np.unique(p.coords[:, 1:], axis=0) for p in props]
         mws, mwq = F.mask_shifts_from_flow(mips_c, starts, window, ref_mean.max(0), cents, feet, wflows,
@@ -1357,6 +1386,7 @@ def run_reference_segmentation(video_fname: str, start: int, end: int, out_dir, 
                  f"{np.median(lost) if len(lost) else 0:.3f} (95th percentile {np.percentile(lost, 95) if len(lost) else 0:.3f})")
     np.savez(out_dir / 'mask_shifts.npz', labels=labels, centroids=cents, window_shifts=mws, window_quality=mwq,
              shifts=shifts, ok=ok, twitch=twitch, overlap=overlap, n_voxels=n_voxels, quality=quality,
+             detections_before_cap=detections_before_cap,
              window=window, shifts_z=shifts_z, depth_quality=depth_quality)
     logging.info(f"Propagated {len(labels)} masks; present in {ok.mean():.3f} of mask-volumes")
     df_tracks = tracks_from_propagation(masks_prop, labels, shifts, ok, quality, start, n_total,
@@ -1364,6 +1394,7 @@ def run_reference_segmentation(video_fname: str, start: int, end: int, out_dir, 
     tracks_out_fname = out_dir / 'tracks_propagated.h5' if tracks_out_fname is None else Path(tracks_out_fname)
     tracks_out_fname.parent.mkdir(parents=True, exist_ok=True)
     df_tracks.to_hdf(tracks_out_fname, key='df_with_missing', complevel=5, complib='zlib')
+    timer.finish()
     obsolete = ['segments.npz']
     if not contact_gap:
         obsolete.extend(['masks_ref_propagated.npy', 'masks_ref_propagated.npz'])
@@ -1461,7 +1492,8 @@ def reference_segmentation_dir(segment_cfg):
     return Path(out_dir) / 'reference_segmentation'
 
 
-def write_reference_tracklets_using_config(project_cfg, df_tracks=None, check_final_tracks: bool = True):
+def write_reference_tracklets_using_config(project_cfg, df_tracks=None, check_final_tracks: bool = True,
+                                          manifest_name='segments.npz'):
     """
     Tracklets and tracklet matches for a `reference_propagation` project, so that the tracklet machinery (trace
     explorer GUI with tracklets, manual correction, 3b+update_after_manual_annotation.py) works although steps 2 and 3
@@ -1491,7 +1523,7 @@ def write_reference_tracklets_using_config(project_cfg, df_tracks=None, check_fi
             _compare_with_final_tracks(project_cfg, df_tracks)
     metadata = DetectedNeurons(segment_cfg.resolve_relative_path_from_config('output_metadata'))
     from wbfm.utils.segmentation.util.utils_reference_segmentation_segments import segment_split_volumes
-    split_before = segment_split_volumes(reference_segmentation_dir(segment_cfg))
+    split_before = segment_split_volumes(reference_segmentation_dir(segment_cfg), manifest_name)
     if split_before is not None:
         project_cfg.logger.info(f"Segment-wise reference segmentation: tracklets split at every segment boundary "
                                 f"({len(next(iter(split_before.values()), []))} boundaries)")
@@ -1521,6 +1553,22 @@ def _compare_with_final_tracks(project_cfg, df_tracks) -> Optional[bool]:
 # Runs of the pipeline step (segment_volumes); the traces step reads the same default
 DEFAULT_SEGMENT_VOLUMES = 150
 
+def has_reference_runs(segment_config):
+    """The project configuration determines which step-1 products step 4 needs.
+
+    Old single-reference configs can explicitly disable runs with zero. New step-1 runs require null instead.
+    """
+    if segment_config.get('segmentation_type') != 'reference_propagation':
+        return False
+    params = segment_config.get('reference_segmentation_params') or {}
+    size = params.get('segment_volumes', DEFAULT_SEGMENT_VOLUMES)
+    if size is None:
+        return False
+    if isinstance(size, bool) or not isinstance(size, int) or size < 0:
+        raise ValueError(f"segment_volumes must be null or a positive integer, got {size!r}")
+    return size != 0
+
+
 # Options of earlier versions that were removed: their only remaining behaviour (missing / null is fine too)
 REMOVED_PARAMS = dict(epoch_volumes=None, segment_mask_shapes='shared', segment_shared_overlap='reference',
                       segment_link_gated=True, segment_blend_traces=True)
@@ -1533,6 +1581,141 @@ def check_removed_params(params: dict):
         v = params.get(key, None)
         if v is not None and v != kept and not (kept is None and not v):
             raise ValueError(f"reference_segmentation_params {key}: {v!r} is no longer supported (only {kept!r})")
+        if isinstance(kept, bool) and v is not None and not isinstance(v, bool):
+            raise ValueError(f"{key} must be a YAML boolean (true or false), got {v!r}")
+
+
+def preflight_reference_segmentation(segment_cfg, project_cfg, debug=False):
+    """Validate the step 1/4 contract before preparing any output. Read at most three reference volumes."""
+    from difflib import get_close_matches
+    from wbfm.utils.segmentation.util.utils_reference_segmentation_segments import SHARED_CENTRE_MODES
+
+    params = segment_cfg.config.get('reference_segmentation_params')
+    if params is None:
+        params = {}
+    if not isinstance(params, dict):
+        raise ValueError("reference_segmentation_params must be a mapping")
+    check_removed_params(params)
+    boolean = {'write_identity_tracks', 'track_z', 'contact_gap', 'flow_refine', 'segment_shared_cut_overlaps'}
+    positive = {'segment_volumes', 'max_number_of_objects', 'window', 'tile_size', 'tile_stride', 'n_workers',
+                'z_block', 'flow_mask_patch'}
+    nonnegative = {'segment_overlap', 'flow_slabs', 'flow_mask_search', 'segment_carry_runs', 'segment_link_volumes'}
+    enums = dict(motion_model=('flow', 'tiles'), anchor=('middle', 'start'), flow_chain=('tree', 'time'),
+                 flow_z_interp=('nearest', 'linear'), flow_slab_mode=('chain', 'residual'),
+                 flow_z_edge=('drop', 'clamp'), segment_shared_centre=SHARED_CENTRE_MODES)
+    # Inclusive bounds, except that a non-null adaptive step must be positive.
+    ranges = dict(min_tile_quality=(-1, 1), min_mask_quality=(-1, 1), z_jump_penalty=(0, np.inf),
+                  max_overlap_fraction=(0, 1), min_kept_fraction=(0, 1), flow_adaptive_step=(0, np.inf),
+                  z_support_min_quality=(-1, 1), mask_depth_min_corr=(-1, 1), segment_min_iou=(0, 1),
+                  segment_shared_centre_tol=(0, np.inf), segment_carry_max_landmark_error=(0, np.inf),
+                  segment_carry_rescue_prob=(0, 1), segment_blend_max_dist=(0, np.inf))
+    nullable = {'segment_volumes', 'segment_link_volumes', 'flow_adaptive_step', 'z_support_min_quality',
+                'mask_depth_min_corr', 'segment_carry_rescue_prob', 'segment_link_reid',
+                'segment_link_reid_barlow_networks', 'segment_shared_max_dev', 'segment_shared_centre_tol'}
+    known = (boolean | positive | nonnegative | set(enums) | set(ranges) | nullable | set(REMOVED_PARAMS))
+    unknown = [key for key in params if key not in known]
+    if unknown:
+        matches = {key: get_close_matches(str(key), sorted(known)) for key in unknown}
+        raise ValueError(f"Unknown reference_segmentation_params keys {unknown}. Close matches: {matches}. "
+                         f"Known keys: {', '.join(sorted(known))}")
+    for key, value in params.items():
+        if value is None and key in nullable:
+            continue
+        if key in boolean and not isinstance(value, bool):
+            raise ValueError(f"{key} must be a YAML boolean (true or false), got {value!r}")
+        if key in positive | nonnegative:
+            lower = int(key in positive)
+            if isinstance(value, bool) or not isinstance(value, int) or value < lower:
+                raise ValueError(f"{key} must be an integer >= {lower}, got {value!r}")
+        if key in enums and value not in enums[key]:
+            raise ValueError(f"{key} must be one of {enums[key]}, got {value!r}")
+        if key in ranges:
+            low, high = ranges[key]
+            if (isinstance(value, bool) or not isinstance(value, (int, float)) or not np.isfinite(value)
+                    or not low <= value <= high or (key == 'flow_adaptive_step' and value == 0)):
+                raise ValueError(f"Invalid {key}: {value!r} (range {low} to {high})")
+        if key == 'segment_shared_max_dev' and not (
+                isinstance(value, (list, tuple)) and len(value) == 3 and
+                all(isinstance(v, int) and not isinstance(v, bool) and v >= 0 for v in value)):
+            raise ValueError(f"{key} must contain three nonnegative pixel distances (z, y, x)")
+        if key in ('segment_link_reid', 'segment_link_reid_barlow_networks') and not (
+                isinstance(value, (list, tuple)) and all(isinstance(v, str) for v in value)):
+            raise ValueError(f"{key} must be a list of strings")
+    if set(params.get('segment_link_reid') or []) - {'barlow', 'superglue'}:
+        raise ValueError("segment_link_reid methods must be barlow or superglue")
+    if params.get('motion_model') == 'tiles' and (params.get('anchor', 'middle') != 'start'
+                                                  or params.get('segment_carry_runs', 0)):
+        raise ValueError("motion_model tiles requires anchor: start and segment_carry_runs: 0")
+
+    segment = segment_cfg.config['segmentation_params']
+    dataset = project_cfg.config['dataset_params']
+    flags = [('sum_red_and_green_channels', segment), ('segment_and_track_on_green_channel', dataset),
+             ('segment_on_green', segment), ('segment_on_green', dataset), ('single_channel', dataset)]
+    for key, section in flags:
+        if key in section and not isinstance(section[key], bool):
+            raise ValueError(f"{key} must be a YAML boolean (true or false)")
+    green = (dataset.get('segment_and_track_on_green_channel', False) or segment.get('segment_on_green', False)
+             or dataset.get('segment_on_green', False))
+    if segment.get('sum_red_and_green_channels', False):
+        if green:
+            raise ValueError("Choose one reference channel mode: sum_red_and_green_channels conflicts with "
+                             "segment_and_track_on_green_channel / segment_on_green. Turn one off.")
+        raise NotImplementedError("sum_red_and_green_channels is not supported for reference_propagation in this version")
+
+    preprocessing = project_cfg.get_preprocessing_class()
+    channels = {}
+    for channel in (('red', 'green') if green or not project_cfg.is_single_channel else ('red',)):
+        fname = preprocessing.get_path_to_preprocessed_data(red_not_green=channel == 'red')
+        path = Path(project_cfg.project_dir) / fname if fname else None
+        if not path or not path.exists():
+            raise FileNotFoundError(f"Missing preprocessed {channel} channel ({path}); check "
+                                    f"dat/preprocessing_config.yaml preprocessed_{channel}_fname")
+        video = zarr_reader_folder_or_zipstore(path)
+        if len(video.shape) != 4 or min(video.shape) <= 0:
+            raise ValueError(f"{channel} video must have nonempty (t, z, y, x) dimensions, got {video.shape}")
+        channels[channel] = (str(path), video)
+    if 'green' in channels and channels['green'][1].shape != channels['red'][1].shape:
+        raise ValueError("Preprocessed red and green channel shapes differ: "
+                         f"{channels['red'][1].shape} vs {channels['green'][1].shape}. Check channel files.")
+    channel = 'green' if green else 'red'
+    path, video = channels[channel]
+    # Check both config locations: older preprocessing accessors can mask a deprecated nonzero start.
+    if project_cfg.start_volume != 0 or any(section.get('start_volume') not in (0, None)
+                                            for section in (dataset, project_cfg.config.get('deprecated_dataset_params', {}))):
+        raise ValueError("Set start_volume to 0 in project_config.yaml (dataset_params / deprecated_dataset_params). "
+                         "Crop the preprocessed videos first if a different start is needed.")
+    count = project_cfg.num_frames
+    if count is None:
+        count = video.shape[0]
+    if isinstance(count, bool) or not isinstance(count, int) or not 1 <= count <= video.shape[0]:
+        raise ValueError(f"Set num_frames in project_config.yaml (dataset_params / deprecated_dataset_params) "
+                         f"to null or an integer from 1 to {video.shape[0]}; got {count!r}")
+
+    if debug and count > 50:
+        raise ValueError("DEBUG would shorten step 1 to 50 volumes while step 4 uses the configured range. "
+                         "Disable DEBUG or set dataset_params.num_frames to 50 or fewer in project_config.yaml.")
+
+    scales = []
+    for t in np.unique(np.linspace(0, count - 1, min(count, 3), dtype=int)):
+        volume = np.asarray(video[t])
+        if not np.isfinite(volume).all():
+            raise ValueError(f"Nonfinite intensity in {channel} volume {t}; repair the preprocessed video")
+        blank = np.all(volume == volume[:, :1, :1], axis=(1, 2))
+        if blank.all():
+            project_cfg.logger.warning(f"Blank sampled {channel} volume {t}; inspect the preprocessed video")
+        elif blank[1:-1].any():
+            project_cfg.logger.warning(f"Blank interior z plane(s) {np.flatnonzero(blank[1:-1]) + 1} "
+                                       f"in sampled {channel} volume {t}")
+        mip = volume.max(axis=0)
+        background, bright = np.percentile(mip, [50, 99.9])
+        if bright <= background or (video.dtype.kind in 'iu' and bright - background < 10):
+            project_cfg.logger.warning(f"Near-empty {channel} reference signal in sampled volume {t}; "
+                                       "inspect the channel and neuron contrast")
+        scales.append(bright - background if bright > background else float(mip.max()) - background)
+    # Floating point data have arbitrary units. Use a robust bright-to-background range from the sampled MIPs.
+    # Integer input retains its historical one-count noise floor and its original run cache signature.
+    unit = max(float(np.median(scales)) / 255, np.finfo(np.float32).tiny) if video.dtype.kind == 'f' else None
+    return params, path, count, unit
 
 
 def _optional_float(value) -> Optional[float]:
@@ -1584,7 +1767,7 @@ def segment_video_using_reference(preprocessing_cfg, segment_cfg, project_cfg, c
         segment_shared_max_dev [[1, 1, 1]] ((z, y, x) px: how far the continuous placement of a shared shape may be
         from the segment's own mask before the mask is re-anchored on it),
         segment_shared_cut_overlaps [True] (cut the overlaps of the shared shapes in any segment from all segments),
-        segment_shared_centre ['chain'] (how each run places a neuron's shared shape: 'chain' chains the placement
+        segment_shared_centre ['chain_tight'] (how each run places a neuron's shared shape: 'chain' chains the placement
         from the previous run, which lets it drift by up to ~1 plane over the runs (6.5% of the neuron x boundary
         pairs of the 40 final projects differ by >= 1 plane between neighbouring runs); 'own': every run centres
         the shape on its own mask (sub-plane centroid); 'chain_tight': chained only within
@@ -1612,23 +1795,10 @@ def segment_video_using_reference(preprocessing_cfg, segment_cfg, project_cfg, c
 
     if continue_from_frame is not None:
         raise NotImplementedError("continue_from_frame is not supported for reference_propagation")
-    (mask_fname, metadata_fname, stardist_model_name, verbose, video_path, _, _, sum_red_and_green,
-     segment_on_green) = _unpack_config_file(preprocessing_cfg, segment_cfg, project_cfg, DEBUG)
-    if sum_red_and_green:
-        raise NotImplementedError("sum_red_and_green_channels is not supported for reference_propagation")
-    params = segment_cfg.config.get('reference_segmentation_params', None) or {}
-    check_removed_params(params)
-    max_objects = params.get('max_number_of_objects', 220) or 220
-
-    preprocessing = project_cfg.get_preprocessing_class()
-    video_fname = preprocessing.get_path_to_preprocessed_data(red_not_green=not segment_on_green)
-    video_fname = str(Path(project_cfg.project_dir) / video_fname) if not Path(video_fname).is_absolute() \
-        else str(video_fname)
-    num_frames = zarr_reader_folder_or_zipstore(video_fname).shape[0]
-    if project_cfg.num_frames is not None:
-        num_frames = min(num_frames, int(project_cfg.num_frames))
-    if DEBUG:
-        num_frames = min(num_frames, 50)
+    params, video_fname, num_frames, intensity_unit = preflight_reference_segmentation(segment_cfg, project_cfg, debug=DEBUG)
+    mask_fname, metadata_fname, stardist_model_name, *_ = _unpack_config_file(
+        preprocessing_cfg, segment_cfg, project_cfg, DEBUG)
+    max_objects = params.get('max_number_of_objects', 220)
 
     out_dir = Path(segment_cfg.resolve_relative_path(segment_cfg.config['output_folder'], prepend_subfolder=False))
     out_dir = out_dir / 'reference_segmentation'
@@ -1638,7 +1808,7 @@ def segment_video_using_reference(preprocessing_cfg, segment_cfg, project_cfg, c
         tracking_cfg = project_cfg.get_tracking_config()
         from wbfm.utils.tracklets.utils_identity_tracklets import DEFAULT_IDENTITY_TRACKS_FNAME
         tracks_fname = tracking_cfg.resolve_relative_path(DEFAULT_IDENTITY_TRACKS_FNAME)
-    project_cfg.logger.info(f"Reference segmentation of {video_fname} (volumes 0-{num_frames}); "
+    project_cfg.logger.info(f"Reference segmentation of {video_fname} (volumes 0-{num_frames - 1}); "
                             f"intermediate results in {out_dir}")
     run_kw = dict(stardist_model_name=stardist_model_name, max_objects=max_objects,
                   window=params.get('window', 5), tile_size=params.get('tile_size', 128),
@@ -1665,23 +1835,28 @@ def segment_video_using_reference(preprocessing_cfg, segment_cfg, project_cfg, c
                   z_support_min_quality=_optional_float(params.get('z_support_min_quality', None)),
                   mask_depth_min_corr=_optional_float(params.get('mask_depth_min_corr', None)),
                   masks_out_fname=abs_mask_fname, tracks_out_fname=tracks_fname)
+    if intensity_unit is not None:
+        run_kw['intensity_unit'] = intensity_unit
+    run_kw['logger'] = project_cfg.logger
+    manifest_name = 'segments.pending.npz'
     segment_volumes = params.get('segment_volumes', DEFAULT_SEGMENT_VOLUMES)
     if segment_volumes:
         # one reference per segment of the recording, linked by mask overlap (utils_reference_segmentation_segments)
-        from wbfm.utils.segmentation.util.utils_reference_segmentation_segments import \
-            run_reference_segmentation_in_segments
+        from wbfm.utils.segmentation.util.utils_reference_segmentation_segments import (
+            DEFAULT_SHARED_CENTRE, DEFAULT_SHARED_CENTRE_TOL, run_reference_segmentation_in_segments,
+        )
         run_reference_segmentation_in_segments(video_fname, 0, num_frames, out_dir, n_total=num_frames,
-                                               segment_volumes=int(segment_volumes),
+                                               manifest_name=manifest_name, segment_volumes=int(segment_volumes),
                                                overlap=int(params.get('segment_overlap', segment_volumes)),
                                                min_iou=float(params.get('segment_min_iou', 0.3)),
                                                link_volumes=params.get('segment_link_volumes', 30),
                                                link_reid=params.get('segment_link_reid', None),
                                                shared_max_dev=params.get('segment_shared_max_dev', None) or (1, 1, 1),
                                                shared_cut_overlaps=bool(params.get('segment_shared_cut_overlaps', True)),
-                                               shared_centre=params.get('segment_shared_centre', None) or 'chain',
+                                               shared_centre=params.get('segment_shared_centre', DEFAULT_SHARED_CENTRE),
                                                shared_centre_tol=float(params.get('segment_shared_centre_tol')
                                                                        if params.get('segment_shared_centre_tol')
-                                                                       is not None else 0.75),
+                                                                       is not None else DEFAULT_SHARED_CENTRE_TOL),
                                                carry_runs=int(params.get('segment_carry_runs', 0) or 0),
                                                carry_kwargs=dict(max_landmark_error=float(params.get(
                                                    'segment_carry_max_landmark_error', 1.0)),
@@ -1692,12 +1867,6 @@ def segment_video_using_reference(preprocessing_cfg, segment_cfg, project_cfg, c
                                                **run_kw)
     else:
         run_reference_segmentation(video_fname, 0, num_frames, out_dir, n_total=num_frames, **run_kw)
-    try:
-        from wbfm.utils.segmentation.util.reference_segmentation_diagnostics import save_maxproj_diagnostic
-        save_maxproj_diagnostic(out_dir, title=Path(project_cfg.project_dir).name)
-    except Exception as e:   # a diagnostic only: never fail the segmentation for it
-        project_cfg.logger.warning(f"Max projection check failed: {e!r}")
-
     # Metadata exactly as for the 3d segmentation (on the red channel)
     project_dat = ProjectData.load_final_project_data_from_config(project_cfg)
     masks_zarr = zarr_reader_folder_or_zipstore(abs_mask_fname)
@@ -1711,6 +1880,16 @@ def segment_video_using_reference(preprocessing_cfg, segment_cfg, project_cfg, c
         import pandas as pd
         from wbfm.utils.tracklets.utils_identity_tracklets import select_automatic_output_if_unset
         select_automatic_output_if_unset(tracking_cfg, 'final_3d_tracks_df', DEFAULT_IDENTITY_TRACKS_FNAME)
-        write_reference_tracklets_using_config(project_cfg, df_tracks=pd.read_hdf(tracks_fname))
+        write_reference_tracklets_using_config(project_cfg, df_tracks=pd.read_hdf(tracks_fname),
+                                              manifest_name=manifest_name if segment_volumes else 'segments.npz')
+    if segment_volumes:
+        # Publish only after masks, metadata and the requested automatic tracks/tracklets are all on disk.
+        (out_dir / manifest_name).replace(out_dir / 'segments.npz')
+    try:
+        from wbfm.utils.segmentation.util.reference_segmentation_diagnostics import save_maxproj_diagnostic
+        save_maxproj_diagnostic(out_dir, title=Path(project_cfg.project_dir).name)
+    except Exception as e:   # a diagnostic only: never fail the segmentation for it
+        project_cfg.logger.warning(f"Max projection check failed: {e!r}")
+
     project_cfg.logger.info(f"Done with reference segmentation: {mask_zip}"
                             + (f"; identity tracks and tracklets: {tracks_fname}" if tracks_fname else ""))

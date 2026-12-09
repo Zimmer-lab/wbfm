@@ -142,14 +142,20 @@ def check_tracking(project_config: ModularProjectConfig, verbose=0):
         return False
 
 
-def check_traces(project_config: ModularProjectConfig, verbose=0):
+def check_traces(project_config: ModularProjectConfig, verbose=0, require_matches=True):
     try:
         with safe_cd(project_config.project_dir):
             traces_cfg = project_config.get_traces_config()
-            file_names = ['all_matches.pickle', 'green_traces.h5', 'red_traces.h5']
-            # file_names = ['reindexed_masks.zarr.zip', 'all_matches.pickle', 'green_traces.h5', 'red_traces.h5']
-            make_full_name = lambda file: traces_cfg.resolve_relative_path(file, prepend_subfolder=True)
-            all_to_check = list(map(make_full_name, file_names))
+            all_to_check = []
+            for channel in ('red', 'green'):
+                configured = traces_cfg.config.get('traces', {}).get(channel)
+                path = (traces_cfg.resolve_relative_path(configured) if configured else
+                        traces_cfg.resolve_relative_path(f'{channel}_traces.h5', prepend_subfolder=True))
+                all_to_check.append(path)
+            if require_matches:
+                matched = traces_cfg.config.get('all_matches')
+                all_to_check.append(traces_cfg.resolve_relative_path(matched) if matched else
+                                    traces_cfg.resolve_relative_path('all_matches.pickle', prepend_subfolder=True))
             all_exist = _check_and_print(all_to_check, 'traces', verbose)
 
             return all_exist

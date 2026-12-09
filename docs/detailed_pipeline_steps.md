@@ -112,7 +112,7 @@ Preparation:
 ..* In particular, manually check the video quality to make sure start_volume and num_frames are reasonable
 ..* For now, num_slices must be set manually
 4. Open 1-segmentation/preprocessing_config.yaml and change the variables marked CHANGE ME
-5. For now, 1-segmentation/segmentation_config.yaml should not need to be updated
+5. For now, 1-segmentation/segment_config.yaml should not need to be updated
 
 Command:
 ```bash

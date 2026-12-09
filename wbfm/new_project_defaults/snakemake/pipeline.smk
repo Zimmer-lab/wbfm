@@ -143,6 +143,11 @@ def _remove_raw_masks_folder():
 reference_params = segment_config.get('reference_segmentation_params') or {}
 write_reference_tracks = (segment_config.get('segmentation_type') == 'reference_propagation'
                           and reference_params.get('write_identity_tracks', True))
+reference_manifest = []
+if segment_config.get('segmentation_type') == 'reference_propagation':
+    from wbfm.utils.segmentation.util.utils_reference_segmentation import has_reference_runs, reference_segmentation_dir
+    if has_reference_runs(segment_config):
+        reference_manifest = [str(reference_segmentation_dir(segmentation_cfg) / 'segments.npz')]
 reference_outputs = []
 if write_reference_tracks:
     reference_outputs = [os.path.join(project_dir, path) for path in
@@ -242,7 +247,8 @@ rule segmentation:
     output:
         metadata=metadata_output,
         masks=raw_masks_zip,
-        identity=reference_outputs
+        identity=reference_outputs,
+        manifest=reference_manifest
     threads: 56
     run:
         _run_helper("1-segment_video", str(input.cfg))
@@ -253,7 +259,8 @@ rule alt_segmentation:
     output:
         metadata=metadata_output,
         masks=raw_masks_zip,
-        identity=reference_outputs
+        identity=reference_outputs,
+        manifest=reference_manifest
     threads: 56
     run:
         _run_helper("1-segment_video", str(input.cfg))
@@ -374,6 +381,7 @@ rule extract_full_traces:
         cfg=project_cfg_fname,
         tracks_combined=_choose_tracker(),
         reference_segmentation=[_raw_segmentation_masks(), metadata_output] if write_reference_tracks else [],
+        manifest=reference_manifest,
     output:
         os.path.join(project_dir, "4-traces/all_matches.pickle"),
         os.path.join(project_dir, "4-traces/red_traces.h5"),
