@@ -107,15 +107,24 @@ def _describe(changes: List[str], dryrun: bool) -> str:
     return f" ({'would change' if dryrun else 'changed'}: {', '.join(changes)})"
 
 
-def _first_symlink_along(project_dir: str, path: str) -> Optional[str]:
-    """The first symlink among the components of path below project_dir, walked as written (no resolving)"""
-    rel = os.path.relpath(path, project_dir) if path.startswith(project_dir) else path
+def _first_symlink_along(project_dir: str, relative_path: str) -> Optional[str]:
+    """
+    The first symlink among the components of relative_path below project_dir, walked in the order written (each
+    component is checked before a following '..' is applied)
+    """
     current = project_dir
-    for part in Path(rel).parts:
+    path = Path(relative_path)
+    # A leading separator (e.g. '\\1-segmentation\\masks.zarr' from Windows) is still below the project for the resolver
+    for part in path.parts[1:] if path.anchor else path.parts:
         if part in ('', '.'):
             continue
+        if part == '..':
+            # Every component so far is checked and not a link, so the lexical parent is the real parent (and a
+            # missing component is skipped the same way by the config resolver)
+            current = os.path.dirname(current)
+            continue
         current = os.path.join(current, part)
-        if part != '..' and os.path.islink(current):
+        if os.path.islink(current):
             return current
     return None
 
@@ -133,22 +142,11 @@ def zip_raw_segmentation_of_project(project_config_fname, dryrun=False) -> str:
         return "skipped: no output_masks in segmentation config"
     # E.g. a trailing slash would make the symlink check below follow the link; also configs written on Windows
     mask_fname = os.path.normpath(mask_fname.replace('\\', '/'))
-    # resolve_relative_path follows symlinks for relative paths, so also check the configured entry itself
-    # Classify and join the value as written, like the config resolver (join first, then convert separators). Only
-    # the joined entry is checked, without resolving '..' or its last component, and conversion below requires it to
-    # be the same directory as the resolved path
+    # resolve_relative_path follows symlinks for relative paths, so the configured spelling is also walked below
     configured_masks = str(segment_cfg.config['output_masks'])
-    if is_absolute_in_any_os(configured_masks):
-        configured_entry = mask_fname
-    else:
-        configured_entry = os.path.join(str(segment_cfg.project_dir), configured_masks)
-        if os.name != 'nt':
-            configured_entry = configured_entry.replace('\\', '/')
-        # Any symlink along the configured relative path (including '.'/'..' spellings) means the folder that would
-        # be converted is reached through a link: refuse rather than reason about which entry is the link
-        linked = _first_symlink_along(str(segment_cfg.project_dir), configured_entry)
-        if linked is not None:
-            return f"skipped, PROBLEM: masks path goes through a symlink ({linked} -> {os.path.realpath(linked)})"
+    configured_relative = None
+    if not is_absolute_in_any_os(configured_masks):
+        configured_relative = configured_masks if os.name == 'nt' else configured_masks.replace('\\', '/')
     mask_dir, mask_zip = get_unzipped_zarr_path(mask_fname), get_zipped_zarr_path(mask_fname)
 
     # Note: for remote segmentation (config in another project), the masks belong to the other project
@@ -193,12 +191,12 @@ def zip_raw_segmentation_of_project(project_config_fname, dryrun=False) -> str:
             return f"{'DRYRUN: would update' if dryrun else 'updated'} config: {mask_zip} (the folder no longer " \
                    f"exists){changes}{owner_note}"
         return f"skipped: no segmentation found ({mask_fname})"
-    if os.path.islink(mask_fname) or os.path.islink(configured_entry):
-        return f"skipped, PROBLEM: masks folder is a symlink ({configured_entry} -> {os.path.realpath(mask_fname)})"
-    if not os.path.lexists(configured_entry) or not os.path.samefile(configured_entry, mask_fname):
-        # E.g. a path through a removed folder and '..': the checked entry is not the folder that would be converted
-        return f"skipped, PROBLEM: the configured masks path {configured_entry} cannot be checked " \
-               f"(it resolves to {mask_fname}); set output_masks to the folder's direct path"
+    linked = mask_fname if os.path.islink(mask_fname) else None
+    if linked is None and configured_relative is not None:
+        linked = _first_symlink_along(str(segment_cfg.project_dir), configured_relative)
+    if linked is not None:
+        return f"skipped, PROBLEM: masks folder is a symlink or reached through one ({linked} -> " \
+               f"{os.path.realpath(linked)})"
     if not is_zarr_folder(mask_fname):
         return f"skipped, PROBLEM: not a zarr folder ({mask_fname})"
     if metadata_fname is None or not os.path.exists(metadata_fname):

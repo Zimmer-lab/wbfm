@@ -983,3 +983,12 @@ def test_migration_accepts_leading_backslash_relative_path(tmp_path):
     seg.update_self_on_disk()
     status = _load_zip_script().zip_raw_segmentation_of_project(tmp_path / 'project_config.yaml', dryrun=True)
     assert 'PROBLEM' not in status, status
+
+
+def test_migration_converts_dotdot_through_removed_folder(tmp_path):
+    """No symlinks: a spelling through a removed folder and '..' still converts, as on dev"""
+    seg, folder, _, _ = _make_old_project_with_snakemake_records(tmp_path)
+    seg.config['output_masks'] = 'scratch/../' + str(folder.relative_to(tmp_path))
+    seg.update_self_on_disk()
+    status = _load_zip_script().zip_raw_segmentation_of_project(tmp_path / 'project_config.yaml', dryrun=True)
+    assert 'PROBLEM' not in status, status
