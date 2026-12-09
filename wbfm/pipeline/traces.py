@@ -382,7 +382,8 @@ def _legacy_paper_channel_mode(project_data):
         except (FileNotFoundError, PermissionError):
             return project_data.is_single_channel
         path = nwb.resolve_relative_path_from_config('nwb_filename')
-        if path and Path(path).is_file() and not cfg.get_preprocessing_class().has_raw_data:
+        # Only the channel metadata of the NWB file: probing the raw data would open the acquisition
+        if path and Path(path).is_file():
             from pynwb import NWBHDF5IO
             from wbfm.utils.nwb.utils_nwb_export import nwb_channel_count
             with NWBHDF5IO(path, mode='r', load_namespaces=True) as io:
@@ -443,8 +444,10 @@ def full_step_4_make_traces_from_config(project_cfg, allow_only_global_tracker=F
     with safe_cd(project_dir):
         traces_cfg = project_cfg.get_traces_config()
         _require_owned_traces(project_cfg, traces_cfg)
-        # Staged HDFs of a killed attempt; reclaim the space before the masks are rebuilt
+        # Staged HDFs of a killed attempt; reclaim the space before the masks are rebuilt (green_traces.previous.h5
+        # is kept for recovery)
         shutil.rmtree(Path(traces_cfg.resolve_relative_path('4-traces')) / '.staging_raw_traces', ignore_errors=True)
+        Path(traces_cfg.resolve_relative_path('4-traces/green_traces.partial.h5')).unlink(missing_ok=True)
         _remove_published_paper_traces(traces_cfg)
         project_data.data_cacher.clear_disk_cache(verbose=0)
         marker = Path(traces_cfg.absolute_subfolder) / 'raw_traces_complete.npz'
