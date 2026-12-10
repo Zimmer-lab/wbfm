@@ -42,10 +42,12 @@ Example:
 
 import argparse
 import os
+import re
 import shutil
 from typing import List, Optional
 
 from wbfm.utils.external.utils_zarr import get_zipped_zarr_path, get_unzipped_zarr_path, is_zarr_folder
+from wbfm.utils.general.utils_filenames import is_absolute_in_any_os
 from wbfm.utils.projects.project_config_classes import ModularProjectConfig
 from wbfm.utils.projects.utils_project import iter_project_configs
 from wbfm.utils.projects.utils_snakemake_records import _get_snakemake_mtime, _set_mtime, _get_record_fname, \
@@ -105,6 +107,25 @@ def _describe(changes: List[str], dryrun: bool) -> str:
     return f" ({'would change' if dryrun else 'changed'}: {', '.join(changes)})"
 
 
+def _configured_entries(segment_cfg, configured: str) -> List[str]:
+    """
+    For a relative output_masks, the configured entry joined to the project without following a symlink at its last
+    component, in the native spelling and with Windows separators converted (resolve_relative_path follows symlinks
+    for relative paths, so the resolved path alone may already be the link's target).
+    Absolute paths give []: their mount translation does not follow symlinks, so the resolved path is checked.
+    Raises ValueError for '.' or '..' components, which wbfm never writes.
+    """
+    if is_absolute_in_any_os(configured):
+        return []
+    if any(p in ('.', '..') for p in re.split(r'[\\/]+', configured)):
+        raise ValueError(f"output_masks contains '.' or '..' ({configured}); set it to the folder's direct path")
+    project_dir = str(segment_cfg.project_dir)
+    native = os.path.join(project_dir, configured.rstrip(os.sep + (os.altsep or '')))
+    # A leading separator of a Windows-style relative spelling stays below the project, as for the resolver
+    converted = os.path.join(project_dir, configured.replace('\\', '/').strip('/'))
+    return [native, converted]
+
+
 def zip_raw_segmentation_of_project(project_config_fname, dryrun=False) -> str:
     """Returns a short status string"""
     cfg = ModularProjectConfig(str(project_config_fname))
@@ -118,6 +139,12 @@ def zip_raw_segmentation_of_project(project_config_fname, dryrun=False) -> str:
         return "skipped: no output_masks in segmentation config"
     # E.g. a trailing slash would make the symlink check below follow the link; also configs written on Windows
     mask_fname = os.path.normpath(mask_fname.replace('\\', '/'))
+    # resolve_relative_path follows a symlink at the last component, so the unresolved entry is also checked below
+    try:
+        configured_entries = _configured_entries(segment_cfg, str(segment_cfg.config['output_masks']))
+        entry_problem = None
+    except ValueError as e:
+        configured_entries, entry_problem = [], str(e)
     mask_dir, mask_zip = get_unzipped_zarr_path(mask_fname), get_zipped_zarr_path(mask_fname)
 
     # Note: for remote segmentation (config in another project), the masks belong to the other project
@@ -162,8 +189,11 @@ def zip_raw_segmentation_of_project(project_config_fname, dryrun=False) -> str:
             return f"{'DRYRUN: would update' if dryrun else 'updated'} config: {mask_zip} (the folder no longer " \
                    f"exists){changes}{owner_note}"
         return f"skipped: no segmentation found ({mask_fname})"
-    if os.path.islink(mask_fname):
-        return f"skipped, PROBLEM: masks folder is a symlink ({mask_fname} -> {os.path.realpath(mask_fname)})"
+    if entry_problem is not None:
+        return f"skipped, PROBLEM: {entry_problem}"
+    linked = [path for path in [mask_fname] + configured_entries if os.path.islink(path)]
+    if linked:
+        return f"skipped, PROBLEM: masks folder is a symlink ({linked[0]} -> {os.path.realpath(mask_fname)})"
     if not is_zarr_folder(mask_fname):
         return f"skipped, PROBLEM: not a zarr folder ({mask_fname})"
     if metadata_fname is None or not os.path.exists(metadata_fname):

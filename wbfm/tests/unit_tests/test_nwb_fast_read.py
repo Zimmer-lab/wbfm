@@ -138,6 +138,18 @@ def test_project_data_identical_with_and_without_full_read(synthetic_nwb, monkey
         p_full._nwb_io.close()
 
 
+def test_nwb_reader_and_constructor_options(synthetic_nwb):
+    from wbfm.utils.projects.finished_project_data import ProjectData
+    options = dict(load_traces=False, full_pynwb_read=False, lazy_segmentation=True, set_up_tracklet_interactivity=False)
+    project = ProjectData.load_final_project_data(synthetic_nwb, initialization_kwargs=options)
+    try:
+        assert project.red_traces is None and project.green_traces is None
+        assert project._nwb_io.skipped_per_timepoint_tables
+        assert project.set_up_tracklet_interactivity is False
+    finally:
+        project._nwb_io.close()
+
+
 def test_single_type_map_copy_restores_methods():
     import pynwb.core
     import hdmf.container

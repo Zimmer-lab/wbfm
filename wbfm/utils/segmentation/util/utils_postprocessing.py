@@ -15,7 +15,8 @@ from skimage.segmentation import find_boundaries
 from tqdm.auto import tqdm
 import skimage
 from scipy.optimize import curve_fit
-from wbfm.utils.external.utils_zarr import resolve_zarr_path, zarr_reader_folder_or_zipstore, get_unzipped_zarr_path
+from wbfm.utils.external.utils_zarr import resolve_zarr_path, zarr_reader_folder_or_zipstore, get_unzipped_zarr_path, \
+    get_zipped_zarr_path
 from wbfm.utils.general.utils_networkx import calc_bipartite_from_candidates
 from wbfm.utils.projects.project_config_classes import ModularProjectConfig
 from wbfm.utils.general.utils_filenames import get_sequential_filename
@@ -1102,7 +1103,12 @@ def _get_new_masks_folder_name(old_seg_fname: str) -> str:
     segmentation step uses for its unfinished output
     """
     old_dir = get_unzipped_zarr_path(old_seg_fname)
-    return get_sequential_filename(old_dir, exists=lambda p: str(p) == old_dir or resolve_zarr_path(p).exists())
+
+    def reserved(path):
+        # A suffix is taken if either the folder or its zipped form exists
+        return str(path) == old_dir or os.path.lexists(path) or os.path.lexists(get_zipped_zarr_path(path))
+
+    return get_sequential_filename(old_dir, exists=reserved)
 
 
 def zero_out_borders_using_config(project_config: ModularProjectConfig):

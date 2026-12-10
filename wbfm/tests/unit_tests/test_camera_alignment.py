@@ -188,7 +188,7 @@ def test_structureless_green_falls_back_to_ecc_with_a_warning(caplog):
     assert 'CHECK THE CAMERA ALIGNMENT' in caplog.text
 
 
-@pytest.mark.parametrize('num_frames', [1, 8, 10])
+@pytest.mark.parametrize('num_frames', [1, 2, 8, 10])
 def test_short_crop_ecc_fallback_samples_the_last_volume(num_frames):
     # A single tile cannot constrain the similarity fit. Only the last volume has texture for ECC.
     red = np.zeros((num_frames, 2, 64, 64), dtype=np.uint16)
