@@ -359,17 +359,27 @@ def test_hybrid_inherits_channel_count_from_acquisition(tmp_path, full_export, s
     assert ModularProjectConfig(str(sp.project_config_fname)).is_single_channel == single_channel
 
 
-@pytest.mark.parametrize('marker_mode', ['absent', 'rng_only', 'channel'])
-def test_paper_retry_channel_mode_with_nwb_video(tmp_path, full_export, monkeypatch, marker_mode):
+@pytest.mark.parametrize('marker_mode,unpacked', [('absent', False), ('absent', True),
+                                                 ('rng_only', False), ('channel', False)])
+def test_paper_retry_channel_mode_with_nwb_video(tmp_path, full_export, monkeypatch, marker_mode, unpacked):
+    import zarr
     from wbfm.pipeline import traces
     from wbfm.tests.fixtures.synthetic_project import make_synthetic_project
     from wbfm.utils.projects.project_config_classes import ModularProjectConfig
     sp = make_synthetic_project(tmp_path, num_frames=T)
     cfg = ModularProjectConfig(str(sp.project_config_fname))
-    del cfg.config['dataset_params']['single_channel']
+    if not unpacked:
+        del cfg.config['dataset_params']['single_channel']
     cfg.update_self_on_disk()
     prep = cfg.get_preprocessing_config()
     prep.config.update(preprocessed_red_fname=None, preprocessed_green_fname=None)
+    project = _FakeProjectData(single_channel=True)
+    if unpacked:
+        # Older imports retained the template's false flag and wrote the same video twice.
+        for color in ('red', 'green'):
+            path = f'dat/preprocessed_{color}.zarr'
+            zarr.save(str(sp.project_dir / path), project.green_data)
+            prep.config[f'preprocessed_{color}_fname'] = path
     prep.update_self_on_disk()
     nc = cfg.get_nwb_config()
     if marker_mode == 'channel':
@@ -377,7 +387,7 @@ def test_paper_retry_channel_mode_with_nwb_video(tmp_path, full_export, monkeypa
         filename = tmp_path / 'offline.nwb'
         filename.touch()
     else:
-        filename = full_export(_FakeProjectData(single_channel=True), tmp_path)
+        filename = full_export(project, tmp_path)
     nc.config['nwb_filename'] = str(filename)
     nc.update_self_on_disk()
     tc = cfg.get_traces_config()
@@ -397,6 +407,24 @@ def test_paper_retry_channel_mode_with_nwb_video(tmp_path, full_export, monkeypa
             assert (table['local', 'intensity_image'] == 123.).all()
     monkeypatch.setattr(traces, 'calc_paper_traces_using_config', check)
     traces.finish_step_4_paper_traces(cfg)
+
+
+@pytest.mark.parametrize('optical_list,single_channel', [(True, False), (False, False), (False, True)])
+def test_paper_retry_reads_traces_only_nwb_metadata(tmp_path, full_export, monkeypatch, optical_list, single_channel):
+    from pynwb import NWBHDF5IO
+    from wbfm.pipeline.traces import _legacy_paper_channel_mode
+    fname = full_export(_FakeProjectData(single_channel=single_channel), tmp_path, include_image_data=False)
+    with h5py.File(fname, 'r+') as f:
+        activity = f['processing/CalciumActivity']
+        if optical_list:
+            del activity['ReferenceFluorescence']  # A two-channel list takes precedence over signal-only traces.
+        else:
+            del activity['order_optical_channels']
+    monkeypatch.setattr(NWBHDF5IO, 'read', lambda *_: pytest.fail('constructed the entire NWBFile'))
+    nwb = SimpleNamespace(resolve_relative_path_from_config=lambda _: fname)
+    cfg = SimpleNamespace(get_nwb_config=lambda **_: nwb)
+    project = SimpleNamespace(project_config=cfg, red_data=None, green_data=None, is_single_channel=not single_channel)
+    assert _legacy_paper_channel_mode(project) == single_channel
 
 
 def test_two_channel_images_with_only_signal_traces(tmp_path, full_export):

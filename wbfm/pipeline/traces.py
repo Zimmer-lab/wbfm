@@ -1,13 +1,15 @@
 import os
 import shutil
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from collections import defaultdict
+from tempfile import TemporaryDirectory
 
 import numpy as np
 import pandas as pd
 
 from wbfm.utils.external.utils_neuron_names import int2name_using_mode, name2int_neuron_and_tracklet
-from wbfm.utils.external.utils_zarr import zip_raw_data_zarr
+from wbfm.utils.external.utils_zarr import get_unzipped_zarr_path, zip_raw_data_zarr
 from wbfm.utils.general.postprocessing.utils_metadata import region_props_all_volumes, \
     _convert_nested_dict_to_dataframe
 from wbfm.utils.projects.finished_project_data import PAPER_TRACE_FILENAMES, ProjectData
@@ -347,7 +349,8 @@ def calc_paper_traces_using_config(project_data: ProjectData,
     # Also produce the paper-style "final" traces, and copy them to the final traces folder
     if project_data.red_traces is not None and project_data.red_traces.shape[1] == 0:
         # Keep the recording's time axis and replace any summaries left by a previous nonempty run.
-        seconds = np.arange(len(project_data.red_traces)) / project_data.physical_unit_conversion.volumes_per_second
+        rows = project_data.red_traces.index[:project_data.project_config.num_frames]
+        seconds = np.arange(len(rows)) / project_data.physical_unit_conversion.volumes_per_second
         empty = pd.DataFrame(index=seconds)
         for fname in project_data.data_cacher.list_of_paper_trace_methods(return_filenames=True):
             if fname is not None:
@@ -405,63 +408,106 @@ def _require_owned_traces(project_cfg, traces_cfg, paper_only=False):
                          f"outputs must belong to the invoking project {project_cfg.project_dir}")
 
 
-def _nwb_acquisition_channel_count(path):
-    """As nwb_channel_count for files with an acquisition, read from the dataset shape without building the NWBFile"""
+def _nwb_paper_channel_count(path):
+    """Use the same precedence as nwb_channel_count without loading images, traces or segmentation tables."""
     import h5py
     with h5py.File(path, 'r') as f:
         for name in ('CalciumImageSeries', 'RawCalciumImageSeries'):
             data = f.get(f'acquisition/{name}/data')
-            if data is not None:
-                return data.shape[-1] if data.ndim == 5 else (1 if data.ndim == 4 else None)
+            if data is not None and data.ndim in (4, 5):
+                return data.shape[-1] if data.ndim == 5 else 1
+        activity = f.get('processing/CalciumActivity')
+        if activity is not None:
+            channels = activity.get('order_optical_channels/channels')
+            if channels is not None:
+                return len(channels)
+            if any(name.startswith('Reference') for name in activity):
+                return 2
+            if any(name.startswith('Signal') for name in activity):
+                return 1
     return None
 
 
 def _legacy_paper_channel_mode(project_data):
-    # Mirror hybrid loading when the acquisition supplies the video. Only inspect the channel metadata.
     cfg = project_data.project_config
-    if project_data.red_data is None and project_data.green_data is None:
-        # Check for an NWB file first: probing the raw data needs read access to the acquisition
-        try:
-            nwb = cfg.get_nwb_config(make_subfolder=False)
-        except (FileNotFoundError, PermissionError):
-            return project_data.is_single_channel
-        path = nwb.resolve_relative_path_from_config('nwb_filename')
-        # Only the channel metadata of the NWB file: probing the raw data would open the acquisition
-        if path and Path(path).is_file():
-            count = _nwb_acquisition_channel_count(path)
-            if count is None:
-                from pynwb import NWBHDF5IO
-                from wbfm.utils.nwb.utils_nwb_export import nwb_channel_count
-                with NWBHDF5IO(path, mode='r', load_namespaces=True) as io:
-                    count = nwb_channel_count(io.read())
-            if count is not None:
-                return count == 1
+    if project_data.red_data is not None or project_data.green_data is not None:
+        # The NWB unpacker writes both of these stores even for a one-channel acquisition.
+        prep = cfg.get_preprocessing_class()
+        for color in ('red', 'green'):
+            video = prep.get_path_to_preprocessed_data(red_not_green=color == 'red')
+            if not video or Path(get_unzipped_zarr_path(video)).name != f'preprocessed_{color}.zarr':
+                return project_data.is_single_channel
+    try:
+        nwb = cfg.get_nwb_config(make_subfolder=False)
+    except (FileNotFoundError, PermissionError):
+        return project_data.is_single_channel
+    path = nwb.resolve_relative_path_from_config('nwb_filename')
+    if path and Path(path).is_file():
+        count = _nwb_paper_channel_count(path)
+        if count is not None:
+            return count == 1
     return project_data.is_single_channel
 
 
-def _write_paper_traces(project_cfg, single_channel, cpu_limit=None, **project_kwargs):
+@contextmanager
+def _preserve_paper_outputs(outputs):
+    previous = {}
+    try:
+        for output in outputs:
+            kept = output.with_name(f'{output.name}.previous')
+            # A killed rebuild may already have staged the last complete copy.
+            if kept.exists():
+                output.unlink(missing_ok=True)
+            elif output.exists():
+                output.replace(kept)
+            previous[output] = kept
+        yield
+    except BaseException:
+        for output, kept in previous.items():
+            if kept.exists():
+                kept.replace(output)
+            else:
+                output.unlink(missing_ok=True)
+        raise
+    for kept in previous.values():
+        kept.unlink(missing_ok=True)
+
+
+@contextmanager
+def _stage_paper_cache(cache):
+    cache_dir = cache.cache_dir
+    if cache_dir is None:
+        raise PermissionError("Cannot create the project's paper trace cache")
+    outputs = [Path(path) for path in cache.disk_cache_filenames()]
+    with TemporaryDirectory(dir=cache_dir, prefix='.paper-traces-') as staged:
+        cache.rebuild_cache_dir = staged
+        try:
+            yield
+        finally:
+            cache.rebuild_cache_dir = None
+        # Replace only managed files, dropping the inactive channel variant after a successful rebuild.
+        with _preserve_paper_outputs(outputs):
+            for output in outputs:
+                new = Path(staged) / output.name
+                if new.is_file():
+                    new.replace(output)
+
+
+def _write_paper_traces(project_cfg, single_channel, cpu_limit=None, paper_only=False, **project_kwargs):
     traces_cfg = project_cfg.get_traces_config()
     project_kwargs.update(allow_hybrid_loading=False, require_step4_traces=True)
     project_data = ProjectData.load_final_project_data(project_cfg, **project_kwargs)
     project_data.data_cacher.ppca_cpu_limit = cpu_limit
     project_data._is_single_channel = (_legacy_paper_channel_mode(project_data) if single_channel is None
                                        else single_channel)
-    # Keep the previous paper traces aside until the new ones are written, and restore them if that fails
+    cache_stage = nullcontext()
+    if paper_only:
+        # Both raw tables have the same validated volume index. The microscope may be offline.
+        project_data.num_frames = len(project_data.red_traces.index[:project_cfg.num_frames])
+        cache_stage = _stage_paper_cache(project_data.data_cacher)
     folder = Path(traces_cfg.absolute_subfolder)
-    previous = {folder / name: folder / f'{name}.previous' for name in PAPER_TRACE_FILENAMES}
-    for published, kept in previous.items():
-        if published.exists():
-            published.replace(kept)
-    try:
+    with _preserve_paper_outputs(folder / name for name in PAPER_TRACE_FILENAMES), cache_stage:
         calc_paper_traces_using_config(project_data)
-    except BaseException:
-        _remove_published_paper_traces(traces_cfg)
-        for published, kept in previous.items():
-            if kept.exists():
-                kept.replace(published)
-        raise
-    for kept in previous.values():
-        kept.unlink(missing_ok=True)
     project_cfg.logger.info("paper traces complete")
 
 
@@ -480,7 +526,7 @@ def finish_step_4_paper_traces(project_cfg, **project_kwargs):
                     single_channel = bool(state['single_channel'])
                 np.random.set_state((str(state['generator']), state['keys'], int(state['position']),
                                      int(state['has_gaussian']), float(state['gaussian'])))
-        _write_paper_traces(project_cfg, single_channel, **project_kwargs)
+        _write_paper_traces(project_cfg, single_channel, paper_only=True, **project_kwargs)
 
 
 def full_step_4_make_traces_from_config(project_cfg, allow_only_global_tracker=False, match_using_indices=True,
