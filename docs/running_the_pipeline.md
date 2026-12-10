@@ -22,7 +22,7 @@ Creating a project will take about 1 minute, and the scripts are:
 
 ```commandline
 cd /PATH_TO_THIS_CODE/wbfm/scripts
-python 0-create_new_project_from_nwb.py with project_dir=PATH_TO_NEW_PROJECT_LOCATION nwb_file=FULL_PATH_TO_NWB_FILE copy_nwb_file=True, unpack_nwb=True
+python 0-create_new_project_from_nwb.py with project_dir=PATH_TO_NEW_PROJECT_LOCATION nwb_file=FULL_PATH_TO_NWB_FILE copy_nwb_file=True unpack_nwb=True
 ```
 
 This will create a new project from the nwb file, copy the nwb file, and unpack any analysis steps that it can find.
@@ -46,6 +46,8 @@ Most do not matter for most people, so I will just highlight the main ones.
 Note that these yaml files are project-specific; in order to change project-wide or default parameters, see the [FAQ](faq.md#changing-defaults-for-new-projects)
 To change parameters of existing projects (also of many projects at once), or to update the snakemake folder of an old project, see [Updating and migrating existing projects](updating_existing_projects.md).
 
+
+For immobilized recordings, follow the production preset, launch and QC instructions in [Immobilized reference segmentation](immobilized_reference_segmentation.md).
 
 ### Important parameters to check
 

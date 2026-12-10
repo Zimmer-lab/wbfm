@@ -331,14 +331,12 @@ def trace_from_dataframe_factory(calculation_mode, background_per_pixel, bleach_
         def calc_single_trace(i, df_tmp) -> pd.Series:
             y_raw, vol = _get_y_and_vol(df_tmp, i, column_name)
 
-            if background_per_pixel > 0:
-                if vol is None:
+            if vol is None:
+                if background_per_pixel:
                     logging.warning("Background subtraction requested, but volume was not included in the dataframe")
-                    y = y_raw
-                else:
-                    y = y_raw / vol - background_per_pixel
-            else:
                 y = y_raw
+            else:
+                y = y_raw / vol - (background_per_pixel or 0)
 
             _check_valid(y, background_per_pixel)
             return y

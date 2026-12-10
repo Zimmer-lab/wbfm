@@ -24,7 +24,8 @@ def local_config(tmp_path):
 @pytest.fixture
 def nwb_reader(local_config, monkeypatch):
     # Stub only the NWB read. Use the real local loader and hybrid merge.
-    nwb_data = SimpleNamespace(project_config=local_config, intermediate_global_tracks=pd.DataFrame({'x': [1]}))
+    nwb_data = SimpleNamespace(project_config=local_config, intermediate_global_tracks=pd.DataFrame({'x': [1]}),
+                               _nwb_obj=SimpleNamespace(processing={}), _is_single_channel=None, green_traces=None)
     reader = Mock(return_value=nwb_data)
     monkeypatch.setattr(ProjectData, 'load_final_project_data_from_nwb', reader)
     return reader

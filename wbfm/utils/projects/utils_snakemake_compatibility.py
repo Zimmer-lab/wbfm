@@ -8,9 +8,10 @@ imports and runs while snakemake parses it.
 """
 import os
 import sys
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 from wbfm.utils.external.utils_yaml import load_config
+from wbfm.utils.external.utils_zarr import get_unzipped_zarr_path
 
 # The segmentation masks that old pipelines declare as an (unzipped) folder; new pipelines use masks.zarr.zip
 _RAW_MASKS_FOLDER_IN_SNAKEFILE = '1-segmentation/masks.zarr'
@@ -26,6 +27,22 @@ class OutdatedSnakefileError(RuntimeError):
     pass
 
 
+def _project_mask_paths(project_dir: str) -> Tuple[str, str]:
+    """Folder and metadata used by a configurable snakefile, including pre-ZIP projects."""
+    from wbfm.utils.projects.project_config_classes import ModularProjectConfig
+    config_file = os.path.join(project_dir, 'project_config.yaml')
+    cfg = ModularProjectConfig(config_file) if os.path.isfile(config_file) else None
+    if cfg is not None and (cfg.config.get('subfolder_configs') or {}).get('segmentation'):
+        segment = cfg.get_segmentation_config()
+        folder = segment.config.get('output_folder') or '1-segmentation'
+        masks = segment.config.get('output_masks') or os.path.join(folder, 'masks.zarr')
+        metadata = segment.config.get('output_metadata') or os.path.join(folder, 'metadata.pickle')
+        return get_unzipped_zarr_path(segment.resolve_relative_path(masks)), segment.resolve_relative_path(metadata)
+    # Older project configs do not always specify the segmentation subconfig.
+    return (os.path.join(project_dir, _RAW_MASKS_FOLDER_IN_SNAKEFILE),
+            os.path.join(project_dir, '1-segmentation', 'metadata.pickle'))
+
+
 def get_raw_masks_folders_expected_by_snakefile(snakefile: str, snakemake_config: Optional[dict] = None) -> List[str]:
     """
     The (unzipped) raw segmentation folders that the snakefile declares, relative to the project folder
@@ -38,6 +55,10 @@ def get_raw_masks_folders_expected_by_snakefile(snakefile: str, snakemake_config
     expected_folders = []
     if _RAW_MASKS_FOLDER_IN_SNAKEFILE in content and _RAW_MASKS_ZIP_IN_SNAKEFILE not in content:
         expected_folders.append(_RAW_MASKS_FOLDER_IN_SNAKEFILE)
+    if 'masks=directory(mask_output)' in content:
+        project_dir = os.path.dirname(os.path.dirname(os.path.abspath(snakefile)))
+        folder, _ = _project_mask_paths(project_dir)
+        expected_folders.append(os.path.relpath(folder, project_dir))
     if _RAW_MASKS_KEY_IN_SNAKEMAKE_CONFIG in content:
         if snakemake_config is None:
             snakemake_config_fname = os.path.join(os.path.dirname(snakefile), 'snakemake_config.yaml')
@@ -66,11 +87,10 @@ def get_unfinished_zip_conversion(project_dir: str) -> Optional[str]:
     (e.g. zipped via another project that uses this segmentation, or an interrupted conversion)
     """
     from wbfm.utils.projects.utils_snakemake_records import segmentation_records_need_zip_conversion
-    segmentation_dir = os.path.join(str(project_dir), '1-segmentation')
-    raw_masks_folder = os.path.join(segmentation_dir, 'masks.zarr')
+    raw_masks_folder, metadata_fname = _project_mask_paths(project_dir)
     raw_masks_zip = raw_masks_folder + '.zip'
     if not os.path.exists(raw_masks_zip):
-        if os.path.isdir(raw_masks_folder) and os.path.isfile(os.path.join(segmentation_dir, 'metadata.pickle')):
+        if os.path.isdir(raw_masks_folder) and os.path.isfile(metadata_fname):
             return f"found an unzipped segmentation: {raw_masks_folder}"
         # Not finished; segmentation is re-run anyway
         return None
@@ -230,7 +250,7 @@ def check_running_snakefile_is_compatible(project_dir_being_loaded: Optional[str
     # Any run of an old snakefile may delete the segmentation: snakemake re-runs segmentation (deleting its outputs) not
     # only when asked to, but also e.g. after project_config.yaml was changed. Segmentation then refuses to run
     raw_masks_folder = os.path.join(project_dir, expected_folders[0])
-    metadata_fname = os.path.join(project_dir, '1-segmentation', 'metadata.pickle')
+    _, metadata_fname = _project_mask_paths(project_dir)
     if os.path.isfile(raw_masks_folder + '.zip'):
         status = f"the segmentation was zipped to {raw_masks_folder}.zip"
     elif not os.path.isdir(raw_masks_folder):

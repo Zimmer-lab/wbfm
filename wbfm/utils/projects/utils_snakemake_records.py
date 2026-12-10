@@ -83,6 +83,15 @@ def _get_record_fname(project_dir: str, output_fname: str) -> str:
     return os.path.join(metadata_dir, *['@' + c for c in chunks[:-1]], chunks[-1])
 
 
+def get_recorded_rule(project_dir: str, output_fname: str) -> Optional[str]:
+    """The rule that last made output_fname according to snakemake's record, or None (no or unreadable record)"""
+    try:
+        with open(_get_record_fname(project_dir, output_fname)) as f:
+            return json.load(f).get('rule')
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
 def _write_atomically(fname: str, write_func, like_fname: str) -> None:
     """Writes fname via a temporary file, with the permissions (and, if it exists, the time) of like_fname"""
     tmp_fname = fname + '.partial'

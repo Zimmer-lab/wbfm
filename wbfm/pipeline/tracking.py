@@ -217,6 +217,17 @@ def match_tracks_and_tracklets_using_config(project_config: ModularProjectConfig
     df_global_tracks, min_confidence, min_overlap, num_neurons, only_use_previous_matches, outlier_threshold, \
     previous_matches, t_template, track_config, tracklets_and_neurons_class, use_multiple_templates, \
     use_previous_matches, tracklet_splitting_iterations, auto_split_conflicts = _unpack_for_track_tracklet_matching(project_data)
+    if df_global_tracks is not None:
+        num_frames = df_global_tracks.shape[0]
+    elif only_use_previous_matches:
+        # e.g. reference_propagation projects: tracklets and matches exist, but there is no global tracker output
+        num_frames = project_data.num_frames
+        logger.info(f"No global tracks found; combining tracklets using only the previous matches "
+                    f"({num_frames} volumes)")
+    else:
+        raise FileNotFoundError("No global tracks (step 3a output) found. Without them, tracklets can only be "
+                                "combined using previous matches (final_3d_postprocessing: only_use_previous_matches; "
+                                "see 3b+update_after_manual_annotation.py)")
 
     # Add initial tracklets to neurons, then add matches (if any found before)
     logger.info(f"Initializing worm class with settings: \n"
@@ -299,7 +310,6 @@ def match_tracks_and_tracklets_using_config(project_config: ModularProjectConfig
     final_matching_no_conflict = greedy_matching_using_node_class(no_conflict_neuron_graph, node_class_to_match=1)
     df_new = combine_tracklets_using_matching(df_tracklets, final_matching_no_conflict)
 
-    num_frames = df_global_tracks.shape[0]
     df_final, num_added = fill_missing_indices_with_nan(df_new, expected_max_t=num_frames)
     if num_added > 0:
         logger.warning(f"Some time points {num_added} are completely empty of tracklets, and are added as nan")

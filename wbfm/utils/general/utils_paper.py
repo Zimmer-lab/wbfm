@@ -23,9 +23,59 @@ from wbfm.utils.external.custom_errors import StaleCacheError
 from wbfm.utils.external.utils_plotly import pastelize_color, mute_color
 
 
-def paper_trace_settings():
+##
+## Channel modes and single-channel projects (see docs/single_channel_design.md)
+##
+DEFAULT_CHANNEL_MODE_TWO_CHANNELS = 'dr_over_r_50'
+DEFAULT_CHANNEL_MODE_SINGLE_CHANNEL = 'df_over_f_50'
+# Trace modes that use only one channel; all other modes (ratio, dr_over_r_*, ratio_df_over_f_20, *linear_model*,
+# *ransac, tmac, ...) combine red and green, which is meaningless if both are the same channel
+SINGLE_CHANNEL_TRACE_MODES = ('red', 'green', 'df_over_f_20', 'df_over_f_50')
+# Single-channel equivalents of two-channel modes, used only to replace hard-coded defaults (see channel_mode_for_project)
+_SINGLE_CHANNEL_EQUIVALENTS = {'dr_over_r_20': 'df_over_f_20', 'dr_over_r_50': 'df_over_f_50',
+                               'ratio_df_over_f_20': 'df_over_f_20'}
+
+
+def channel_mode_requires_two_channels(channel_mode: str) -> bool:
+    """True if the trace mode combines the red and green channels (e.g. ratio, dr_over_r_50, linear_model, tmac)."""
+    return channel_mode not in SINGLE_CHANNEL_TRACE_MODES
+
+
+def default_channel_mode(single_channel: bool = False) -> str:
+    """Default trace mode: dR/R (F0 = median) for two-channel projects, bleach-corrected dF/F for single-channel."""
+    return DEFAULT_CHANNEL_MODE_SINGLE_CHANNEL if single_channel else DEFAULT_CHANNEL_MODE_TWO_CHANNELS
+
+
+def channel_mode_for_project(channel_mode: str, single_channel: bool) -> str:
+    """
+    For hard-coded defaults in pipeline code: returns channel_mode unchanged for two-channel projects; for
+    single-channel projects, two-channel modes are replaced by their single-channel equivalent
+    (dr_over_r_20 -> df_over_f_20, otherwise df_over_f_50).
+
+    Do not use this to reinterpret a mode the user passed explicitly; that should raise instead
+    (see raise_if_two_channel_mode_on_single_channel).
+    """
+    if not single_channel or not channel_mode_requires_two_channels(channel_mode):
+        return channel_mode
+    return _SINGLE_CHANNEL_EQUIVALENTS.get(channel_mode, DEFAULT_CHANNEL_MODE_SINGLE_CHANNEL)
+
+
+def raise_if_two_channel_mode_on_single_channel(channel_mode: str, single_channel: bool):
+    if single_channel and channel_mode_requires_two_channels(channel_mode):
+        raise ValueError(f"Trace mode '{channel_mode}' combines the red and green channels, but this is a "
+                         f"single-channel project (dataset_params.single_channel), so red and green are the same "
+                         f"data and the result would be meaningless. Use one of {list(SINGLE_CHANNEL_TRACE_MODES)} "
+                         f"(default: '{DEFAULT_CHANNEL_MODE_SINGLE_CHANNEL}', bleach-corrected dF/F with F0 = median)")
+
+
+def paper_trace_settings(single_channel: bool = False):
     """
     The settings used in the paper.
+
+    For single-channel projects (single_channel=True), the channel mode is the bleach-corrected dF/F
+    (df_over_f_50, F0 = median) instead of dR/R, with the same outlier removal, filtering and interpolation.
+    Bleaching is not cancelled by a ratio in this case, so bleach_correct (exponential fit per trace, see
+    trace_from_dataframe_factory) is explicitly on.
 
     Returns
     -------
@@ -43,6 +93,9 @@ def paper_trace_settings():
                only_keep_confident_ids=True,
                manual_id_confidence_threshold=0,
                high_pass_bleach_correct=False)
+    if single_channel:
+        opt['channel_mode'] = DEFAULT_CHANNEL_MODE_SINGLE_CHANNEL
+        opt['bleach_correct'] = True
     return opt
 
 
@@ -364,11 +417,33 @@ class PaperDataCache:
 
     """
 
+    ppca_cpu_limit = None
+
     def __init__(self, project_data):
 
         from wbfm.utils.projects.finished_project_data import ProjectData
         self.project_data: ProjectData = project_data
         self._stale_cache_warned = set()
+
+    @property
+    def single_channel(self) -> bool:
+        """True if the project has only one fluorescence channel; see ProjectData.is_single_channel"""
+        return bool(getattr(self.project_data, 'is_single_channel', False))
+
+    @property
+    def default_channel_mode(self) -> str:
+        return default_channel_mode(self.single_channel)
+
+    def _paper_trace_settings(self) -> dict:
+        """paper_trace_settings() for this project (single-channel projects use dF/F instead of dR/R)"""
+        return paper_trace_settings(single_channel=self.single_channel)
+
+    def _resolve_channel_mode(self, channel_mode):
+        """None -> project default; raises ValueError for two-channel modes on single-channel projects"""
+        if channel_mode is None:
+            channel_mode = self.default_channel_mode
+        raise_if_two_channel_mode_on_single_channel(channel_mode, self.single_channel)
+        return channel_mode
 
     @cache_to_disk_class('invalid_indices_cache_fname',
                          func_save_to_disk=np.save,
@@ -380,7 +455,8 @@ class PaperDataCache:
         all_zxy = self.project_data.red_traces.loc[:, (slice(None), coords)].copy()
         z_to_xy_ratio = self.project_data.physical_unit_conversion.z_to_xy_ratio
         all_zxy.loc[:, (slice(None), 'z')] = z_to_xy_ratio * all_zxy.loc[:, (slice(None), 'z')]
-        outlier_remover = OutlierRemoval.load_from_arrays(all_zxy, coords, df_traces=None, names=names, verbose=0)
+        outlier_remover = OutlierRemoval.load_from_arrays(all_zxy, coords, df_traces=None, names=names, verbose=0,
+                                                          cpu_limit=self.ppca_cpu_limit)
         try:
             outlier_remover.iteratively_remove_outliers_using_ppca(max_iter=3)
             to_remove = outlier_remover.total_matrix_to_remove
@@ -394,14 +470,15 @@ class PaperDataCache:
             return None
         return os.path.join(self.cache_dir, 'invalid_indices.npy')
 
-    def paper_trace_dispatcher(self, channel_mode='dr_over_r_50', residual_mode=None, interpolate_nan=True,
+    def paper_trace_dispatcher(self, channel_mode=None, residual_mode=None, interpolate_nan=True,
                                **kwargs):
         """
         Dispatches the calculation of traces based on the arguments. Currently, **kwargs are ignored
 
         Parameters
         ----------
-        channel_mode
+        channel_mode - None (default) means the project default: 'dr_over_r_50' for two-channel projects, and
+            'df_over_f_50' for single-channel projects (where two-channel modes raise a ValueError)
         residual_mode
         kwargs
 
@@ -409,13 +486,16 @@ class PaperDataCache:
         -------
 
         """
+        channel_mode = self._resolve_channel_mode(channel_mode)
         if interpolate_nan:
             self.warn_if_cache_stale_for_dispatch(channel_mode, residual_mode, interpolate_nan)
             if residual_mode is None:
-                if channel_mode == 'dr_over_r_50':
+                if channel_mode == self.default_channel_mode:
                     return self.calc_paper_traces()
                 elif channel_mode == 'dr_over_r_20':
                     return self.calc_paper_traces_r20()
+                elif channel_mode == 'df_over_f_20' and self.single_channel:
+                    return self.calc_paper_traces_f20()
                 elif channel_mode == 'red':
                     return self.calc_paper_traces_red()
                 elif channel_mode == 'green':
@@ -434,15 +514,17 @@ class PaperDataCache:
             if residual_mode is not None:
                 raise ValueError("All residual modes require nan interpolation; "
                                  f"got incompatible residual_mode: {residual_mode} with interpolate_nan=False")
-            if channel_mode != 'dr_over_r_50':
-                raise ValueError(f"Only dr_over_r_50 is supported without nan interpolation; "
+            if channel_mode != self.default_channel_mode:
+                raise ValueError(f"Only {self.default_channel_mode} is supported without nan interpolation; "
                                  f"got incompatible channel_mode: {channel_mode}")
             return self.calc_paper_traces_no_interpolation()
 
-    def paper_trace_cache_fname_for_dispatch(self, channel_mode='dr_over_r_50', residual_mode=None,
+    def paper_trace_cache_fname_for_dispatch(self, channel_mode=None, residual_mode=None,
                                              interpolate_nan=True):
         """Cache filename that paper_trace_dispatcher will load for these arguments (None if unknown)."""
         try:
+            if channel_mode is None:
+                channel_mode = self.default_channel_mode
             if not interpolate_nan:
                 return self.paper_traces_no_interpolation_cache_fname()
             if residual_mode == 'pca':
@@ -453,10 +535,12 @@ class PaperDataCache:
                 return self.paper_traces_global_1_cache_fname()
             elif residual_mode is not None:
                 return None
-            if channel_mode == 'dr_over_r_50':
+            if channel_mode == self.default_channel_mode:
                 return self.paper_traces_cache_fname()
-            elif channel_mode == 'dr_over_r_20':
+            elif channel_mode == 'dr_over_r_20' and not self.single_channel:
                 return self.paper_traces_cache_fname_r20()
+            elif channel_mode == 'df_over_f_20' and self.single_channel:
+                return self.paper_traces_cache_fname_f20()
             elif channel_mode == 'red':
                 return self.paper_traces_cache_fname_red()
             elif channel_mode == 'green':
@@ -518,7 +602,7 @@ class PaperDataCache:
             f"and must be refreshed before continuing:\n{details}"
         )
 
-    def warn_if_cache_stale_for_dispatch(self, channel_mode='dr_over_r_50', residual_mode=None,
+    def warn_if_cache_stale_for_dispatch(self, channel_mode=None, residual_mode=None,
                                          interpolate_nan=True):
         """Warn (never raise) if the cache file about to be loaded predates the manual annotation."""
         try:
@@ -557,8 +641,16 @@ class PaperDataCache:
         A list of the class methods that can be used to calculate traces for the paper
 
         Note that via ._decorator_args, the arguments used to cache the data are also saved
+
+        For single-channel projects, the ratio-only variant (dR/R with R0 = 20th percentile, paper_traces_r20) is
+        replaced by its dF/F equivalent (paper_traces_f20); all other methods use the single-channel default
+        (bleach-corrected dF/F) via paper_trace_settings(single_channel=True)
         """
-        method_names = [self.calc_paper_traces, self.calc_paper_traces_r20, self.calc_paper_traces_red,
+        if self.single_channel:
+            second_method = self.calc_paper_traces_f20
+        else:
+            second_method = self.calc_paper_traces_r20
+        method_names = [self.calc_paper_traces, second_method, self.calc_paper_traces_red,
                         self.calc_paper_traces_green, self.calc_paper_traces_no_interpolation,
                         self.calc_paper_traces_residual, self.calc_paper_traces_global, self.calc_paper_traces_global_1]
         if return_simple_names or return_filenames:
@@ -615,7 +707,7 @@ class PaperDataCache:
         -------
 
         """
-        opt = paper_trace_settings()
+        opt = self._paper_trace_settings()
         assert not opt.get('use_paper_traces', False), \
             "paper_trace_settings should have use_paper_traces=False (recursion error)"
         df = self.project_data.calc_default_traces(**opt)
@@ -640,7 +732,7 @@ class PaperDataCache:
         -------
 
         """
-        opt = paper_trace_settings()
+        opt = self._paper_trace_settings()
         opt['channel_mode'] = 'dr_over_r_20'
         assert not opt.get('use_paper_traces', False), \
             "paper_trace_settings should have use_paper_traces=False (recursion error)"
@@ -653,6 +745,28 @@ class PaperDataCache:
         if self.cache_dir is None:
             return None
         return os.path.join(self.cache_dir, 'paper_traces_r20.h5')
+
+    @cache_to_disk_class('paper_traces_cache_fname_f20',
+                         func_save_to_disk=lambda filename, data: data.to_hdf(filename, key='df_with_missing'),
+                         func_load_from_disk=pd.read_hdf)
+    def calc_paper_traces_f20(self):
+        """
+        Single-channel equivalent of calc_paper_traces_r20: bleach-corrected dF/F with F0 = 20th percentile
+        (channel_mode='df_over_f_20'), otherwise the paper settings. See paper_trace_settings() for details
+        """
+        opt = self._paper_trace_settings()
+        opt['channel_mode'] = 'df_over_f_20'
+        assert not opt.get('use_paper_traces', False), \
+            "paper_trace_settings should have use_paper_traces=False (recursion error)"
+        df = self.project_data.calc_default_traces(**opt)
+        if df is None:
+            raise ValueError(f"Paper traces for project {self.project_data.project_dir} is None")
+        return df
+
+    def paper_traces_cache_fname_f20(self):
+        if self.cache_dir is None:
+            return None
+        return os.path.join(self.cache_dir, 'paper_traces_f20.h5')
 
     @cache_to_disk_class('paper_traces_no_interpolation_cache_fname',
                          func_save_to_disk=lambda filename, data: data.to_hdf(filename, key='df_with_missing'),
@@ -667,7 +781,7 @@ class PaperDataCache:
         -------
 
         """
-        opt = paper_trace_settings()
+        opt = self._paper_trace_settings()
         opt['interpolate_nan'] = False
         opt['nan_using_ppca_manifold'] = False
         assert not opt.get('use_paper_traces', False), \
@@ -694,7 +808,7 @@ class PaperDataCache:
         -------
 
         """
-        opt = paper_trace_settings()
+        opt = self._paper_trace_settings()
         opt['channel_mode'] = 'red'
         assert not opt.get('use_paper_traces', False), \
             "paper_trace_settings should have use_paper_traces=False (recursion error)"
@@ -720,7 +834,7 @@ class PaperDataCache:
         -------
 
         """
-        opt = paper_trace_settings()
+        opt = self._paper_trace_settings()
         opt['channel_mode'] = 'green'
         assert not opt.get('use_paper_traces', False), \
             "paper_trace_settings should have use_paper_traces=False (recursion error)"
@@ -741,7 +855,7 @@ class PaperDataCache:
         """
         Like calc_paper_traces but adds the residual mode.
         """
-        opt = paper_trace_settings()
+        opt = self._paper_trace_settings()
         opt['residual_mode'] = 'pca'
         opt['interpolate_nan'] = True
         assert not opt.get('use_paper_traces', False), \
@@ -763,7 +877,7 @@ class PaperDataCache:
         """
         Like calc_paper_traces but for the global mode.
         """
-        opt = paper_trace_settings()
+        opt = self._paper_trace_settings()
         opt['residual_mode'] = 'pca_global'
         opt['interpolate_nan'] = True
         assert not opt.get('use_paper_traces', False), \
@@ -780,7 +894,7 @@ class PaperDataCache:
         """
         Like calc_paper_traces but for the global mode.
         """
-        opt = paper_trace_settings()
+        opt = self._paper_trace_settings()
         opt['residual_mode'] = 'pca_global_1'
         opt['interpolate_nan'] = True
         assert not opt.get('use_paper_traces', False), \
@@ -816,6 +930,9 @@ class PaperDataCache:
         """
         Deletes all cached files generated using the cache_to_disk_class decorator
 
+        Both the ratio (r20) and dF/F (f20) variants are deleted, whichever applies now: a project converted between
+        two-channel and single-channel would otherwise keep the other one, from before the conversion.
+
         Returns
         -------
 
@@ -823,14 +940,22 @@ class PaperDataCache:
         possible_fnames = []
         if delete_traces:
             possible_fnames.extend(self.list_of_paper_trace_methods(return_filenames=True))
+            possible_fnames.extend([self.paper_traces_cache_fname_r20(), self.paper_traces_cache_fname_f20()])
+        possible_fnames = list(dict.fromkeys(possible_fnames))
         if delete_invalid_indices:
             possible_fnames.append(self.invalid_indices_cache_fname())
         for fname in possible_fnames:
-            if fname is not None and os.path.exists(fname):
-                if verbose >= 1:
-                    print(f"Deleting {fname}")
-                if not dry_run:
+            if fname is None:
+                continue
+            try:
+                if dry_run:
+                    os.stat(fname)
+                else:
                     os.remove(fname)
+            except FileNotFoundError:
+                continue
+            if verbose >= 1:
+                print(f"Deleting {fname}")
 
 
 def plot_box_multi_axis(df, x_columns_list, y_column, color_names=None, cmap=None, DEBUG=False):

@@ -37,7 +37,8 @@ else
 fi
 
 # Define relevant subfolders
-SUBFOLDERS=("freely_moving" "immobilized" "barlow" "nwb")
+# immobilized_reference: the immobilized test data with reference segmentation (segmentation_type reference_propagation)
+SUBFOLDERS=("freely_moving" "immobilized" "immobilized_reference" "barlow" "nwb")
 
 # For each subfolder, remove any project folders
 for f in "${SUBFOLDERS[@]}"; do
@@ -66,6 +67,9 @@ for f in "${SUBFOLDERS[@]}"; do
     else
         # If there are multiple data folders, create a project for each
         DATA_DIR=$PARENT_DATA_DIR/$f
+        if [ "$f" == "immobilized_reference" ]; then
+            DATA_DIR=$PARENT_DATA_DIR/"immobilized"
+        fi
         bash $COMMAND -t "$DATA_DIR" -p "$PROJECT_PATH" -b False
     fi
 done
@@ -92,6 +96,15 @@ fi
 # Immobilized
 PROJECT_PATH=$PARENT_PROJECT_DIR/"immobilized"
 bash $SLURM_UPDATE_COMMAND -t "$PROJECT_PATH" -c "$NEW_CONFIG"
+bash $COMMAND -t "$PROJECT_PATH" -s traces $RUNME_ARGS
+
+# Immobilized with reference segmentation: one motion-corrected reference per run, masks propagated by optical flow
+# and linked across runs (step 1 also writes the identity tracks, so snakemake skips steps 2-3); short runs so that the
+# 62-volume test recording has several runs to link and crossfade
+PROJECT_PATH=$PARENT_PROJECT_DIR/"immobilized_reference"
+REFERENCE_SEGMENT_CONFIG=$CODE_DIR/"scripts/hardcoded_protocols/tests/immobilized_reference/segment_config.yaml"
+bash $SLURM_UPDATE_COMMAND -t "$PROJECT_PATH" -c "$NEW_CONFIG"
+bash $SLURM_UPDATE_COMMAND -t "$PROJECT_PATH" -c "$REFERENCE_SEGMENT_CONFIG"
 bash $COMMAND -t "$PROJECT_PATH" -s traces $RUNME_ARGS
 
 # Barlow, which needs the original and an additional config change (behavior can't be run without cluster)

@@ -64,7 +64,9 @@ def _unpack_for_track_tracklet_matching(project_data):
     track_config = project_data.project_config.get_tracking_config()
     tracklets_and_neurons_class = project_data.tracklets_and_neurons_class
     df_global_tracks = project_data.intermediate_global_tracks
-    num_neurons = len(get_names_from_df(df_global_tracks))
+    # No global tracks for projects without step 3a (e.g. reference_propagation segmentation); only usable with
+    # only_use_previous_matches, see match_tracks_and_tracklets_using_config
+    num_neurons = len(get_names_from_df(df_global_tracks)) if df_global_tracks is not None else None
     previous_matches = project_data.global2tracklet
     # d_max = track_config.config['final_3d_postprocessing']['max_dist']
     t_template = track_config.config['final_3d_tracks'].get('template_time_point', 1)

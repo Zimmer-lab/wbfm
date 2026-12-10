@@ -1,27 +1,55 @@
 import warnings
-from dataclasses import dataclass
-from typing import List
-import plotly.graph_objects as go
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from typing import List, Optional
+
+import numpy as np
 import pandas as pd
 import plotly.express as px
-import dask
-import numpy as np
+import plotly.graph_objects as go
+from sklearn.metrics.pairwise import euclidean_distances, nan_euclidean_distances
 from sklearn.preprocessing import StandardScaler
-from ppca import PPCA
-from sklearn.metrics.pairwise import nan_euclidean_distances
+from threadpoolctl import threadpool_limits
 from tqdm.auto import tqdm
 
+from wbfm.utils.general.compute_resources import usable_cpus
 from wbfm.utils.general.high_performance_pandas import get_names_from_df
+from wbfm.utils.tracklets.ppca_reconstruction import reconstruct_distances
+
+
+def _normalize_over_time(all_dist):
+    mean = np.nanmean(all_dist, axis=0)
+    std = np.nanstd(all_dist, axis=0)
+    return (all_dist - mean) / std
 
 
 def normalize_3d(all_dist):
-    # Normalize a t x n x n matrix by a neuron dimension
     with warnings.catch_warnings():
         warnings.simplefilter(action='ignore', category=RuntimeWarning)
-        all_dist_mean = np.nanmean(all_dist, axis=0)
-        all_dist_std = np.nanstd(all_dist, axis=0)
-        all_dist_norm = (all_dist - all_dist_mean) / all_dist_std
-    return all_dist_norm
+        return _normalize_over_time(all_dist)
+
+
+def _frame_distances(positions):
+    # A missing detection usually lacks all three coordinates. Keep sklearn's squared distances and
+    # its divide/multiply rounding even for complete pairs. Partially observed points need the general metric.
+    if positions.dtype not in (np.float32, np.float64):
+        return nan_euclidean_distances(positions)
+    # sklearn's missing-value correction also multiplies squared coordinates by zero. Preserve its
+    # nonfinite results on inputs where those squares can overflow in the original dtype.
+    if np.any(np.abs(positions) > np.sqrt(np.finfo(positions.dtype).max / positions.shape[1])):
+        return nan_euclidean_distances(positions)
+    missing = np.isnan(positions)
+    absent = missing.all(axis=1)
+    if np.any(missing.any(axis=1) != absent):
+        return nan_euclidean_distances(positions)
+    points = positions.copy(order='K')
+    points[absent] = 0
+    squared = euclidean_distances(points, squared=True)
+    squared[absent, :] = np.nan
+    squared[:, absent] = np.nan
+    squared /= points.shape[1]
+    squared *= points.shape[1]
+    return np.sqrt(squared, out=squared)
 
 
 @dataclass
@@ -42,6 +70,7 @@ class OutlierRemoval:
     df_traces: pd.DataFrame = None
 
     _all_zxy_3d: np.ndarray = None
+    _distance_positions: np.ndarray = field(default=None, init=False, repr=False)
     _all_dist_flattened: np.ndarray = None
     _all_dist: np.ndarray = None
     _all_dist_diff: np.ndarray = None
@@ -49,10 +78,15 @@ class OutlierRemoval:
 
     all_matrices_to_remove: List[np.ndarray] = None
     all_outlier_values: List[np.ndarray] = None
+    cpu_limit: Optional[int] = None
 
     def __post_init__(self):
         self.all_matrices_to_remove = []
         self.all_outlier_values = []
+
+    def _pool_size(self, maximum):
+        workers = min(usable_cpus(), maximum)
+        return min(workers, self.cpu_limit) if self.cpu_limit is not None else workers
 
     @staticmethod
     def load_from_project(project_data, names=None, min_nonnan=None, verbose=0, **kwargs):
@@ -60,7 +94,9 @@ class OutlierRemoval:
         coords = ['z', 'x', 'y']
         if names is None:
             names = project_data.well_tracked_neuron_names(min_nonnan=min_nonnan)
-        df_traces = project_data.calc_default_traces(channel_mode='ratio', neuron_names=tuple(names))
+        from wbfm.utils.general.utils_paper import channel_mode_for_project
+        channel_mode = channel_mode_for_project('ratio', getattr(project_data, 'is_single_channel', False))
+        df_traces = project_data.calc_default_traces(channel_mode=channel_mode, neuron_names=tuple(names))
 
         all_zxy = project_data.red_traces.loc[:, (names, coords)].copy()
         z_to_xy_ratio = project_data.physical_unit_conversion.z_to_xy_ratio
@@ -94,13 +130,20 @@ class OutlierRemoval:
         return obj
 
     def get_pairwise_distances(self):
-        all_zxy_3d = self._all_zxy_3d
-        # Get all pairwise distances
-        output = []
-        for time_zxy in all_zxy_3d:
-            output.append(dask.delayed(nan_euclidean_distances)(time_zxy))
-        total = dask.delayed(np.stack)(output)
-        all_dist = total.compute()
+        positions = self._all_zxy_3d
+        if not len(positions):
+            raise ValueError("At least one time point is required for pairwise distances")
+        first = _frame_distances(positions[0])
+        all_dist = np.empty((len(positions),) + first.shape, dtype=first.dtype)
+        all_dist[0] = first
+
+        def fill_frame(t):
+            all_dist[t] = _frame_distances(positions[t])
+
+        # Each BLAS product has only three coordinates. Parallelize over frames and avoid nested BLAS pools.
+        with threadpool_limits(limits=1, user_api='blas'), ThreadPoolExecutor(self._pool_size(8)) as pool:
+            list(pool.map(fill_frame, range(1, len(positions))))
+        self._distance_positions = positions.copy()
         all_dist_flattened = all_dist.reshape(all_dist.shape[0], -1)
         self._all_dist_flattened = all_dist_flattened
         self._all_dist = all_dist
@@ -126,35 +169,35 @@ class OutlierRemoval:
         # raise and skip outlier removal for the whole project. Fit on the kept columns and leave the others NaN.
         min_obs = 10
         valid_columns = np.sum(~np.isnan(dat_normalized), axis=0) >= min_obs
-        ppca = PPCA()
         with warnings.catch_warnings():
             warnings.simplefilter(action='ignore', category=RuntimeWarning)
-            ppca.fit(data=dat_normalized, d=ppca_dimension, tol=0.02, min_obs=min_obs, verbose=(verbose > 1))
+            reconstruction = reconstruct_distances(dat_normalized, valid_columns, ppca_dimension, verbose > 1)
+        if valid_columns.all():
+            full_time_reconstruction = reconstruction
+        else:
+            full_time_reconstruction = np.full(dat_normalized.shape, np.nan)
+            full_time_reconstruction[:, valid_columns] = reconstruction
+        del reconstruction, dat_normalized
+        all_dist_imputed = scaler.inverse_transform(full_time_reconstruction, copy=False).reshape(all_dist.shape)
 
-        if verbose > 1:
-            print("Project data to that manifold...")
-        full_time_reconstruction = np.full(dat_normalized.shape, np.nan)
-        full_time_reconstruction[:, valid_columns] = np.dot(ppca.transform(), ppca.C.T)
-        # V = ma.masked_invalid(ppca.C)
-        # full_time_mode_weights = ma.dot(ma.masked_invalid(dat_normalized), V)
-        # full_time_reconstruction = ma.dot(full_time_mode_weights, V.T)
-        dat_imputed_flattened = scaler.inverse_transform(full_time_reconstruction)
-        all_dist_imputed = dat_imputed_flattened.reshape(all_dist.shape)
+        # Each pair normalizes independently along time. Working on a few complete neurons at a time
+        # keeps the temporary distance and median arrays bounded, including for recordings with many NaNs.
+        all_dist_diff = np.empty_like(all_dist_imputed)
+        dat_outliers = np.empty(all_dist.shape[:2], dtype=all_dist_diff.dtype)
+        bytes_per_neuron = all_dist.shape[0] * all_dist.shape[1] * all_dist_imputed.itemsize
+        group_size = max(1, min(8, 96 * 1024**2 // bytes_per_neuron))
 
-        # Calculate the sum of distances over all paired neurons
-        # But normalize the pairwise distances by the std across time (reduce importance of far away neurons)
-        all_dist_imputed_norm = normalize_3d(all_dist_imputed)
-        all_dist_norm = normalize_3d(all_dist)
-        all_dist_diff = np.abs(all_dist_imputed_norm - all_dist_norm)
-        # Normalize again (reduce importance of highly variable neurons)
-        all_dist_diff = normalize_3d(all_dist_diff)
-
-        # all_dist_diff = (all_dist_imputed - all_dist) ** 2.0
-        # all_dist_diff = normalize_3d(all_dist_diff)
+        def score_group(start):
+            group = slice(start, start + group_size)
+            diff = _normalize_over_time(all_dist_imputed[:, group]) - _normalize_over_time(all_dist[:, group])
+            diff = _normalize_over_time(np.abs(diff, out=diff))
+            all_dist_diff[:, group] = diff
+            dat_outliers[:, group] = np.nanmedian(diff, axis=2, overwrite_input=True)
 
         with warnings.catch_warnings():
             warnings.simplefilter(action='ignore', category=RuntimeWarning)
-            dat_outliers = np.nanmedian(all_dist_diff, axis=2)
+            with ThreadPoolExecutor(self._pool_size(4)) as pool:
+                list(pool.map(score_group, range(0, all_dist.shape[1], group_size)))
 
         # Get individual outliers, and decide which to remove in this iteration
         with warnings.catch_warnings():
@@ -214,9 +257,19 @@ class OutlierRemoval:
         -------
 
         """
-        # Do not assume it was set up initially; start from all_zxy_3d
-        for _ in tqdm(range(max_iter), leave=False):
+        if max_iter <= 0:
+            return
+        # Also support callers that changed the coordinates since loading or fitting the last time.
+        if (self._distance_positions is None or self._all_zxy_3d.dtype.kind not in 'fi'
+                or not np.array_equal(self._all_zxy_3d, self._distance_positions, equal_nan=True)):
             self.get_pairwise_distances()
+        for iteration in tqdm(range(max_iter), leave=False):
+            if iteration:
+                # The only change was removing whole detections. All other pair distances are still exact.
+                removed = self.all_matrices_to_remove[-1]
+                self._all_dist[removed] = np.nan
+                self._all_dist.swapaxes(1, 2)[removed] = np.nan
+                self._distance_positions[removed] = np.nan
             self.calc_outlier_indices_using_ppca()
             self.remove_outliers_from_zxy()
 

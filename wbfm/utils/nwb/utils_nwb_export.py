@@ -38,6 +38,26 @@ from wbfm.utils.projects.utils_project_status import check_all_needed_data_for_s
 from wbfm.utils.general.utils_filenames import get_sequential_filename
 
 
+# Paper-trace mode exported as the dF/F (SignalDFoF) traces.
+# Two channels: ratiometric dR/R50. Single channel (dataset_params.single_channel): dF/F50 of the one channel, because
+# two-channel modes are meaningless (and raise) on such projects. Kept in one place so the name can follow the trace
+# code (see docs/single_channel_design.md).
+TWO_CHANNEL_DFF_TRACE_MODE = 'dr_over_r_50'
+SINGLE_CHANNEL_DFF_TRACE_MODE = 'df_over_f_50'
+
+
+def get_nwb_paper_trace_modes(single_channel: bool) -> dict:
+    """
+    Paper-trace channel_mode used for each exported trace set, keyed by export channel.
+
+    Keys: 'red' (Reference), 'green' (Signal) and 'ratio' (SignalDFoF). Single-channel projects have no Reference:
+    their one channel is exported as the Signal, with a single-channel dF/F as SignalDFoF.
+    """
+    if single_channel:
+        return {'green': 'green', 'ratio': SINGLE_CHANNEL_DFF_TRACE_MODE}
+    return {'red': 'red', 'green': 'green', 'ratio': TWO_CHANNEL_DFF_TRACE_MODE}
+
+
 def get_nwb_export_fname(project_data, output_folder, include_image_data: bool) -> str:
     """
     The canonical output path that nwb_using_project_data writes to.
@@ -188,11 +208,19 @@ def nwb_using_project_data(project_data: ProjectData, include_image_data=True, o
 
     # Unpack traces and locations
     print("Calculating traces...")
-    gce_quant_red = project_data.red_traces.swaplevel(i=0, j=1, axis=1).copy()
-    gce_quant_green = project_data.green_traces.swaplevel(i=0, j=1, axis=1).copy()
-    gce_quant_ratio = gce_quant_red.copy()
-
-    gce_quant_dict = {'red': gce_quant_red, 'green': gce_quant_green, 'ratio': gce_quant_ratio}
+    single_channel = project_data.project_config.is_single_channel
+    # Which paper-trace mode fills each exported channel. The 'ratio' entry is the dF/F-like trace saved as
+    # SignalDFoF; the other keys are the background-subtracted channel traces.
+    # Single channel: red and green are the same data, so the channel is exported once, as the Signal (no Reference),
+    # and the dF/F comes from the single-channel trace mode instead of the (meaningless) ratio.
+    paper_trace_modes = get_nwb_paper_trace_modes(single_channel)
+    # The tracking dataframes provide positions and labels; 'ratio' reuses those of the base channel
+    base_channel = 'green' if single_channel else 'red'
+    tracking_sources = {'red': lambda: project_data.red_traces, 'green': lambda: project_data.green_traces}
+    gce_quant_dict = {}
+    for key in paper_trace_modes:
+        source_key = base_channel if key == 'ratio' else key
+        gce_quant_dict[key] = tracking_sources[source_key]().swaplevel(i=0, j=1, axis=1).copy()
     # Rename to use manual ids, if they exist
     id_mapping = project_data.neuron_name_to_manual_id_mapping(confidence_threshold=0,
                                                                only_include_confident_labels=True)
@@ -201,84 +229,70 @@ def nwb_using_project_data(project_data: ProjectData, include_image_data=True, o
     # Store just the background subtracting red or green traces, because we don't want to store the object volume
     # Use the exact options in the paper
     trace_opt = dict(interpolate_nan=True)
-    df_traces_red = project_data.calc_paper_traces(channel_mode='red', **trace_opt)
-    df_traces_green = project_data.calc_paper_traces(channel_mode='green', **trace_opt)
-    df_traces_ratio = project_data.calc_paper_traces(channel_mode='dr_over_r_50', **trace_opt)
+    df_traces_dict = {key: project_data.calc_paper_traces(channel_mode=mode, **trace_opt)
+                      for key, mode in paper_trace_modes.items()}
 
     # Paper traces are cached and truncated to num_frames, while the tracking
     # dataframes can be longer (or vice versa). Align to a common time axis
     # and neuron set instead of failing with
     # "Length of values (...) does not match length of index (...)".
-    n_common = min(len(gce_quant_red), len(gce_quant_green), len(gce_quant_ratio),
-                   len(df_traces_red), len(df_traces_green), len(df_traces_ratio))
-    for _name, _df in [('tracking(red)', gce_quant_red),
-                       ('tracking(green)', gce_quant_green),
-                       ('tracking(ratio)', gce_quant_ratio),
-                       ('paper(red)', df_traces_red),
-                       ('paper(green)', df_traces_green),
-                       ('paper(ratio)', df_traces_ratio)]:
+    n_common = min([len(df) for df in gce_quant_dict.values()] + [len(df) for df in df_traces_dict.values()])
+    for _name, _df in [(f'tracking({k})', v) for k, v in gce_quant_dict.items()] + \
+                      [(f'paper({k})', v) for k, v in df_traces_dict.items()]:
         if len(_df) != n_common:
             logging.warning(
                 f"NWB export for {project_data.shortened_name}: truncating {_name} "
                 f"from {len(_df)} to {n_common} frames to align traces with tracking data. "
                 f"Consider refreshing the paper-trace cache if this mismatch is unexpected."
             )
-    gce_quant_red = gce_quant_red.iloc[:n_common].copy()
-    gce_quant_green = gce_quant_green.iloc[:n_common].copy()
-    gce_quant_ratio = gce_quant_ratio.iloc[:n_common].copy()
-    df_traces_red = df_traces_red.iloc[:n_common]
-    df_traces_green = df_traces_green.iloc[:n_common]
-    df_traces_ratio = df_traces_ratio.iloc[:n_common]
+    gce_quant_dict = {k: v.iloc[:n_common].copy() for k, v in gce_quant_dict.items()}
+    df_traces_dict = {k: v.iloc[:n_common] for k, v in df_traces_dict.items()}
 
     # Here we have a subset of columns, so we need to keep only the proper set.
     # Neuron sets must be identical across channels; any difference is a hard
     # error, not something to silently intersect away.
-    _red_set = set(df_traces_red.columns)
-    _green_set = set(df_traces_green.columns)
-    _ratio_set = set(df_traces_ratio.columns)
-    if not (_red_set == _green_set == _ratio_set):
+    _sets = {k: set(df.columns) for k, df in df_traces_dict.items()}
+    _base_set = _sets[base_channel]
+    if not all(s == _base_set for s in _sets.values()):
+        _only = {k: sorted(s.difference(*[o for k2, o in _sets.items() if k2 != k]))[:10]
+                 for k, s in _sets.items()}
         raise ValueError(
             f"Neuron sets differ between paper-trace channels for "
             f"{project_data.shortened_name}; cannot export NWB. "
-            f"red-only={sorted(_red_set - _green_set - _ratio_set)[:10]}, "
-            f"green-only={sorted(_green_set - _red_set - _ratio_set)[:10]}, "
-            f"ratio-only={sorted(_ratio_set - _red_set - _green_set)[:10]}, "
-            f"counts=(red={len(_red_set)}, green={len(_green_set)}, ratio={len(_ratio_set)})."
+            + ", ".join(f"{k}-only={v}" for k, v in _only.items())
+            + ", counts=(" + ", ".join(f"{k}={len(s)}" for k, s in _sets.items()) + ")."
         )
     # Tracking frames are not guaranteed to store neurons in the same order as
     # the paper traces, so every check and assignment below is by column name.
-    _red_tracked = set(gce_quant_red.columns.get_level_values(1))
-    _green_tracked = set(gce_quant_green.columns.get_level_values(1))
-    for _frame_name, _tracked in [('red', _red_tracked), ('green', _green_tracked)]:
-        _missing = sorted(_red_set - _tracked)
+    for _frame_name in [k for k in gce_quant_dict if k != 'ratio']:
+        _tracked = set(gce_quant_dict[_frame_name].columns.get_level_values(1))
+        _missing = sorted(_base_set - _tracked)
         if _missing:
             raise ValueError(
                 f"Paper-trace neurons missing from {_frame_name} tracking data for "
                 f"{project_data.shortened_name}; cannot export NWB. "
                 f"Missing (up to 10): {_missing[:10]} "
-                f"({len(_red_set - _tracked)}/{len(_red_set)} missing)."
+                f"({len(_missing)}/{len(_base_set)} missing)."
             )
-    kept_columns = list(df_traces_red.columns)
+    kept_columns = list(df_traces_dict[base_channel].columns)
     # Assign one neuron at a time by name. A positional `.values` block
     # assignment would mix up neurons whenever the tracking frame orders them
     # differently than the paper traces.
     for col in kept_columns:
-        gce_quant_red[('intensity_image', col)] = df_traces_red[col].to_numpy()
-        gce_quant_green[('intensity_image', col)] = df_traces_green[col].to_numpy()
-        gce_quant_ratio[('intensity_image', col)] = df_traces_ratio[col].to_numpy()
+        for key, gce_quant in gce_quant_dict.items():
+            gce_quant[('intensity_image', col)] = df_traces_dict[key][col].to_numpy()
 
     # Then drop any other columns that are not in the kept columns
-    gce_quant_red = gce_quant_red.loc[:, (slice(None), kept_columns)]
-    gce_quant_green = gce_quant_green.loc[:, (slice(None), kept_columns)]
-    gce_quant_ratio = gce_quant_ratio.loc[:, (slice(None), kept_columns)]
-    gce_quant_dict = {'red': gce_quant_red, 'green': gce_quant_green, 'ratio': gce_quant_ratio}
+    gce_quant_dict = {k: v.loc[:, (slice(None), kept_columns)] for k, v in gce_quant_dict.items()}
 
-    # Unpack videos
+    # Unpack videos. Single channel: only one video (the signal), instead of the same data twice
+    video_channels = [k for k in gce_quant_dict if k != 'ratio']
     if include_image_data:
-        calcium_video_dict = {'red': project_data.red_data, 'green': project_data.green_data}
+        all_videos = {'red': lambda: project_data.red_data, 'green': lambda: project_data.green_data}
+        calcium_video_dict = {k: all_videos[k]() for k in video_channels}
         segmentation_video = project_data.segmentation
     else:
-        calcium_video_dict = {'red': None, 'green': None}
+        calcium_video_dict = {k: None for k in video_channels}
         segmentation_video = None
 
     # Unpack behavior video and time seriesdata
@@ -536,22 +550,29 @@ def nwb_only_raw_data(project_data, session_start_time, subject_id, strain, phys
     """
     # Unpack videos from project_data
     p = project_data.project_config.get_preprocessing_class()
-    raw_video_dict = {'red': p.open_raw_data_as_4d_dask(red_not_green=True),
-                      'green': p.open_raw_data_as_4d_dask(red_not_green=False)}
+    if project_data.project_config.is_single_channel:
+        # Red and green point to the same raw channel; store it once, as the signal
+        raw_video_dict = {'green': p.open_raw_data_as_4d_dask(red_not_green=True)}
+    else:
+        raw_video_dict = {'red': p.open_raw_data_as_4d_dask(red_not_green=True),
+                          'green': p.open_raw_data_as_4d_dask(red_not_green=False)}
 
     # NWB file
     nwbfile = initialize_nwb_file(session_start_time, strain, subject_id)
 
     device = _zimmer_microscope_device(nwbfile)
     rate = physical_units_class.volumes_per_second
-    convert_calcium_videos_to_nwb(nwbfile, raw_video_dict, device, rate, raw_videos=True)
+    CalcImagingVolume, order_optical_channels = build_optical_channel_objects(
+        device, physical_units_class.grid_spacing, list(raw_video_dict.keys()))
+    nwbfile.add_imaging_plane(CalcImagingVolume)
+    convert_calcium_videos_to_nwb(nwbfile, raw_video_dict, device, CalcImagingVolume, rate, raw_videos=True)
 
-    # Create a stub processing module, because I'm not sure where else the CalcOptChanRefs should go
+    # Create a stub processing module, because I'm not sure where else the channel order should go
     calcium_imaging_module = nwbfile.create_processing_module(
         name='CalciumActivity',
         description='Calcium time series metadata, segmentation, and fluorescence data (STUB)'
     )
-    calcium_imaging_module.add(CalcOptChanRefs)
+    calcium_imaging_module.add(order_optical_channels)
 
     # Save the NWB file
     fname = None
@@ -647,10 +668,16 @@ def convert_calcium_videos_to_nwb(nwbfile, video_dict: dict, device, CalcImaging
     else:
         wrapped_data = H5DataIO(np.zeros((1, 1, 1, 1), dtype=np.uint8), compression='gzip')
 
+    if len(video_dict) == 1:
+        # Single-channel recording: C = 1, and there is no reference channel
+        comments = "Single fluorescence channel (GFP-GCaMP signal); there is no reference channel"
+    else:
+        comments = "GFP-GCaMP channel is the GCaMP signal, mScarlet is the reference signal"
+
     calcium_image_series = MultiChannelVolumeSeries(
         name="CalciumImageSeries" if not raw_videos else "RawCalciumImageSeries",
         description="Raw GCaMP series images",
-        comments="GFP-GCaMP channel is the GCaMP signal, mScarlet is the reference signal",
+        comments=comments,
         data=wrapped_data,
         device=device,
         unit="Voxel gray counts",
@@ -666,6 +693,9 @@ def convert_calcium_videos_to_nwb(nwbfile, video_dict: dict, device, CalcImaging
 
 
 def build_optical_channel_objects(device, grid_spacing, video_keys: list):
+    if len(video_keys) == 1:
+        logging.warning("Single-channel NWB export assumes GFP-GCaMP optics (488 nm excitation). "
+                        "Verify the fluorophore and wavelengths against the acquisition metadata.")
     # The loop below takes the list of channels and converts it into a list of OpticalChannelPlus objects which hold the metadata
     # for the optical channels used in the experiment
     CalcChannels = []
@@ -729,30 +759,32 @@ def _iter_volumes(video_data):
 
 def convert_traces_and_tracking_to_nwb(nwbfile, segmentation_video, gce_quant_dict, CalcImagingVolume,
                                        physical_units_class, device, DEBUG=False):
+    """
+    gce_quant_dict has keys 'green' (Signal), 'ratio' (SignalDFoF) and, for two-channel data, 'red' (Reference).
+    Single-channel data (no 'red' key) is written without ReferenceFluorescence; positions and IDs then come from the
+    signal channel instead of the reference channel.
+    """
     print("Converting traces and tracking to nwb format...")
-    gce_quant_red = convert_tracking_dataframe_to_nwb_format(gce_quant_dict['red'], DEBUG)
-    gce_quant_green = convert_tracking_dataframe_to_nwb_format(gce_quant_dict['green'], DEBUG)
-    gce_quant_ratio = convert_tracking_dataframe_to_nwb_format(gce_quant_dict['ratio'], DEBUG)
+    has_reference = 'red' in gce_quant_dict
+    coords_key = 'red' if has_reference else 'green'
+    gce_quant_nwb = {key: convert_tracking_dataframe_to_nwb_format(gce_quant_dict[key], DEBUG)
+                     for key in gce_quant_dict}
 
     rate = physical_units_class.volumes_per_second
 
-    # Extract the blobs (with time series) from red and green
-    blobquant_red, blobquant_green, blobquant_ratio = None, None, None
-    for idx in tqdm(gce_quant_red['blob_ix'].unique(), leave=False, disable=not DEBUG, desc="Extracting segmentation ids..."):
-        blob_red = gce_quant_red[gce_quant_red['blob_ix'] == idx]
-        blobquant_red = _add_blob(blob_red, blobquant_red)
-
-        blob_green = gce_quant_green[gce_quant_green['blob_ix'] == idx]
-        blobquant_green = _add_blob(blob_green, blobquant_green)
-
-        blob_ratio = gce_quant_ratio[gce_quant_ratio['blob_ix'] == idx]
-        blobquant_ratio = _add_blob(blob_ratio, blobquant_ratio)
+    # Extract the blobs (with time series) from each channel
+    blobquant_dict = {key: None for key in gce_quant_nwb}
+    for idx in tqdm(gce_quant_nwb[coords_key]['blob_ix'].unique(), leave=False, disable=not DEBUG,
+                    desc="Extracting segmentation ids..."):
+        for key, gce_quant in gce_quant_nwb.items():
+            blobquant_dict[key] = _add_blob(gce_quant[gce_quant['blob_ix'] == idx], blobquant_dict[key])
+    blobquant_coords = blobquant_dict[coords_key]
 
     print("Extracting segmentation coordinates...")
     volsegs = []
-    for t in tqdm(range(blobquant_red.shape[1]), leave=False, disable=not DEBUG):
-        blobs = np.squeeze(blobquant_red[:, t, 0:3])
-        IDs = np.squeeze(blobquant_red[:, t, 4])
+    for t in tqdm(range(blobquant_coords.shape[1]), leave=False, disable=not DEBUG):
+        blobs = np.squeeze(blobquant_coords[:, t, 0:3])
+        IDs = np.squeeze(blobquant_coords[:, t, 4])
         labels = IDs.astype(str)
         labels = np.where(labels != 'nan', labels, '')
 
@@ -773,7 +805,7 @@ def convert_traces_and_tracking_to_nwb(nwbfile, segmentation_video, gce_quant_di
     # the most common non-empty ID across time. Sampling frame 0 only loses
     # IDs for datasets with tracking gaps at the start of the recording
     # (e.g. 2023-11-30_13-58_wt_worm3_FM kept only 3 of 36 IDs that way).
-    calc_IDs = _summary_ids_from_blobquant(blobquant_red)
+    calc_IDs = _summary_ids_from_blobquant(blobquant_coords)
     calc_labels = calc_IDs.astype(str)
     calc_labels = np.where(['neuron' not in n for n in calc_labels], calc_labels, '')
     Calclabels = SegmentationLabels(
@@ -786,29 +818,33 @@ def convert_traces_and_tracking_to_nwb(nwbfile, segmentation_video, gce_quant_di
 
     rt_region = volsegs[0].create_roi_table_region(
         description='Segmented neurons associated with calcium image series. This rt_region uses the location of the neurons at the first time point',
-        region=list(np.arange(blobquant_red.shape[0]))
+        region=list(np.arange(blobquant_coords.shape[0]))
     )
 
     # Take only gce quantification column and transpose so time is in the first dimension
-    gce_data_red = np.transpose(blobquant_red[:, :, 3]).astype(float)
-    gce_data_green = np.transpose(blobquant_green[:, :, 3]).astype(float)
-    gce_data_ratio = np.transpose(blobquant_ratio[:, :, 3]).astype(float)
+    gce_data_green = np.transpose(blobquant_dict['green'][:, :, 3]).astype(float)
+    gce_data_ratio = np.transpose(blobquant_dict['ratio'][:, :, 3]).astype(float)
 
-    # Traces: Red (reference)
-    RefRoiResponse = RoiResponseSeries(
-        #See https://pynwb.readthedocs.io/en/stable/pynwb.ophys.html#pynwb.ophys.RoiResponseSeries for additional key word argument options
-        name='ReferenceCalciumImResponseSeries',
-        description='Fluorescence for reference channel in calcium imaging',
-        data=gce_data_red,  #first dimension should represent time and second dimension should represent ROIs
-        rois=rt_region,
-        unit='integrated image intensity',  #the unit of measurement for the data input here
-        rate=rate
-    )
+    if has_reference:
+        gce_data_red = np.transpose(blobquant_dict['red'][:, :, 3]).astype(float)
+        # Traces: Red (reference)
+        RefRoiResponse = RoiResponseSeries(
+            #See https://pynwb.readthedocs.io/en/stable/pynwb.ophys.html#pynwb.ophys.RoiResponseSeries for additional key word argument options
+            name='ReferenceCalciumImResponseSeries',
+            description='Fluorescence for reference channel in calcium imaging',
+            data=gce_data_red,  #first dimension should represent time and second dimension should represent ROIs
+            rois=rt_region,
+            unit='integrated image intensity',  #the unit of measurement for the data input here
+            rate=rate
+        )
 
-    RefFluor = Fluorescence(
-        name='ReferenceFluorescence',
-        roi_response_series=RefRoiResponse
-    )
+        RefFluor = Fluorescence(
+            name='ReferenceFluorescence',
+            roi_response_series=RefRoiResponse
+        )
+    else:
+        # Single channel: no reference channel to save
+        RefFluor = None
 
     # If you have raw fluorescence values rather than DFoF use the Fluorescence object instead of the DfOverF object to save your RoiResponseSeries
     SignalRoiResponse = RoiResponseSeries(
@@ -826,11 +862,16 @@ def convert_traces_and_tracking_to_nwb(nwbfile, segmentation_video, gce_quant_di
         roi_response_series=SignalRoiResponse
     )
 
-    # Final "ratio" values (dr/r50)
+    # Final "ratio" values (dr/r50), or for single-channel data the dF/F of the one channel
+    if has_reference:
+        dff_description = 'dR/R50 fluorescence activity for calcium imaging data'
+    else:
+        dff_description = (f'dF/F fluorescence activity for single-channel calcium imaging data (no reference '
+                           f'channel; trace mode {SINGLE_CHANNEL_DFF_TRACE_MODE})')
     RatioRoiResponse = RoiResponseSeries(
         # See https://pynwb.readthedocs.io/en/stable/pynwb.ophys.html#pynwb.ophys.RoiResponseSeries for additional key word argument options
         name='SignalCalciumImResponseSeries',
-        description='dR/R50 fluorescence activity for calcium imaging data',
+        description=dff_description,
         data=gce_data_ratio,
         rois=rt_region,
         unit='integrated image intensity',
@@ -853,7 +894,8 @@ def convert_traces_and_tracking_to_nwb(nwbfile, segmentation_video, gce_quant_di
     calcium_imaging_module.add(CalcImSegCoords)
     # Finish: signal time series
     calcium_imaging_module.add(SignalFluor)
-    calcium_imaging_module.add(RefFluor)
+    if RefFluor is not None:
+        calcium_imaging_module.add(RefFluor)
     calcium_imaging_module.add(RatioFluor)
 
     return nwbfile
@@ -1050,6 +1092,77 @@ def convert_tracking_dataframe_to_nwb_format(gce_quant_raw, DEBUG=False):
     return gce_quant
 
 
+def nwb_calcium_data_to_red_green(dat):
+    """
+    Split an NWB calcium (Multi)ChannelVolumeSeries dataset into red and green dask arrays in pipeline order (TZXY).
+
+    On disk the data is TXYZC (channel last; index 0 = red, 1 = green) or TXYZ. With a single channel (C = 1, as
+    written for single-channel projects, or 4d data) both red and green are that one channel. Extra channels are
+    ignored. Unlike a squeeze(), this keeps singleton time / z axes.
+
+    Returns
+    -------
+    red, green, n_channels
+    """
+    if len(dat.shape) == 4:
+        dat_5d = da.from_array(dat, chunks=(1,) + tuple(dat.shape[1:]))[..., np.newaxis]
+    elif len(dat.shape) == 5:
+        dat_5d = da.from_array(dat, chunks=(1,) + tuple(dat.shape[1:-1]) + (1,))
+    else:
+        raise ValueError(f"Expected calcium imaging data with 4 (TXYZ) or 5 (TXYZC) dimensions, found {dat.shape}")
+    n_channels = dat_5d.shape[-1]
+    red = dat_5d[..., 0].transpose((0, 3, 1, 2))
+    green = dat_5d[..., 1 if n_channels >= 2 else 0].transpose((0, 3, 1, 2))
+    return red, green, n_channels
+
+
+def nwb_channel_count(nwbfile):
+    """Prefer the acquisition's channel axis; use optical channels or trace interfaces for traces-only files."""
+    for name in ('CalciumImageSeries', 'RawCalciumImageSeries'):
+        if name in nwbfile.acquisition:
+            shape = nwbfile.acquisition[name].data.shape
+            if len(shape) == 5:
+                return shape[-1]
+            if len(shape) == 4:
+                return 1
+    activity = nwbfile.processing.get('CalciumActivity')
+    if activity is not None:
+        interfaces = activity.data_interfaces
+        if 'order_optical_channels' in interfaces:
+            return len(interfaces['order_optical_channels'].channels)
+        if any(name.startswith('Reference') for name in interfaces):
+            return 2
+        if any(name.startswith('Signal') for name in interfaces):
+            return 1
+    return None
+
+
+def _find_response_series(activity, channel, suffixes):
+    """Use the WBFM series name when present, or an unambiguous series from another exporter."""
+    for suffix in suffixes:
+        interface = activity.data_interfaces.get(channel + suffix)
+        if interface is None:
+            continue
+        responses = getattr(interface, 'roi_response_series', interface)
+        name = f'{channel}CalciumImResponseSeries'
+        if name in responses:
+            return responses[name]
+        if len(responses) == 1:
+            return next(iter(responses.values()))
+        logging.warning("No unique %s response series in %s", channel, channel + suffix)
+    return None
+
+
+def _response_dataframe(series):
+    """Time by WBFM neuron, using the response series' indices into its NWB ROI table."""
+    values = np.asarray(series.data[:])
+    if values.ndim == 1:
+        values = values[:, None]
+    region = getattr(series, 'rois', None)
+    indices = range(values.shape[1]) if region is None else region.data[:]
+    return pd.DataFrame(values, columns=[int2name_neuron(int(i) + 1) for i in indices])
+
+
 _VOXEL_MASK_FEATURES = ['x', 'y', 'z', 'weight']
 
 
@@ -1109,6 +1222,13 @@ def _int_arrays_to_position_dataframe_general(arrays: dict) -> Tuple[pd.DataFram
     return df_positions, id_mapping
 
 
+def read_nwb_dff_traces(nwbfile):
+    """Read the exported normalization independently of raw fluorescence and position tables."""
+    activity = nwbfile.processing.get('CalciumActivity')
+    series = _find_response_series(activity, 'Signal', ['DFoF']) if activity is not None else None
+    return _response_dataframe(series) if series is not None else None
+
+
 def convert_nwb_to_trace_dataframe(nwbfile):
     """
     Convert an NWB file to a dataframe of traces
@@ -1131,24 +1251,16 @@ def convert_nwb_to_trace_dataframe(nwbfile):
         # rois = np.array(activity['CalciumSeriesSegmentation'].plane_segmentations['Aligned_neuron_coordinates']['voxel_mask'])
         rois = None
 
-    df_positions, id_mapping = None, None
+    df_positions = None
     all_dfs = {}
+    normalized = read_nwb_dff_traces(nwbfile)
+    if normalized is not None:
+        all_dfs['SignalDFoF'] = normalized
     for channel in ['Signal', 'Reference']:
-        # Extract the information as long vectors
-        try:
-            if f'{channel}DFoF' in activity.data_interfaces:
-                red = activity[f'{channel}DFoF'][f'{channel}CalciumImResponseSeries'].data
-            elif f'{channel}Fluorescence' in activity.data_interfaces:
-                red = activity[f'{channel}Fluorescence'][f'{channel}CalciumImResponseSeries'].data
-            elif f'{channel}RawFluor' in activity.data_interfaces:
-                red = activity[f'{channel}RawFluor'][f'{channel}CalciumImResponseSeries'].data
-            else:
-                logging.debug(f"Failed to extract traces data for channel {channel}")
-                continue
-        except KeyError:
-            logging.debug(f"Failed to extract traces data for channel {channel}")
+        series = _find_response_series(activity, channel, ['Fluorescence', 'RawFluor'])
+        if series is None:
             continue
-
+        fluorescence = _response_dataframe(series)
         if rois is not None:
             if df_positions is None:
                 # Positions are the same for both channels; read them once
@@ -1158,30 +1270,15 @@ def convert_nwb_to_trace_dataframe(nwbfile):
                     voxel_masks = read_plane_segmentation_voxel_masks(rois, read_io)
                 else:
                     voxel_masks = {name: ps.voxel_mask.data[:] for name, ps in rois.plane_segmentations.items()}
-                df_positions, id_mapping = _voxel_masks_to_position_dataframe(voxel_masks)
-            df_traces = df_positions.copy()
-
-            # Add traces (column name is from opencv)
-            red = pd.DataFrame(red)
-            red = red.rename(columns=id_mapping)
-            red = pd.concat({'intensity_image': red}, axis=1).swaplevel(0, 1, axis=1)
-            df_traces = df_traces.join(red).sort_index()
-
+                df_positions, _ = _voxel_masks_to_position_dataframe(voxel_masks)
+            df_traces = df_positions.loc[:, df_positions.columns.get_level_values(0).isin(fluorescence.columns)]
         else:
-            df_traces = pd.DataFrame(red)
-            # Make the columns into the correct format: multiindex, with the first level being the neuron name
-            # and the second being the features: ('label' for the int label, 'intensity_image' for the trace)
+            labels = [int(name.split('_')[-1]) for name in fluorescence.columns]
+            df_traces = pd.DataFrame(np.broadcast_to(labels, fluorescence.shape), index=fluorescence.index,
+                                     columns=pd.MultiIndex.from_product([fluorescence.columns, ['label']]))
 
-            # First make the labels, with the same number of rows as the traces (repeated label)
-            df_labels = pd.DataFrame(index=df_traces.index, columns=df_traces.columns)
-            df_labels.loc[:, :] = np.array(df_traces.columns.get_level_values(0)).reshape(1, -1)
-            # Build columns: strings from the first level of the original columns
-            col_names = [int2name_neuron(n+1) for n in df_traces.columns]
-            df_labels.columns = pd.MultiIndex.from_product([col_names, ['label']])
-            df_traces.columns = pd.MultiIndex.from_product([col_names, ['intensity_image']])
-            # Combine the two dataframes using a multiindex
-            df_traces = pd.concat([df_labels, df_traces], axis=1)
-
+        intensities = pd.concat({'intensity_image': fluorescence}, axis=1).swaplevel(0, 1, axis=1)
+        df_traces = df_traces.join(intensities)
         all_dfs[channel] = df_traces
 
     return all_dfs

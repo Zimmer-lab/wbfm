@@ -13,5 +13,6 @@ setup(name='wbfm',
     include_package_data=True,
       package_data={
             "wbfm": ["**/*.yaml"],
+            "wbfm.utils.tracklets": ["ppca-LICENSE.txt"],
       },
       )

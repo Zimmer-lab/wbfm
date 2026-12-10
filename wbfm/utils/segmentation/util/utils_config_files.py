@@ -1,12 +1,12 @@
-import logging
-import pickle
+from pathlib import Path
 
 from wbfm.utils.general.utils_filenames import pickle_load_binary
 
-from wbfm.utils.segmentation.util.utils_paths import get_output_fnames
+from wbfm.utils.segmentation.util.utils_paths import (
+    check_owned_segmentation_outputs, get_output_fnames, segmentation_output_paths)
 
 
-def _unpack_config_file(preprocessing_cfg, segment_cfg, project_cfg, DEBUG):
+def _unpack_config_file(preprocessing_cfg, segment_cfg, project_cfg, DEBUG, resplit=False):
     # Initializing variables
     if DEBUG:
         num_frames = 1
@@ -15,12 +15,18 @@ def _unpack_config_file(preprocessing_cfg, segment_cfg, project_cfg, DEBUG):
     mask_fname = segment_cfg.config['output_masks']
     metadata_fname = segment_cfg.config['output_metadata']
     output_dir = segment_cfg.config['output_folder']
-    mask_fname, metadata_fname = get_output_fnames(video_path, output_dir, mask_fname, metadata_fname)
+    mask_fname, metadata_fname = get_output_fnames(video_path, output_dir, mask_fname, metadata_fname,
+                                                  create_folder=False)
     metadata_fname = segment_cfg.unresolve_absolute_path(metadata_fname)
     mask_fname = segment_cfg.unresolve_absolute_path(mask_fname)
     # Save settings
     segment_cfg.config['output_masks'] = mask_fname
     segment_cfg.config['output_metadata'] = metadata_fname
+    # For a z-resplit the configured masks are an input.
+    if not resplit:
+        check_owned_segmentation_outputs(project_cfg.project_dir, segment_cfg, segmentation_output_paths(segment_cfg))
+    if output_dir is None:
+        Path(segment_cfg.resolve_relative_path(metadata_fname)).parent.mkdir(parents=True, exist_ok=True)
     verbose = project_cfg.config['verbose']
     stardist_model_name = segment_cfg.config['segmentation_params']['stardist_model_name']
     zero_out_borders = segment_cfg.config['segmentation_params']['zero_out_borders']
@@ -43,5 +49,5 @@ def _unpack_config_file(preprocessing_cfg, segment_cfg, project_cfg, DEBUG):
         else:
             project_cfg.logger.warning("Summing red and green channels for segmentation; does not affect metadata.")
 
-    return (mask_fname, metadata_fname, stardist_model_name, verbose, video_path,
+    return (mask_fname, segment_cfg.resolve_relative_path(metadata_fname), stardist_model_name, verbose, video_path,
             zero_out_borders, all_bounding_boxes, sum_red_and_green_channels, segment_on_green_channel)

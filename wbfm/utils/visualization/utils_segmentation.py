@@ -1,6 +1,7 @@
 import concurrent.futures
 import logging
 import os
+import shutil
 from collections import defaultdict
 from pathlib import Path
 from re import A
@@ -10,7 +11,8 @@ import pandas as pd
 import zarr
 from skimage.measure import regionprops
 
-from wbfm.utils.external.utils_zarr import zarr_reader_folder_or_zipstore
+from wbfm.utils.external.utils_zarr import get_unzipped_zarr_path, resolve_zarr_path, zarr_reader_folder_or_zipstore
+from wbfm.utils.segmentation.util.utils_paths import project_owns_path, segmentation_output_paths
 from wbfm.utils.projects.finished_project_data import ProjectData
 from wbfm.utils.external.utils_neuron_names import int2name_neuron
 from wbfm.utils.general.high_performance_pandas import get_names_from_df
@@ -24,17 +26,25 @@ from wbfm.utils.tracklets.training_data_from_tracklets import build_subset_df_fr
     get_or_recalculate_which_frames, _unpack_config_training_data_conversion
 
 
-def reindex_segmentation(DEBUG, all_matches, seg_masks, new_masks, min_confidence, max_workers=4):
-    all_lut = all_matches_to_lookup_tables(all_matches, min_confidence=min_confidence)
-    all_lut_keys = all_lut.keys()
+def reindex_segmentation(DEBUG, all_matches, seg_masks, new_masks, min_confidence, max_workers=4, lut_size=None):
+    """Reindex volumes. A reference run supplies its global LUT size; include any additional manually drawn labels."""
+    all_lut = (all_matches_to_lookup_tables(all_matches, min_confidence=min_confidence) if lut_size is None
+               else None)
+    all_lut_keys = all_matches.keys()
     if DEBUG:
         all_lut_keys = [0, 1]
         print("DEBUG mode: only doing first 2 volumes")
     # Apply lookup tables to each volume
-    with tqdm(total=len(all_lut), desc="Reindexing segmentation") as pbar:
+    with tqdm(total=len(all_lut_keys), desc="Reindexing segmentation") as pbar:
         def parallel_func(i):
-            lut = all_lut[i]
             seg = np.asarray(seg_masks[i, ...])
+            if all_lut is None:
+                # Materialize only the current frame's table. A long reference run can accumulate thousands of
+                # identities, and manual masks created after step 1 can extend beyond the saved manifest.
+                frame_size = max(lut_size, int(seg.max(initial=0)) + 1)
+                lut = all_matches_to_lookup_tables({i: all_matches[i]}, min_confidence, frame_size)[i]
+            else:
+                lut = all_lut[i]
             if seg.size and seg.max() >= len(lut):
                 raise ValueError(_label_too_high_message(i, int(seg.max()), len(lut), 'segmentation masks'))
             try:
@@ -55,17 +65,30 @@ def reindex_segmentation(DEBUG, all_matches, seg_masks, new_masks, min_confidenc
 
 def _unpack_config_reindexing(traces_cfg, raw_seg_masks, project_cfg):
 
-    relative_path = traces_cfg.config['reindexed_masks']
-    out_fname = project_cfg.resolve_relative_path(relative_path)
-    if str(out_fname).endswith('.zip'):
-        # Then it was already zipped, and should be written normally for this first step
-        out_fname = str(Path(out_fname).with_suffix(''))
+    configured = traces_cfg.resolve_relative_path_from_config('reindexed_masks')
+    out_fname = get_unzipped_zarr_path(configured)
+    destination = Path(out_fname).resolve()
+    if not configured or not project_owns_path(project_cfg.project_dir, destination):
+        raise ValueError(f"Reindexed masks must belong to this project: {configured}")
+    raw_folder, raw_zip, _ = segmentation_output_paths(project_cfg.get_segmentation_config())
+    archive = Path(out_fname + '.zip').resolve()
+    for raw in (Path(raw_folder).resolve(), Path(raw_zip).resolve()):
+        if raw in (destination, archive) or destination in raw.parents or raw in destination.parents:
+            raise ValueError(f"Reindexed masks at {destination} would overwrite raw masks at {raw}")
     project_cfg.logger.info(f"Saving masks at {out_fname}")
+    # Leftover of an interrupted attempt. Rename first, so that an interruption while deleting never leaves a
+    # half-deleted store under the configured name; a half-deleted stale store is finished here on the next attempt
+    stale = f"{out_fname}.stale"
+    if os.path.isdir(stale):
+        shutil.rmtree(stale)
+    if os.path.isdir(out_fname):
+        os.replace(out_fname, stale)
+        shutil.rmtree(stale)
     # Check if the raw_seg_masks are zarr or dask
     try:
         # If it is a zarr or numpy array, then we can just open it like this
         chunks = (1, ) + raw_seg_masks.shape[1:]
-        new_masks = zarr.open_like(raw_seg_masks, chunks=chunks, path=str(out_fname))
+        new_masks = zarr.open_like(raw_seg_masks, chunks=chunks, path=out_fname, mode='w', fill_value=0)
         assert new_masks.chunks[0] == 1, "Chunking must be (1, ..., ...) for safe parallel writes"
     except (AttributeError, TypeError):
         # Otherwise we need to copy the metadata manually
@@ -106,7 +129,7 @@ def create_spherical_segmentation(this_config, sphere_radius, DEBUG=False):
     with safe_cd(Path(this_config['project_path']).parent):
         # Get original segmentation, just for shaping
         seg_fname = seg_cfg['output_masks']
-        seg_masks = zarr_reader_folder_or_zipstore(seg_fname)
+        seg_masks = zarr_reader_folder_or_zipstore(resolve_zarr_path(seg_fname))
 
         # Initialize the masks at 0
         out_fname = os.path.join("3-tracking", "segmentation_from_tracking.zarr")
@@ -196,7 +219,7 @@ def _label_too_high_message(i_volume, max_label, lut_size, where):
             f"added extra objects); relabel the segmentation so every label is below {lut_size}.")
 
 
-def all_matches_to_lookup_tables(all_matches: dict, min_confidence=None) -> dict:
+def all_matches_to_lookup_tables(all_matches: dict, min_confidence=None, lut_size=1000) -> dict:
     """
     Convert a dictionary of match arrays into a lookup table
 
@@ -211,10 +234,8 @@ def all_matches_to_lookup_tables(all_matches: dict, min_confidence=None) -> dict
     # Convert dataframe to lookup tables, per volume
     # Note: if not all neurons are in the dataframe, then they are set to 0
     all_lut = defaultdict(np.array)
-    lut_size = 1000
-    # lut_size = max([max(np.array(m)[:, 1]) for m in all_matches.values()]) + 1
     for i_volume, match in all_matches.items():
-        lut = np.zeros(lut_size, dtype=int)  # TODO: Should be more than the maximum local index
+        lut = np.zeros(lut_size, dtype=int)
         try:
             if len(match) == 0:
                 raise NoMatchesError
@@ -279,7 +300,7 @@ def reindex_segmentation_only_training_data(cfg: ModularProjectConfig,
         segmentation_metadata = pickle_load_binary(fname)
 
         fname = segment_cfg.resolve_relative_path_from_config('output_masks')
-        masks = zarr_reader_folder_or_zipstore(fname)
+        masks = zarr_reader_folder_or_zipstore(resolve_zarr_path(fname))
 
     logging.info("Convert dataframe to matches per frame")
     # NOTE: only works with updated tracklet dataframe

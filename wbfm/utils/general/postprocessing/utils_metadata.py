@@ -9,6 +9,8 @@ from tqdm.auto import tqdm
 
 from wbfm.utils.external.utils_neuron_names import int2name_using_mode
 
+PROPS_TO_SAVE = ['area', 'weighted_centroid', 'intensity_image', 'label']
+
 
 def region_props_all_volumes(reindexed_masks, red_video, green_video,
                              frame_list,
@@ -29,15 +31,22 @@ def region_props_all_volumes(reindexed_masks, red_video, green_video,
     -------
     Two nested dictionaries: red_all_neurons, green_all_neurons
         Outer keys are volume indices, and inner keys are neuron id + property name (tuple)
+        If green_video is None (single-channel projects), only the red video is read, and green_all_neurons is the
+        same object as red_all_neurons
     """
     red_all_neurons = {}
-    green_all_neurons = {}
+    single_channel = green_video is None
+    green_all_neurons = red_all_neurons if single_channel else {}
 
     def _parallel_func(i_volume):
         i_mask = i_volume - params_start_volume
         this_mask_volume = reindexed_masks[i_mask, ...]
-        this_green_volume = green_video[i_volume, ...]
         this_red_volume = red_video[i_volume, ...]
+        if single_channel:
+            red_all_neurons[i_volume] = regionprops_one_volume(this_mask_volume, this_red_volume,
+                                                               name_mode=name_mode, props_to_save=PROPS_TO_SAVE)
+            return
+        this_green_volume = green_video[i_volume, ...]
         # mask2final_name = mask2final_name_per_volume[i_volume]
         red_one_vol, green_one_vol = region_props_one_volume(
             this_mask_volume,
@@ -77,8 +86,7 @@ def region_props_one_volume(this_mask_volume,
         props_to_save = ['area', 'weighted_centroid', 'image_intensity', 'label']
 
     """
-    props_to_save = ['area', 'weighted_centroid', 'intensity_image', 'label']
-    opt = dict(name_mode=name_mode, props_to_save=props_to_save)
+    opt = dict(name_mode=name_mode, props_to_save=PROPS_TO_SAVE)
     red_neurons_one_volume = regionprops_one_volume(this_mask_volume, this_red_volume, **opt)
     green_neurons_one_volume = regionprops_one_volume(this_mask_volume, this_green_volume, **opt)
 

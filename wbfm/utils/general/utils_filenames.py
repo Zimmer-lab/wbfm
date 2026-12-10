@@ -2,6 +2,7 @@ import logging
 import os
 import pickle
 import re
+from contextlib import contextmanager
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Dict, Union
 
@@ -9,6 +10,22 @@ import numpy as np
 import pandas as pd
 
 from wbfm.utils.external.custom_errors import UnknownValueError, RawDataFormatError
+
+
+@contextmanager
+def atomic_output_path(destination):
+    """Publish a closed file by renaming it within the destination directory."""
+    destination = Path(destination)
+    # A fixed name, so that the file left by a killed writer is replaced by the next attempt
+    temporary = destination.with_name(f'.{destination.name}.partial')
+    temporary.unlink(missing_ok=True)
+    with temporary.open('xb'):
+        pass
+    try:
+        yield temporary
+        os.replace(temporary, destination)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def check_exists(abs_path, allow_overwrite):
@@ -299,7 +316,7 @@ def get_sequential_filename(fname: str, verbose=1, exists=Path.exists) -> str:
     Check if the file or dir exists, and if so, append an integer
 
     Also check if this function has been used before, and remove the suffix.
-    The exists predicate lets callers reserve alternate forms of the filename.
+    The optional exists predicate can reserve alternate representations of a path.
 
     Example if the files test.h5 and test-1.h5 exist:
         get_sequential_filename('test.h5') -> 'test-2.h5'
@@ -326,18 +343,10 @@ def get_sequential_filename(fname: str, verbose=1, exists=Path.exists) -> str:
                 print(f"Keeping suffix {matches[0].group()} as part of basename (no {stripped_base}{suffix_filetype} found), "
                       f"so the basename is taken as: {base_fname}")
 
-        new_base_fname = f"{str(base_fname)}-{i}"
-        candidate_fname = fpath.with_name(new_base_fname + str(suffix_filetype))
+        candidate_fname = fpath.with_name(f"{base_fname}-{i}{suffix_filetype}")
         while exists(candidate_fname):
-            # Increment the suffix
             i += 1
-            str_len = len(str(i))
-            # Remove the previous suffix
-            new_base_fname = new_base_fname[:-str_len].strip('-')
-            # Add the new suffix and get the full path
-            new_base_fname = f"{new_base_fname}-{i}"
-            candidate_fname = fpath.with_name(f"{new_base_fname}{suffix_filetype}")
-
+            candidate_fname = fpath.with_name(f"{base_fname}-{i}{suffix_filetype}")
             if verbose >= 2:
                 print(f"Trying {candidate_fname}...")
     else:
@@ -406,14 +415,22 @@ def generate_output_data_names(cfg):
         except FileNotFoundError as e:
             raise RawDataFormatError(f"Could not find either raw data files or nwb file; original error: {e}")
     out_fname_red = str(cfg.resolve_relative_path(os.path.join("dat", f"{red_fname.stem}_preprocessed.zarr")))
-    out_fname_green = str(cfg.resolve_relative_path(os.path.join("dat", f"{green_fname.stem}_preprocessed.zarr")))
+    if cfg.is_single_channel:
+        # Only one channel is preprocessed, and both names refer to it
+        out_fname_green = out_fname_red
+    else:
+        out_fname_green = str(cfg.resolve_relative_path(os.path.join("dat", f"{green_fname.stem}_preprocessed.zarr")))
     return out_fname_red, out_fname_green
 
 
 def get_location_of_installed_project():
-    from pip._internal.commands.show import search_packages_info
-    package_info = next(search_packages_info(['wbfm']))
-    return package_info.location
+    """
+    Folder that contains the wbfm package that is actually running (the repo root for an editable install).
+
+    Uses this file's location rather than pip's record of the install, so that running another checkout via
+    PYTHONPATH (e.g. a branch clone on the cluster) also uses that checkout's project defaults.
+    """
+    return str(Path(__file__).resolve().parents[3])
 
 
 def get_location_of_new_project_defaults():

@@ -3,7 +3,24 @@
 # Parameters
 ###################
 self_path: 1-segmentation/segment_config.yaml
-segmentation_type: 3d
+segmentation_type: 3d # '3d', '2d', or 'reference_propagation' (immobilized recordings: segment a motion-corrected
+                      # reference once and propagate the masks; also writes identity tracks, so steps 2-3 can be skipped)
+
+# reference_propagation only: options (see segment_video_using_reference); the defaults are the final pipeline, e.g.
+# reference_segmentation_params:
+#   max_number_of_objects: 220
+#   motion_model: flow          # dense optical flow
+#   segment_volumes: 150        # middle-anchored runs of 150 volumes ...
+#   segment_overlap: 150        # ... overlapping by 150 (every volume in two runs, crossfaded in the traces)
+#   segment_parallel_runs: auto # fit uncached first passes to available CPU and memory (1 for sequential)
+#   flow_adaptive_step: 2.0
+#   flow_slab_mode: residual
+#   contact_gap: true
+#   flow_z_edge: clamp          # z samples outside the volume take the edge plane in the reference ('drop': no weight)
+#   z_support_min_quality: null # off; e.g. 0.8: z-support gate (unreliable z windows leave the reference / volumes)
+#   mask_depth_min_corr: null   # off; e.g. 0.5: depth gate (mask patch in its own plane vs the moved volume)
+#   segment_shared_centre: chain_tight  # Chain placement while close to each run's own mask
+#   segment_shared_centre_tol: 0.75      # Axial tolerance in planes
 
 # Segmentation and image preprocessing
 segmentation_params:

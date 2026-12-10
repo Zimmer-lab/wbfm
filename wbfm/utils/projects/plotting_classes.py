@@ -23,12 +23,14 @@ from wbfm.utils.tracklets.utils_tracklets import get_time_overlap_of_candidate_t
 from wbfm.utils.tracklets.tracklet_class import DetectedTrackletsAndNeurons
 from wbfm.utils.segmentation.util.utils_metadata import DetectedNeurons
 from wbfm.utils.projects.project_config_classes import SubfolderConfigFile
+from wbfm.utils.projects.utils_project_status import available_trace_table
 from wbfm.utils.general.utils_filenames import read_if_exists, pickle_load_binary, get_sequential_filename
 from wbfm.utils.visualization.filtering_traces import trace_from_dataframe_factory, \
     remove_outliers_using_std, fast_slow_decomposition, fill_nan_in_dataframe, \
     filter_trace_using_mode
 from wbfm.utils.external.bleach_correction import bleach_correct_gaussian_moving_average
 from wbfm.utils.visualization.filtering_traces import correct_trace_using_linear_model
+from wbfm.utils.general.utils_paper import raise_if_two_channel_mode_on_single_channel
 
 
 @dataclass
@@ -46,6 +48,10 @@ class TracePlotter:
     filter_mode: str = 'no_filtering'
     bleach_correct: bool = True
     high_pass_bleach_correct: bool = False
+    # Width (sigma) of the high pass in seconds, so that it does not depend on the recording length; None: the old
+    # default of sigma = number of volumes / 5. Needs volumes_per_second
+    high_pass_sigma_seconds: float = None
+    volumes_per_second: float = None
     min_confidence: float = None
     background_per_pixel: float = None
     preprocess_volume_correction: bool = False  # Alternate way to subtract background
@@ -59,9 +65,14 @@ class TracePlotter:
 
     verbose: int = 1
 
+    # Single-channel projects: red and green traces are the same data, so two-channel modes raise a ValueError
+    single_channel: bool = False
+    nwb_dff_traces: Optional[pd.DataFrame] = None
+
     def __post_init__(self):
         if self.tspan is None:
-            self.tspan = list(range(self.red_traces.shape[0]))
+            traces = available_trace_table(self)
+            self.tspan = list(range(len(traces))) if traces is not None else []
 
     def calculate_traces(self, neuron_name: str) -> pd.Series:
         """
@@ -78,6 +89,14 @@ class TracePlotter:
             y = f(neuron_name, df_traces)
         Where df_traces is, for example, project_data.red_traces and y is a pd.Series
 
+        Single-channel modes (only these are allowed if self.single_channel):
+            red, green: the preprocessed (by default bleach corrected) intensity of one channel
+            df_over_f_20, df_over_f_50: dF/F of the green channel (the only channel, if single-channel), with
+                F0 = 20th percentile or median. Bleaching is NOT cancelled by a ratio, so these rely on the
+                per-trace exponential bleach correction (bleach_correct=True, the default)
+        All other modes combine red and green (e.g. ratio, dr_over_r_50 = (R - R0) / R0 with R = green / red and
+        R0 = median)
+
         Parameters
         ----------
         neuron_name
@@ -86,8 +105,13 @@ class TracePlotter:
         -------
 
         """
+        if self.channel_mode == 'SignalDFoF':
+            if self.calculation_mode != 'stored' or self.nwb_dff_traces is None:
+                raise ValueError("SignalDFoF requires a stored NWB normalization")
+            return self._postprocess(neuron_name, self.nwb_dff_traces[neuron_name].copy())
+
         valid_modes = ['green', 'red', 'ratio', 'linear_model',
-                       'df_over_f_20', 'ratio_df_over_f_20', 'dr_over_r_20', 'dr_over_r_50',
+                       'df_over_f_20', 'df_over_f_50', 'ratio_df_over_f_20', 'dr_over_r_20', 'dr_over_r_50',
                        'linear_model_then_ratio', 'ratio_then_linear_model', 'high_order_linear_model',
                        'cross_term_linear_model',
                        'green_rolling_ransac', 'ratio_rolling_ransac',
@@ -96,6 +120,12 @@ class TracePlotter:
                        'tmac']
         assert (self.channel_mode in valid_modes), \
             f"Unknown channel mode {self.channel_mode}, must be one of {valid_modes}"
+        if self.calculation_mode != 'likelihood':
+            # Likelihood comes from the tracks, not the channels
+            raise_if_two_channel_mode_on_single_channel(self.channel_mode, self.single_channel)
+            if self.single_channel and self.channel_mode.startswith('df_over_f') and not self.bleach_correct:
+                logging.warning(f"Calculating {self.channel_mode} for a single-channel project without bleach "
+                                f"correction; bleaching will appear as a slow decay of the traces")
 
         if self.verbose >= 3:
             print(f"Calculating {self.channel_mode} trace for {neuron_name} for {self.calculation_mode} mode")
@@ -114,9 +144,12 @@ class TracePlotter:
                                                                  self.preprocess_volume_correction,
                                                                  column_name=column_name)
         # Experimental: df over f as individual unit, not trace alone
-        def calc_single_df_over_f(i, _df) -> pd.Series:
+        def calc_single_df_over_f(i, _df, quantile=0.2) -> pd.Series:
             _y = single_trace_preprocessed(i, _df)
-            y0 = np.nanquantile(_y, 0.2)
+            if quantile == 0.5:
+                y0 = np.nanmedian(_y)  # Same as dr_over_r_50
+            else:
+                y0 = np.nanquantile(_y, quantile)
             return pd.Series((_y-y0) / y0)
 
         ##
@@ -130,7 +163,7 @@ class TracePlotter:
             def calc_y(i) -> pd.Series:
                 return single_trace_preprocessed(i, df)
 
-        elif self.channel_mode in ['red', 'green', 'df_over_f_20']:
+        elif self.channel_mode in ['red', 'green', 'df_over_f_20', 'df_over_f_50']:
             # Second: use a single traces dataframe (red OR green)
             df = self.get_single_dataframe_for_traces()
 
@@ -140,6 +173,9 @@ class TracePlotter:
             elif self.channel_mode == 'df_over_f_20':
                 def calc_y(i) -> pd.Series:
                     return calc_single_df_over_f(i, df)
+            elif self.channel_mode == 'df_over_f_50':
+                def calc_y(i) -> pd.Series:
+                    return calc_single_df_over_f(i, df, quantile=0.5)
             else:
                 raise NotImplementedError
 
@@ -293,12 +329,9 @@ class TracePlotter:
         else:
             raise ValueError("Unknown calculation or channel mode")
 
-        # Actually calculate
-        y = calc_y(neuron_name)
+        return self._postprocess(neuron_name, calc_y(neuron_name))
 
-        ##
-        ## Other postprocessing
-        ##
+    def _postprocess(self, neuron_name, y):
         # Then remove outliers and / or filter
         if self.min_confidence is not None:
             low_confidence = self.final_tracks[neuron_name]['likelihood'] < self.min_confidence
@@ -314,8 +347,13 @@ class TracePlotter:
 
         # Optional: final postprocessing to remove very slow drifts
         if self.high_pass_bleach_correct:
-            std = len(y) / 5.0
-            y = bleach_correct_gaussian_moving_average(y, std=std)
+            if self.high_pass_sigma_seconds is None:
+                y = bleach_correct_gaussian_moving_average(y, std=len(y) / 5.0)
+            else:
+                if not self.volumes_per_second:
+                    raise ValueError("high_pass_sigma_seconds needs volumes_per_second")
+                std = self.high_pass_sigma_seconds * self.volumes_per_second
+                y = bleach_correct_gaussian_moving_average(y, std=std, window=int(2 * np.ceil(4 * std) + 1))
 
         return y
 
@@ -324,14 +362,10 @@ class TracePlotter:
 
         if names is None:
             if df is None:
-                if min_percent_nonzero is not None:
-                    thresh = min_percent_nonzero * self.red_traces.shape[0]
-                    df = self.red_traces.dropna(axis=1, thresh=thresh, inplace=False)
-                    names = get_names_from_df(df)
-                else:
-                    names = get_names_from_df(self.red_traces)
-            else:
-                names = get_names_from_df(df)
+                df = available_trace_table(self)
+                if df is not None and min_percent_nonzero is not None:
+                    df = df.dropna(axis=1, thresh=min_percent_nonzero * len(df))
+            names = get_names_from_df(df) if df is not None else []
 
         trace_dict = {}
         for name in names:
@@ -533,6 +567,9 @@ class TrackletAndSegmentationAnnotator:
             self.gt_mismatches = calc_all_mismatches_between_ground_truth_and_pairs(project_data, minimum_confidence=0.7)
         except ModuleNotFoundError:
             pass
+        except FileNotFoundError as e:
+            # No frame-pair matches (step 2 skipped, e.g. reference_propagation segmentation): nothing to compare
+            self.logger.info(f"No raw frame-pair matches; ground truth mismatches are not calculated ({e})")
 
     @property
     def combined_global2tracklet_dict(self):

@@ -1,8 +1,5 @@
-# README for segmentation folder
+# Segmentation outputs
 
-This folder contains either:
-1. The output of the segmentation package (masks and metadata)
-2. Nothing
+`segment_config.yaml` names the raw mask store (`output_masks`) and per-volume metadata (`output_metadata`). Finished masks normally use `masks.zarr.zip`. Older projects can use a Zarr directory.
 
-Either way, the tracking_config.yaml configuration file will have the filenames
-(both masks and metadata)
+Reference propagation also writes `reference_segmentation/qc_runs.csv`, the run manifest, shared shapes and motion. Keep the entire directory for trace extraction.

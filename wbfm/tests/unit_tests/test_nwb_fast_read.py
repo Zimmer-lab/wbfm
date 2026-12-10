@@ -89,10 +89,11 @@ def test_voxel_masks_and_traces_match_full_read(synthetic_nwb):
 
         traces_full = convert_nwb_to_trace_dataframe(nwb_full)
         traces_fast = convert_nwb_to_trace_dataframe(nwb_fast)
-        assert set(traces_full) == {'Signal', 'Reference'} == set(traces_fast)
+        assert set(traces_full) == {'Signal', 'Reference', 'SignalDFoF'} == set(traces_fast)
         for k in traces_full:
             pd.testing.assert_frame_equal(traces_full[k], traces_fast[k], check_exact=True)
-            assert traces_full[k].shape == (N_TIMES, N_NEURONS * 6)
+            width = N_NEURONS if k == 'SignalDFoF' else N_NEURONS * 6
+            assert traces_full[k].shape == (N_TIMES, width)
     finally:
         io_full.close()
         io_fast.close()
@@ -177,3 +178,91 @@ def test_h5_file_with_path_references(synthetic_nwb):
         assert table.id == f['processing/CalciumActivity/CalciumSeriesSegmentationCoords/Seg_tpoint_0'].id
         # Plain paths are unaffected
         assert f['processing'].name == '/processing'
+
+
+def test_hybrid_loads_normalization_without_rebuilding_local_fluorescence(synthetic_nwb, tmp_path, monkeypatch):
+    from wbfm.tests.fixtures.synthetic_project import make_synthetic_project
+    from wbfm.utils.nwb import utils_nwb_export
+    from wbfm.utils.projects.finished_project_data import ProjectData
+    from wbfm.utils.projects.project_config_classes import ModularProjectConfig
+
+    project = make_synthetic_project(tmp_path, num_frames=N_TIMES, num_neurons=N_NEURONS)
+    cfg = ModularProjectConfig(str(project.project_config_fname))
+    nwb_cfg = cfg.get_nwb_config()
+    nwb_cfg.config['nwb_filename'] = synthetic_nwb
+    nwb_cfg.update_self_on_disk()
+    trace_cfg = cfg.get_traces_config()
+    for channel in ('red', 'green'):
+        name = f'4-traces/{channel}_traces.h5'
+        project.activity.to_hdf(project.project_dir / name, key='df')
+        trace_cfg.config['traces'][channel] = name
+    trace_cfg.update_self_on_disk()
+    with NWBHDF5IO(synthetic_nwb, mode='r', load_namespaces=True) as io:
+        expected = utils_nwb_export.convert_nwb_to_trace_dataframe(io.read())['SignalDFoF']
+
+    def unexpected_fluorescence_read(*args):
+        pytest.fail('Hybrid loading rebuilt existing fluorescence and positions')
+
+    monkeypatch.setattr(utils_nwb_export, 'convert_nwb_to_trace_dataframe', unexpected_fluorescence_read)
+    loaded = ProjectData.load_final_project_data(str(project.project_config_fname), allow_hybrid_loading=True)
+    pd.testing.assert_frame_equal(loaded.nwb_dff_traces, expected)
+    pd.testing.assert_frame_equal(loaded.red_traces, project.activity)
+
+
+@pytest.mark.parametrize('series,default', [('SignalDFoF', 'SignalDFoF'), ('SignalFluorescence', 'green')])
+def test_explorer_selects_and_plots_signal_only_nwb(synthetic_nwb, tmp_path, series, default):
+    import shutil
+    import h5py
+    from napari.components import ViewerModel
+    from PyQt5.QtWidgets import QApplication
+    from unittest.mock import Mock
+    from wbfm.gui.utils.napari_trace_explorer import napari_trace_explorer
+    from wbfm.utils.projects.finished_project_data import ProjectData
+    from wbfm.utils.projects.utils_project_status import check_traces_and_segmentation_sanity
+
+    path = tmp_path / 'signal_only.nwb'
+    shutil.copyfile(synthetic_nwb, path)
+    with h5py.File(path, 'r+') as f:
+        activity = f['processing/CalciumActivity']
+        # The writer shares one ROI table region. Retain it when removing the reference series.
+        response = activity[series]['SignalCalciumImResponseSeries']
+        rois = response['rois']
+        del response['rois']
+        response['rois'] = rois
+        for name in ('SignalDFoF', 'ReferenceFluorescence', 'SignalFluorescence'):
+            if name != series:
+                del activity[name]
+        response['data'][0, 0] = 0.0  # A measured zero must survive initialization of the spatial layers.
+        expected = response['data'][:]
+    data = ProjectData.load_final_project_data_from_nwb(str(path))
+    try:
+        assert data.red_traces is None
+        assert check_traces_and_segmentation_sanity(data) == []
+        assert data.neuron_names == [f'neuron_{i+1:03d}' for i in range(N_NEURONS)]
+        # Exercise the real controls and plot with a headless layer model.
+        app = QApplication.instance() or QApplication([])
+        model = ViewerModel()
+        viewer = Mock(wraps=model, window=Mock())
+        viewer.layers, viewer.dims = model.layers, model.dims
+        ui, _ = napari_trace_explorer(data, app=app, viewer=viewer)
+        try:
+            if series == 'SignalDFoF':
+                assert data.final_tracks is None
+                assert ui.max_time == N_TIMES - 1
+                ui.zoom_next()
+                ui.zoom_previous()
+            assert ui.changeChannelDropdown.currentText() == default
+            assert 'red' not in ui.trace_channels and 'ratio' not in ui.trace_channels
+            assert ui.traces_mode_calculation_options == (['stored'] if series == 'SignalDFoF' else ['integration', 'z'])
+            ui.changeBleachCorrectionCheckBox.setChecked(False)
+            ui.changeTraceFilteringDropdown.setCurrentText('no_filtering')
+            ui.changeTraceOutlierCheckBox.setChecked(False)
+            for i, neuron in enumerate(data.neuron_names):
+                ui.select_neuron(neuron)
+                assert ui.current_neuron_name == neuron
+                np.testing.assert_array_equal(ui.trace_line.get_ydata(), expected[:, i])
+            np.testing.assert_array_equal(ui.tspan, np.arange(N_TIMES))
+        finally:
+            ui.close()
+    finally:
+        data._nwb_io.close()
