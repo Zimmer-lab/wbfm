@@ -38,6 +38,19 @@ def segmentation_output_paths(segment_cfg):
     return get_unzipped_zarr_path(masks), get_zipped_zarr_path(masks), segment_cfg.resolve_relative_path(metadata)
 
 
+def owns_segmentation_outputs(project_dir, segment_cfg):
+    """Step 1 can run only if the workflow owns all the paths it may replace."""
+    paths = [*segmentation_output_paths(segment_cfg), segment_cfg.absolute_self_path]
+    if segment_cfg.config.get('segmentation_type') == 'reference_propagation':
+        from wbfm.utils.segmentation.util.utils_reference_segmentation import (
+            has_reference_runs, reference_segmentation_dir)
+        refdir = reference_segmentation_dir(segment_cfg)
+        paths.append(refdir)
+        if has_reference_runs(segment_cfg.config):
+            paths.append(refdir / 'segments.npz')
+    return all(project_owns_path(project_dir, path) for path in paths)
+
+
 def check_owned_segmentation_outputs(project_dir, segment_cfg, paths):
     for path in (*paths, segment_cfg.absolute_self_path):
         if not project_owns_path(project_dir, path):

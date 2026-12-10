@@ -57,7 +57,7 @@ In `1-segmentation/segment_config.yaml`, `segmentation_type: reference_propagati
 
 ## Launch and monitor
 
-From the project-local workflow, dry-run first, then choose one launch command. The default identity tracks let the `traces` target skip steps 2 and 3 and behavior. An older project's Snakefile may need refreshing. Preserve its site-specific cluster settings. [Updating an existing project](updating_existing_projects.md)
+From the project-local workflow, dry-run first, then choose one launch command. The default identity tracks let the `traces` target skip steps 2 and 3 and behavior. An older project's Snakefile may need refreshing. The default workflow can be refreshed with finished, unzipped masks borrowed from another project. Preserve its site-specific cluster settings. [Updating an existing project](updating_existing_projects.md)
 
 ```bash
 cd "$project/snakemake"
@@ -67,7 +67,7 @@ bash RUNME.sh -c -s traces    # local
 bash RUNME.sh -s traces       # SLURM
 ```
 
-Auto scheduling budgets up to four workers per simultaneous run. It uses CPU affinity, the workflow's thread allocation, `SLURM_CPUS_PER_TASK` and an explicitly configured `n_workers` as CPU ceilings. It fits the largest uncached run into 85% of available memory, accounting for host, cgroup and SLURM memory limits. The estimate includes the model, worker volumes and adaptive slab flow fields. The segmentation rules request 40 threads and the standard SLURM profile allocates 40 CPUs and 256 GiB. An explicit run count overrides the automatic memory limit. Check the estimated GiB and chosen concurrency in the project log.
+Auto scheduling budgets up to four workers per simultaneous run. It uses CPU affinity, the workflow's thread allocation, `SLURM_CPUS_PER_TASK` and an explicitly configured `n_workers` as CPU ceilings. It fits the largest uncached run into 85% of available memory, accounting for host, cgroup and SLURM memory limits. The estimate includes the model, worker volumes and adaptive slab flow fields. Both segmentation rules request 40 threads. The standard, long-video and short-video SLURM profiles allocate 40 CPUs and 256 GiB for 36 hours, 60 hours and 1 hour, respectively. An explicit run count overrides the automatic memory limit. Check the estimated GiB and chosen concurrency in the project log.
 
 On the short test recording (22 × 650 × 900 voxels, six slabs), three simultaneous first passes used 5.1–5.4 GiB each at peak, sampled as the summed resident size of a run process and its workers. The estimate was 9.7 GiB for the longest 40-volume run. At 300 volumes, one float16 flow field takes 3.92 GiB (300 × 6 slabs × 2 components × 650 × 900 × 2 bytes). The four-worker estimate is 23.3 GiB per run including temporaries, model and worker volumes.
 
@@ -124,13 +124,18 @@ Open the trace explorer from the checkout. Select the raw mask at the suspect sw
 ```bash
 cd "$repo"
 python wbfm/gui/trace_explorer.py -p "$cfg" --load_tracklets --force_tracklets_to_be_sparse
-# After saving tracklet corrections, rebuild final tracks and rerun step 4
+# After saving tracklet corrections, rebuild final tracks and run step 4 through the project workflow
 python wbfm/scripts/postprocessing/3b+update_after_manual_annotation.py with project_path="$cfg"
 # After changing only trace settings, with the intended final tracks already selected
 python wbfm/scripts/4-make_final_traces.py with project_path="$cfg"
 ```
 
-Copying a newer `pipeline.smk` into a finished project changes Snakemake’s code fingerprints. On the first run after copying, pass `--rerun-triggers mtime params software-env` or expect finished rules to rerun.
+After refreshing a finished project, use this dry-run to ignore changes to rule code and input filenames when deciding which jobs to rerun. Use the same option on the actual run if those changes are expected. Skipped jobs keep their original Snakemake records.
+
+```bash
+cd "$project/snakemake"
+bash RUNME.sh -n -s traces --rerun-triggers mtime params software-env
+```
 
 After a timeout, confirm the previous job has stopped. If a finished mask ZIP already exists, rerun step 1 directly. To recover from a backup, restore the mask ZIP, metadata, `reference_segmentation/` directory and automatic tracking products from the same completed run. Snakemake 7.32 removes declared outputs before a scheduled rule starts. The direct script keeps the existing ZIP until its replacement passes verification. It reuses first-pass runs with matching signatures. For a cache-settings mismatch, archive the affected run directory named in the error before retrying.
 

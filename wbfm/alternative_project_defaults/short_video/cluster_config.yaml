@@ -22,6 +22,10 @@ segmentation:
     mem: 256G
     cpus_per_task: 40
 
+alt_segmentation:
+    mem: 256G
+    cpus_per_task: 40
+
 match_frame_pairs:
     mem: 128G
     gres: gpu:1

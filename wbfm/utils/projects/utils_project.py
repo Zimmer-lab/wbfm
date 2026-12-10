@@ -236,9 +236,9 @@ def refresh_snakemake_folder(project_dir_or_config, backup=True, verbose=1, alte
     time limits of long videos), but keys that are missing are added from the template; existing values are not
     changed. Keys that the pipeline otherwise takes from wbfm_config.yaml (e.g. pca_model) are not added.
 
-    Refuses projects whose raw segmentation was not converted to masks.zarr.zip (including snakemake's records) by
-    wbfm/scripts/hardcoded_protocols/fix_old_projects/zip_raw_segmentation.py; otherwise the new pipeline can re-run
-    segmentation and delete it.
+    If the workflow produces the raw segmentation, it must be converted to masks.zarr.zip (including Snakemake's
+    records) by wbfm/scripts/hardcoded_protocols/fix_old_projects/zip_raw_segmentation.py before refresh.
+    Otherwise the new pipeline can rerun segmentation and delete the masks.
 
     Parameters
     ----------
@@ -265,7 +265,7 @@ def refresh_snakemake_folder(project_dir_or_config, backup=True, verbose=1, alte
         raise FileNotFoundError(f"Not a project folder (no project_config.yaml): {project_dir}")
     from wbfm.utils.projects.utils_snakemake_compatibility import get_unfinished_zip_conversion, \
         how_to_zip_segmentation
-    unfinished_conversion = get_unfinished_zip_conversion(str(project_dir))
+    unfinished_conversion = get_unfinished_zip_conversion(str(project_dir), alternative_pipeline)
     if unfinished_conversion is not None:
         # The new pipeline would re-run segmentation (deleting the masks) e.g. if project_config.yaml was touched
         raise RuntimeError(f"Can't refresh the snakefile of {project_dir}: {unfinished_conversion}. The current "

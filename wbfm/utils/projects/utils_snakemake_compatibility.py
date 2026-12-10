@@ -11,7 +11,7 @@ import sys
 from typing import List, Optional, Tuple
 
 from wbfm.utils.external.utils_yaml import load_config
-from wbfm.utils.external.utils_zarr import get_unzipped_zarr_path
+from wbfm.utils.segmentation.util.utils_paths import owns_segmentation_outputs, segmentation_output_paths
 
 # The segmentation masks that old pipelines declare as an (unzipped) folder; new pipelines use masks.zarr.zip
 _RAW_MASKS_FOLDER_IN_SNAKEFILE = '1-segmentation/masks.zarr'
@@ -27,20 +27,24 @@ class OutdatedSnakefileError(RuntimeError):
     pass
 
 
-def _project_mask_paths(project_dir: str) -> Tuple[str, str]:
+def _fixed_mask_paths(project_dir: str) -> Tuple[str, str]:
+    return (os.path.join(project_dir, _RAW_MASKS_FOLDER_IN_SNAKEFILE),
+            os.path.join(project_dir, '1-segmentation', 'metadata.pickle'))
+
+
+def _project_mask_paths(project_dir: str, owned_only=False) -> Optional[Tuple[str, str]]:
     """Folder and metadata used by a configurable snakefile, including pre-ZIP projects."""
     from wbfm.utils.projects.project_config_classes import ModularProjectConfig
     config_file = os.path.join(project_dir, 'project_config.yaml')
     cfg = ModularProjectConfig(config_file) if os.path.isfile(config_file) else None
     if cfg is not None and (cfg.config.get('subfolder_configs') or {}).get('segmentation'):
         segment = cfg.get_segmentation_config()
-        folder = segment.config.get('output_folder') or '1-segmentation'
-        masks = segment.config.get('output_masks') or os.path.join(folder, 'masks.zarr')
-        metadata = segment.config.get('output_metadata') or os.path.join(folder, 'metadata.pickle')
-        return get_unzipped_zarr_path(segment.resolve_relative_path(masks)), segment.resolve_relative_path(metadata)
+        if owned_only and not owns_segmentation_outputs(project_dir, segment):
+            return None
+        folder, _, metadata = segmentation_output_paths(segment)
+        return folder, metadata
     # Older project configs do not always specify the segmentation subconfig.
-    return (os.path.join(project_dir, _RAW_MASKS_FOLDER_IN_SNAKEFILE),
-            os.path.join(project_dir, '1-segmentation', 'metadata.pickle'))
+    return _fixed_mask_paths(project_dir)
 
 
 def get_raw_masks_folders_expected_by_snakefile(snakefile: str, snakemake_config: Optional[dict] = None) -> List[str]:
@@ -75,7 +79,7 @@ def get_raw_masks_folders_expected_by_snakefile(snakefile: str, snakemake_config
 _ZIP_SCRIPT_MODULE = 'wbfm.scripts.hardcoded_protocols.fix_old_projects.zip_raw_segmentation'
 
 
-def get_unfinished_zip_conversion(project_dir: str) -> Optional[str]:
+def get_unfinished_zip_conversion(project_dir: str, alternative_pipeline: Optional[str] = None) -> Optional[str]:
     """
     Why the project's raw segmentation must be converted (by zip_raw_segmentation.py) before its snakefile is
     refreshed, or None if it need not be
@@ -87,7 +91,14 @@ def get_unfinished_zip_conversion(project_dir: str) -> Optional[str]:
     (e.g. zipped via another project that uses this segmentation, or an interrupted conversion)
     """
     from wbfm.utils.projects.utils_snakemake_records import segmentation_records_need_zip_conversion
-    raw_masks_folder, metadata_fname = _project_mask_paths(project_dir)
+    fixed_outputs = alternative_pipeline in ('barlow_tracklets', 'non_equidistant_kymograph')
+    paths = _project_mask_paths(project_dir, owned_only=alternative_pipeline is None or fixed_outputs)
+    if paths is None:
+        if not fixed_outputs:
+            return None
+        # These Snakefiles still declare local outputs when the config selects borrowed masks.
+        paths = _fixed_mask_paths(project_dir)
+    raw_masks_folder, metadata_fname = paths
     raw_masks_zip = raw_masks_folder + '.zip'
     if not os.path.exists(raw_masks_zip):
         if os.path.isdir(raw_masks_folder) and os.path.isfile(metadata_fname):
@@ -108,18 +119,19 @@ def how_to_zip_segmentation(project_dir: str) -> str:
 
 
 def _how_to_refresh_snakefile(project_dir: str, snakefile: str) -> str:
-    if get_unfinished_zip_conversion(project_dir) is not None:
-        return f"{how_to_zip_segmentation(project_dir)}. Then: {_how_to_refresh_snakefile_only(project_dir, snakefile)}"
-    return _how_to_refresh_snakefile_only(project_dir, snakefile)
-
-
-def _how_to_refresh_snakefile_only(project_dir: str, snakefile: str) -> str:
     try:
         with open(snakefile) as f:
             # Only used by the barlow_tracklets pipeline (all versions); there is no such marker for the others
             is_barlow_tracklets = 'df_tracks_embedding.h5' in f.read()
     except OSError:
         is_barlow_tracklets = False
+    refresh = _how_to_refresh_snakefile_only(project_dir, is_barlow_tracklets)
+    if get_unfinished_zip_conversion(project_dir, 'barlow_tracklets' if is_barlow_tracklets else None) is not None:
+        return f"{how_to_zip_segmentation(project_dir)}. Then: {refresh}"
+    return refresh
+
+
+def _how_to_refresh_snakefile_only(project_dir: str, is_barlow_tracklets: bool) -> str:
     if is_barlow_tracklets:
         return (f"This looks like the barlow_tracklets pipeline; refresh it using: "
                 f"from wbfm.utils.projects.utils_project import refresh_snakemake_folder; "

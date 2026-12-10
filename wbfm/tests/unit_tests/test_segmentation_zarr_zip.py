@@ -896,6 +896,32 @@ def test_migration_script_checks_locks_of_the_project_that_owns_the_masks(tmp_pa
     assert mask_dir.exists()
 
 
+def test_refresh_accepts_borrowed_unzipped_masks(tmp_path, monkeypatch):
+    from wbfm.utils.projects.utils_project import refresh_snakemake_folder
+    _use_package_project_defaults(monkeypatch)
+    owner = _make_project(tmp_path / 'owner', 'folder')
+    masks = owner / '1-segmentation/masks.zarr'
+    metadata = masks.parent / 'metadata.pickle'
+    borrower = _make_project(tmp_path / 'borrower', 'none')
+    segment = _make_segment_cfg(borrower, str(masks))
+    segment.config.update(segmentation_type='reference_propagation', output_metadata=str(metadata))
+    segment.update_self_on_disk()
+    project_cfg = borrower / 'project_config.yaml'
+    project_cfg.write_text('subfolder_configs:\n  segmentation: 1-segmentation/segment_config.yaml\n')
+    status = _load_zip_script().zip_raw_segmentation_of_project(project_cfg, dryrun=True)
+    assert 'outside of the project' in status
+    refresh_snakemake_folder(borrower, verbose=0)
+    assert (borrower / 'snakemake/pipeline.smk').is_file()
+    assert masks.is_dir() and metadata.is_file() and not Path(str(masks) + '.zip').exists()
+
+    # The alternative Snakefiles still declare these fixed local paths as outputs.
+    local_masks = borrower / '1-segmentation/masks.zarr'
+    local_masks.mkdir()
+    (local_masks.parent / 'metadata.pickle').touch()
+    with pytest.raises(RuntimeError, match=str(local_masks)):
+        refresh_snakemake_folder(borrower, alternative_pipeline='barlow_tracklets', verbose=0)
+
+
 def _use_package_project_defaults(monkeypatch):
     import wbfm.utils.general.utils_filenames as utils_filenames
     package_dir = Path(__file__).parents[2]
@@ -991,7 +1017,10 @@ def test_custom_reference_snakefile_needs_conversion(tmp_path):
     smk = tmp_path / 'snakemake'
     smk.mkdir()
     (smk / 'pipeline.smk').write_text('        masks=directory(mask_output),\n')
-    assert str(tmp_path / segment.config['output_masks']) in get_unfinished_zip_conversion(str(tmp_path))
+    # Alternative rules also call step 1 with the project's configured output paths.
+    for pipeline in (None, 'barlow_tracklets'):
+        reason = get_unfinished_zip_conversion(str(tmp_path), pipeline)
+        assert reason and str(tmp_path / segment.config['output_masks']) in reason
     with pytest.raises(OutdatedSnakefileError):
         raise_if_project_snakefile_is_outdated(str(tmp_path))
 

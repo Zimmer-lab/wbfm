@@ -24,6 +24,11 @@ segmentation:
     mem: 256G
     cpus_per_task: 40
 
+alt_segmentation:
+    time: 2-12:00:00
+    mem: 256G
+    cpus_per_task: 40
+
 match_frame_pairs:
     constraint: "l40s|a30|t4|l4"
     gpus_per_node: 1

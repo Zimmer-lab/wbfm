@@ -65,6 +65,67 @@ def test_extraction_rule_passes_allocated_threads_to_ppca(workflow_project, monk
     assert len(sizes) >= 2 and set(sizes) == {1}, sizes
 
 
+def test_curation_records_selected_tracks(tmp_path, monkeypatch):
+    from importlib import import_module
+    from snakemake import snakemake
+    from snakemake.persistence import Persistence
+    from wbfm.pipeline import traces
+    from wbfm.tests.unit_tests.test_reference_segmentation_tracklets import NUM_FRAMES, _run_step_1
+
+    sp = make_synthetic_project(tmp_path, single_channel=True, num_frames=NUM_FRAMES)
+    cfg = _run_step_1(sp, monkeypatch)
+    monkeypatch.chdir(sp.project_dir / 'snakemake')
+    monkeypatch.setenv('WBFM_CONFIG_PATH', str(Path(__file__).parents[2] / 'utils/projects/wbfm_config.yaml'))
+    monkeypatch.setenv('SLURM_CPUS_PER_TASK', '2')
+    monkeypatch.setattr(traces, 'make_default_summary_plots_using_config', lambda _: None)
+    green = str(sp.project_dir / '4-traces/green_traces.h5')
+    automatic = cfg.get_tracking_config().resolve_relative_path_from_config('final_3d_tracks_df')
+    assert snakemake('pipeline.smk', targets=['traces'], cores=1, force_use_threads=True)
+    assert automatic in Persistence().input(green)
+
+    # The guide launches 3b outside the workflow directory.
+    monkeypatch.chdir(sp.project_dir.parent)
+    curation = import_module('wbfm.scripts.postprocessing.3b+update_after_manual_annotation')
+    curation.ex.run(config_updates={'project_path': str(sp.project_config_fname)})
+    selected = cfg.get_tracking_config().resolve_relative_path_from_config('final_3d_tracks_df')
+    assert selected != automatic and Path(selected).is_file()
+    monkeypatch.chdir(sp.project_dir / 'snakemake')
+    messages = []
+    assert snakemake('pipeline.smk', targets=['traces'], cores=1, dryrun=True, log_handler=[messages.append])
+    assert not [m['name'] for m in messages if m['level'] == 'job_info']
+    assert selected in Persistence().input(green)
+
+
+@pytest.mark.parametrize('profile', ['long_video', 'short_video'])
+def test_alt_segmentation_allocation_matches_segmentation(profile):
+    folder = Path(__file__).parents[2] / 'alternative_project_defaults' / profile
+    config = YAML().load(folder / 'cluster_config.yaml')
+    expected = {**config['__default__'], **config['segmentation']}
+    actual = {**config['__default__'], **config.get('alt_segmentation', {})}
+    for resource in ('time', 'cpus_per_task', 'mem'):
+        assert actual[resource] == expected[resource]
+
+
+@pytest.mark.parametrize('mode', [['-n'], ['-c'], []], ids=['dry-run', 'local', 'cluster'])
+def test_runme_forwards_rerun_triggers(tmp_path, monkeypatch, mode):
+    import os
+    import subprocess
+    launcher = Path(__file__).parents[2] / 'new_project_defaults/snakemake/RUNME.sh'
+    stub = tmp_path / 'snakemake'
+    stub.write_text('#!/bin/bash\nprintf "%s\\n" "$@" > arguments\n')
+    stub.chmod(0o755)
+    # Keep the launcher's temporary SLURM status script in the test directory.
+    mktemp = tmp_path / 'mktemp'
+    mktemp.write_text('#!/bin/sh\necho "$PWD/slurm_status"\n')
+    mktemp.chmod(0o755)
+    monkeypatch.setenv('PATH', str(tmp_path) + os.pathsep + os.environ['PATH'])
+    triggers = ['--rerun-triggers', 'mtime', 'params', 'software-env']
+    subprocess.run(['bash', str(launcher), *mode, '-s', 'traces', *triggers], cwd=tmp_path, check=True)
+    args = (tmp_path / 'arguments').read_text().splitlines()
+    start = args.index('--rerun-triggers')
+    assert args[0] == 'traces' and args[start:start + len(triggers)] == triggers
+
+
 @pytest.mark.parametrize('identity_tracks,single_reference', [(True, False), (False, False), (True, True)])
 @pytest.mark.parametrize('custom_masks', [True, False])
 def test_reference_traces_dag(tmp_path, monkeypatch, identity_tracks, single_reference, custom_masks):
