@@ -360,9 +360,16 @@ def flow_volume_quality(mips: np.ndarray, window_flows: np.ndarray, window_start
     return quality, resid
 
 
+def register_flow_mips(mips):
+    """The stage offsets and registered MIPs used for both tile selection and flow."""
+    from wbfm.utils.segmentation.util.utils_reference_segmentation import apply_global_offsets, global_offsets_per_volume
+    offsets = global_offsets_per_volume(mips)
+    return offsets, apply_global_offsets(mips, offsets) if np.any(offsets) else mips
+
+
 def estimate_flow_motion(mips: np.ndarray, grid, active: np.ndarray, window: int = 5, sigma: float = 1.0,
                          params: Optional[dict] = None, n_threads: int = 8, anchor=0, chain: str = 'time',
-                         refine: bool = False, adaptive_step: Optional[float] = None):
+                         refine: bool = False, adaptive_step: Optional[float] = None, registered=None):
     """
     The flow counterpart of estimate_tile_motion: whole-field jumps removed per volume (global_offsets_per_volume),
     chained window flows on the jump-corrected MIPs, and per tile (at the tile centres) the window and per-volume
@@ -377,10 +384,7 @@ def estimate_flow_motion(mips: np.ndarray, grid, active: np.ndarray, window: int
     volumes; chain along the tree, refine); the fields are then per volume: window_starts = every volume, and the
     caller must use window 1 from here on. Returns, after the flows, the nodes (None without adaptive_step).
     """
-    from wbfm.utils.segmentation.util.utils_reference_segmentation import global_offsets_per_volume, \
-        apply_global_offsets
-    offsets = global_offsets_per_volume(mips)
-    mips_c = apply_global_offsets(mips, offsets) if np.any(offsets != 0) else mips
+    offsets, mips_c = register_flow_mips(mips) if registered is None else registered
     with cv2_threads(n_threads):
         n_t = mips.shape[0]
         nodes = None

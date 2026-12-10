@@ -309,20 +309,23 @@ def test_middle_anchor_recovers_active_tile_after_dim_opening(tmp_path, monkeypa
     import zarr
     from wbfm.tests.fixtures.reference_detector import install_synthetic_detector
     install_synthetic_detector(monkeypatch)
-    vol = np.zeros((1, 64, 64), np.float32)
-    for y, x in [(20, 20), (20, 40), (40, 20), (40, 40)]:
-        vol[0, y, x] = 4000
-    vol = ndimage.gaussian_filter(vol, (0, 1, 1))
-    movie = np.zeros((120,) + vol.shape, np.float32)
-    movie[20:] = vol
+    image = np.zeros((64, 192), np.float32)
+    image[23:41:15, 20:34:11] = 4000
+    spots = ndimage.gaussian_filter(image, 1).astype(np.uint16)
+    movie = np.full((72, 1, *spots.shape), 100, np.uint16)
+    movie[20:25, 0] += spots
+    # The stage moves the spots into tile 1. They fade again before the final window.
+    movie[25:50, 0] += np.roll(spots, 50, axis=1)
     video, out = str(tmp_path / 'video.zarr'), tmp_path / 'run'
     zarr.save(video, movie)
-    R.run_reference_segmentation(video, 0, len(movie), out, motion_model='flow', anchor='middle',
-                                 flow_slabs=0, flow_adaptive_step=adaptive_step, masks_out_fname=False, n_workers=1)
+    R.run_reference_segmentation(video, 0, len(movie), out, motion_model='flow', anchor='middle', window=5,
+                                 tile_size=64, tile_stride=64, flow_slabs=0, flow_adaptive_step=adaptive_step,
+                                 masks_out_fname=False, n_workers=1)
     with np.load(out / 'motion.npz') as motion:
-        assert motion['active'].tolist() == [True]
+        np.testing.assert_allclose(motion['global_offsets'][35], [0, 50], atol=1)
+        assert motion['active'].tolist() == [True, False, False]
     with np.load(out / 'mask_shifts.npz') as shifts:
-        assert len(shifts['labels']) == 4 and shifts['ok'][60].all()
+        assert len(shifts['labels']) == 4 and shifts['ok'][35].all()
 
 
 def test_dense_cropped_somata_yield_a_nonempty_reference(tmp_path, monkeypatch):
