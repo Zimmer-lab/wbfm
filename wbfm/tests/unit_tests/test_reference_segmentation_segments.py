@@ -766,6 +766,10 @@ def _blend_fixture(tmp_path, gap=1):
     df = pd.DataFrame(0.0, index=np.arange(T), columns=cols)
     for g in (1, 2, 3):
         df[(f'neuron_{g:03d}', 'label')] = float(g)
+    # step 4 measured the stitched label video first: neurons 1 and 2 are displayed everywhere, neuron 3 only up to
+    # the switch to run 1 (which lacks it)
+    df[('neuron_001', 'area')] = df[('neuron_002', 'area')] = 18.0
+    df.loc[:r[0][1] - 1, ('neuron_003', 'area')] = 8.0
     return d, red, df, b, r
 
 
@@ -787,9 +791,13 @@ def test_blend_segment_traces(tmp_path):
     # x centroid (array axis 2 -> coords[2] = 'y' in the traces step naming) moves smoothly from run 0 to run 1
     yc = df_red[('neuron_001', 'y')].to_numpy()[blended]
     assert (np.diff(yc) >= -0.05).all() and yc[0] < yc[-1]
-    # neuron 3 only in run 0: kept from run 0 alone (weights renormalised) until run 0 ends
+    # neuron 3 only in run 0: kept from run 0 alone (weights renormalised) up to the switch to run 1, where its
+    # displayed mask ends; after it no trace, although run 0 still covers those volumes (as the GUI shows no mask)
     s3 = red[:, :, 16:18, 16:18].sum((1, 2, 3))
-    assert np.allclose(df_red[('neuron_003', 'intensity_image')].to_numpy()[blended], s3[blended])
+    got3, area3 = df_red[('neuron_003', 'intensity_image')].to_numpy(), df_red[('neuron_003', 'area')].to_numpy()
+    shown = np.arange(20) < r[0][1]
+    assert np.allclose(got3[blended & shown], s3[blended & shown]) and (blended & shown).any()
+    assert (got3[~shown] == 0).all() and (area3[~shown] == 0).all() and (blended & ~shown).any()
     assert df_green.equals(df_red)        # single channel
 
 
