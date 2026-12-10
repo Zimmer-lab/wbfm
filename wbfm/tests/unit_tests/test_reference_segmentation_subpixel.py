@@ -934,7 +934,9 @@ def test_saved_shifts_measure_only_stitched_fallbacks(edited_reference_project, 
     motion['ok'][0, 1] = False  # keep the displayed mask of neuron 2, but remove its only run measurement
     motion['shifts'][0, 0, 1] = 0.25
     np.savez(path, **motion)
+    # Two channels in memory (the loaded project resolved its channel mode once)
     project.project_config.config['dataset_params']['single_channel'] = False
+    project._is_single_channel = False
     project.green_data = np.asarray(project.red_data) * 2. + 10.
     traces_cfg = project.project_config.get_traces_config()
     traces_cfg.config.pop('reference_traces')
