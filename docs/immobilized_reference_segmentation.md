@@ -31,7 +31,7 @@ For NDTiff, check the per-plane exposure in milliseconds (`physical_units.exposu
 | Two channels, stable red label | Default red. Step 4 measures both fluorescence channels. |
 | Two channels, stable green label | Set `dataset_params.segment_and_track_on_green_channel: true` in `project_config.yaml`. Segmentation metadata brightness still uses red. |
 | One fluorescence channel | Project creation detects this and aliases both names to the one video. Verify `dataset_params.single_channel: true` and the input filenames. Both raw trace HDFs contain the same signal. |
-| Distinct neuron populations in red and green | Set `segmentation_params.sum_red_and_green_channels: true` in the segment config after installing the preset below (the copy resets it), and turn green-only selection off. Step 1 uses the voxel-wise sum for motion estimation and StarDist. Step 4 extracts red and green traces separately. Snakemake does not track this setting: after changing it in a finished project, rerun from segmentation (`RUNME.sh -R segmentation`). |
+| Distinct neuron populations in red and green | Set `segmentation_params.sum_red_and_green_channels: true` in the segment config after installing the preset below (the copy resets it), and turn green-only selection off. Step 1 uses the voxel-wise sum for motion estimation and StarDist. Step 4 extracts red and green traces separately. Snakemake does not track this setting: after changing it in a finished project, rerun step 1 and then step 4 with the direct commands under [Curation, reruns and recovery](#curation-reruns-and-recovery). |
 
 ## Enable and tune
 

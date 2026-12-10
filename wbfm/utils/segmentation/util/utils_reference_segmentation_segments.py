@@ -1027,6 +1027,7 @@ def check_cached_run(seg_dir, prov: dict):
         if key == 'video':
             # Equivalent spellings of a path (e.g. a trailing slash) are the same input; the fingerprint is checked above
             norm = lambda v: ({k: norm(x) for k, x in v.items()} if isinstance(v, dict)
+                              else [norm(x) for x in v] if isinstance(v, (list, tuple))
                               else os.path.normpath(v) if isinstance(v, str) else v)
             a, b = norm(a), norm(b)
         return a == b
