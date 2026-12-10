@@ -91,24 +91,58 @@ class OutlierRemoval:
     @staticmethod
     def load_from_project(project_data, names=None, min_nonnan=None, verbose=0, **kwargs):
 
-        coords = ['z', 'x', 'y']
-        if names is None:
-            names = project_data.well_tracked_neuron_names(min_nonnan=min_nonnan)
         from wbfm.utils.general.utils_paper import channel_mode_for_project
+        from wbfm.utils.projects.utils_project_status import available_trace_table, trace_neuron_names
+
         channel_mode = channel_mode_for_project('ratio', getattr(project_data, 'is_single_channel', False))
+        available = trace_neuron_names(project_data, channel_mode)
+        if not available:
+            channel_mode = 'green' if project_data.green_traces is not None else 'red'
+            available = trace_neuron_names(project_data, channel_mode)
+        traces = available_trace_table(project_data, channel_mode)
+        if names is None:
+            names = available
+            if min_nonnan is not None:
+                # Ordinary projects use the reference table for tracking coverage.
+                coverage = traces if 'has_project_neuron_ids' in traces.attrs else available_trace_table(project_data)
+                tracked = project_data.well_tracked_neuron_names(min_nonnan=min_nonnan, traces=coverage)
+                names = [name for name in names if name in tracked]
         df_traces = project_data.calc_default_traces(channel_mode=channel_mode, neuron_names=tuple(names))
+        return OutlierRemoval.load_project_positions(project_data, names, traces, df_traces, verbose, **kwargs)
 
-        all_zxy = project_data.red_traces.loc[:, (names, coords)].copy()
-        z_to_xy_ratio = project_data.physical_unit_conversion.z_to_xy_ratio
-        all_zxy.loc[:, (slice(None), 'z')] = z_to_xy_ratio * all_zxy.loc[:, (slice(None), 'z')]
+    @staticmethod
+    def load_project_positions(project_data, names, traces=None, df_traces=None, verbose=0, **kwargs):
+        from wbfm.utils.projects.utils_project_status import available_trace_table, trace_tables_share_neuron_ids
 
-        obj = OutlierRemoval.load_from_arrays(all_zxy, coords, df_traces, names, verbose, **kwargs)
-        return obj
+        coords = ['z', 'x', 'y']
+        if traces is None:
+            traces = available_trace_table(project_data)
+        names = sorted(names)  # load_from_arrays groups coordinates in column-name order.
+        columns = pd.MultiIndex.from_product([names, coords])
+        # final_tracks is loaded lazily and can be large.
+        for field in ('red_traces', 'green_traces', 'final_tracks'):
+            table = getattr(project_data, field, None)
+            if not trace_tables_share_neuron_ids(traces, table):
+                continue
+            if any(all((name, coord) in table for coord in coords) for name in names):
+                # Keep cache columns aligned with neuron_names even when a centroid is absent.
+                all_zxy = table.reindex(columns=columns)
+                break
+        else:
+            raise ValueError("No measured xyz positions for the selected neurons")
+
+        units = project_data.physical_unit_conversion
+        if units is not None:
+            all_zxy.loc[:, (slice(None), 'z')] *= units.z_to_xy_ratio
+        return OutlierRemoval.load_from_arrays(all_zxy, coords, df_traces, names, verbose, **kwargs)
 
     @staticmethod
     def load_from_arrays(all_zxy, coords, df_traces, names, verbose, **kwargs):
         all_zxy = all_zxy.sort_index(axis='columns')
         all_zxy_3d = all_zxy.to_numpy().reshape(all_zxy.shape[0], -1, len(coords))
+        # Removing a detection writes NaN. Keep the original precision of floating-point tracks.
+        if np.issubdtype(all_zxy_3d.dtype, np.integer):
+            all_zxy_3d = all_zxy_3d.astype(float)
         # Save
         obj = OutlierRemoval(names,
                              verbose=verbose,
@@ -169,6 +203,15 @@ class OutlierRemoval:
         # raise and skip outlier removal for the whole project. Fit on the kept columns and leave the others NaN.
         min_obs = 10
         valid_columns = np.sum(~np.isnan(dat_normalized), axis=0) >= min_obs
+        if np.count_nonzero(valid_columns & (scaler.var_ > 0)) < ppca_dimension:
+            # There are too few observed, varying pair distances to fit the manifold.
+            matrix = np.zeros(all_dist.shape[:2], dtype=bool)
+            self.all_matrices_to_remove.append(matrix)
+            self.all_outlier_values.append(np.full(matrix.shape, np.nan))
+            if self.total_matrix_to_remove is None:
+                self.total_matrix_to_remove = matrix.copy()
+            return matrix
+
         with warnings.catch_warnings():
             warnings.simplefilter(action='ignore', category=RuntimeWarning)
             reconstruction = reconstruct_distances(dat_normalized, valid_columns, ppca_dimension, verbose > 1)

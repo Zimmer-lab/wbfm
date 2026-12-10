@@ -165,13 +165,50 @@ def check_traces(project_config: ModularProjectConfig, verbose=0, require_matche
         return False
 
 
-def available_trace_table(project_data):
+def available_trace_table(project_data, channel_mode=None, calculation_mode=None):
     """Table supplying the neuron names and time span, including signal-only NWB recordings."""
+    if channel_mode == 'SignalDFoF':
+        return project_data.nwb_dff_traces
+    if calculation_mode == 'likelihood':
+        return project_data.final_tracks
+    if channel_mode is not None:
+        return project_data.red_traces if channel_mode == 'red' else project_data.green_traces
     for name in ('red_traces', 'green_traces', 'nwb_dff_traces'):
         traces = getattr(project_data, name, None)
         if traces is not None and not traces.empty:
             return traces
     return None
+
+
+def trace_tables_share_neuron_ids(first, second):
+    """Row-based NWB names can only be joined within their source ROI table."""
+    if first is None or second is None:
+        return False
+    if first is second or all(t.attrs.get('has_project_neuron_ids', True) for t in (first, second)):
+        return True
+    source = first.attrs.get('nwb_roi_table_id')
+    return source is not None and source == second.attrs.get('nwb_roi_table_id')
+
+
+def trace_neuron_names(project_data, channel_mode, calculation_mode='integration'):
+    from wbfm.utils.general.high_performance_pandas import get_names_from_df
+    from wbfm.utils.general.utils_paper import channel_mode_requires_two_channels
+
+    traces = available_trace_table(project_data, channel_mode, calculation_mode)
+    if traces is None or traces.empty:
+        return []
+    names = get_names_from_df(traces)
+    if (channel_mode != 'SignalDFoF' and calculation_mode != 'likelihood'
+            and channel_mode_requires_two_channels(channel_mode)):
+        reference = project_data.red_traces
+        if not trace_tables_share_neuron_ids(reference, traces):
+            return []
+        names = [name for name in names if name in reference]
+        if channel_mode == 'linear_model':
+            predictors = ('area', 'intensity_image', 'x', 'y')
+            names = [name for name in names if all((name, field) in reference for field in predictors)
+                     and (name, 'intensity_image') in traces]
+    return names
 
 
 def check_traces_and_segmentation_sanity(project_data, max_frames_to_sample: int = 20,

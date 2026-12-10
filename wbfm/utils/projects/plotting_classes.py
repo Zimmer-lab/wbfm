@@ -23,7 +23,8 @@ from wbfm.utils.tracklets.utils_tracklets import get_time_overlap_of_candidate_t
 from wbfm.utils.tracklets.tracklet_class import DetectedTrackletsAndNeurons
 from wbfm.utils.segmentation.util.utils_metadata import DetectedNeurons
 from wbfm.utils.projects.project_config_classes import SubfolderConfigFile
-from wbfm.utils.projects.utils_project_status import available_trace_table
+from wbfm.utils.projects.utils_project_status import (available_trace_table, trace_neuron_names,
+                                                     trace_tables_share_neuron_ids)
 from wbfm.utils.general.utils_filenames import read_if_exists, pickle_load_binary, get_sequential_filename
 from wbfm.utils.visualization.filtering_traces import trace_from_dataframe_factory, \
     remove_outliers_using_std, fast_slow_decomposition, fill_nan_in_dataframe, \
@@ -71,7 +72,7 @@ class TracePlotter:
 
     def __post_init__(self):
         if self.tspan is None:
-            traces = available_trace_table(self)
+            traces = available_trace_table(self, self.channel_mode, self.calculation_mode)
             self.tspan = list(range(len(traces))) if traces is not None else []
 
     def calculate_traces(self, neuron_name: str) -> pd.Series:
@@ -182,6 +183,8 @@ class TracePlotter:
         elif self.channel_mode in ['ratio', 'tmac'] or \
                 'linear_model' in self.channel_mode or 'ransac' in self.channel_mode or '_over_' in self.channel_mode:
             # Third: use both traces dataframes (red AND green)
+            if not trace_tables_share_neuron_ids(self.red_traces, self.green_traces):
+                raise ValueError(f"{self.channel_mode} requires corresponding red and green ROIs")
             df_red, df_green = self.get_two_dataframes_for_traces()
 
             if self.channel_mode == 'ratio':
@@ -362,10 +365,13 @@ class TracePlotter:
 
         if names is None:
             if df is None:
-                df = available_trace_table(self)
+                df = available_trace_table(self, self.channel_mode, self.calculation_mode)
+                names = trace_neuron_names(self, self.channel_mode, self.calculation_mode)
                 if df is not None and min_percent_nonzero is not None:
-                    df = df.dropna(axis=1, thresh=min_percent_nonzero * len(df))
-            names = get_names_from_df(df) if df is not None else []
+                    kept = df.dropna(axis=1, thresh=min_percent_nonzero * len(df))
+                    names = [name for name in names if name in kept]
+            else:
+                names = get_names_from_df(df)
 
         trace_dict = {}
         for name in names:

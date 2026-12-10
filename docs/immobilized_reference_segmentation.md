@@ -26,6 +26,8 @@ python wbfm/scripts/0-create_new_project_from_nwb.py with project_dir=/path/to/p
 
 For NDTiff, check the per-plane exposure in milliseconds (`physical_units.exposure_time`, normally from the raw config) and `dat/preprocessing_config.yaml` fields `raw_number_of_planes` and `starting_plane`. NWB channel order is positional. Inspect the preprocessed red and green layers and check which neurons stay visible through the recording. [NWB conventions](nwb_format.md)
 
+For a raw NWB recording shorter than ten volumes, preprocessing uses all available volumes to estimate the intensity scale.
+
 | Recording | Reference channel |
 |---|---|
 | Two channels, stable red label | Default red. Step 4 measures both fluorescence channels. |
@@ -89,6 +91,10 @@ A later back-to-back check on the shared machine used the same short preset and 
 - **Run QC.** Read `reference_segmentation/qc_runs.csv` in run order. Volume numbers are zero-based. Each run includes its start index and excludes its end index. Compare detections before/after the cap, active tiles and `mean_presence` (fraction of run mask–volume pairs observed). A blank pre-cap count means an older saturated cache lacks that count. A drop in presence or many new identities next to few links warrants inspection. `carried` counts added masks. Check `diagnostics/maxproj.png` and compare low `single_p10` with `floor_p10` in `maxproj_summary.csv` for the same run. Inspect raw planes and masks across the suspect switch.
 - **Step 4.** In `4-traces/`, `all_matches.pickle` records assignments, `reindexed_masks.zarr.zip` contains colored masks and `red_traces.h5` / `green_traces.h5` contain raw measurements. Read `qc_blend.csv` for the actual placement, voxels, and number of neurons excluded by the distance gate at each switch. `qc_level_match.csv` has the per-neuron level factors of each switch (see below). Those neurons use one run there. Check suspect identities against their raw traces. The separate `paper_traces*.h5` files contain processed traces. Step 4 writes `raw_traces_complete.npz` after closing both raw HDFs, then generates the paper traces in the same process. Look for both completion messages in the step-4 log.
 
+NWB exports keep each retained neuron's original name in the `project_neuron_id` column of the response series' ROI table. Hybrid loading uses these IDs to match raw fluorescence and stored `SignalDFoF` after paper filtering. For older files, the reader checks the selected ROIs' labels and can recover a missing first-volume label from later volumes with a consistent identity. If a response still has ambiguous IDs, the reader warns and skips it when loading named tracks or fluorescence. Re-export the project to recover those matches.
+
+Batch trace calculations use the neurons and samples in the selected response. A high-pass filter specified in seconds uses that response's rate or its uniform timestamp spacing, including on hybrid reload and in files with images. The explorer can show per-volume 3-D voxel-mask centroids from a normalized-only NWB. Track points keep their recorded volume numbers and can lie on plane zero. Files with only 2-D pixel masks still provide the stored fluorescence traces.
+
 When a local segment config points to another project’s masks and metadata, the default lookup uses the `reference_segmentation/` directory beside the borrowed masks. If the owner stored its runs elsewhere, set `output_folder` to the absolute path of the directory containing `reference_segmentation/`. Track restoration and step 4 both use that location.
 
 ### Why does a voxel sum over the GUI mask differ from my trace?
@@ -146,6 +152,10 @@ It is off by default. On muscle beads (cap 400) and 561 worm1, the differences w
 ## Curation, reruns and recovery
 
 Open the trace explorer from the checkout. Select the raw mask at the suspect switch, inspect the tracklets on both sides, split or reassign the affected tracklet, save the manual matches and reopen to verify.
+
+For NWB recordings, the red and green trace views list the ROIs measured in each channel. Ratio and dR/R use neurons measured in both channels. The responses must refer to the same NWB ROI table or supply matching project neuron IDs. Row numbers are local to each table. When both channels have fluorescence and no ROIs can be matched, the explorer opens in green. The available measurements follow the selected channel.
+
+**Show PPCA outliers** and **Remove PPCA outliers** use measured positions from the trace table or named centroids. With signal-only fluorescence, they use the signal neurons. With both channels, the reference mask applies to matching neurons in the selected view. Standalone NWB files keep the mask in memory. A pair of neurons needs at least ten joint observations to contribute to the fit.
 
 ```bash
 cd "$repo"
