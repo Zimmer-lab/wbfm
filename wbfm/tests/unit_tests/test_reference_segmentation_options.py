@@ -315,3 +315,112 @@ def test_unknown_blend_gate_is_refused(tmp_path, monkeypatch):
         _blend_reference_segment_traces(_fake_project(tmp_path, dict(gate='3d')), 'r', 'g', None, 0)
     with pytest.raises(ValueError, match='blend_gate'):
         blend_segment_traces(tmp_path, None, None, None, None, blend_gate='3d')
+
+
+def test_summed_source_reaches_flow_and_stardist(tmp_path, monkeypatch):
+    """Check the actual motion projections and the registered volume sent to StarDist on a static movie."""
+    from concurrent.futures import ThreadPoolExecutor
+    import pandas as pd
+    import zarr
+    from wbfm.utils.external.utils_zarr import zarr_reader_folder_or_zipstore
+    from wbfm.tests.fixtures.synthetic_project import make_synthetic_project
+    from wbfm.utils.projects.project_config_classes import ModularProjectConfig
+    from wbfm.utils.segmentation.util import utils_model, utils_pipeline
+
+    red = np.full((5, 64, 64), 100, np.uint16)
+    green = np.full_like(red, 70)
+    for z, y, x in [(1, 21, 21), (2, 24, 41), (3, 37, 29)]:
+        red[z, y-2:y+2, x-2:x+2] += 2000
+        green[z, y-1:y+3, x:x+4] += 1000
+    sp = make_synthetic_project(tmp_path, num_frames=10)
+    for color, channel in [('red', red), ('green', green)]:
+        zarr.save(str(sp.project_dir / 'dat' / f'{color}.zarr'), np.stack([channel] * 10))
+    cfg = ModularProjectConfig(str(sp.project_config_fname))
+    seg = cfg.get_segmentation_config()
+    seg.config.update(segmentation_type='reference_propagation',
+                      reference_segmentation_params=dict(segment_volumes=None, track_z=False, flow_slabs=0, n_workers=1))
+    seg.config['segmentation_params']['sum_red_and_green_channels'] = True
+
+    expected = red + green
+    motion = F.estimate_flow_motion
+
+    def check_motion(mips, *args, **kwargs):
+        np.testing.assert_array_equal(mips, np.stack([expected.max(axis=0)] * 10))
+        return motion(mips, *args, **kwargs)
+
+    def check_reference(volume, model):
+        np.testing.assert_allclose(volume[:, 16:-16, 16:-16], expected[:, 16:-16, 16:-16], atol=0.01)
+        labels = np.zeros(red.shape, np.uint16)
+        labels[1, 19:23, 19:23] = 1
+        return labels
+
+    monkeypatch.setattr(R, 'process_pool', lambda *args, **kwargs: ThreadPoolExecutor(1))
+    monkeypatch.setattr(F, 'estimate_flow_motion', check_motion)
+    monkeypatch.setattr(utils_pipeline, 'initialize_stardist_model', lambda *args, **kwargs: object())
+    monkeypatch.setattr(utils_model, 'segment_with_stardist_3d', check_reference)
+    monkeypatch.setattr(utils_pipeline, 'perform_post_processing_3d', lambda labels, *a, **kw: labels)
+    R.segment_video_using_reference(cfg.get_preprocessing_config(), seg, cfg)
+    masks = zarr_reader_folder_or_zipstore(seg.resolve_relative_path_from_config('output_masks'))
+    metadata = pd.read_pickle(seg.resolve_relative_path_from_config('output_metadata'))
+    first_mask = masks[0] == 1
+    assert first_mask.any()
+    assert metadata[0].loc[1, 'total_brightness'] == red[first_mask].sum()
+
+
+def test_reference_channel_config_and_cache(tmp_path):
+    from pathlib import Path
+    from wbfm.tests.fixtures.synthetic_project import make_synthetic_project
+    from wbfm.utils.external.utils_zarr import SummedZarrVideos
+    from wbfm.utils.projects.project_config_classes import ModularProjectConfig
+    from wbfm.utils.segmentation.util import utils_reference_segmentation_segments as segments
+
+    sp = make_synthetic_project(tmp_path, num_frames=10)
+    cfg = ModularProjectConfig(str(sp.project_config_fname))
+    seg, prep = cfg.get_segmentation_config(), cfg.get_preprocessing_config()
+    prep.config['bounding_boxes_fname'] = None
+    red, green = (str(sp.project_dir / 'dat' / f'{ch}.zarr') for ch in ('red', 'green'))
+    red += os.sep  # the exact absolute string belongs to the legacy cache key
+    prep.config['preprocessed_red_fname'] = red
+    prep.update_self_on_disk()
+
+    for summed, green_only, expected in [(False, False, red), (True, False, SummedZarrVideos(red, green)),
+                                         (False, True, green)]:
+        seg.config['segmentation_params']['sum_red_and_green_channels'] = summed
+        cfg.config['dataset_params']['segment_and_track_on_green_channel'] = green_only
+        assert R.preflight_reference_segmentation(seg, cfg)[1] == expected
+
+    source = SummedZarrVideos(red, green)
+    single = segments.run_provenance(red, 0, 10, {})
+    summed = segments.run_provenance(source, 0, 10, {})
+    assert single['video'] == red and single['params'] == {}
+    assert summed['params']['sum_red_and_green_channels'] == 'True'
+    assert summed['video'] == [red, green]
+    segments.write_run_provenance(tmp_path, single)
+    segments.check_cached_run(tmp_path, single)
+    with pytest.raises(ValueError, match='input video'):
+        segments.check_cached_run(tmp_path, summed)
+    segments.write_run_provenance(tmp_path, summed)
+    segments.check_cached_run(tmp_path, summed)
+    with pytest.raises(ValueError, match='input video'):
+        segments.check_cached_run(tmp_path, single)
+    for path in (red, green):
+        (Path(path) / '.zarray').touch()
+        changed = segments.run_provenance(source, 0, 10, {})
+        with pytest.raises(ValueError, match='input video'):
+            segments.check_cached_run(tmp_path, changed)
+        segments.write_run_provenance(tmp_path, changed)
+
+
+def test_summed_reader_does_not_wrap_uint16(tmp_path):
+    import numpy as np
+    import zarr
+    from wbfm.utils.external.utils_zarr import SummedZarrVideos, zarr_reader_folder_or_zipstore
+    paths = {}
+    for color, value in [('red', 40000), ('green', 30000)]:
+        paths[color] = str(tmp_path / f'{color}.zarr')
+        z = zarr.open(paths[color], mode='w', shape=(2, 2, 3, 3), chunks=(1, 2, 3, 3), dtype='uint16')
+        z[:] = value
+    summed = zarr_reader_folder_or_zipstore(SummedZarrVideos(**paths))
+    volume = summed[0]
+    assert summed.dtype == np.uint32 and volume.dtype == np.uint32
+    assert int(volume.max()) == 70000

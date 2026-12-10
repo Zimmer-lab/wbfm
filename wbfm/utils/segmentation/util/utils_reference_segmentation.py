@@ -3,6 +3,9 @@ Reference segmentation of (nearly) immobilized recordings without a static refer
 registered to a motion-corrected reference image, StarDist segments that reference once, and the masks are moved into
 every volume. Labels are identical in all volumes, so the result is also a tracking (no tracklets / matching needed).
 
+With segmentation_params.sum_red_and_green_channels enabled, motion is estimated on the voxel-wise sum of the two
+preprocessed channels and StarDist segments the registered mean of that sum. Step 4 measures each channel separately.
+
 The pipeline step (segment_video_using_reference; its defaults are what all final 561 and 488 / 505 projects ran with):
     1. The recording is cut into overlapping runs (segment_volumes 150, overlap 150: runs of 300 volumes every 150),
        each processed by run_reference_segmentation with its reference frame in its middle (anchor 'middle'), so no
@@ -62,7 +65,7 @@ import numpy as np
 from scipy import ndimage
 from skimage.registration import phase_cross_correlation
 
-from wbfm.utils.external.utils_zarr import zarr_reader_folder_or_zipstore
+from wbfm.utils.external.utils_zarr import SummedZarrVideos, ZarrVideoSource, zarr_reader_folder_or_zipstore
 from wbfm.utils.general.utils_filenames import atomic_output_path
 
 
@@ -203,7 +206,7 @@ def _mip_chunk(args):
     return t0, np.stack(mips), (np.stack(blocks) if block else None)
 
 
-def compute_mips(video_fname: str, start: int, end: int, n_workers: int = 12, chunk: int = 25,
+def compute_mips(video_fname: ZarrVideoSource, start: int, end: int, n_workers: int = 12, chunk: int = 25,
                  block: Optional[int] = None):
     """
     z max projection of every volume, (n_t, y, x), same dtype as the video.
@@ -737,7 +740,7 @@ def _reference_chunk(args):
     return acc, wacc, win_max
 
 
-def build_registered_reference(video_fname: str, start: int, end: int, grid: TileGrid, shifts: np.ndarray,
+def build_registered_reference(video_fname: ZarrVideoSource, start: int, end: int, grid: TileGrid, shifts: np.ndarray,
                                use: np.ndarray, n_workers: int = 12, chunk: int = 50, window: int = 10):
     """
     Motion-corrected mean and max-of-window-means images in the reference frame (tile motion model): every tile of
@@ -1111,7 +1114,7 @@ def save_reference_labels(path: Path, labels: np.ndarray) -> None:
         partial.unlink(missing_ok=True)
 
 
-def run_reference_segmentation(video_fname: str, start: int, end: int, out_dir, n_total: Optional[int] = None,
+def run_reference_segmentation(video_fname: ZarrVideoSource, start: int, end: int, out_dir, n_total: Optional[int] = None,
                                stardist_model_name: str = 'students_and_lukas_3d_zarr', max_objects: int = 220,
                                window: int = 5, tile_size: int = 128, tile_stride: int = 64,
                                min_tile_quality: float = 0.7, min_mask_quality: float = 0.5, n_workers: int = 12,
@@ -1620,18 +1623,48 @@ def check_removed_params(params: dict):
             raise ValueError(f"{key} must be a YAML boolean (true or false), got {v!r}")
 
 
-def reference_preprocessed_paths(project_cfg):
-    """On-disk stores step 1 needs, including the other channel's alias on a single-channel project."""
+def _reference_preprocessed_filenames(project_cfg):
+    """Preserve the spelling of absolute paths used in existing run signatures."""
     prep = project_cfg.get_preprocessing_class()
     paths = {}
     for color in ('red', 'green'):
         fname = prep.get_path_to_preprocessed_data(red_not_green=color == 'red')
-        paths[color] = Path(project_cfg.project_dir) / fname if fname else None
+        if fname and not Path(fname).is_absolute():
+            fname = Path(project_cfg.project_dir) / fname
+        paths[color] = str(fname) if fname else None
     if project_cfg.is_single_channel:
         for color, other in [('red', 'green'), ('green', 'red')]:
-            if paths[color] is None or not paths[color].exists():
+            if paths[color] is None or not Path(paths[color]).exists():
                 paths[color] = paths[other]
     return paths
+
+
+def reference_preprocessed_paths(project_cfg):
+    """On-disk stores step 1 needs, including the other channel's alias on a single-channel project."""
+    names = _reference_preprocessed_filenames(project_cfg)
+    return {color: Path(name) if name else None for color, name in names.items()}
+
+
+def reference_video_inputs(segment_cfg, project_cfg):
+    """Select the reference signal while retaining the individual paths for channel-specific consumers."""
+    segment = segment_cfg.config.get('segmentation_params', {})
+    dataset = project_cfg.config.get('dataset_params', {})
+    flags = [('sum_red_and_green_channels', segment), ('segment_and_track_on_green_channel', dataset),
+             ('segment_on_green', segment), ('segment_on_green', dataset), ('single_channel', dataset)]
+    for key, section in flags:
+        if key in section and not isinstance(section[key], bool):
+            raise ValueError(f"{key} must be a YAML boolean (true or false)")
+    green = (dataset.get('segment_and_track_on_green_channel', False) or segment.get('segment_on_green', False)
+             or dataset.get('segment_on_green', False))
+    summed = segment.get('sum_red_and_green_channels', False)
+    if summed and green:
+        raise ValueError("Choose one reference channel mode: sum_red_and_green_channels conflicts with "
+                         "segment_and_track_on_green_channel / segment_on_green. Turn one off.")
+    paths = _reference_preprocessed_filenames(project_cfg)
+    if summed:
+        return 'red + green', SummedZarrVideos(paths['red'], paths['green']), paths
+    channel = 'green' if green else 'red'
+    return channel, paths[channel], paths
 
 
 def preflight_reference_segmentation(segment_cfg, project_cfg, debug=False):
@@ -1707,38 +1740,22 @@ def preflight_reference_segmentation(segment_cfg, project_cfg, debug=False):
                                                   or params.get('segment_carry_runs', 0)):
         raise ValueError("motion_model tiles requires anchor: start and segment_carry_runs: 0")
 
-    segment = segment_cfg.config['segmentation_params']
-    dataset = project_cfg.config['dataset_params']
-    flags = [('sum_red_and_green_channels', segment), ('segment_and_track_on_green_channel', dataset),
-             ('segment_on_green', segment), ('segment_on_green', dataset), ('single_channel', dataset)]
-    for key, section in flags:
-        if key in section and not isinstance(section[key], bool):
-            raise ValueError(f"{key} must be a YAML boolean (true or false)")
-    green = (dataset.get('segment_and_track_on_green_channel', False) or segment.get('segment_on_green', False)
-             or dataset.get('segment_on_green', False))
-    if segment.get('sum_red_and_green_channels', False):
-        if green:
-            raise ValueError("Choose one reference channel mode: sum_red_and_green_channels conflicts with "
-                             "segment_and_track_on_green_channel / segment_on_green. Turn one off.")
-        raise NotImplementedError("sum_red_and_green_channels is not supported for reference_propagation in this version")
-
-    channel = 'green' if green else 'red'
-    channels = {}
-    paths = reference_preprocessed_paths(project_cfg)
-    for color in ((channel,) if project_cfg.is_single_channel else ('red', 'green')):
-        path = paths[color]
-        if path is None or not path.exists():
-            raise FileNotFoundError(f"Missing preprocessed {color} channel ({path}); check "
+    channel, source, paths = reference_video_inputs(segment_cfg, project_cfg)
+    single = project_cfg.is_single_channel and not isinstance(source, SummedZarrVideos)
+    for color in ((channel,) if single else paths):
+        if paths[color] is None or not Path(paths[color]).exists():
+            raise FileNotFoundError(f"Missing preprocessed {color} channel ({paths[color]}); check "
                                     f"dat/preprocessing_config.yaml preprocessed_{color}_fname")
-        video = zarr_reader_folder_or_zipstore(path)
-        if len(video.shape) != 4 or min(video.shape) <= 0:
-            raise ValueError(f"{color} video must have nonempty (t, z, y, x) dimensions, got {video.shape}")
-        channels[color] = video
-    if len(channels) == 2 and channels['green'].shape != channels['red'].shape:
-        raise ValueError("Preprocessed red and green channel shapes differ: "
-                         f"{channels['red'].shape} vs {channels['green'].shape}. Check channel files.")
-    path, video = str(paths[channel]), channels[channel]
+    video = zarr_reader_folder_or_zipstore(source)
+    if len(video.shape) != 4 or min(video.shape) <= 0:
+        raise ValueError(f"{channel} video must have nonempty (t, z, y, x) dimensions, got {video.shape}")
+    if not project_cfg.is_single_channel and not isinstance(source, SummedZarrVideos):
+        other = zarr_reader_folder_or_zipstore(paths['red' if channel == 'green' else 'green'])
+        if other.shape != video.shape:
+            raise ValueError(f"Preprocessed red and green channel shapes differ: {video.shape} vs {other.shape}. "
+                             "Check channel files.")
     # Check both config locations: older preprocessing accessors can mask a deprecated nonzero start.
+    dataset = project_cfg.config['dataset_params']
     if project_cfg.start_volume != 0 or any(section.get('start_volume') not in (0, None)
                                             for section in (dataset, project_cfg.config.get('deprecated_dataset_params', {}))):
         raise ValueError("Set start_volume to 0 in project_config.yaml (dataset_params / deprecated_dataset_params). "
@@ -1774,7 +1791,7 @@ def preflight_reference_segmentation(segment_cfg, project_cfg, debug=False):
     # Floating point data have arbitrary units. Use a robust bright-to-background range from the sampled MIPs.
     # Integer input retains its historical one-count noise floor and its original run cache signature.
     unit = max(float(np.median(scales)) / 255, np.finfo(np.float32).tiny) if video.dtype.kind == 'f' else None
-    return params, path, count, unit
+    return params, source, count, unit
 
 
 def _optional_float(value) -> Optional[float]:
@@ -1859,6 +1876,9 @@ def segment_video_using_reference(preprocessing_cfg, segment_cfg, project_cfg, c
     `final_3d_tracks_df`, so that steps 2-3 can be skipped and step 4 run directly. In that case tracklets and
     tracklet matches are written as well (`write_reference_tracklets_using_config`), for the GUI and manual
     correction. Snakemake passes its declared tracking outputs in `outputs` to restrict these writes.
+
+    segmentation_params.sum_red_and_green_channels [False] uses the unscaled red + green sum for motion and
+    StarDist. Turn off green-only segmentation and tracking when selecting the sum.
 
     Optional settings in segment_config, under `reference_segmentation_params` (defaults in brackets). The defaults are
     the final pipeline (2026-12-06, all 561 and 488 / 505 recordings): flow motion model, middle-anchored runs of 150
@@ -1989,8 +2009,12 @@ def segment_video_using_reference(preprocessing_cfg, segment_cfg, project_cfg, c
                 incomplete.touch()
                 run_reference_segmentation(video_fname, 0, num_frames, out_dir, n_total=num_frames, **run_kw)
         # Metadata exactly as for the 3d segmentation (on the red channel)
-        red_fname = video_fname if project_cfg.is_single_channel else \
-            project_cfg.get_preprocessing_class().get_path_to_preprocessed_data(red_not_green=True)
+        if isinstance(video_fname, SummedZarrVideos):
+            red_fname = video_fname.red
+        elif project_cfg.is_single_channel:
+            red_fname = video_fname
+        else:
+            red_fname = project_cfg.get_preprocessing_class().get_path_to_preprocessed_data(red_not_green=True)
         red_data = zarr_reader_folder_or_zipstore(Path(project_cfg.project_dir) / red_fname)
         masks_zarr = zarr_reader_folder_or_zipstore(abs_mask_fname)
         calc_metadata_full_video(list(range(num_frames)), masks_zarr, red_data, metadata_fname, max_workers=min(4, cpus))

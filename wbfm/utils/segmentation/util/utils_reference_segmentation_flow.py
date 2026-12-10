@@ -34,7 +34,7 @@ from typing import Optional, Tuple
 import numpy as np
 from scipy import ndimage
 
-from wbfm.utils.external.utils_zarr import zarr_reader_folder_or_zipstore
+from wbfm.utils.external.utils_zarr import ZarrVideoSource, zarr_reader_folder_or_zipstore
 
 # Farneback parameters (cv2.calcOpticalFlowFarneback: pyr_scale, levels, winsize, iterations, poly_n, poly_sigma),
 # chosen on emccd worm1 / worm12 (2026-12-04): larger windows were worse in the deforming head
@@ -447,7 +447,7 @@ def _slab_chunk(args):
     return t0, np.stack(out)
 
 
-def slab_window_means(video_fname: str, start: int, end: int, window: int, slabs, offsets: Optional[np.ndarray] = None,
+def slab_window_means(video_fname: ZarrVideoSource, start: int, end: int, window: int, slabs, offsets: Optional[np.ndarray] = None,
                       n_workers: int = 12, chunk: Optional[int] = None) -> np.ndarray:
     """
     Window means (windows of `window` volumes from `start`) of the max projections of each slab of planes, with the
@@ -692,7 +692,7 @@ def _reference_chunk_flow(args):
     return acc, wacc, win_max, raw_acc, t1 - t0, mid_acc, n_mid
 
 
-def build_registered_reference_flow(video_fname: str, start: int, end: int, window_flows: np.ndarray,
+def build_registered_reference_flow(video_fname: ZarrVideoSource, start: int, end: int, window_flows: np.ndarray,
                                     window_starts: np.ndarray, window: int, offsets: np.ndarray, grid,
                                     use: np.ndarray, z_tile_shifts: Optional[np.ndarray] = None,
                                     n_workers: int = 12, chunk: int = 50, ref_window: int = 10, slabs=None,

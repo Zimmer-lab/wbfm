@@ -134,7 +134,9 @@ def test_no_reference_detections_keep_the_recording_timeline(tmp_path, monkeypat
     assert not np.asarray(zarr.open(str(out / 'propagated_masks.zarr'))).any()
 
 
-def test_project_diagnostics_use_manifest_runs_and_registration_channel(tmp_path, monkeypatch):
+@pytest.mark.parametrize('summed', [False, True])
+def test_project_diagnostics_use_manifest_runs_and_registration_channel(tmp_path, monkeypatch, summed):
+    from wbfm.utils.external.utils_zarr import SummedZarrVideos
     from wbfm.utils.segmentation.util import reference_segmentation_diagnostics as diag
     from wbfm.utils.projects import project_config_classes as pc
     out = tmp_path / 'reference_segmentation'
@@ -147,13 +149,17 @@ def test_project_diagnostics_use_manifest_runs_and_registration_channel(tmp_path
     np.savez(out / 'segments.npz', segment_masks=paths)
     segment = SimpleNamespace(config={'output_masks': 'masks', 'output_folder': '.'},
                               resolve_relative_path=lambda key, **kw: str(tmp_path / key))
-    cfg = SimpleNamespace(project_dir=tmp_path, config={'dataset_params': {'segment_and_track_on_green_channel': True}},
+    segment.config['segmentation_params'] = {'sum_red_and_green_channels': summed}
+    cfg = SimpleNamespace(project_dir=tmp_path, is_single_channel=False,
+                          config={'dataset_params': {'segment_and_track_on_green_channel': not summed}},
                           get_segmentation_config=lambda: segment,
                           get_preprocessing_class=lambda: SimpleNamespace(get_path_to_preprocessed_data=
                               lambda red_not_green: 'red' if red_not_green else 'green'))
     monkeypatch.setattr(pc, 'ModularProjectConfig', lambda _: cfg)
     def check(run, video, masks, **kw):
-        assert run.name.startswith('segment_') and str(video).endswith('green')
+        green = str(tmp_path / 'green')
+        expected = SummedZarrVideos(str(tmp_path / 'red'), green) if summed else green
+        assert run.name.startswith('segment_') and video == expected
         assert str(masks).endswith('masks_shared.zarr')
         return pd.DataFrame({'epoch': [0]})
     monkeypatch.setattr(diag, 'save_reference_diagnostics', check)

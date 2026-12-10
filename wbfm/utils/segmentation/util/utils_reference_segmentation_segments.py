@@ -45,6 +45,7 @@ of every mask), tracks_stitched.h5 (the final tracks).
 The "Why" notes cite experiment scripts as flow_tests/...: these are in the git history under
 experiments/immobilized_segmentation/ (commit ea3edca3, removed again in the next commit).
 """
+import os
 import logging
 import time
 from pathlib import Path
@@ -53,7 +54,9 @@ from typing import List, Optional, Tuple
 import numpy as np
 import pandas as pd
 
-from wbfm.utils.external.utils_zarr import resolve_zarr_path, zarr_reader_folder_or_zipstore, zip_raw_data_zarr
+from wbfm.utils.external.utils_zarr import (
+    SummedZarrVideos, ZarrVideoSource, resolve_zarr_path, zarr_reader_folder_or_zipstore, zip_raw_data_zarr,
+)
 from wbfm.utils.general.utils_filenames import atomic_output_path
 from wbfm.utils.segmentation.util.utils_reference_segmentation import (
     load_reference_labels, reference_labels_path, save_reference_labels, StageTimer,
@@ -966,11 +969,17 @@ def _video_fingerprint(video_fname: str) -> str:
     return digest.hexdigest()
 
 
-def run_provenance(video_fname: str, start: int, end: int, kwargs: dict) -> dict:
+def run_provenance(video_fname: ZarrVideoSource, start: int, end: int, kwargs: dict) -> dict:
     """What a segment run was made from: video, volume range, the run_reference_segmentation arguments (as text) and
     the code version (informational; not compared)."""
     params = {k: repr(v) for k, v in sorted(kwargs.items()) if k not in _PROVENANCE_IGNORED}
-    return dict(video=str(video_fname), video_fingerprint=_video_fingerprint(video_fname),
+    if isinstance(video_fname, SummedZarrVideos):
+        params['sum_red_and_green_channels'] = 'True'
+        video = [str(video_fname.red), str(video_fname.green)]
+        fingerprint = [_video_fingerprint(path) for path in video]
+    else:
+        video, fingerprint = str(video_fname), _video_fingerprint(video_fname)
+    return dict(video=video, video_fingerprint=fingerprint,
                 start=int(start), end=int(end), params=params, code=code_version())
 
 
@@ -1013,7 +1022,16 @@ def check_cached_run(seg_dir, prov: dict):
         if k in params and k not in prov['params'] and (same is None or params[k] == same):
             del params[k]
     old['params'] = params
-    diff = {k: (old.get(k), prov[k]) for k in ('video', 'start', 'end', 'params') if old.get(k) != prov[k]}
+    def _same(key):
+        a, b = old.get(key), prov[key]
+        if key == 'video':
+            # Equivalent spellings of a path (e.g. a trailing slash) are the same input; the fingerprint is checked above
+            norm = lambda v: ({k: norm(x) for k, x in v.items()} if isinstance(v, dict)
+                              else [norm(x) for x in v] if isinstance(v, (list, tuple))
+                              else os.path.normpath(v) if isinstance(v, str) else v)
+            a, b = norm(a), norm(b)
+        return a == b
+    diff = {k: (old.get(k), prov[k]) for k in ('video', 'start', 'end', 'params') if not _same(k)}
     if diff:
         if 'params' in diff:
             o, n = diff['params']
@@ -1099,7 +1117,7 @@ def plan_reference_runs(video_fname, start, end, out_dir, segment_volumes, overl
     return bounds, runs
 
 
-def run_reference_segmentation_in_segments(video_fname: str, start: int, end: int, out_dir, n_total: Optional[int] = None,
+def run_reference_segmentation_in_segments(video_fname: ZarrVideoSource, start: int, end: int, out_dir, n_total: Optional[int] = None,
                                            segment_volumes: int = 300, overlap: int = 10, min_iou: float = 0.3,
                                            masks_out_fname: Optional[str] = None,
                                            tracks_out_fname: Optional[str] = None, n_workers: Optional[int] = None,
@@ -1184,7 +1202,9 @@ def run_reference_segmentation_in_segments(video_fname: str, start: int, end: in
             jobs.append(dict(name=run, folder=str(d), provenance=prov, n_total=int(n_total), params=kwargs))
 
     if jobs:
-        video = zarr_reader_folder_or_zipstore(video_fname)
+        # Planning only needs the dimensions. A summed reference has the same shape as each channel.
+        shape_path = video_fname.red if isinstance(video_fname, SummedZarrVideos) else video_fname
+        video = zarr_reader_folder_or_zipstore(shape_path)
         shape = video.shape[1:]
         if hasattr(video.store, 'close'):
             video.store.close()

@@ -2,9 +2,11 @@ import logging
 import os
 import shutil
 import zipfile
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Union
 
+import numpy as np
 import zarr
 
 
@@ -108,8 +110,36 @@ def unzip_zarr(zip_fname, out_fname=None, verbose=1) -> str:
     return str(out_fname)
 
 
-def zarr_reader_folder_or_zipstore(fname: Union[str, Path], depth: int = 0):
-    """Enforces readonly access"""
+@dataclass(frozen=True)
+class SummedZarrVideos:
+    """The two preprocessed paths, which each worker opens locally when it needs the sum."""
+    red: str
+    green: str
+
+
+ZarrVideoSource = Union[str, Path, SummedZarrVideos]
+
+
+class _SummedZarrArray:
+    def __init__(self, source):
+        self.red = zarr_reader_folder_or_zipstore(source.red)
+        self.green = zarr_reader_folder_or_zipstore(source.green)
+        if self.red.shape != self.green.shape:
+            raise ValueError(f"Preprocessed red and green channel shapes differ: {self.red.shape} and {self.green.shape}")
+        self.shape = self.red.shape
+        dtype = np.result_type(self.red.dtype, self.green.dtype)
+        # Widen small integers so that bright voxels do not wrap around (uint16 + uint16 can exceed 65535)
+        self.dtype = np.promote_types(dtype, np.uint32 if dtype.kind == 'u' else np.int32) \
+            if dtype.kind in 'ui' and dtype.itemsize <= 2 else dtype
+
+    def __getitem__(self, index):
+        return np.add(self.red[index], self.green[index], dtype=self.dtype)
+
+
+def zarr_reader_folder_or_zipstore(fname: ZarrVideoSource, depth: int = 0):
+    """Open a read-only video, adding channels on demand for a summed source."""
+    if isinstance(fname, SummedZarrVideos):
+        return _SummedZarrArray(fname)
     fname = str(fname)
     try:
         if Path(fname).is_dir():

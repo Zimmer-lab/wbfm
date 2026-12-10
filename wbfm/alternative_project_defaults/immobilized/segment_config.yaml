@@ -10,6 +10,7 @@ segmentation_params:
   stardist_model_name: students_and_lukas_3d_zarr
   zero_out_borders: false
   full_erosion: false
+  # For reference propagation, use red + green for both motion and StarDist. Traces use each channel separately.
   sum_red_and_green_channels: false
 
 # Postprocessing (only for 2d segmentation type)

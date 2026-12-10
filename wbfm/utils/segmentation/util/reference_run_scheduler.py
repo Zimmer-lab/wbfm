@@ -55,7 +55,12 @@ def compute_run(job, logger):
 
     folder = Path(job['folder'])
     prov = job['provenance']
-    run_reference_segmentation(prov['video'], prov['start'], prov['end'], folder, n_total=job['n_total'],
+    # Run signatures store a single path or the ordered [red, green] pair, both JSON-native.
+    video = prov['video']
+    if isinstance(video, list):
+        from wbfm.utils.external.utils_zarr import SummedZarrVideos
+        video = SummedZarrVideos(*video)
+    run_reference_segmentation(video, prov['start'], prov['end'], folder, n_total=job['n_total'],
                                n_workers=job['workers'], masks_out_fname=False,
                                tracks_out_fname=str(folder / 'tracks.h5'), logger=logger, **job['params'])
     write_run_provenance(folder, prov)

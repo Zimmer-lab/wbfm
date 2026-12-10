@@ -54,7 +54,7 @@ def test_unknown_key_suggests_actual_spelling_and_lists_known_keys(inputs):
 
 
 @pytest.mark.parametrize('green_key,section', [('segment_and_track_on_green_channel', 'dataset_params'),
-                                               ('segment_on_green', 'segmentation_params')])
+                                               ('segment_on_green', 'segmentation_params'), ('segment_on_green', 'dataset_params')])
 def test_channel_selection_and_conflict(inputs, green_key, section):
     seg, project = inputs
     (project if section == 'dataset_params' else seg).config[section][green_key] = True
@@ -62,6 +62,19 @@ def test_channel_selection_and_conflict(inputs, green_key, section):
     seg.config['segmentation_params']['sum_red_and_green_channels'] = True
     with pytest.raises(ValueError, match='sum_red_and_green_channels conflicts'):
         ref.preflight_reference_segmentation(seg, project)
+
+
+def test_summed_preflight_uses_the_combined_float_scale(inputs):
+    seg, project = inputs
+    seg.config['segmentation_params']['sum_red_and_green_channels'] = True
+    red = np.arange(5 * 4 * 12 * 12, dtype=np.float32).reshape(5, 4, 12, 12)
+    zarr.save(str(project.project_dir / 'red.zarr'), red)
+    zarr.save(str(project.project_dir / 'green.zarr'), 2 * red)
+    _, _, _, scale = ref.preflight_reference_segmentation(seg, project)
+    mips = (3 * red).max(axis=1)
+    bright = np.percentile(mips, 99.9, axis=(1, 2))
+    background = np.median(mips, axis=(1, 2))
+    assert scale == pytest.approx(np.median(bright - background) / 255)
 
 
 def test_channel_metadata_and_single_channel(inputs):

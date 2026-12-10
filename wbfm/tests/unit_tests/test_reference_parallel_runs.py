@@ -57,7 +57,9 @@ def _assert_array_identical(actual, expected):
     assert actual.tobytes() == expected.tobytes()
 
 
-def test_spawned_first_passes_and_final_traces_match_serial(tmp_path, monkeypatch):
+@pytest.mark.parametrize('summed', [False, True], ids=['single-channel', 'summed'])
+def test_spawned_first_passes_and_final_traces_match_serial(tmp_path, monkeypatch, summed):
+    import zarr
     from wbfm.tests.fixtures.reference_detector import install_synthetic_detector
     from wbfm.tests.fixtures.synthetic_project import make_synthetic_project
     from wbfm.pipeline import traces
@@ -69,12 +71,17 @@ def test_spawned_first_passes_and_final_traces_match_serial(tmp_path, monkeypatc
     monkeypatch.setattr(traces, 'make_default_summary_plots_using_config', lambda _: None)
     roots = []
     for parallel in (1, 2):
-        sp = make_synthetic_project(tmp_path, project_name=f'project_{parallel}', single_channel=True, num_frames=24)
+        sp = make_synthetic_project(tmp_path, project_name=f'project_{parallel}', single_channel=not summed, num_frames=24)
+        if summed:
+            # Disjoint intensity ranges identify the video measured by each step-4 trace.
+            green = zarr.open(str(sp.project_dir / 'dat/green.zarr'), mode='r+')
+            green[:] += 200
         cfg = ModularProjectConfig(str(sp.project_config_fname))
         prep = cfg.get_preprocessing_config()
         prep.config['bounding_boxes_fname'] = None
         prep.update_self_on_disk()
         seg = cfg.get_segmentation_config()
+        seg.config['segmentation_params']['sum_red_and_green_channels'] = summed
         seg.config.update(segmentation_type='reference_propagation',
                           reference_segmentation_params=dict(segment_volumes=12, segment_overlap=4, n_workers=2,
                                                              tile_size=32, tile_stride=16, z_block=4,
@@ -86,6 +93,16 @@ def test_spawned_first_passes_and_final_traces_match_serial(tmp_path, monkeypatc
         ref.segment_video_using_reference(prep, seg, cfg)
         np.random.seed(123)
         traces.full_step_4_make_traces_from_config(cfg)
+        if summed:
+            for color in ('red', 'green'):
+                video = zarr_reader_folder_or_zipstore(sp.project_dir / 'dat' / f'{color}.zarr')[:]
+                raw = pd.read_hdf(sp.project_dir / '4-traces' / f'{color}_traces.h5')
+                mean = raw.xs('intensity_image', axis=1, level=1) / raw.xs('area', axis=1, level=1)
+                assert video.min() <= np.nanmin(mean) <= np.nanmax(mean) <= video.max()
+            refdir = sp.project_dir / '1-segmentation/reference_segmentation'
+            for folder in refdir.glob('segment_*'):
+                # The static background of each summed reference is about 75 + 275.
+                assert np.median(np.load(folder / 'ref_mean.npy')) == pytest.approx(350, abs=1)
         roots.append(sp.project_dir)
     a, b = roots
     files = [p.relative_to(a) for p in (a / '1-segmentation/reference_segmentation').rglob('*') if p.is_file()]
