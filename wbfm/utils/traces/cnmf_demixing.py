@@ -460,7 +460,7 @@ def registered_run_volumes(run_dir: Union[str, Path], video, z_interp: Optional[
         nz, ny, nx = vol.shape
         if grid is None:
             grid = F._grid((ny, nx))
-        f = F.volume_flow(flows, starts, window, i).astype(np.float32)
+        f = F.volume_flow(flows, starts, window, i, run_end - run_start).astype(np.float32)
         f = np.stack([np.stack([F.upsample_grid(c, step, (ny, nx)) for c in s]) for s in f.reshape(-1, 2, *f.shape[-2:])])
         f = F.plane_fields(f, slabs, nz) if slabs else f[0]
         f = f + offsets[i].astype(np.float32)[..., None, None]

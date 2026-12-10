@@ -59,7 +59,8 @@ from wbfm.utils.external.utils_zarr import (
 )
 from wbfm.utils.general.utils_filenames import atomic_output_path
 from wbfm.utils.segmentation.util.utils_reference_segmentation import (
-    load_reference_labels, reference_labels_path, save_reference_labels, StageTimer,
+    load_reference_labels, reference_labels_path, reference_stardist_kwargs, save_reference_labels, StageTimer,
+    window_centers,
 )
 
 
@@ -467,7 +468,7 @@ class RunFlow:
         self.window_flows = fl['window_flows']
         self.step = int(fl['step'])
         self.slabs = [tuple(int(v) for v in s) for s in fl['slabs']]
-        self.wc = fl['window_starts'] + (int(fl['window']) - 1) / 2
+        self.wc = window_centers(fl['window_starts'], int(fl['window']), self.end - self.start)
         self.nz = load_reference_labels(seg_dir / 'masks_ref').shape[0]
         self._fields = {}
 
@@ -684,7 +685,7 @@ def stardist_candidates(seg_dir, stardist_model_name: str = 'students_and_lukas_
             model = initialize_stardist_model(stardist_model_name, verbose=0)
         vol = np.load(seg_dir / 'ref_mean.npy')
         labels, det = model.predict_instances(normalize(vol, 1, 99.8, axis=(0, 1, 2)), prob_thresh=prob_thresh,
-                                              show_tile_progress=False)
+                                              show_tile_progress=False, **reference_stardist_kwargs(vol.shape[0]))
         labels = labels.astype(np.uint16)
         lab = np.unique(labels)
         lab = lab[lab > 0]

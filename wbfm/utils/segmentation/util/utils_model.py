@@ -173,7 +173,8 @@ def segment_with_stardist_2d(vol: np.ndarray,
     return segmented_masks
 
 
-def segment_with_stardist_3d(volume: np.array, model: stardist.models.StarDist3D, verbose: object = 0) -> np.ndarray:
+def segment_with_stardist_3d(volume: np.array, model: stardist.models.StarDist3D, verbose: object = 0,
+                             **instance_kwargs) -> np.ndarray:
     """
     Segments a 3D volume using stardists 3D-segmentation.
     For now, only one self-trained 3D model is available.
@@ -186,6 +187,8 @@ def segment_with_stardist_3d(volume: np.array, model: stardist.models.StarDist3D
         StarDist3D model to be used for segmentation; default = Charlies first trained 3D model
     verbose : int
         flag for print statements. Increasing by 1, increase depth by 1
+    **instance_kwargs
+        Forwarded to the model's predict_instances method.
 
     Returns
     -------
@@ -204,6 +207,6 @@ def segment_with_stardist_3d(volume: np.array, model: stardist.models.StarDist3D
     img = normalize(volume, 1, 99.8, axis=axis_norm)
 
     # run the prediction
-    labels, details = model.predict_instances(img, show_tile_progress=False)
+    labels, details = model.predict_instances(img, show_tile_progress=False, **instance_kwargs)
 
     return labels

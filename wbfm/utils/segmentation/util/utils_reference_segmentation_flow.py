@@ -35,6 +35,7 @@ import numpy as np
 from scipy import ndimage
 
 from wbfm.utils.external.utils_zarr import ZarrVideoSource, zarr_reader_folder_or_zipstore
+from wbfm.utils.segmentation.util.utils_reference_segmentation import window_centers
 
 # Farneback parameters (cv2.calcOpticalFlowFarneback: pyr_scale, levels, winsize, iterations, poly_n, poly_sigma),
 # chosen on emccd worm1 / worm12 (2026-12-04): larger windows were worse in the deforming head
@@ -276,10 +277,12 @@ def chained_window_flows(mips: np.ndarray, window: int = 5, sigma: float = 1.0, 
     return flows, starts
 
 
-def volume_flow(window_flows: np.ndarray, window_starts: np.ndarray, window: int, t: int) -> np.ndarray:
+def volume_flow(window_flows: np.ndarray, window_starts: np.ndarray, window: int, t: int,
+                n_t: Optional[int] = None) -> np.ndarray:
     """Field of volume t (relative to the window-flow frame, i.e. without its whole-field jump offset): linear
-    interpolation in time between the window centres (constant before the first / after the last centre)."""
-    wc = np.asarray(window_starts) + (window - 1) / 2
+    interpolation in time between the window centres (constant before the first / after the last centre).
+    Pass the run length n_t if the final window is shorter than window."""
+    wc = window_centers(window_starts, window, n_t)
     if t <= wc[0]:
         return window_flows[0]
     if t >= wc[-1]:
@@ -303,7 +306,7 @@ def tile_shifts_from_flow(window_flows: np.ndarray, window_starts: np.ndarray, w
     model and the diagnostics.
     """
     ws = np.stack([sample_flow(f, centers) for f in window_flows]).astype(np.float32)
-    wc = np.asarray(window_starts) + (window - 1) / 2
+    wc = window_centers(window_starts, window, n_t)
     tt = np.arange(n_t)
     vs = np.stack([np.stack([np.interp(tt, wc, ws[:, j, c]) for c in range(2)], -1) for j in range(len(centers))], 1)
     if offsets is not None:
@@ -350,13 +353,13 @@ def flow_volume_quality(mips: np.ndarray, window_flows: np.ndarray, window_start
                 del cache[s]
             for s in range(lo, hi):
                 if s not in cache:
-                    cache[s] = dog2d(warp2d(mips[s], volume_flow(window_flows, window_starts, 1, s), grid=g))
+                    cache[s] = dog2d(warp2d(mips[s], volume_flow(window_flows, window_starts, 1, s, n_t), grid=g))
             compare(t, np.mean([cache[s] for s in range(lo, hi)], axis=0), cache[t])
         return quality, resid
     for k, a in enumerate(window_starts):
         wm = dog2d(warp2d(mips[a:a + window].astype(np.float32).mean(0), window_flows[k], grid=g))
         for t in range(a, min(a + window, n_t)):
-            compare(t, wm, dog2d(warp2d(mips[t], volume_flow(window_flows, window_starts, window, t), grid=g)))
+            compare(t, wm, dog2d(warp2d(mips[t], volume_flow(window_flows, window_starts, window, t, n_t), grid=g)))
     return quality, resid
 
 
@@ -411,9 +414,9 @@ def estimate_flow_motion(mips: np.ndarray, grid, active: np.ndarray, window: int
     return ws, wq, starts, vs, vq, vr, offsets, mips_c, flows, nodes
 
 
-def _window_slice(window_starts, window: int, a: int, b: int) -> slice:
+def _window_slice(window_starts, window: int, a: int, b: int, n_t: Optional[int] = None) -> slice:
     """The windows needed to interpolate the flow of volumes a..b-1 (relative to the start of the run)."""
-    wc = np.asarray(window_starts) + (window - 1) / 2
+    wc = window_centers(window_starts, window, n_t)
     k0 = max(int(np.searchsorted(wc, a, side='right')) - 1, 0)
     k1 = min(int(np.searchsorted(wc, b - 1, side='left')) + 1, len(wc))
     return slice(k0, max(k1, k0 + 1))
@@ -613,10 +616,10 @@ def warp_volume(vol: np.ndarray, flow_yx: np.ndarray, z_field: Optional[np.ndarr
         return warped, valid
     valid = np.broadcast_to(valid, vol.shape).copy()
     warped = np.empty(vol.shape, np.float32)
+    if z_interp == 'nearest':
+        z_field = np.rint(z_field)  # round the displacement as in mask placement, independent of plane parity
     for z in range(nz):
         source_z = z + z_field
-        if z_interp == 'nearest':
-            source_z = np.rint(source_z)
         if z_edge == 'drop':
             valid[z] &= (source_z >= 0) & (source_z <= nz - 1)
         coords = [np.clip(source_z, 0, nz - 1), sy[z] if per_plane else sy, sx[z] if per_plane else sx]
@@ -644,7 +647,7 @@ def shift_volume_xy(vol: np.ndarray, offset) -> np.ndarray:
 
 def _reference_chunk_flow(args):
     from wbfm.utils.segmentation.util.utils_reference_segmentation import _read_volume, _tile_weight
-    (video_fname, t0, t1, start, window_flows, window_starts, window, offsets, z_tiles, centers, tiles, use,
+    (video_fname, t0, t1, start, n_t, window_flows, window_starts, window, offsets, z_tiles, centers, tiles, use,
      ref_window, slabs, mid, z_interp, z_edge) = args
     video = zarr_reader_folder_or_zipstore(video_fname)
     acc = wacc = win_acc = win_w = win_max = None
@@ -669,7 +672,7 @@ def _reference_chunk_flow(args):
             # anchor, would otherwise show as blur of the middle volumes that the reference does not have)
             mid_acc += shift_volume_xy(vol, offsets[i])
             n_mid += 1
-        f = volume_flow(window_flows, window_starts, window, t - start).astype(np.float32)
+        f = volume_flow(window_flows, window_starts, window, t - start, n_t).astype(np.float32)
         if slabs is not None:
             f = plane_fields(f, slabs, vol.shape[0])
         f = f + offsets[i][:, None, None]
@@ -716,8 +719,8 @@ def build_registered_reference_flow(video_fname: ZarrVideoSource, start: int, en
     args = []
     for a in range(start, end, chunk):
         b = min(a + chunk, end)
-        ws = _window_slice(window_starts, window, a - start, b - start)   # only the windows this chunk needs
-        args.append((video_fname, a, b, start, window_flows[ws], np.asarray(window_starts)[ws], window,
+        ws = _window_slice(window_starts, window, a - start, b - start, end - start)
+        args.append((video_fname, a, b, start, end - start, window_flows[ws], np.asarray(window_starts)[ws], window,
                      offsets[sl(a)], None if z_tile_shifts is None else z_tile_shifts[sl(a)], centers, tiles,
                      use[sl(a)], ref_window, slabs, mid, z_interp, z_edge))
     acc = wacc = wmax = raw = midm = None
@@ -781,7 +784,7 @@ def mask_shifts_from_flow(mips: np.ndarray, window_starts: np.ndarray, window: i
                     off, q = np.zeros(2), np.nan
             else:
                 off = np.zeros(2)
-                q = _ncc(templates[m], d[y0:y1, x0:x1], np.ones((y1 - y0, x1 - x0), dtype=bool))
+                q = _ncc(templates[m], d[y0:y1, x0:x1])  # the complete patch is inside both images
             shifts[k, m] = base[m] + off
             quality[k, m] = q
     return shifts, quality

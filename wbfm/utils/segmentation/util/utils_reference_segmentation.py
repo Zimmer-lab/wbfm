@@ -162,10 +162,11 @@ def extract_shifted(vol: np.ndarray, tile, shift_zyx) -> Tuple[np.ndarray, np.nd
     return out, valid
 
 
-def _ncc(a, b, valid):
-    a, b = a[valid], b[valid]
-    if a.size < 100:
-        return np.nan
+def _ncc(a, b, valid=None):
+    if valid is not None:
+        a, b = a[valid], b[valid]
+        if a.size < 100:
+            return np.nan
     a = a - a.mean()
     b = b - b.mean()
     den = np.sqrt((a * a).sum() * (b * b).sum())
@@ -448,6 +449,15 @@ def track_tiles(mips: np.ndarray, grid: TileGrid, active: np.ndarray, window: in
     return shifts, quality, starts
 
 
+def window_centers(starts, window: int, n_t: Optional[int]) -> np.ndarray:
+    """Midpoints of the included volumes. A run can end partway through its last window."""
+    starts = np.asarray(starts)
+    ends = starts + window
+    if n_t is not None:
+        ends = np.minimum(ends, n_t)
+    return (starts + ends - 1) / 2
+
+
 def refine_per_volume(mips: np.ndarray, grid: TileGrid, active: np.ndarray, window_shifts: np.ndarray,
                       window_starts: np.ndarray, window: int = 5, max_residual: float = 12.0, upsample: int = 2):
     """
@@ -459,7 +469,7 @@ def refine_per_volume(mips: np.ndarray, grid: TileGrid, active: np.ndarray, wind
     """
     tiles = grid.tiles
     n_t = mips.shape[0]
-    centers_t = window_starts + (window - 1) / 2
+    centers_t = window_centers(window_starts, window, n_t)
     shifts = np.full((n_t, len(tiles), 2), np.nan, dtype=np.float32)
     quality = np.full((n_t, len(tiles)), np.nan, dtype=np.float32)
     resid = np.full((n_t, len(tiles), 2), np.nan, dtype=np.float32)
@@ -533,11 +543,12 @@ def profile_z_correlations(template: np.ndarray, profiles: np.ndarray, max_shift
     integers = np.rint(cand)
     cand = np.where(np.isclose(cand, integers, rtol=0, atol=1e-12), integers, cand)
     corr = np.full(profiles.shape[:-1] + (len(cand),), np.nan)
-    tmpl = np.broadcast_to(template, profiles.shape)
+    tmpl = np.broadcast_to(np.asarray(template, dtype=np.float64), profiles.shape)
     for k, s in enumerate(cand):
         src = zs + s
         g = (src >= 0) & (src <= nz - 1)
-        if g.sum() < min_overlap * nz:
+        # Two nonconstant pairs always give an absolute Pearson correlation of one.
+        if g.sum() < max(3, min_overlap * nz):
             continue
         i0 = np.clip(np.floor(src[g]).astype(int), 0, nz - 2)
         f = src[g] - i0
@@ -548,7 +559,7 @@ def profile_z_correlations(template: np.ndarray, profiles: np.ndarray, max_shift
         with np.errstate(invalid='ignore', divide='ignore'):
             corr[..., k] = (a * p).sum(-1) / np.sqrt((a * a).sum(-1) * (p * p).sum(-1))
     corr[~np.isfinite(corr)] = np.nan
-    return cand, corr
+    return cand, np.clip(corr, -1, 1)
 
 
 def profile_z_shift(template: np.ndarray, profiles: np.ndarray, max_shift: float = 4.0, step: float = 0.1,
@@ -560,11 +571,11 @@ def profile_z_shift(template: np.ndarray, profiles: np.ndarray, max_shift: float
     template: (..., nz) broadcastable against profiles (..., nz). Returns (shift, correlation), both profiles.shape[:-1].
     """
     cand, corr = profile_z_correlations(template, profiles, max_shift=max_shift, step=step, min_overlap=min_overlap)
-    has = ~np.all(np.isnan(corr), axis=-1)
-    k = np.argmax(np.where(np.isnan(corr), -np.inf, corr), axis=-1)
-    best_s = np.where(has, cand[k], np.nan)
-    best_c = np.where(has, np.take_along_axis(np.nan_to_num(corr, nan=-np.inf), k[..., None], -1)[..., 0], np.nan)
-    return best_s, best_c
+    order = np.argsort(np.abs(cand), kind='stable')  # prefer the smallest displacement on ties
+    scores = np.where(np.isnan(corr), -np.inf, corr)
+    k = order[np.argmax(scores[..., order], axis=-1)]
+    best_c = np.take_along_axis(corr, k[..., None], -1)[..., 0]
+    return np.where(np.isnan(best_c), np.nan, cand[k]), best_c
 
 
 def continuous_shift_path(corr: np.ndarray, cand: np.ndarray, jump_penalty: float) -> np.ndarray:
@@ -582,7 +593,10 @@ def continuous_shift_path(corr: np.ndarray, cand: np.ndarray, jump_penalty: floa
     information (0 for all candidates). Returns the shift per window (n_w,).
     """
     n_w, n_c = corr.shape
-    score = np.where(np.isnan(corr), -1.0, corr)
+    # Put small displacements first so argmax prefers them when paths tie.
+    order = np.argsort(np.abs(cand), kind='stable')
+    cand, corr = cand[order], corr[:, order]
+    score = np.where(np.isnan(corr), -np.inf, corr)
     score[np.all(np.isnan(corr), axis=1)] = 0.0
     trans = jump_penalty * np.abs(cand[:, None] - cand[None, :])        # (from, to)
     acc = score[0].copy()
@@ -665,7 +679,7 @@ def z_shifts_per_volume(z_window_shifts: np.ndarray, z_window_quality: np.ndarra
     quality is at least this and whose shift is inside the search range (|dz| < max_shift) are interpolated.
     With return_support, also return a boolean array (n_t, n_tiles): whether the nearest measured window of each
     active tile passes that test (all True with min_quality None)."""
-    wc = (window_starts + np.minimum(window_starts + window, n_t) - 1) / 2
+    wc = window_centers(window_starts, window, n_t)
     tt = np.arange(n_t)
     if min_quality is None:
         passes = np.isfinite(z_window_shifts)
@@ -1114,6 +1128,13 @@ def save_reference_labels(path: Path, labels: np.ndarray) -> None:
         partial.unlink(missing_ok=True)
 
 
+def reference_stardist_kwargs(nz: int) -> dict:
+    # StarDist's two-plane border would exclude every candidate in a one- or two-plane reference.
+    if nz < 3:
+        return {'predict_kwargs': {'b': ((0, 0), (2, 2), (2, 2))}}
+    return {}
+
+
 def run_reference_segmentation(video_fname: ZarrVideoSource, start: int, end: int, out_dir, n_total: Optional[int] = None,
                                stardist_model_name: str = 'students_and_lukas_3d_zarr', max_objects: int = 220,
                                window: int = 5, tile_size: int = 128, tile_stride: int = 64,
@@ -1323,7 +1344,7 @@ def run_reference_segmentation(video_fname: ZarrVideoSource, start: int, end: in
     detections_before_cap = 0
     if has_reference:
         model = initialize_stardist_model(stardist_model_name, verbose=0)
-        masks = segment_with_stardist_3d(ref_mean, model).astype(np.uint16)
+        masks = segment_with_stardist_3d(ref_mean, model, **reference_stardist_kwargs(nz)).astype(np.uint16)
         detections_before_cap = np.count_nonzero(np.bincount(masks.ravel())[1:])
         masks = perform_post_processing_3d(masks, ref_mean, to_remove_dim_slices=True, max_number_of_objects=max_objects)
     else:
@@ -1345,7 +1366,7 @@ def run_reference_segmentation(video_fname: ZarrVideoSource, start: int, end: in
         del wflows, sflows
     else:
         mws, mwq = mask_shifts_per_window(mips_c, starts, window, ref_mean.max(0), cents, ws, grid.centers, active)
-    wc = starts + (window - 1) / 2
+    wc = window_centers(starts, window, n_t)
     tt = np.arange(n_t)
     shifts = np.empty((n_t, len(labels), 2), dtype=float)
     for m in range(len(labels)):

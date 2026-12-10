@@ -55,6 +55,10 @@ In `1-segmentation/segment_config.yaml`, `segmentation_type: reference_propagati
 | `segment_carry_runs` | **0**. Try **2** to bridge intermittent detections. Check the recovered identities. If masks are actually carried, step 4 automatically uses rounded per-volume measurements with crossfading. |
 | `segment_shared_centre` / `segment_shared_centre_tol` | **chain_tight / 0.75**. Chain placement from the previous run while the shared centroid stays within 0.75 z planes of the local detection. Otherwise recenter on the local mask. Inspect axial jumps at run switches. Changing the centre can reuse first-pass motion and detections. |
 
+With one or two z planes, Step 1 tracks XY motion and lets StarDist detect neurons on either axial edge. Axial motion estimation needs at least three overlapping planes, so a three-plane recording keeps its original plane positions. With `flow_z_interp: nearest`, registration and mask placement round the axial displacement the same way (for example, +0.5 rounds to 0 and +1.5 to +2).
+
+With fixed motion windows (`flow_adaptive_step: null`), Step 1 assigns each measured displacement to the midpoint of the frames in that window. A final window containing a single frame applies its full measured displacement there. With the default `flow_mask_search: 0`, a complete 8 × 8 matching patch can pass the mask-quality gate when it has intensity variation. First-pass runs computed before this change are reused from their cache; to recompute one, archive its `segment_*/` directory before rerunning step 1.
+
 ## Launch and monitor
 
 From the project-local workflow, dry-run first, then choose one launch command. The default identity tracks let the `traces` target skip steps 2 and 3 and behavior. An older project's Snakefile may need refreshing. Preserve its site-specific cluster settings. [Updating an existing project](updating_existing_projects.md)

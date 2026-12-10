@@ -283,25 +283,38 @@ def test_unsupported_axial_window_does_not_blur_reference(tmp_path, monkeypatch)
                                      n_workers=1, min_tile_quality=0., **gate)
 
 
-@pytest.mark.parametrize('nz', [1, 2])
+@pytest.mark.parametrize('nz', [1, 2, 3])
 def test_shallow_fields_keep_observable_xy_motion(tmp_path, monkeypatch, nz):
     import zarr
-    from wbfm.utils.segmentation.util import utils_model, utils_pipeline
+    from stardist.models import Config3D, StarDist3D
+    from wbfm.utils.segmentation.util import utils_pipeline
+    from wbfm.utils.segmentation.util.utils_reference_segmentation_segments import stardist_candidates
+
+    def network_scores(batch, **kwargs):
+        prob = np.zeros_like(batch)
+        prob[0, nz - 1, 18, 19, 0] = .99
+        prob[0, nz - 1, 1, 31, 0] = .99  # the lateral border exclusion still applies
+        if nz == 3:
+            prob[0, 0, 31, 24, 0] = .99  # the normal axial margin applies here
+        return prob, np.full(batch.shape[:-1] + (config.n_rays,), 2., np.float32)
+
+    config = Config3D(grid=(1, 1, 1), unet_n_depth=3)
+    monkeypatch.setattr(StarDist3D, '_build', lambda self: SimpleNamespace(predict=network_scores))
+    model = StarDist3D(config, basedir=None)
     monkeypatch.setattr(R, 'process_pool', lambda *args, **kw: ThreadPoolExecutor(1))
-    monkeypatch.setattr(utils_pipeline, 'initialize_stardist_model', lambda *args, **kwargs: None)
+    monkeypatch.setattr(utils_pipeline, 'initialize_stardist_model', lambda *args, **kwargs: model)
     vol = np.zeros((nz, 64, 64), np.float32)
     for y, x in [(18, 19), (25, 30), (22, 38), (31, 24)]:
-        vol[0, y, x] = 4000
+        vol[-1, y, x] = 4000
     vol = ndimage.gaussian_filter(vol, (.5, 1, 1))
-    masks = np.zeros(vol.shape, np.uint16)
-    masks[0, 17:20, 18:21] = 1
-    monkeypatch.setattr(utils_model, 'segment_with_stardist_3d', lambda *args: masks.copy())
     video, out = str(tmp_path / 'video.zarr'), tmp_path / 'run'
     zarr.save(video, np.stack([vol] * 5))
     R.run_reference_segmentation(video, 0, 5, out, motion_model='flow', flow_slabs=0, n_workers=1)
     shifts = np.load(out / 'mask_shifts.npz')
     assert shifts['ok'].all() and shifts['ok'].shape == (5, 1)
     assert (shifts['shifts_z'] == 0).all()
+    assert R.load_reference_labels(out / 'masks_ref')[nz - 1, 18, 19] == 1
+    np.testing.assert_allclose(stardist_candidates(out, model=model)['prob'], [.99])
 
 
 def test_dense_cropped_somata_yield_a_nonempty_reference(tmp_path, monkeypatch):
