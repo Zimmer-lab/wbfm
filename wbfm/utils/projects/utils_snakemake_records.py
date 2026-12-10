@@ -165,10 +165,11 @@ def copy_snakemake_output_record(project_dir: str, mask_dir: str, dryrun: bool =
     return created
 
 
-def _check_snakemake_records(project_dir: str, mask_dir: str) -> None:
+def _check_snakemake_records(project_dir: str, mask_dir: str, inputs_only: bool = False) -> None:
     """Raises before anything is changed if the records can't be read, or the needed ones can't be written"""
-    to_write = update_snakemake_input_records(project_dir, mask_dir, dryrun=True) + \
-        copy_snakemake_output_record(project_dir, mask_dir, dryrun=True)
+    to_write = update_snakemake_input_records(project_dir, mask_dir, dryrun=True)
+    if not inputs_only:
+        to_write.extend(copy_snakemake_output_record(project_dir, mask_dir, dryrun=True))
     for record_fname in to_write:
         # The first existing folder (new records may need new subfolders)
         folder = os.path.dirname(record_fname)

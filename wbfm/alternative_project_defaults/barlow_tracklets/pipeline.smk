@@ -15,7 +15,7 @@ configfile: "snakemake_config.yaml"
 # Determine the project folder (the parent of the folder containing the Snakefile)
 # NOTE: this is an undocumented feature, and may not work for other versions (this is 7.32)
 project_dir = os.path.dirname(snakemake.workflow.workflow.basedir)
-logging.info("Detected project folder: ", project_dir)
+logging.info("Detected project folder: %s", project_dir)
 project_cfg_fname = os.path.join(project_dir,"project_config.yaml")
 
 if not snakemake.__version__.startswith("7.32"):

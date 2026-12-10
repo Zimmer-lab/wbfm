@@ -7,6 +7,7 @@ already existing projects. These checks instead live in the installed wbfm code,
 imports and runs while snakemake parses it.
 """
 import os
+import shlex
 import sys
 from typing import List, Optional, Tuple
 
@@ -32,19 +33,17 @@ def _fixed_mask_paths(project_dir: str) -> Tuple[str, str]:
             os.path.join(project_dir, '1-segmentation', 'metadata.pickle'))
 
 
-def _project_mask_paths(project_dir: str, owned_only=False) -> Optional[Tuple[str, str]]:
-    """Folder and metadata used by a configurable snakefile, including pre-ZIP projects."""
+def _project_mask_paths(project_dir: str) -> Tuple[str, str, bool]:
+    """Configured mask folder, metadata and whether step 1 may write them."""
     from wbfm.utils.projects.project_config_classes import ModularProjectConfig
     config_file = os.path.join(project_dir, 'project_config.yaml')
     cfg = ModularProjectConfig(config_file) if os.path.isfile(config_file) else None
     if cfg is not None and (cfg.config.get('subfolder_configs') or {}).get('segmentation'):
         segment = cfg.get_segmentation_config()
-        if owned_only and not owns_segmentation_outputs(project_dir, segment):
-            return None
         folder, _, metadata = segmentation_output_paths(segment)
-        return folder, metadata
+        return folder, metadata, owns_segmentation_outputs(project_dir, segment)
     # Older project configs do not always specify the segmentation subconfig.
-    return _fixed_mask_paths(project_dir)
+    return (*_fixed_mask_paths(project_dir), True)
 
 
 def get_raw_masks_folders_expected_by_snakefile(snakefile: str, snakemake_config: Optional[dict] = None) -> List[str]:
@@ -61,7 +60,7 @@ def get_raw_masks_folders_expected_by_snakefile(snakefile: str, snakemake_config
         expected_folders.append(_RAW_MASKS_FOLDER_IN_SNAKEFILE)
     if 'masks=directory(mask_output)' in content:
         project_dir = os.path.dirname(os.path.dirname(os.path.abspath(snakefile)))
-        folder, _ = _project_mask_paths(project_dir)
+        folder, _, _ = _project_mask_paths(project_dir)
         expected_folders.append(os.path.relpath(folder, project_dir))
     if _RAW_MASKS_KEY_IN_SNAKEMAKE_CONFIG in content:
         if snakemake_config is None:
@@ -90,32 +89,42 @@ def get_unfinished_zip_conversion(project_dir: str, alternative_pipeline: Option
     re-run. This is the case for a finished but unzipped segmentation, and for a zip whose records were not updated
     (e.g. zipped via another project that uses this segmentation, or an interrupted conversion)
     """
-    from wbfm.utils.projects.utils_snakemake_records import segmentation_records_need_zip_conversion
-    fixed_outputs = alternative_pipeline in ('barlow_tracklets', 'non_equidistant_kymograph')
-    paths = _project_mask_paths(project_dir, owned_only=alternative_pipeline is None or fixed_outputs)
-    if paths is None:
-        if not fixed_outputs:
-            return None
-        # These Snakefiles still declare local outputs when the config selects borrowed masks.
-        paths = _fixed_mask_paths(project_dir)
-    raw_masks_folder, metadata_fname = paths
-    raw_masks_zip = raw_masks_folder + '.zip'
-    if not os.path.exists(raw_masks_zip):
-        if os.path.isdir(raw_masks_folder) and os.path.isfile(metadata_fname):
-            return f"found an unzipped segmentation: {raw_masks_folder}"
-        # Not finished; segmentation is re-run anyway
-        return None
-    try:
-        if segmentation_records_need_zip_conversion(str(project_dir), raw_masks_folder):
-            return f"snakemake's records were not updated for {raw_masks_zip}"
-    except OSError as e:
-        return f"could not check snakemake's records ({e})"
+    from wbfm.utils.projects.utils_snakemake_records import (
+        segmentation_records_need_zip_conversion, update_snakemake_input_records)
+    folder, metadata, owned = _project_mask_paths(project_dir)
+    uses_fixed_outputs = alternative_pipeline in ('barlow_tracklets', 'non_equidistant_kymograph')
+    # A custom alternative may declare the configured masks as outputs even when they are borrowed.
+    is_output = owned or (alternative_pipeline is not None and not uses_fixed_outputs)
+    stores = [(folder, metadata, is_output, False)]
+    fixed = _fixed_mask_paths(project_dir)
+    if uses_fixed_outputs and (fixed != (folder, metadata) or not owned):
+        # The alternative rules remove their fixed outputs before step 1 reads its configured outputs.
+        stores.insert(0, (*fixed, True, True))
+    for mask_dir, metadata_fname, is_output, fixed_outputs in stores:
+        mask_zip = mask_dir + '.zip'
+        if os.path.isfile(mask_zip):
+            try:
+                if is_output:
+                    stale = segmentation_records_need_zip_conversion(project_dir, mask_dir)
+                else:
+                    # Only the downstream input records belong to the borrower.
+                    stale = update_snakemake_input_records(project_dir, mask_dir, dryrun=True)
+            except OSError as e:
+                return f"could not check snakemake's records for {mask_zip} ({e})"
+            if not stale:
+                continue
+            reason = f"snakemake's records were not updated for {mask_zip}"
+        elif is_output and os.path.isdir(mask_dir) and os.path.isfile(metadata_fname):
+            reason = f"the refreshed workflow could delete the unzipped segmentation at {mask_dir}"
+        else:
+            continue
+        return f"{reason}. {how_to_zip_segmentation(project_dir, fixed_outputs)}"
     return None
 
 
-def how_to_zip_segmentation(project_dir: str) -> str:
-    return (f"Convert its segmentation first (this zips it if needed, and updates snakemake's records so that nothing "
-            f"is re-run), using: python -m {_ZIP_SCRIPT_MODULE} --target '{project_dir}'")
+def how_to_zip_segmentation(project_dir: str, fixed_outputs: bool = False) -> str:
+    flag = ' --fixed-outputs' if fixed_outputs else ''
+    return f"Finish the migration using: python -m {_ZIP_SCRIPT_MODULE} --target {shlex.quote(str(project_dir))}{flag}"
 
 
 def _how_to_refresh_snakefile(project_dir: str, snakefile: str) -> str:
@@ -126,8 +135,9 @@ def _how_to_refresh_snakefile(project_dir: str, snakefile: str) -> str:
     except OSError:
         is_barlow_tracklets = False
     refresh = _how_to_refresh_snakefile_only(project_dir, is_barlow_tracklets)
-    if get_unfinished_zip_conversion(project_dir, 'barlow_tracklets' if is_barlow_tracklets else None) is not None:
-        return f"{how_to_zip_segmentation(project_dir)}. Then: {refresh}"
+    reason = get_unfinished_zip_conversion(project_dir, 'barlow_tracklets' if is_barlow_tracklets else None)
+    if reason is not None:
+        return f"{reason}. Then: {refresh}"
     return refresh
 
 
@@ -262,7 +272,7 @@ def check_running_snakefile_is_compatible(project_dir_being_loaded: Optional[str
     # Any run of an old snakefile may delete the segmentation: snakemake re-runs segmentation (deleting its outputs) not
     # only when asked to, but also e.g. after project_config.yaml was changed. Segmentation then refuses to run
     raw_masks_folder = os.path.join(project_dir, expected_folders[0])
-    _, metadata_fname = _project_mask_paths(project_dir)
+    _, metadata_fname, _ = _project_mask_paths(project_dir)
     if os.path.isfile(raw_masks_folder + '.zip'):
         status = f"the segmentation was zipped to {raw_masks_folder}.zip"
     elif not os.path.isdir(raw_masks_folder):

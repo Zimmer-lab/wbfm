@@ -57,7 +57,7 @@ In `1-segmentation/segment_config.yaml`, `segmentation_type: reference_propagati
 
 ## Launch and monitor
 
-From the project-local workflow, dry-run first, then choose one launch command. The default identity tracks let the `traces` target skip steps 2 and 3 and behavior. An older project's Snakefile may need refreshing. The default workflow can be refreshed with finished, unzipped masks borrowed from another project. Preserve its site-specific cluster settings. [Updating an existing project](updating_existing_projects.md)
+From the project-local workflow, dry-run first, then choose one launch command. The default identity tracks let the `traces` target skip steps 2 and 3 and behavior. An older project's Snakefile may need refreshing. The default workflow accepts finished, unzipped masks borrowed from another project. If the owner has since zipped them and the borrower’s input records still name the directory, refresh stops and gives a migration command. Run it on the borrower, then retry the refresh. For alternative workflows with fixed local mask outputs, follow the command for the store named in the message. [Updating an existing project](updating_existing_projects.md)
 
 ```bash
 cd "$project/snakemake"
@@ -67,7 +67,7 @@ bash RUNME.sh -c -s traces    # local
 bash RUNME.sh -s traces       # SLURM
 ```
 
-Auto scheduling budgets up to four workers per simultaneous run. It uses CPU affinity, the workflow's thread allocation, `SLURM_CPUS_PER_TASK` and an explicitly configured `n_workers` as CPU ceilings. It fits the largest uncached run into 85% of available memory, accounting for host, cgroup and SLURM memory limits. The estimate includes the model, worker volumes and adaptive slab flow fields. Both segmentation rules request 40 threads. The standard, long-video and short-video SLURM profiles allocate 40 CPUs and 256 GiB for 36 hours, 60 hours and 1 hour, respectively. An explicit run count overrides the automatic memory limit. Check the estimated GiB and chosen concurrency in the project log.
+Auto scheduling budgets up to four workers per simultaneous run. It uses CPU affinity, the workflow's thread allocation, `SLURM_CPUS_PER_TASK` and an explicitly configured `n_workers` as CPU ceilings. It fits the largest uncached run into 85% of available memory, accounting for host, cgroup and SLURM memory limits. The estimate includes the model, worker volumes and adaptive slab flow fields. Both segmentation rules request 40 threads. The standard, long-video and short-video SLURM profiles allocate 40 CPUs and 256 GiB for 36 hours, 60 hours and 1 hour, respectively. When refreshing an older profile, a missing `alt_segmentation` entry inherits the project’s `segmentation` settings. An explicit run count overrides the automatic memory limit. Check the estimated GiB and chosen concurrency in the project log.
 
 On the short test recording (22 × 650 × 900 voxels, six slabs), three simultaneous first passes used 5.1–5.4 GiB each at peak, sampled as the summed resident size of a run process and its workers. The estimate was 9.7 GiB for the longest 40-volume run. At 300 volumes, one float16 flow field takes 3.92 GiB (300 × 6 slabs × 2 components × 650 × 900 × 2 bytes). The four-worker estimate is 23.3 GiB per run including temporaries, model and worker volumes.
 
@@ -124,11 +124,13 @@ Open the trace explorer from the checkout. Select the raw mask at the suspect sw
 ```bash
 cd "$repo"
 python wbfm/gui/trace_explorer.py -p "$cfg" --load_tracklets --force_tracklets_to_be_sparse
-# After saving tracklet corrections, rebuild final tracks and run step 4 through the project workflow
+# After saving tracklet corrections, rebuild final tracks and extract traces directly
 python wbfm/scripts/postprocessing/3b+update_after_manual_annotation.py with project_path="$cfg"
 # After changing only trace settings, with the intended final tracks already selected
 python wbfm/scripts/4-make_final_traces.py with project_path="$cfg"
 ```
+
+After successful extraction, 3b checks that the project’s extraction rule declares the selected tracks and the four published trace files. It then uses Snakemake touch mode to record the run. If the workflow is locked or its rule is incompatible, 3b keeps the curated traces and warns that the next workflow run may repeat step 4. Check with `bash RUNME.sh -n -s traces` from the project’s `snakemake/` folder. With `DEBUG=True`, 3b saves the first two volumes’ matches beside the configured matches file (normally `4-traces/all_matches.debug.pickle`) and keeps the published tracks and traces.
 
 After refreshing a finished project, use this dry-run to ignore changes to rule code and input filenames when deciding which jobs to rerun. Use the same option on the actual run if those changes are expected. Skipped jobs keep their original Snakemake records.
 

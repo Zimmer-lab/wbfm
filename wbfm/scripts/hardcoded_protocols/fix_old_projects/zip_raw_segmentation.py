@@ -10,11 +10,14 @@ instead of very many. For each project:
      snakemake's records (snakemake/.snakemake/metadata): the folder is replaced by the zip in the input files of the
      later steps, and the record of segmentation is copied from the folder to the zip
   5. deletes the folder
+With --fixed-outputs, convert the local 1-segmentation/masks.zarr used by the alternative Snakefiles even if the
+project selects another store. That selection is preserved. For an already zipped borrowed store, only the borrowing
+project's Snakemake input records are updated.
 If the folder was already zipped but the config still points to the folder, only the config is updated. If this
 crashed partway through, running it again finishes the conversion.
 
 Projects that are already zipped, or that have no finished segmentation (no metadata), are skipped. Projects whose
-masks are outside the project folder (e.g. a copied project pointing to the original's masks) are skipped and reported,
+unzipped masks are outside the project folder (e.g. a copied project pointing to the original's masks) are skipped,
 because zipping them would break the project that owns them; copies outside of --target are not detected.
 A segmentation config that points to another project (remote segmentation) is converted by whichever project that
 uses it is processed first; this also changes the other project, even if it is outside of --target. Snakemake's
@@ -46,13 +49,16 @@ import re
 import shutil
 from typing import List, Optional
 
-from wbfm.utils.external.utils_zarr import get_zipped_zarr_path, get_unzipped_zarr_path, is_zarr_folder
+from wbfm.utils.external.utils_zarr import (get_zipped_zarr_path, get_unzipped_zarr_path, is_zarr_folder,
+                                           zip_raw_data_zarr)
 from wbfm.utils.general.utils_filenames import is_absolute_in_any_os
 from wbfm.utils.projects.project_config_classes import ModularProjectConfig
 from wbfm.utils.projects.utils_project import iter_project_configs
+from wbfm.utils.projects.utils_snakemake_compatibility import _fixed_mask_paths
 from wbfm.utils.projects.utils_snakemake_records import _get_snakemake_mtime, _set_mtime, _get_record_fname, \
     update_snakemake_input_records, copy_snakemake_output_record, _check_snakemake_records, \
-    _get_snakemake_lock_files
+    _get_snakemake_lock_files, _is_same_path
+from wbfm.utils.segmentation.util.utils_paths import project_owns_path
 from wbfm.utils.segmentation.util.utils_pipeline import zip_mask_folder_and_update_config, \
     update_output_masks_in_config
 
@@ -126,7 +132,7 @@ def _configured_entries(segment_cfg, configured: str) -> List[str]:
     return [native, converted]
 
 
-def zip_raw_segmentation_of_project(project_config_fname, dryrun=False) -> str:
+def zip_raw_segmentation_of_project(project_config_fname, dryrun=False, fixed_outputs=False) -> str:
     """Returns a short status string"""
     cfg = ModularProjectConfig(str(project_config_fname))
     # The project that runs snakemake, and so has the snakemake records
@@ -135,26 +141,43 @@ def zip_raw_segmentation_of_project(project_config_fname, dryrun=False) -> str:
     mask_fname = segment_cfg.resolve_relative_path_from_config('output_masks')
     metadata_fname = segment_cfg.resolve_relative_path_from_config('output_metadata')
 
+    if fixed_outputs:
+        fixed_dir, metadata_fname = _fixed_mask_paths(project_dir)
+        if (os.path.realpath(segment_cfg.project_dir) != os.path.realpath(project_dir) or
+                mask_fname is None or not _is_same_path(get_unzipped_zarr_path(mask_fname), fixed_dir)):
+            # There is no config to update for an unselected original segmentation.
+            segment_cfg = None
+            mask_fname = fixed_dir + '.zip' if os.path.isfile(fixed_dir + '.zip') else fixed_dir
     if mask_fname is None:
         return "skipped: no output_masks in segmentation config"
     # E.g. a trailing slash would make the symlink check below follow the link; also configs written on Windows
     mask_fname = os.path.normpath(mask_fname.replace('\\', '/'))
     # resolve_relative_path follows a symlink at the last component, so the unresolved entry is also checked below
     try:
-        configured_entries = _configured_entries(segment_cfg, str(segment_cfg.config['output_masks']))
+        configured_entries = (_configured_entries(segment_cfg, str(segment_cfg.config['output_masks']))
+                              if segment_cfg else [])
         entry_problem = None
     except ValueError as e:
         configured_entries, entry_problem = [], str(e)
     mask_dir, mask_zip = get_unzipped_zarr_path(mask_fname), get_zipped_zarr_path(mask_fname)
 
     # Note: for remote segmentation (config in another project), the masks belong to the other project
-    owner_dir = os.path.realpath(segment_cfg.project_dir)
+    owner_dir = os.path.realpath(segment_cfg.project_dir if segment_cfg else project_dir)
     # Also check the project that owns the masks: its jobs may be reading the masks folder
     for locked_dir in dict.fromkeys([project_dir, owner_dir]):
         lock_files = _get_snakemake_lock_files(locked_dir)
         if lock_files:
             return f"skipped, PROBLEM: snakemake may be running on {locked_dir} (locks: {lock_files}); if it is " \
                    f"not, remove the locks using snakemake --unlock"
+    borrowed_zip = os.path.realpath(project_dir) != owner_dir or not project_owns_path(project_dir, mask_zip)
+    if borrowed_zip and os.path.isfile(mask_zip):
+        # The owner already published the archive. Its timestamp and config are shared by other projects.
+        _check_snakemake_records(project_dir, mask_dir, inputs_only=True)
+        changed = update_snakemake_input_records(project_dir, mask_dir, dryrun=dryrun)
+        if changed:
+            return f"{'DRYRUN: would finish' if dryrun else 'finished'} conversion: {mask_zip}" \
+                   f"{_describe([f'snakemake input records: {len(changed)}'], dryrun)}"
+        return f"skipped: already zipped ({mask_zip})"
     if os.path.realpath(project_dir) != owner_dir:
         owner_note = f". NOTE: these masks belong to {owner_dir}; also run this with --target '{owner_dir}' (also if it " \
                      f"is already zipped), which updates its snakemake records, before running snakemake there"
@@ -212,7 +235,12 @@ def zip_raw_segmentation_of_project(project_config_fname, dryrun=False) -> str:
         # Readable by the same users as the rest of the project
         shutil.copymode(metadata_fname, zip_fname)
         all_changes.extend(_update_snakemake_state(project_dir, mask_dir, zip_fname, folder_mtime, dryrun=False))
-    zip_mask_folder_and_update_config(segment_cfg, mask_fname, before_deleting_folder=_before_deleting_folder)
+    if segment_cfg is None:
+        zip_raw_data_zarr(mask_dir, delete_original=False)
+        _before_deleting_folder(mask_zip)
+        shutil.rmtree(mask_dir)
+    else:
+        zip_mask_folder_and_update_config(segment_cfg, mask_fname, before_deleting_folder=_before_deleting_folder)
     return f"zipped: {mask_zip}{_describe(all_changes, False)}{owner_note}"
 
 
@@ -223,6 +251,8 @@ def main():
     parser.add_argument('--max-depth', type=int, default=2,
                         help="How many folder levels below target to search for projects (default: 2)")
     parser.add_argument('--dryrun', action='store_true', help="Only print what would be done")
+    parser.add_argument('--fixed-outputs', action='store_true',
+                        help="Convert the alternative workflow's fixed local masks.zarr and preserve any other selection")
     args = parser.parse_args()
 
     all_status = {}
@@ -231,7 +261,8 @@ def main():
         project_dir = project_config_fname.parent
         print(f"Processing {project_dir}")
         try:
-            status = zip_raw_segmentation_of_project(project_config_fname, dryrun=args.dryrun)
+            status = zip_raw_segmentation_of_project(project_config_fname, dryrun=args.dryrun,
+                                                     fixed_outputs=args.fixed_outputs)
         except Exception as e:
             # E.g. permission errors; the zip -> config -> delete order means a crash leaves a readable project
             status = f"FAILED: {type(e).__name__}: {e}"

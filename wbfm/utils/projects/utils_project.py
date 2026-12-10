@@ -234,7 +234,8 @@ def refresh_snakemake_folder(project_dir_or_config, backup=True, verbose=1, alte
 
     pipeline.smk and RUNME.sh are replaced. snakemake_config.yaml and cluster_config.yaml are kept (e.g. the longer
     time limits of long videos), but keys that are missing are added from the template; existing values are not
-    changed. Keys that the pipeline otherwise takes from wbfm_config.yaml (e.g. pca_model) are not added.
+    changed. A missing alt_segmentation allocation inherits the project's segmentation mapping. Keys that the pipeline
+    otherwise takes from wbfm_config.yaml (e.g. pca_model) are not added.
 
     If the workflow produces the raw segmentation, it must be converted to masks.zarr.zip (including Snakemake's
     records) by wbfm/scripts/hardcoded_protocols/fix_old_projects/zip_raw_segmentation.py before refresh.
@@ -263,14 +264,11 @@ def refresh_snakemake_folder(project_dir_or_config, backup=True, verbose=1, alte
     if not (project_dir / 'project_config.yaml').is_file():
         # E.g. the snakemake folder itself was passed
         raise FileNotFoundError(f"Not a project folder (no project_config.yaml): {project_dir}")
-    from wbfm.utils.projects.utils_snakemake_compatibility import get_unfinished_zip_conversion, \
-        how_to_zip_segmentation
+    from wbfm.utils.projects.utils_snakemake_compatibility import get_unfinished_zip_conversion
     unfinished_conversion = get_unfinished_zip_conversion(str(project_dir), alternative_pipeline)
     if unfinished_conversion is not None:
         # The new pipeline would re-run segmentation (deleting the masks) e.g. if project_config.yaml was touched
-        raise RuntimeError(f"Can't refresh the snakefile of {project_dir}: {unfinished_conversion}. The current "
-                           f"pipeline could delete the segmentation. Nothing was changed. "
-                           f"{how_to_zip_segmentation(str(project_dir))}")
+        raise RuntimeError(f"Can't refresh the snakefile of {project_dir}: {unfinished_conversion}")
     target = project_dir / 'snakemake'
     src = Path(get_location_of_new_project_defaults()) / 'snakemake'
     src_files = {fname: src / fname for fname in ['pipeline.smk', 'RUNME.sh']}
@@ -318,6 +316,11 @@ def refresh_snakemake_folder(project_dir_or_config, backup=True, verbose=1, alte
         project_config = load_config(dst_file) if dst_file.exists() else None
         missing = {k: v for k, v in template_config.items()
                    if (project_config is None or k not in project_config) and k not in keys_to_skip}
+        if fname == 'cluster_config.yaml' and 'alt_segmentation' in missing:
+            segmentation = (project_config or {}).get('segmentation')
+            if isinstance(segmentation, dict):
+                # The two rules use the same resources, including site overrides and inherited defaults.
+                missing['alt_segmentation'] = dict(segmentation)
         if missing:
             _backup(dst_file)
             edit_config(str(dst_file), missing, allow_empty_file=project_config is None)
