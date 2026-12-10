@@ -1,18 +1,21 @@
+import json
 import os
 import shutil
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from pathlib import Path
 from collections import defaultdict
 from tempfile import TemporaryDirectory
 
+from filelock import FileLock
 import numpy as np
 import pandas as pd
 
 from wbfm.utils.external.utils_neuron_names import int2name_using_mode, name2int_neuron_and_tracklet
-from wbfm.utils.external.utils_zarr import get_unzipped_zarr_path, zip_raw_data_zarr
+from wbfm.utils.external.utils_zarr import zip_raw_data_zarr
 from wbfm.utils.general.postprocessing.utils_metadata import region_props_all_volumes, \
     _convert_nested_dict_to_dataframe
-from wbfm.utils.projects.finished_project_data import PAPER_TRACE_FILENAMES, ProjectData
+from wbfm.utils.general.utils_filenames import atomic_output_path
+from wbfm.utils.projects.finished_project_data import PAPER_TRACE_FILENAMES, ProjectData, resolve_trace_channel_mode
 from wbfm.utils.projects.utils_project import safe_cd
 from wbfm.utils.segmentation.util.utils_paths import owns_trace_outputs
 from wbfm.utils.traces.traces_pipeline import _unpack_configs_for_traces, match_segmentation_and_tracks_using_centroids, \
@@ -408,144 +411,118 @@ def _require_owned_traces(project_cfg, traces_cfg, paper_only=False):
                          f"outputs must belong to the invoking project {project_cfg.project_dir}")
 
 
-def _nwb_paper_channel_count(path):
-    """Use the same precedence as nwb_channel_count without loading images, traces or segmentation tables."""
-    import h5py
-    with h5py.File(path, 'r') as f:
-        for name in ('CalciumImageSeries', 'RawCalciumImageSeries'):
-            data = f.get(f'acquisition/{name}/data')
-            if data is not None and data.ndim in (4, 5):
-                return data.shape[-1] if data.ndim == 5 else 1
-        activity = f.get('processing/CalciumActivity')
-        if activity is not None:
-            channels = activity.get('order_optical_channels/channels')
-            if channels is not None:
-                return len(channels)
-            if any(name.startswith('Reference') for name in activity):
-                return 2
-            if any(name.startswith('Signal') for name in activity):
-                return 1
-    return None
-
-
-def _legacy_paper_channel_mode(project_data):
-    cfg = project_data.project_config
-    if project_data.red_data is not None or project_data.green_data is not None:
-        # The NWB unpacker writes both of these stores even for a one-channel acquisition.
-        prep = cfg.get_preprocessing_class()
-        for color in ('red', 'green'):
-            video = prep.get_path_to_preprocessed_data(red_not_green=color == 'red')
-            if not video or Path(get_unzipped_zarr_path(video)).name != f'preprocessed_{color}.zarr':
-                return project_data.is_single_channel
-    try:
-        nwb = cfg.get_nwb_config(make_subfolder=False)
-    except (FileNotFoundError, PermissionError):
-        return project_data.is_single_channel
-    path = nwb.resolve_relative_path_from_config('nwb_filename')
-    if path and Path(path).is_file():
-        count = _nwb_paper_channel_count(path)
-        if count is not None:
-            return count == 1
-    return project_data.is_single_channel
+def _recover_paper_outputs(folder, outputs):
+    pending = folder / '.paper-traces.pending'
+    committed = folder / '.paper-traces.committed'
+    missing = json.loads(pending.read_text()) if pending.exists() else []
+    publication_complete = committed.exists()
+    for output in outputs:
+        previous = output.with_name(f'{output.name}.previous')
+        if publication_complete:
+            previous.unlink(missing_ok=True)
+        elif previous.exists():
+            # Also recovers .previous files from rebuilds predating the transaction marker.
+            previous.replace(output)
+        elif os.path.relpath(output, folder) in missing:
+            output.unlink(missing_ok=True)
+    pending.unlink(missing_ok=True)
+    committed.unlink(missing_ok=True)
 
 
 @contextmanager
-def _preserve_paper_outputs(outputs):
-    previous = {}
-    try:
-        for output in outputs:
-            kept = output.with_name(f'{output.name}.previous')
-            # A killed rebuild may already have staged the last complete copy.
-            if kept.exists():
-                output.unlink(missing_ok=True)
-            elif output.exists():
-                output.replace(kept)
-            previous[output] = kept
-        yield
-    except BaseException:
-        for output, kept in previous.items():
-            if kept.exists():
-                kept.replace(output)
-            else:
-                output.unlink(missing_ok=True)
-        raise
-    for kept in previous.values():
-        kept.unlink(missing_ok=True)
+def _locked_trace_outputs(project_cfg, paper_only=False):
+    traces_cfg = project_cfg.get_traces_config()
+    _require_owned_traces(project_cfg, traces_cfg, paper_only=paper_only)
+    folder = Path(traces_cfg.absolute_subfolder)
+    with FileLock(str(Path(project_cfg.project_dir) / '.paper-traces.lock')), safe_cd(project_cfg.project_dir):
+        # The managed filenames include both modes. Recovery must work even with unreadable inputs.
+        project = ProjectData(project_cfg.project_dir, project_cfg, _is_single_channel=project_cfg.is_single_channel)
+        cached = [Path(path) for path in project.data_cacher.disk_cache_filenames()]
+        published = [folder / name for name in PAPER_TRACE_FILENAMES]
+        _recover_paper_outputs(folder, [*published, *cached])
+        yield traces_cfg
+
+
+def _back_up_paper_output(path):
+    if path.exists():
+        path.replace(path.with_name(f'{path.name}.previous'))
 
 
 @contextmanager
-def _stage_paper_cache(cache):
+def _stage_paper_outputs(cache, folder):
     cache_dir = cache.cache_dir
     if cache_dir is None:
         raise PermissionError("Cannot create the project's paper trace cache")
-    outputs = [Path(path) for path in cache.disk_cache_filenames()]
+    cached = [Path(path) for path in cache.disk_cache_filenames()]
+    published = [folder / name for name in PAPER_TRACE_FILENAMES]
+    outputs = [*cached, *published]
+    pending = folder / '.paper-traces.pending'
     with TemporaryDirectory(dir=cache_dir, prefix='.paper-traces-') as staged:
-        cache.rebuild_cache_dir = staged
+        # Remember absent outputs too, so a killed first publication can be rolled back.
+        with atomic_output_path(pending) as temp:
+            temp.write_text(json.dumps([os.path.relpath(p, folder) for p in outputs if not p.exists()]))
         try:
-            yield
-        finally:
-            cache.rebuild_cache_dir = None
-        # Replace only managed files, dropping the inactive channel variant after a successful rebuild.
-        with _preserve_paper_outputs(outputs):
-            for output in outputs:
+            for output in published:
+                _back_up_paper_output(output)
+            cache.rebuild_cache_dir = staged
+            try:
+                yield
+            finally:
+                cache.rebuild_cache_dir = None
+            for output in cached:
+                _back_up_paper_output(output)
                 new = Path(staged) / output.name
                 if new.is_file():
                     new.replace(output)
+            # One commit point for both directories, including removal of inactive variants.
+            pending.replace(folder / '.paper-traces.committed')
+        finally:
+            _recover_paper_outputs(folder, outputs)
 
 
-def _write_paper_traces(project_cfg, single_channel, cpu_limit=None, paper_only=False, **project_kwargs):
+def _write_paper_traces(project_cfg, cpu_limit=None, **project_kwargs):
     traces_cfg = project_cfg.get_traces_config()
     project_kwargs.update(allow_hybrid_loading=False, require_step4_traces=True)
     project_data = ProjectData.load_final_project_data(project_cfg, **project_kwargs)
     project_data.data_cacher.ppca_cpu_limit = cpu_limit
-    project_data._is_single_channel = (_legacy_paper_channel_mode(project_data) if single_channel is None
-                                       else single_channel)
-    cache_stage = nullcontext()
-    if paper_only:
-        # Both raw tables have the same validated volume index. The microscope may be offline.
-        project_data.num_frames = len(project_data.red_traces.index[:project_cfg.num_frames])
-        cache_stage = _stage_paper_cache(project_data.data_cacher)
-    folder = Path(traces_cfg.absolute_subfolder)
-    with _preserve_paper_outputs(folder / name for name in PAPER_TRACE_FILENAMES), cache_stage:
+    # Both raw tables have the same validated volume index. The microscope may be offline.
+    project_data.num_frames = len(project_data.red_traces.index[:project_cfg.num_frames])
+    with _stage_paper_outputs(project_data.data_cacher, Path(traces_cfg.absolute_subfolder)):
         calc_paper_traces_using_config(project_data)
     project_cfg.logger.info("paper traces complete")
 
 
 def finish_step_4_paper_traces(project_cfg, **project_kwargs):
     """Rebuild paper traces from finished raw traces, replaying the saved RNG state when available."""
-    traces_cfg = project_cfg.get_traces_config()
-    _require_owned_traces(project_cfg, traces_cfg, paper_only=True)
-    with safe_cd(project_cfg.project_dir):
-        single_channel = None
+    with _locked_trace_outputs(project_cfg, paper_only=True) as traces_cfg:
         marker = Path(traces_cfg.absolute_subfolder) / 'raw_traces_complete.npz'
         if marker.with_suffix('.partial.npz').exists():
             raise RuntimeError("Raw trace extraction is incomplete. Finish step 4 before retrying paper traces.")
         if marker.exists():
             with np.load(marker) as state:
-                if 'single_channel' in state:
-                    single_channel = bool(state['single_channel'])
                 np.random.set_state((str(state['generator']), state['keys'], int(state['position']),
                                      int(state['has_gaussian']), float(state['gaussian'])))
-        _write_paper_traces(project_cfg, single_channel, paper_only=True, **project_kwargs)
+        _write_paper_traces(project_cfg, **project_kwargs)
 
 
 def full_step_4_make_traces_from_config(project_cfg, allow_only_global_tracker=False, match_using_indices=True,
                                         DEBUG=False, make_paper_traces=True, cpu_limit=None, **project_kwargs):
     project_kwargs['verbose'] = project_kwargs.get('verbose', 0)
-    project_dir = project_cfg.project_dir
-    project_data = ProjectData.load_final_project_data(project_cfg, **project_kwargs)
-    _validate_tracking_for_matching(project_data, allow_only_global_tracker, match_using_indices)
-    _check_reference_step1(project_data)
-    if project_data.raw_segmentation is None or project_data.red_data is None:
-        raise FileNotFoundError("Step 4 requires raw segmentation masks and the red video")
-    if not project_data.is_single_channel and project_data.green_data is None:
-        raise FileNotFoundError("The green video is missing from this two-channel project")
-    # Set environment variables to (try to) deal with rare blosc decompression errors
-    os.environ["BLOSC_NOLOCK"] = "1"
-    os.environ["BLOSC_NTHREADS"] = "1"
-    with safe_cd(project_dir):
-        traces_cfg = project_cfg.get_traces_config()
-        _require_owned_traces(project_cfg, traces_cfg)
+    with _locked_trace_outputs(project_cfg) as traces_cfg:
+        # Fresh extraction uses the current videos, even if an earlier extraction left a marker.
+        project_kwargs['initialization_kwargs'] = dict(project_kwargs.get('initialization_kwargs') or {})
+        project_kwargs['initialization_kwargs']['_is_single_channel'] = resolve_trace_channel_mode(
+            project_cfg, for_extraction=True)
+        project_data = ProjectData.load_final_project_data(project_cfg, **project_kwargs)
+        _validate_tracking_for_matching(project_data, allow_only_global_tracker, match_using_indices)
+        _check_reference_step1(project_data)
+        if project_data.raw_segmentation is None or project_data.red_data is None:
+            raise FileNotFoundError("Step 4 requires raw segmentation masks and the red video")
+        if not project_data.is_single_channel and project_data.green_data is None:
+            raise FileNotFoundError("The green video is missing from this two-channel project")
+        # Set environment variables to (try to) deal with rare blosc decompression errors
+        os.environ["BLOSC_NOLOCK"] = "1"
+        os.environ["BLOSC_NTHREADS"] = "1"
         # Staged HDFs of a killed attempt; reclaim the space before the masks are rebuilt (green_traces.previous.h5
         # is kept for recovery)
         shutil.rmtree(Path(traces_cfg.resolve_relative_path('4-traces')) / '.staging_raw_traces', ignore_errors=True)
@@ -598,7 +575,7 @@ def full_step_4_make_traces_from_config(project_cfg, allow_only_global_tracker=F
             return
 
         try:
-            _write_paper_traces(project_cfg, single_channel, cpu_limit=cpu_limit, **project_kwargs)
+            _write_paper_traces(project_cfg, cpu_limit=cpu_limit, **project_kwargs)
         except Exception as e:
             project_cfg.logger.exception(f"paper traces FAILED (raw traces are fine): {e}")
 

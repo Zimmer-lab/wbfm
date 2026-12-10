@@ -144,7 +144,7 @@ class PhysicalUnitConversion:
         return xyz_in_zimmer
 
     @staticmethod
-    def load_from_config(project_cfg, DEBUG=False):
+    def load_from_config(project_cfg, DEBUG=False, volume_only=False):
 
         from wbfm.utils.general.postures.centerline_classes import get_behavior_fluorescence_fps_conversion
         # First, load from the main project config file
@@ -153,6 +153,9 @@ class PhysicalUnitConversion:
                 print("Using physical unit conversions from project config")
             # Main units
             opt = project_cfg.config['physical_units'].copy()
+            if volume_only and opt.get('volumes_per_second') is not None:
+                # Paper traces use volume time and voxel spacing. Flyback only affects camera-frame time.
+                return PhysicalUnitConversion(**opt)
             if 'volumes_per_second' not in opt:
                 project_cfg.logger.debug("Using hard coded camera fps; this depends on the exposure time")
                 camera_fps = opt.get('camera_fps', 1000)
