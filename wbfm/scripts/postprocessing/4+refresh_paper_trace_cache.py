@@ -9,8 +9,8 @@ and the export fails with KeyError('neuron_019'). In that case the underlying
 .h5 files are self-consistent (red/green raw traces and red/green/ratio paper
 traces each match); only the cache is stale relative to the annotation.
 
-This script reports cache vs. annotation modification times, deletes the stale
-caches, and recalculates them (same recalculation as 4+export_paper_traces.py).
+This script reports cache vs. annotation modification times. A refresh rebuilds
+from completed raw HDFs using the same staged publication as 4+export_paper_traces.py.
 """
 
 # Experiment tracking
@@ -20,8 +20,7 @@ from sacred import SETTINGS
 # main function
 from wbfm.utils.external.monkeypatch_json import using_monkeypatch
 from wbfm.utils.projects.finished_project_data import ProjectData
-from wbfm.utils.projects.utils_project_status import check_all_needed_data_for_step
-from wbfm.pipeline.traces import calc_paper_traces_using_config
+from wbfm.pipeline.traces import finish_step_4_paper_traces
 from wbfm.utils.projects.project_config_classes import ModularProjectConfig
 
 import cgitb
@@ -39,8 +38,6 @@ ex.add_config(project_path=None, check_only=False, DEBUG=False)
 def cfg(project_path, DEBUG):
     # Manually load yaml files
     cfg = ModularProjectConfig(project_path)
-
-    check_all_needed_data_for_step(cfg, 4, training_data_required=False)
 
     if not DEBUG:
         using_monkeypatch()
@@ -76,15 +73,13 @@ def main(_config, _run):
     DEBUG = _config['DEBUG']
     check_only = _config['check_only']
     project_cfg = _config['cfg']
-    project_data = ProjectData.load_final_project_data_from_config(project_cfg)
-
+    # Staleness only compares the selected annotation and cache files.
+    project_data = ProjectData(project_cfg.project_dir, project_cfg)
+    _ = project_data.df_manual_tracking
     _report_staleness(project_data)
-
-    # Delete stale caches (dry run if check_only or DEBUG)
-    project_data.data_cacher.clear_disk_cache(dry_run=(check_only or DEBUG))
-
     if check_only or DEBUG:
+        project_data.data_cacher.clear_disk_cache(dry_run=True)
         print("Check-only mode; not recalculating. Rerun with check_only=False to refresh.")
         return
 
-    calc_paper_traces_using_config(project_data, DEBUG)
+    finish_step_4_paper_traces(project_cfg, verbose=0)

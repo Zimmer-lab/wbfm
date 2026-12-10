@@ -22,7 +22,7 @@ from wbfm.utils.general.utils_paper import PaperDataCache, apply_figure_settings
     default_channel_mode, channel_mode_for_project
 from wbfm.utils.general.utils_behavior_annotation import BehaviorCodes
 from wbfm.utils.external.utils_jupyter import executing_in_notebook
-from wbfm.utils.external.utils_zarr import resolve_zarr_path, zarr_reader_folder_or_zipstore
+from wbfm.utils.external.utils_zarr import get_unzipped_zarr_path, resolve_zarr_path, zarr_reader_folder_or_zipstore
 from wbfm.utils.external.custom_errors import NoMatchesError, NoNeuronsError, NoBehaviorAnnotationsError, \
     IncompleteConfigFileError, DataSynchronizationError, MissingAnalysisError
 from wbfm.utils.general.postprocessing.utils_imputation import impute_missing_values_in_dataframe
@@ -70,6 +70,53 @@ from wbfm.utils.visualization.filtering_traces import fast_slow_decomposition, f
 
 PAPER_TRACE_FILENAMES = ('paper_traces.h5', 'paper_traces_red.h5', 'paper_traces_green.h5',
                         'paper_traces_no_interpolation.h5')
+
+
+def _nwb_paper_channel_count(path):
+    """Use the same precedence as nwb_channel_count without loading images, traces or segmentation tables."""
+    import h5py
+    with h5py.File(path, 'r') as f:
+        for name in ('CalciumImageSeries', 'RawCalciumImageSeries'):
+            data = f.get(f'acquisition/{name}/data')
+            if data is not None and data.ndim in (4, 5):
+                return data.shape[-1] if data.ndim == 5 else 1
+        activity = f.get('processing/CalciumActivity')
+        if activity is not None:
+            channels = activity.get('order_optical_channels/channels')
+            if channels is not None:
+                return len(channels)
+            if any(name.startswith('Reference') for name in activity):
+                return 2
+            if any(name.startswith('Signal') for name in activity):
+                return 1
+    return None
+
+
+def resolve_trace_channel_mode(cfg, *, for_extraction=False):
+    """Choose the fluorescence mode for local step-4 measurements, including legacy NWB imports."""
+    if cfg.is_single_channel:
+        # A two-channel acquisition may deliberately use just its first channel for extraction.
+        return True
+    if not for_extraction:
+        marker = Path(cfg.get_traces_config().absolute_subfolder) / 'raw_traces_complete.npz'
+        if marker.is_file():
+            with np.load(marker) as state:
+                if 'single_channel' in state:
+                    return bool(state['single_channel'])
+
+    prep = cfg.get_preprocessing_class(do_background_subtraction=False)
+    videos = [prep.get_path_to_preprocessed_data(red_not_green=red) for red in (True, False)]
+    unpacked = any(Path(get_unzipped_zarr_path(path)).name in ('preprocessed_red.zarr', 'preprocessed_green.zarr')
+                   for path in videos if path)
+    # The unpacker wrote both stores, even for one-channel NWBs with the old template's false flag.
+    if any(videos) and not unpacked:
+        return False
+    try:
+        nwb = cfg.get_nwb_config(make_subfolder=False)
+    except (FileNotFoundError, PermissionError):
+        return False
+    path = nwb.resolve_relative_path_from_config('nwb_filename')
+    return bool(path and Path(path).is_file() and _nwb_paper_channel_count(path) == 1)
 
 
 def read_step4_traces(path, channel):
@@ -190,7 +237,7 @@ class ProjectData:
     use_custom_padded_dataframe: bool = False
     _use_physical_time: bool = False  # Relies on hardcoded volumes per second
 
-    # Overrides the project config flag (see is_single_channel); set by loaders without a config file, e.g. nwb
+    # Effective mode of the loaded traces, including imported NWB acquisitions.
     _is_single_channel: Optional[bool] = None
     nwb_dff_traces: Optional[pd.DataFrame] = None  # As stored in SignalDFoF (time by neuron).
 
@@ -689,7 +736,7 @@ class ProjectData:
         # Metadata uses class from wbfm.utils.segmentation package, which does lazy loading itself
         seg_metadata_fname = segment_cfg.resolve_relative_path_from_config('output_metadata')
         obj.segmentation_metadata = DetectedNeurons(seg_metadata_fname)
-        obj.physical_unit_conversion = PhysicalUnitConversion.load_from_config(cfg)
+        obj.physical_unit_conversion = PhysicalUnitConversion.load_from_config(cfg, volume_only=require_step4_traces)
 
         # Read ahead of time because they may be needed for classes in the threading environment
         _ = obj.final_tracks
@@ -705,9 +752,9 @@ class ProjectData:
                     ex.submit(obj.load_frame_related_properties)
                 if to_load_segmentation_metadata:
                     ex.submit(obj.load_segmentation_related_properties)
-                red_data = ex.submit(read_if_exists, red_dat_fname, zarr_reader_folder_or_zipstore).result()
-                green_data = ex.submit(read_if_exists, green_dat_fname, zarr_reader_folder_or_zipstore).result()
                 if require_step4_traces:
+                    # A paper rebuild needs only the configured measurements, even if a video cannot be opened.
+                    red_data = green_data = None
                     red_traces = read_step4_traces(red_traces_fname, 'red')
                     green_traces = read_step4_traces(green_traces_fname, 'green')
                     if not red_traces.index.equals(green_traces.index):
@@ -717,6 +764,8 @@ class ProjectData:
                         raise ValueError(f"Different neuron or measurement columns in step-4 raw traces at "
                                          f"{red_traces_fname} and {green_traces_fname}")
                 else:
+                    red_data = ex.submit(read_if_exists, red_dat_fname, zarr_reader_folder_or_zipstore).result()
+                    green_data = ex.submit(read_if_exists, green_dat_fname, zarr_reader_folder_or_zipstore).result()
                     red_traces = ex.submit(read_if_exists, red_traces_fname).result()
                     green_traces = ex.submit(read_if_exists, green_traces_fname).result()
                 raw_segmentation = ex.submit(read_if_exists, seg_fname_raw, zarr_reader_folder_or_zipstore).result()
@@ -733,7 +782,8 @@ class ProjectData:
                 else:
                     traces.replace(0, np.nan, inplace=True)
 
-        if cfg.is_single_channel:
+        have_local_fluorescence = any(x is not None for x in (red_data, green_data, red_traces, green_traces))
+        if have_local_fluorescence and obj.is_single_channel:
             # One channel, aliased to both names (docs/single_channel_design.md); normally both config keys already
             # point to the same files, but be robust if only one of them is set or written
             if green_data is None:
@@ -853,9 +903,10 @@ class ProjectData:
                 # config consumed by preprocessing and output naming, without modifying a project on load.
                 has_local_raw = preprocessing_class.has_raw_data
                 if (not has_local_raw and project_data.red_data is None and project_data.green_data is None
-                        and project_data_nwb._is_single_channel is not None):
+                        and project_data._is_single_channel is None and project_data_nwb._is_single_channel is not None):
                     params = project_data.project_config.config.setdefault('dataset_params', {})
-                    params['single_channel'] = project_data_nwb.is_single_channel
+                    project_data._is_single_channel = project_data_nwb.is_single_channel
+                    params['single_channel'] = project_data._is_single_channel
                 if (project_data.red_traces is None and project_data.green_traces is None
                         and project_data_nwb.green_traces is not None):
                     project_data.background_per_pixel = project_data_nwb.background_per_pixel
@@ -1172,9 +1223,8 @@ class ProjectData:
         Then red_data / green_data (and red_traces / green_traces) are the same data, and two-channel trace modes
         (ratio, dr_over_r_*, ...) raise a ValueError.
 
-        Precedence: self._is_single_channel if set (e.g. by load_final_project_data_from_nwb), else the project
-        config flag; projects without a valid config file are treated as two-channel.
-        Trace code should use this property, not the config one (which raises without a config file).
+        Loaders can supply the extraction or acquisition mode directly. Local readers resolve it once,
+        including when only the paper cache and extraction marker are available.
         """
         if self._is_single_channel is not None:
             return bool(self._is_single_channel)
@@ -1182,9 +1232,17 @@ class ProjectData:
         if cfg is None or not getattr(cfg, 'has_valid_self_path', False):
             return False
         try:
-            return bool(cfg.is_single_channel)
+            self._is_single_channel = resolve_trace_channel_mode(cfg)
+            return self._is_single_channel
         except (AttributeError, FileNotFoundError, IncompleteConfigFileError):
             return False
+        except Exception as e:
+            # E.g. an old preprocessing config: the inference is only needed for legacy NWB imports
+            self.logger.warning(f"Could not infer the trace channel mode ({e!r}); using the project config flag")
+            try:
+                return bool(cfg.is_single_channel)
+            except (AttributeError, FileNotFoundError, IncompleteConfigFileError):
+                return False
 
     @property
     def default_channel_mode(self) -> str:
@@ -1451,7 +1509,8 @@ class ProjectData:
                     original_names = self.neuron_names
                     # Get the mapping between the names that have survived so far and the original names
                     name_ind = [original_names.index(n) for n in names]
-                    to_remove = to_remove_all_names[:, name_ind]
+                    # num_frames may retain only the first rows of the raw trace table.
+                    to_remove = to_remove_all_names[:len(df), name_ind]
                     df[to_remove] = np.nan
             except ValueError as e:
                 self.logger.warning(f"PPCA failed with error: {e}, skipping manifold-based outlier removal")

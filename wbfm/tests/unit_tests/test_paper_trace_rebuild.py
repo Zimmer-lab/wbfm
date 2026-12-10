@@ -1,0 +1,315 @@
+import os
+import runpy
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from wbfm.pipeline import traces
+from wbfm.tests.fixtures.synthetic_project import make_synthetic_project
+from wbfm.utils.general.preprocessing.utils_preprocessing import PreprocessingSettings
+from wbfm.utils.projects.finished_project_data import PAPER_TRACE_FILENAMES, ProjectData
+from wbfm.utils.projects.project_config_classes import ModularProjectConfig
+
+
+@pytest.fixture
+def completed_project(tmp_path):
+    sp = make_synthetic_project(tmp_path, num_frames=24, shape_xy=(24, 24))
+    cfg = ModularProjectConfig(str(sp.project_config_fname))
+    traces.full_step_4_make_traces_from_config(cfg, allow_only_global_tracker=True, make_paper_traces=False)
+    prep = cfg.get_preprocessing_config()
+    prep.config.update(preprocessed_red_fname=None, preprocessed_green_fname=None)
+    prep.update_self_on_disk()
+    cfg.config['deprecated_dataset_params']['num_frames'] = None
+    cfg.update_self_on_disk()
+    return ModularProjectConfig(str(sp.project_config_fname))
+
+
+@pytest.mark.parametrize('limit,expected', [(None, 24), (20, 20), (30, 24)])
+def test_paper_retry_uses_raw_hdf_frame_count(completed_project, monkeypatch, limit, expected):
+    cfg = completed_project
+    cfg.config['dataset_params']['num_frames'] = limit
+    cache = Path(cfg.project_dir) / '.cache'
+    (cache / 'paper_traces_f20.h5').touch()
+
+    def offline(*args, **kwargs):
+        raise PermissionError('NDTiff index is inaccessible')
+    monkeypatch.setattr(PreprocessingSettings, 'open_raw_data_as_4d_dask', offline)
+
+    traces.finish_step_4_paper_traces(cfg)
+    for name in PAPER_TRACE_FILENAMES:
+        paper = pd.read_hdf(Path(cfg.project_dir) / '4-traces' / name)
+        pd.testing.assert_frame_equal(paper, pd.read_hdf(cache / name))
+        assert paper.shape == (expected, 6)
+        np.testing.assert_allclose(paper.index, np.arange(expected) / 3.5)
+    assert pd.read_hdf(cache / 'paper_traces_r20.h5').shape == (expected, 6)
+    assert not (cache / 'paper_traces_f20.h5').exists()
+
+
+def test_paper_retry_limits_empty_traces(completed_project):
+    cfg = completed_project
+    cfg.config['dataset_params']['num_frames'] = 5
+    folder = Path(cfg.project_dir) / '4-traces'
+    for channel in ('red', 'green'):
+        pd.DataFrame(index=range(10, 34)).to_hdf(folder / f'{channel}_traces.h5', key='df', mode='w')
+    traces.finish_step_4_paper_traces(cfg)
+    paper = pd.read_hdf(folder / 'paper_traces.h5')
+    assert paper.shape == (5, 0)
+    np.testing.assert_allclose(paper.index, np.arange(5) / 3.5)
+
+
+@pytest.mark.parametrize('failure', ['calculation', 'write', 'publication'])
+def test_failed_paper_retry_restores_full_cache(completed_project, monkeypatch, failure):
+    cfg = completed_project
+    cache = Path(cfg.project_dir) / '.cache'
+    folder = Path(cfg.project_dir) / '4-traces'
+    # Include the inactive mode and PPCA mask, both cleared by paper recalculation.
+    cache_names = (*PAPER_TRACE_FILENAMES, 'paper_traces_r20.h5', 'paper_traces_f20.h5',
+                   'paper_traces_residual.h5', 'paper_traces_global.h5', 'paper_traces_global_1.h5')
+    for name in cache_names:
+        pd.DataFrame({'old': [name]}).to_hdf(cache / name, key='df')
+    np.save(cache / 'invalid_indices.npy', np.array([3]))
+    (cache / 'paper_traces_before_curation.h5').write_bytes(b'curated')
+    for name in PAPER_TRACE_FILENAMES:
+        (folder / name).write_bytes((cache / name).read_bytes())
+    paths = [*cache.iterdir(), *(folder / name for name in PAPER_TRACE_FILENAMES)]
+    before = {path: path.read_bytes() for path in paths}
+
+    def fail(project):
+        Path(project.data_cacher.paper_traces_cache_fname_r20()).write_bytes(b'partial')
+        assert (cache / 'paper_traces_r20.h5').read_bytes() == before[cache / 'paper_traces_r20.h5']
+        raise OSError('paper calculation interrupted')
+
+    to_hdf = pd.DataFrame.to_hdf
+
+    def fail_write(table, path, *args, **kwargs):
+        if Path(path).name == 'paper_traces_r20.h5':
+            Path(path).write_bytes(b'partial')
+            raise PermissionError('paper write interrupted')
+        return to_hdf(table, path, *args, **kwargs)
+
+    fail_next_publication = True
+
+    def fail_publish(replace):
+        def replace_unless_interrupted(src, dest, *args, **kwargs):
+            nonlocal fail_next_publication
+            if fail_next_publication and Path(dest) == cache / 'paper_traces_residual.h5':
+                fail_next_publication = False  # Allow rollback to restore the previous file.
+                raise OSError('paper publication interrupted')
+            return replace(src, dest, *args, **kwargs)
+        return replace_unless_interrupted
+
+    if failure == 'calculation':
+        monkeypatch.setattr(ProjectData, 'calc_all_paper_traces', fail)
+    elif failure == 'write':
+        monkeypatch.setattr(pd.DataFrame, 'to_hdf', fail_write)
+    else:
+        # A previous interruption can leave both the old cache and an incomplete replacement.
+        old = cache / 'paper_traces_global.h5'
+        old.replace(cache / 'paper_traces_global.h5.previous')
+        old.write_bytes(b'partial')
+        # On Python 3.8 pathlib captures os.replace at import time.
+        monkeypatch.setattr(os, 'replace', fail_publish(os.replace))
+        monkeypatch.setattr(Path, 'replace', fail_publish(Path.replace))
+    with pytest.raises(OSError, match=f'paper {failure} interrupted'):
+        traces.finish_step_4_paper_traces(cfg)
+    for path, data in before.items():
+        assert path.is_file() and path.read_bytes() == data, path
+    assert set(cache.iterdir()) == {path for path in before if path.parent == cache}
+
+
+def test_refresh_without_videos_and_check_only(completed_project):
+    script = Path(traces.__file__).parents[1] / 'scripts/postprocessing/4+refresh_paper_trace_cache.py'
+    refresh = runpy.run_path(str(script))['ex']
+    root = Path(completed_project.project_dir)
+    options = {'project_path': str(root / 'project_config.yaml')}
+    # A configured video may have been archived, leaving an unusable store behind.
+    prep = completed_project.get_preprocessing_config()
+    (root / 'dat/archived.zarr.zip').touch()
+    prep.config['preprocessed_red_fname'] = 'dat/archived.zarr.zip'
+    prep.update_self_on_disk()
+    residual = root / '.cache/paper_traces_residual.h5'
+    residual.write_bytes(b'old variant')
+    refresh.run(config_updates={**options, 'check_only': True})
+    assert residual.read_bytes() == b'old variant'
+    assert not (root / '4-traces/paper_traces.h5').exists()
+    refresh.run(config_updates=options)
+    assert pd.read_hdf(residual).shape == (24, 6)
+    assert np.ptp(pd.read_hdf(root / '4-traces/paper_traces.h5').iloc[:, 0]) > 0.1
+
+
+def test_failed_refresh_preserves_finished_variants(completed_project):
+    cfg = completed_project
+    root = Path(cfg.project_dir)
+    traces.finish_step_4_paper_traces(cfg)
+    paths = [*root.glob('.cache/paper_traces*.h5'), *root.glob('4-traces/paper_traces*.h5')]
+    before = {path: path.read_bytes() for path in paths}
+    prep = cfg.get_preprocessing_config()
+    prep.config.update(preprocessed_red_fname='dat/red.zarr', preprocessed_green_fname='dat/green.zarr')
+    prep.update_self_on_disk()
+    for channel in ('red', 'green'):
+        path = root / '4-traces' / f'{channel}_traces.h5'
+        pd.read_hdf(path).drop('z', level=1, axis=1).to_hdf(path, key='df', mode='w')
+    script = Path(traces.__file__).parents[1] / 'scripts/postprocessing/4+refresh_paper_trace_cache.py'
+    with pytest.raises((KeyError, ValueError), match='z'):
+        runpy.run_path(str(script))['ex'].run(config_updates={'project_path': str(root / 'project_config.yaml')})
+    for path, data in before.items():
+        assert path.is_file() and path.read_bytes() == data, path
+
+
+def test_frame_limit_interpolates_in_range_ppca_outliers(tmp_path):
+    frames, limit = 60, 48
+    sp = make_synthetic_project(tmp_path, num_frames=frames, shape_xy=(24, 24))
+    cfg = ModularProjectConfig(str(sp.project_config_fname))
+    np.random.seed(123)
+    traces.full_step_4_make_traces_from_config(cfg, allow_only_global_tracker=True, make_paper_traces=False)
+    folder = sp.project_dir / '4-traces'
+    red = pd.read_hdf(folder / 'red_traces.h5')
+    # A low-dimensional trajectory with occasional large tracking errors.
+    rng = np.random.default_rng(42)
+    n = len(sp.neuron_names)
+    xyz = rng.normal(50, 10, (n, 3)) + rng.normal(0, .3, (frames, n, 3))
+    xyz += np.einsum('tr,rnc->tnc', rng.normal(size=(frames, 3)), rng.normal(size=(3, n, 3)))
+    outliers = rng.random((frames, n)) < .05
+    xyz[outliers] += rng.normal(0, 30, (outliers.sum(), 3))
+    for j, name in enumerate(sp.neuron_names):
+        for i, coord in enumerate(('x', 'y', 'z')):
+            red[name, coord] = xyz[:, j, i]
+    red.to_hdf(folder / 'red_traces.h5', key='df', mode='w')
+    cfg.config['dataset_params']['num_frames'] = limit
+    traces.finish_step_4_paper_traces(cfg, cpu_limit=2)
+    mask = np.load(sp.project_dir / '.cache/invalid_indices.npy')[:limit]
+    assert (mask & outliers[:limit]).any()
+    unmasked = pd.read_hdf(folder / 'paper_traces_no_interpolation.h5')
+    expected = unmasked.mask(mask).interpolate()
+    expected = expected.fillna(expected.mean())
+    pd.testing.assert_frame_equal(pd.read_hdf(folder / 'paper_traces.h5'), expected)
+
+
+def test_paper_retry_uses_local_volume_calibration(completed_project, monkeypatch):
+    cfg = completed_project
+    cfg.config['red_fname'] = str(Path(cfg.project_dir) / 'microscope/recording_Ch0')
+    cfg.config['physical_units']['volumes_per_second'] = 2.5
+    cfg.update_self_on_disk()
+
+    def offline(self):
+        raise PermissionError('microscope config.yaml is inaccessible')
+    monkeypatch.setattr(ModularProjectConfig, 'get_remote_raw_data_config_filename', offline)
+    traces.finish_step_4_paper_traces(ModularProjectConfig(str(Path(cfg.project_dir) / 'project_config.yaml')))
+    paper = pd.read_hdf(Path(cfg.project_dir) / '4-traces/paper_traces.h5')
+    np.testing.assert_allclose(paper.index, np.arange(24) / 2.5)
+    assert np.ptp(paper.iloc[:, 0]) > 0.1
+
+
+@pytest.mark.parametrize('replace_raw', [False, True])
+def test_interrupted_publication_after_failed_retry(completed_project, monkeypatch, replace_raw):
+    cfg = completed_project
+    root = Path(cfg.project_dir)
+    folder = root / '4-traces'
+    traces.finish_step_4_paper_traces(cfg)
+    paths = [*folder.glob('paper_traces*.h5'), *(root / '.cache').glob('paper_traces*.h5')]
+    original = {p: p.read_bytes() for p in paths}
+    for path in paths:
+        path.replace(path.with_suffix('.h5.previous'))
+    # Some, but not all, of the staged replacements have been published.
+    (folder / 'paper_traces.h5').write_bytes(b'partial')
+    (root / '.cache/paper_traces.h5').write_bytes(b'partial')
+
+    def fail(_):
+        raise OSError('calculation failed')
+    monkeypatch.setattr(traces, 'calc_paper_traces_using_config', fail)
+    if replace_raw:
+        prep = cfg.get_preprocessing_config()
+        prep.config.update(preprocessed_red_fname='dat/red.zarr', preprocessed_green_fname='dat/green.zarr')
+        prep.update_self_on_disk()
+        cfg.config['dataset_params']['num_frames'] = 16
+        cfg.update_self_on_disk()
+        monkeypatch.setattr(traces, 'make_default_summary_plots_using_config', lambda _: None)
+        traces.full_step_4_make_traces_from_config(ModularProjectConfig(str(root / 'project_config.yaml')),
+                                                   allow_only_global_tracker=True)
+        assert len(pd.read_hdf(folder / 'red_traces.h5')) == 16
+        assert not any(path.exists() for path in paths)
+    else:
+        with pytest.raises(OSError, match='calculation failed'):
+            traces.finish_step_4_paper_traces(cfg)
+        for path, content in original.items():
+            assert path.is_file() and path.read_bytes() == content, path
+    assert not any(path.with_suffix('.h5.previous').exists() for path in paths)
+
+
+def test_overlapping_retries_preserve_successful_publication(completed_project):
+    from multiprocessing import get_context
+    from unittest.mock import patch
+    root = Path(completed_project.project_dir)
+    cfg_path = str(root / 'project_config.yaml')
+    for color in ('red', 'green'):
+        pd.DataFrame(index=range(24)).to_hdf(root / '4-traces' / f'{color}_traces.h5', key='df', mode='w')
+    ctx = get_context('fork')
+    calculating, attempting, overlapping, release, published = (ctx.Event() for _ in range(5))
+    calculate = traces.calc_paper_traces_using_config
+
+    def succeed():
+        def hold(project):
+            calculating.set()
+            assert release.wait(20)
+            calculate(project)
+        with patch.object(traces, 'calc_paper_traces_using_config', hold):
+            traces.finish_step_4_paper_traces(ModularProjectConfig(cfg_path))
+        published.set()
+
+    def fail():
+        def interrupt(_):
+            overlapping.set()
+            assert published.wait(20)
+            raise OSError('second calculation failed')
+        attempting.set()
+        with patch.object(traces, 'calc_paper_traces_using_config', interrupt):
+            with pytest.raises(OSError):
+                traces.finish_step_4_paper_traces(ModularProjectConfig(cfg_path))
+
+    first, second = ctx.Process(target=succeed), ctx.Process(target=fail)
+    first.start()
+    try:
+        assert calculating.wait(20)
+        second.start()
+        assert attempting.wait(20)
+        overlapping.wait(1)  # Give an unprotected writer time to enter the calculation.
+        release.set()
+        for process in (first, second):
+            process.join(30)
+            assert process.exitcode == 0
+    finally:
+        release.set()
+        for process in (first, second):
+            if process.is_alive():
+                process.kill()
+                process.join()
+    for name in PAPER_TRACE_FILENAMES:
+        table = pd.read_hdf(root / '4-traces' / name)
+        pd.testing.assert_frame_equal(table, pd.read_hdf(root / '.cache' / name))
+        assert table.shape == (24, 0)
+
+
+def test_documented_background_transfer_reproduces_borrowed_traces(completed_project, tmp_path):
+    import shutil
+    owner = completed_project
+    traces.finish_step_4_paper_traces(owner)
+    src = Path(owner.project_dir) / '4-traces'
+    sp = make_synthetic_project(tmp_path, project_name='borrower', num_frames=24, background_per_pixel=74)
+    borrower = ModularProjectConfig(str(sp.project_config_fname))
+    dest = sp.project_dir / '4-traces'
+    tc = borrower.get_traces_config()
+    for channel in ('red', 'green'):
+        tc.config['traces'][channel] = str(src / f'{channel}_traces.h5')
+    tc.config['reference_traces'] = {'offset': 74}
+    tc.update_self_on_disk()
+    shutil.copyfile(src / 'raw_traces_complete.npz', dest / 'raw_traces_complete.npz')
+
+    # Apply the guide's calibration example to the selected raw sums.
+    guide = Path(traces.__file__).parents[2] / 'docs/immobilized_reference_segmentation.md'
+    borrowing = guide.read_text().partition('### Borrowing raw HDFs')[2]
+    example = borrowing.partition('```python\n')[2].partition('```')[0]
+    exec(example, {'owner': owner, 'borrower': borrower})
+    traces.finish_step_4_paper_traces(ModularProjectConfig(str(sp.project_config_fname)))
+    pd.testing.assert_frame_equal(pd.read_hdf(dest / 'paper_traces.h5'), pd.read_hdf(src / 'paper_traces.h5'))

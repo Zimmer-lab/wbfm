@@ -135,7 +135,7 @@ Step 4 raises an error if every sampled percentile is nonfinite. The muscle-bead
 reference_traces: {offset: null}
 ```
 
-The offset applies to every reference recording: single-reference projects, `crossfade: false` and the label-video fallback (carried masks) have it subtracted from their stitched sums. Traces extracted before this change keep the flat 75 until step 4 is rerun. Before comparing ΔR/R sizes across recordings, check `traces.subtracted_offsets` in each `4-traces/traces_config.yaml`: if it is missing, the traces have the old flat 75 subtracted.
+The offset applies to every reference recording: single-reference projects, `crossfade: false` and the label-video fallback (carried masks) have it subtracted from their stitched sums. For traces extracted before this change, downstream processing subtracts the preprocessing config’s `reset_background_per_pixel` (default 75). Before comparing ΔR/R sizes across recordings, check this value whenever `traces.subtracted_offsets` is absent from `4-traces/traces_config.yaml`.
 
 ### Level matching (opt-in)
 
@@ -169,8 +169,33 @@ python "$repo/wbfm/scripts/4-make_final_traces.py" with project_path="$cfg"
 
 An interrupted reference rerun leaves `reference_segmentation/step1.incomplete`. A successful step-1 retry clears it and allows extraction. For a verified older recording processed as a single reference, retain `segment_volumes: null` in its segment config. Step 4 logs its compatibility mode and measures the stitched masks. For empty runs, inspect channel, z planes and reference contrast before retuning. Use a fresh project when retuning curated data, since earlier manual matches may refer to different neuron numbers.
 
-If only paper traces fail, the raw HDFs remain usable. Correct the logged error and retry from the checkout with the command below. When `raw_traces_complete.npz` exists, the retry uses its saved NumPy random state to reproduce the in-process PPCA initialization. Bitwise reproduction of the paper residual and global caches also requires the same BLAS thread count. Changing it can introduce differences around `1e-14`. Projects that predate the marker can run the same command using their completed raw HDFs. The retry uses the channel mode recorded by step 4 and the project's current `reference_traces` settings (such as `offset`), which must match those used for the raw HDFs. After changing `dataset_params.single_channel` or these settings, rerun step 4 instead. When selecting another project's raw HDFs, copy its `reference_traces` settings and the `traces.subtracted_offsets` entry that its step 4 wrote.
+If only paper traces fail, the raw HDFs remain usable. Correct the logged error and retry from the checkout with the command below. Both this command and `4+refresh_paper_trace_cache.py` count frames from the completed raw HDFs and apply any configured `num_frames` limit. With a local volume rate and voxel spacing, the rebuild can run with the microscope offline. Concurrent rebuilds wait for the writer holding the project lock. A failed retry restores the previous paper cache and published HDFs.
+
+When `raw_traces_complete.npz` exists, the retry uses its saved NumPy random state to reproduce the in-process PPCA initialization. Bitwise reproduction of the paper residual and global caches also requires the same BLAS thread count. Changing it can introduce differences around `1e-14`.
+
+Step 4, the paper exporter and readers use dF/F when `dataset_params.single_channel` is true, including when the NWB contains two copies of the signal. The marker records the extraction mode for later use offline. For older NWB imports without a saved mode, either unpacker store (`preprocessed_red.zarr` or `preprocessed_green.zarr`, including ZIPs) identifies the import. The registered NWB supplies the channel count for these imports even when the old template left `single_channel` false. Rerun step 4 after changing the extraction mode.
 
 ```bash
 python "$repo/wbfm/scripts/postprocessing/4+export_paper_traces.py" with project_path="$cfg"
+```
+
+### Borrowing raw HDFs
+
+Point the receiving project's `traces.red` and `traces.green` at the owner's completed step-4 HDFs. Match the extraction channel mode and volume calibration. If you copy the raw completion marker, use the marker from those same HDFs.
+
+Step 4 applies the `reference_traces` settings when it measures the masks. Placement, voxel selection, crossfading, level matching and `offset` are already reflected in the saved sums. To change those measurements, rerun raw extraction. For a paper-only rebuild, copy the owner's `traces.subtracted_offsets` entry if present. It tells the reader that step 4 already subtracted an offset. For raw sums with no recorded offsets, clear any inherited entry and copy `reset_background_per_pixel` from the owner's preprocessing config. The reader subtracts this background per voxel.
+
+With the HDF paths selected, the following example transfers the background settings between two `ModularProjectConfig` objects.
+
+```python
+offsets = owner.get_traces_config().config['traces'].get('subtracted_offsets')
+target = borrower.get_traces_config()
+if offsets:
+    target.config['traces']['subtracted_offsets'] = offsets
+else:
+    target.config['traces'].pop('subtracted_offsets', None)
+    prep = borrower.get_preprocessing_config()
+    prep.config['reset_background_per_pixel'] = owner.get_preprocessing_class(do_background_subtraction=False).reset_background_per_pixel
+    prep.update_self_on_disk()
+target.update_self_on_disk()
 ```
