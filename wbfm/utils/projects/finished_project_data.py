@@ -845,7 +845,7 @@ class ProjectData:
                     from wbfm.utils.nwb.utils_nwb_export import read_nwb_dff_traces
                     project_data_nwb.nwb_dff_traces = read_nwb_dff_traces(project_data_nwb._nwb_obj)
 
-                normalized = project_data_nwb.nwb_dff_traces
+                normalized = getattr(project_data_nwb, 'nwb_dff_traces', None)
                 if (normalized is not None and not normalized.attrs.get('has_project_neuron_ids', False)
                         and any(table is not None for table in (project_data.red_traces, project_data.green_traces,
                                                                 project_data.final_tracks))):
