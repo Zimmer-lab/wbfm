@@ -160,6 +160,14 @@ def _two_runs(tmp_path, T=20):
     cols = pd.MultiIndex.from_product([[f'neuron_{g:03d}' for g in range(1, n + 1)],
                                        ['area', 'z', 'x', 'y', 'intensity_image', 'label']])
     df = pd.DataFrame(0.0, index=np.arange(T), columns=cols)
+    # step 4 measured the stitched label video before blending: each volume from the run of its stitched range
+    import zarr
+    for k, (ca, cb) in enumerate(r):
+        m = zarr.open(str(d / names[k]), mode='r')
+        for t in range(ca, cb):
+            area = np.bincount(np.asarray(m[t]).ravel(), minlength=n + 1)
+            for g in range(1, n + 1):
+                df.loc[t, (f'neuron_{g:03d}', 'area')] = float(area[g])
     return d, red, df, b, r, n
 
 
@@ -433,6 +441,7 @@ def crossfade_gate_runs(tmp_path):
     red = np.random.default_rng(0).uniform(100, 200, (T,) + SHAPE)
     cols = pd.MultiIndex.from_product([['neuron_001'], ['area', 'z', 'x', 'y', 'intensity_image', 'label']])
     df = pd.DataFrame(0.0, index=np.arange(T), columns=cols)
+    df[('neuron_001', 'area')] = float((ref > 0).sum())   # displayed in every volume (step 4's stitched measurement)
     return d, red, df, ref, xfade
 
 
@@ -608,7 +617,16 @@ def edited_reference_project(tmp_path):
     return sp, ref, t_extra
 
 
-def test_saved_traces_follow_time_varying_edits_and_retain_secondary_measurements(edited_reference_project):
+def _displayed_labels(sp):
+    from wbfm.utils.external.utils_zarr import zarr_reader_folder_or_zipstore, resolve_zarr_path
+    masks = zarr_reader_folder_or_zipstore(resolve_zarr_path(sp.project_dir / '4-traces/reindexed_masks.zarr'))
+    return [set(np.unique(np.asarray(masks[t])).tolist()) - {0} for t in range(masks.shape[0])]
+
+
+def test_saved_traces_follow_time_varying_edits_and_match_the_displayed_masks(edited_reference_project):
+    """Curated owners are followed across the edits, and a neuron has a trace exactly where the GUI shows its mask
+    (reindexed masks): not where only a secondary run has it (neuron 4 at t_extra, never displayed), nor in a gap of
+    its displayed masks (neuron 2 at t_extra, where neuron 1 of the original tracks has a gap)."""
     import zarr
     sp, ref, t_extra = edited_reference_project
     movie = zarr.open(str(sp.project_dir / 'dat/data.zarr'), mode='r')
@@ -618,12 +636,17 @@ def test_saved_traces_follow_time_varying_edits_and_retain_secondary_measurement
     matches = pd.read_pickle(sp.project_dir / '4-traces/all_matches.pickle')
     assert 15 in matches
     n1, n2, n3, n4 = sp.neuron_names
+    shown = _displayed_labels(sp)
+    for name in red.columns.get_level_values(0).unique():
+        label = int(name.split('_')[-1])
+        has_trace = red[(name, 'area')].to_numpy() > 0
+        np.testing.assert_array_equal(has_trace, [label in s for s in shown], err_msg=name)
     for t in (2, 9, t_extra, 15):
         for name, g in ((n1, 2 if t >= 9 else 1), (n2, 1 if t >= 9 else 2)):
-            assert red.loc[t, (name, 'intensity_image')] == pytest.approx(movie[t][ref == g].sum())
+            expected = 0 if (name == n2 and t == t_extra) else movie[t][ref == g].sum()
+            assert red.loc[t, (name, 'intensity_image')] == pytest.approx(expected)
         assert red.loc[t, (n3, 'area')] == (0 if t >= 9 else (ref == 3).sum())
-    assert red.loc[t_extra, (n4, 'intensity_image')] == pytest.approx(movie[t_extra][ref == 4].sum())
-    assert red.loc[t_extra, (n4, 'label')] == 4
+    assert n4 not in red.columns.get_level_values(0) or red.loc[t_extra, (n4, 'area')] == 0
 
 
 def test_displayed_mask_mode_measures_stitched_voxels_through_overlap(edited_reference_project):
@@ -649,13 +672,15 @@ def test_sparse_trace_inherits_curated_owner_across_stitched_gap(edited_referenc
     from wbfm.utils.projects.finished_project_data import ProjectData
     sp, ref, t = edited_reference_project
     project = ProjectData.load_final_project_data(str(sp.project_config_fname), verbose=0)
-    empty = pd.read_hdf(sp.project_dir / '4-traces/red_traces.h5') * 0
+    # as step 4: the measurement of the displayed (reindexed) masks goes in
+    stitched = pd.read_hdf(sp.project_dir / '4-traces/red_traces.h5')
 
     def blend(rows):
-        return _blend_reference_segment_traces(project, empty.loc[rows].copy(), None, ('z', 'x', 'y'), 0)[0]
+        return _blend_reference_segment_traces(project, stitched.loc[rows].copy(), None, ('z', 'x', 'y'), 0)[0]
 
-    full = blend(empty.index)
-    assert full.loc[t, ('neuron_002', 'intensity_image')] == project.red_data[t][ref == 1].sum() > 0
+    full = blend(stitched.index)
+    assert full.loc[t, ('neuron_001', 'intensity_image')] == project.red_data[t][ref == 2].sum() > 0
+    assert full.loc[t, ('neuron_002', 'area')] == 0     # its displayed masks have a gap there
     for rows in ([t], [15, t, 0]):
         pd.testing.assert_frame_equal(blend(rows), full.loc[rows], check_exact=True)
 
@@ -732,6 +757,18 @@ def test_blend_high_raw_id_in_saved_assignment_map(edited_reference_project):
         matches = pd.read_pickle(fname)
         matches[t] = np.vstack([matches[t], [4, 1000, 1.]])
         pd.to_pickle(matches, fname)
+        # the raw mask carries the high ID too, so neuron 4 is displayed at t
+        from wbfm.pipeline.traces import reindex_segmentation_using_config
+        from wbfm.utils.external.utils_zarr import zarr_reader_folder_or_zipstore, resolve_zarr_path
+        import zarr
+        raw_fname = resolve_zarr_path(p.project_config.get_segmentation_config().resolve_relative_path_from_config('output_masks'))
+        raw = zarr.open(str(raw_fname), mode='r+')
+        assert raw.dtype.itemsize >= 2
+        volume = np.asarray(raw[t])
+        volume[volume == 4] = 1000
+        raw[t] = volume
+        p = ProjectData.load_final_project_data(str(sp.project_config_fname), verbose=0)
+        reindex_segmentation_using_config(p)
         extract_traces_using_config(p)
         red = pd.read_hdf(sp.project_dir / '4-traces/red_traces.h5')
         assert red.loc[t, ('neuron_004', 'intensity_image')] == pytest.approx(p.red_data[t][ref == 4].sum())

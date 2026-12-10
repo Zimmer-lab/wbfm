@@ -1818,7 +1818,11 @@ def blend_segment_traces(refseg_dir, df_red: pd.DataFrame, df_green: Optional[pd
     plane (median over their crossfade), they disagree on where it is (one may follow a neighbour): there only the run
     with the larger weight is kept (middle-anchored runs: the run of the stitched output), for that neuron and
     boundary. A gate per volume flickers in and out of the blend (worm13: large steps 1.59 instead of 1.47).
-    The label video (reindexed masks) stays the stitched one.
+    The label video (reindexed masks) stays the stitched one, and a neuron is measured only in the volumes where it
+    has a mask there (df_red as passed in: step 4's measurement of that video), so the traces and the masks the GUI
+    shows always cover the same volumes (2026-12-10: before, a neuron that only one of two overlapping runs has, e.g.
+    at the end of its carry, kept a trace up to half an overlap past the run switch; muscle beads cap 400: 284 of 559
+    neurons, median 74 volumes each).
     blend_gate (traces config reference_traces; BLEND_GATES): 'xy_median' (default; the gate above), 'xy_median_and_z'
     (also gated where the median |dz| over the crossfade is >= BLEND_GATE_MAX_DZ planes, i.e. the runs place the
     neuron in different planes; no per-volume term) or '3d_per_volume' (the variant of 2026-12-07, 901122dc: the
@@ -2005,6 +2009,16 @@ def blend_segment_traces(refseg_dir, df_red: pd.DataFrame, df_green: Optional[pd
     history = (pd.RangeIndex(n_total).union(assigned_sources.index) if assigned_sources is not None else vols)
     source = _blend_source_labels(refseg_dir, assigned_sources, history, n_g).loc[vols]
     rows = df_red.index.get_indexer(vols)
+    # The incoming traces were measured from the stitched label video, which the GUI displays. A neuron is
+    # measured only where its displayed mask exists: without this, a neuron that only one of two overlapping runs
+    # has (e.g. at the end of its carry) kept a trace for up to half an overlap past the run switch, while the
+    # GUI showed no mask there (muscle beads cap 400: 284 of 559 neurons, 27008 volumes, median 74 each).
+    displayed = {}
+    for name in source.columns:
+        col = (name, 'area')
+        area = df_red[col].to_numpy(dtype=float)[rows] if col in df_red.columns else np.zeros(len(vols))
+        displayed[name] = np.nan_to_num(area) > 0
+    n_trimmed = 0
     channels = [(df_red, 'red', red_video)]
     if not single:
         channels.append((df_green, 'green', green_video))
@@ -2017,9 +2031,15 @@ def blend_segment_traces(refseg_dir, df_red: pd.DataFrame, df_green: Optional[pd
             valid = (labels >= 0) & (labels <= n_g)
             t = np.flatnonzero(valid)
             g = labels[t]
-            present = ~absent[t, g]
+            shown = displayed[name][t]
+            blended = ~absent[t, g]
+            if key == 'red':
+                n_trimmed += int((blended & ~shown).sum())
+            present = blended & shown
             if (name, 'area') not in df.columns and not present.any():
                 continue
+            # Displayed but missing from every run (should not happen): keep the stitched measurement
+            keep = shown & ~blended
             props = {'area': out['area'][t, g], 'intensity_image': out[key][t, g],
                      'label': int(name.split('_')[-1])}
             for axis, coord in enumerate(coords):
@@ -2028,12 +2048,14 @@ def blend_segment_traces(refseg_dir, df_red: pd.DataFrame, df_green: Optional[pd
                 col = (name, prop)
                 if col not in df.columns:
                     df[col] = 0.0
-                df.iloc[rows[t], df.columns.get_loc(col)] = np.where(present, values, 0)
+                stitched = df.iloc[rows[t], df.columns.get_loc(col)].to_numpy(dtype=float)
+                df.iloc[rows[t], df.columns.get_loc(col)] = np.where(present, values, np.where(keep, stitched, 0))
         _subtract_offset(df, video, offset, key)
     if single:
         df_green = df_red.copy()
     logging.info(f"Blended the traces of {len(runs)} segment runs in {len(vols)} volumes; {n_gated} neurons x "
-                 f"boundaries not blended (runs > {max_dist} px apart; blend_gate {blend_gate!r})")
+                 f"boundaries not blended (runs > {max_dist} px apart; blend_gate {blend_gate!r}); "
+                 f"{n_trimmed} neuron x volumes without a displayed mask left empty")
     return df_red, df_green
 
 
