@@ -101,6 +101,8 @@ Editing mask voxels does not change the default shared-shape measurement. Correc
 reference_traces: {placement: rounded, voxels: per_volume, crossfade: false}
 ```
 
+For borrowed masks too, step 4 measures each run from its saved shifts with that run’s own `min_kept_fraction` and `max_overlap_fraction` (from `run_params.json`; a threshold missing there takes the step-1 default of 0.5). Older runs without a parameter record use the local segment config.
+
 ### Offset
 
 **By default, step 4 subtracts the camera offset per voxel** (`offset: auto`). It is the median over 20 volumes of each video's 10th percentile, about 100 counts on the muscle-beads recording. `traces.subtracted_offsets` records the value, so later steps subtract nothing more; before, they subtracted the flat `reset_background_per_pixel` (75), which left about 25 counts per voxel in every mask and shrank ΔR/R by about 20%. For the raw sums with the old downstream subtraction, set:

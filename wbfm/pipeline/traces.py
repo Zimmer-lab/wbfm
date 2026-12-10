@@ -158,23 +158,21 @@ def extract_traces_using_config(project_data: ProjectData,
                frame_list=frame_list, params_start_volume=params_start_volume,
                red_video=project_data.red_data,
                green_video=None if single_channel else project_data.green_data)
-    try:
-        red_all_neurons, green_all_neurons = region_props_all_volumes(**opt)
-    except OSError as e:
-        project_cfg.logger.error(f"Error extracting traces: {e}; retrying with no parallelization")
-        # Retry without parallelization
-        opt['max_workers'] = 1
-        red_all_neurons, green_all_neurons = region_props_all_volumes(**opt)
 
-    df_red = _convert_nested_dict_to_dataframe(coords, frame_list, red_all_neurons)
-    if single_channel:
-        df_green = df_red.copy()
-    else:
-        df_green = _convert_nested_dict_to_dataframe(coords, frame_list, green_all_neurons)
+    def measure_stitched(from_runs=None):
+        try:
+            red, green = region_props_all_volumes(**opt, from_runs=from_runs)
+        except OSError as e:
+            project_cfg.logger.error(f"Error extracting traces: {e}; retrying with no parallelization")
+            red, green = region_props_all_volumes(**opt, from_runs=from_runs, max_workers=1)
+        df_red = _convert_nested_dict_to_dataframe(coords, frame_list, red)
+        df_green = df_red.copy() if single_channel else _convert_nested_dict_to_dataframe(coords, frame_list, green)
+        return df_red, df_green
 
     qc, level_qc = [], []
-    df_red, df_green = _blend_reference_segment_traces(project_data, df_red, df_green, coords, params_start_volume,
-                                                       name_mode=name_mode, qc=qc, level_qc=level_qc)
+    df_red, df_green = _blend_reference_segment_traces(
+        project_data, pd.DataFrame(index=frame_list), None, coords, params_start_volume,
+        name_mode=name_mode, qc=qc, level_qc=level_qc, measure_stitched=measure_stitched)
 
     offsets = {channel: df.attrs['subtracted_offset'] for channel, df in (('red', df_red), ('green', df_green))
                if 'subtracted_offset' in df.attrs}
@@ -198,7 +196,7 @@ def extract_traces_using_config(project_data: ProjectData,
 
 
 def _blend_reference_segment_traces(project_data: ProjectData, df_red, df_green, coords, params_start_volume,
-                                    name_mode='neuron', qc=None, level_qc=None):
+                                    name_mode='neuron', qc=None, level_qc=None, measure_stitched=None):
     """
     Reference segmentation in overlapping runs (segment_volumes, the default): crossfade the traces of the
     overlapping runs instead of switching at one volume (utils_reference_segmentation_segments.blend_segment_traces).
@@ -208,8 +206,12 @@ def _blend_reference_segment_traces(project_data: ProjectData, df_red, df_green,
     """
     project_cfg = project_data.project_config
     segment_cfg = project_cfg.get_segmentation_config()
+
+    def stitched():
+        return (df_red, df_green) if measure_stitched is None else measure_stitched()
+
     if segment_cfg.config.get('segmentation_type', None) != 'reference_propagation':
-        return df_red, df_green
+        return stitched()
     params = segment_cfg.config.get('reference_segmentation_params', None) or {}
     from wbfm.utils.segmentation.util.utils_reference_segmentation import has_reference_runs, reference_segmentation_dir
     from wbfm.utils.segmentation.util.utils_reference_segmentation_segments import (
@@ -243,7 +245,7 @@ def _blend_reference_segment_traces(project_data: ProjectData, df_red, df_green,
         if qc is not None:
             qc.append(dict(switch_volume=None, neurons_not_blended=0, placement='rounded', voxels='per_volume',
                            crossfade=False, blend_gate=None))
-        return _subtract_offset_from_stitched(project_data, df_red, df_green, opts.get('offset'))
+        return _subtract_offset_from_stitched(project_data, *stitched(), offset=opts.get('offset'))
     refseg_dir = reference_segmentation_dir(segment_cfg)
     if not (refseg_dir / 'segments.npz').exists():
         raise ValueError(f"Missing {refseg_dir / 'segments.npz'}; restore step-1 outputs or rerun step 1")
@@ -256,15 +258,15 @@ def _blend_reference_segment_traces(project_data: ProjectData, df_red, df_green,
         if qc is not None:
             qc.append(dict(switch_volume=None, neurons_not_blended=0, placement='rounded', voxels='per_volume',
                            crossfade=False, blend_gate=None))
-        return _subtract_offset_from_stitched(project_data, df_red, df_green, opts.get('offset'))
+        return _subtract_offset_from_stitched(project_data, *stitched(), offset=opts.get('offset'))
     # the offset also applies to the label-video fallback (subtracted after it), so it alone does not rule it out
     given_measurement = set(given or {}) - {'blend_gate', 'crossfade', 'offset'}
     project_cfg.logger.info(f"Crossfading the traces of the overlapping segment runs ({refseg_dir}); {opts}")
     single_channel = project_data.is_single_channel
-    kw = dict(coords=coords, qc=qc, level_qc=level_qc, max_dist=float(params.get('segment_blend_max_dist', 3.0)),
-              n_workers=int(params.get('n_workers', 4) or 4),
-              max_overlap_fraction=float(params.get('max_overlap_fraction', 0.5)),
-              min_kept_fraction=float(params.get('min_kept_fraction', 0.5)))
+    kw = dict(coords=coords, qc=qc, level_qc=level_qc, measure_stitched=measure_stitched,
+              max_dist=float(params.get('segment_blend_max_dist', 3.0)), n_workers=int(params.get('n_workers', 4) or 4),
+              max_overlap_fraction=params.get('max_overlap_fraction', 0.5),
+              min_kept_fraction=params.get('min_kept_fraction', 0.5))
     kw['z_to_xy_ratio'] = project_data.physical_unit_conversion.z_to_xy_ratio
     final_tracks = project_data.final_tracks
     if final_tracks is not None:

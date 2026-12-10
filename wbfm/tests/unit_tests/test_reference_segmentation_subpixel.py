@@ -399,6 +399,47 @@ def _stitched_tables():
     return df, df.copy()   # single channel: identical tables
 
 
+@pytest.mark.parametrize('edge', [True, False], ids=['min_kept', 'max_overlap'])
+def test_borrowed_masks_use_recorded_placement_thresholds(tmp_path, edge):
+    from wbfm.pipeline.traces import _blend_reference_segment_traces
+    from wbfm.utils.segmentation.util.utils_reference_segmentation_segments import write_run_provenance
+
+    project = _fake_project(tmp_path, dict(offset=None))
+    seg = project.project_config.get_segmentation_config()
+    seg.project_dir = tmp_path / 'borrower'
+    masks = tmp_path / 'owner' / 'masks.zarr'
+    seg.config['output_masks'] = str(masks)
+    seg.resolve_relative_path = lambda path, **kw: seg.project_dir / path
+    seg.resolve_relative_path_from_config = lambda key: seg.config[key]
+    d = masks.parent / 'reference_segmentation'
+    ref = np.zeros(SHAPE, np.uint16)
+    ref[1, 4, :5] = 1
+    shifts = [[0., -2.75]]
+    if not edge:
+        ref[1, 4, 5:10] = 2
+        shifts = [[0., 0.], [0., -3.]]
+    run = d / 'segment_00'
+    _write_run(run, ref, np.array([shifts]))
+    write_run_provenance(run, dict(params=dict(min_kept_fraction='0.25', max_overlap_fraction='0.75')))
+    np.savez(d / 'segments.npz', bounds=[[0, 1, 0, 1]], ranges=[[0, 1]], n_total=1, n_global=len(shifts),
+             global_of_00=np.arange(len(shifts) + 1), segment_masks=['segment_00/masks_shared.zarr'], blend_traces=True)
+    # The displayed mask has two voxels. Its rounded sum differs from the edge interpolation / fixed footprint.
+    project.red_data = np.broadcast_to(100. + np.arange(SHAPE[-1]), (1,) + SHAPE)
+    df = pd.DataFrame({('neuron_001', 'area'): [2.], ('neuron_001', 'intensity_image'): [201.]})
+
+    def trace():
+        red, _ = _blend_reference_segment_traces(project, df.copy(), None, ('z', 'x', 'y'), 0)
+        return red.loc[0, ('neuron_001', 'intensity_image')]
+
+    expected = 201.5 if edge else 510.
+    assert trace() == pytest.approx(expected)
+    (run / 'run_params.json').unlink()
+    seg.config['reference_segmentation_params'].update(min_kept_fraction=0.25, max_overlap_fraction=0.75)
+    assert trace() == pytest.approx(expected)  # legacy run with thresholds supplied by the project
+    write_run_provenance(run, dict(params={}))
+    assert trace() == 201.  # the owner used the step-1 defaults, so only the stitched fallback survives
+
+
 def test_reference_traces_fallback_only_when_nothing_was_set(tmp_path, blend_calls, monkeypatch):
     from wbfm.pipeline.traces import _blend_reference_segment_traces
     from wbfm.utils.segmentation.util import utils_reference_segmentation_segments as segs
@@ -694,6 +735,70 @@ def test_saved_traces_follow_time_varying_edits_and_match_the_displayed_masks(ed
             assert red.loc[t, (name, 'intensity_image')] == pytest.approx(expected)
         assert red.loc[t, (n3, 'area')] == (0 if t >= 9 else (ref == 3).sum())
     assert n4 not in red.columns.get_level_values(0) or red.loc[t_extra, (n4, 'area')] == 0
+
+
+def test_unchanged_tracklet_rebuild_preserves_raw_hdf(edited_reference_project):
+    from wbfm.tests.unit_tests.test_reference_segmentation_tracklets import _run_update_after_manual_annotation
+    from wbfm.utils.projects.finished_project_data import ProjectData
+    from wbfm.utils.segmentation.util.utils_reference_segmentation import (
+        reference_segmentation_dir, write_reference_tracklets_using_config)
+
+    sp, _, t = edited_reference_project
+    project = ProjectData.load_final_project_data(str(sp.project_config_fname), verbose=0)
+    cfg = project.project_config
+    d = reference_segmentation_dir(cfg.get_segmentation_config())
+    secondary = RunPlacement(d / 'segment_00', 'masks_ref_shared').volume_props(t, [project.red_data[t]])
+    assert secondary['red'][4] > 0 and 4 not in _displayed_labels(sp)[t]
+    _, matches = write_reference_tracklets_using_config(cfg, df_tracks=project.final_tracks)
+    assert pd.read_pickle(matches)['neuron_004'] == []
+    files = [sp.project_dir / f'4-traces/{channel}_traces.h5' for channel in ('red', 'green')]
+    before = [pd.read_hdf(f) for f in files]
+    assert 'neuron_004' not in before[0].columns.get_level_values(0)
+    _run_update_after_manual_annotation(sp)
+    for path, original in zip(files, before):
+        pd.testing.assert_frame_equal(pd.read_hdf(path), original)
+
+
+def test_saved_shifts_measure_only_stitched_fallbacks(edited_reference_project, monkeypatch):
+    from wbfm.pipeline.traces import _blend_reference_segment_traces, extract_traces_using_config
+    from wbfm.utils.general.postprocessing import utils_metadata
+    from wbfm.utils.projects.finished_project_data import ProjectData
+    from wbfm.utils.segmentation.util.utils_reference_segmentation import reference_segmentation_dir
+
+    sp, _, _ = edited_reference_project
+    project = ProjectData.load_final_project_data(str(sp.project_config_fname), verbose=0)
+    d = reference_segmentation_dir(project.project_config.get_segmentation_config())
+    path = d / 'segment_00/mask_shifts.npz'
+    with np.load(path) as archive:
+        motion = dict(archive)
+    motion['ok'][0, 1] = False  # keep the displayed mask of neuron 2, but remove its only run measurement
+    motion['shifts'][0, 0, 1] = 0.25
+    np.savez(path, **motion)
+    project.project_config.config['dataset_params']['single_channel'] = False
+    project.green_data = np.asarray(project.red_data) * 2. + 10.
+    traces_cfg = project.project_config.get_traces_config()
+    traces_cfg.config.pop('reference_traces')
+    traces_cfg.update_self_on_disk()
+    frames, coords = list(range(project.num_frames)), ('z', 'x', 'y')
+    full = utils_metadata.region_props_all_volumes(project.segmentation, project.red_data, project.green_data,
+                                                  frames, 0, 'neuron', max_workers=1)
+    tables = [utils_metadata._convert_nested_dict_to_dataframe(coords, frames, props) for props in full]
+    expected = _blend_reference_segment_traces(project, *tables, coords, 0)
+    assert expected[0].loc[0, ('neuron_002', 'area')] > 0
+    measured = []
+    measure = utils_metadata.regionprops_one_volume
+
+    def record(*args, **kwargs):
+        result = measure(*args, **kwargs)
+        measured.extend(name for name, prop in result if prop == 'intensity_image')
+        return result
+
+    monkeypatch.setattr(utils_metadata, 'regionprops_one_volume', record)
+    extract_traces_using_config(project)
+    for channel, table in zip(('red', 'green'), expected):
+        pd.testing.assert_frame_equal(pd.read_hdf(sp.project_dir / f'4-traces/{channel}_traces.h5'), table,
+                                      check_exact=True)
+    assert measured == ['neuron_002', 'neuron_002']  # one stitched fallback in each channel
 
 
 def test_displayed_mask_mode_measures_stitched_voxels_through_overlap(edited_reference_project):

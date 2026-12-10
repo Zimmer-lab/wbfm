@@ -7,7 +7,8 @@ around it), after subtracting a dark level:
 
     Y (T, V)  ~  C^T A^T  +  F^T B^T          all terms non-negative
 
-    A (V, K)   footprints: seeded with (reference - the neuron's neuropil level) inside its mask, unit norm; refined
+    A (V, K)   footprints: seeded with (reference - the neuron's neuropil level) inside its mask, or the mask
+               itself if there is no positive contrast, scaled to unit norm and refined
                (refine_footprints) only within its dilated mask minus the other neurons' masks
     C (K, T)   traces
     B (V, nb)  background shapes: component 0 is the neuropil level (the ring voxels their own reference level, the
@@ -397,6 +398,9 @@ def cnmf_demix(movie, masks, reference: Optional[np.ndarray] = None, refine_foot
     # seeds: the reference minus the own neuropil level inside the own mask; support for the refinement: the dilated
     # mask without the other neurons' masks
     A0 = np.where(in_mask, np.maximum(rv[:, None] - ringval[None], 0), 0).astype(np.float32)
+    # A zero footprint also gives a zero trace, so neither HALS update could recover a transient.
+    empty = ~A0.any(axis=0)
+    A0[:, empty] = in_mask[:, empty]
     A0 /= np.maximum(np.linalg.norm(A0, axis=0), 1e-9)
     support = support & ~(anymask[:, None] & ~in_mask)
     rows = slice(None) if refine_footprints else anymask | (anyring & ~rim)
