@@ -234,11 +234,17 @@ def test_explorer_selects_and_plots_signal_only_nwb(synthetic_nwb, tmp_path, ser
                 del activity[name]
         response['data'][0, 0] = 0.0  # A measured zero must survive initialization of the spatial layers.
         expected = response['data'][:]
+        coords = activity['CalciumSeriesSegmentationCoords']
+        for t in range(N_TIMES):
+            mask = coords[f'Seg_tpoint_{t}/voxel_mask']
+            mask[1] = (10 + t, 20 + t, 1, 1)
     data = ProjectData.load_final_project_data_from_nwb(str(path))
     try:
         assert data.red_traces is None
         assert check_traces_and_segmentation_sanity(data) == []
         assert data.neuron_names == [f'neuron_{i+1:03d}' for i in range(N_NEURONS)]
+        assert data.final_tracks is not None
+        np.testing.assert_array_equal(data.final_tracks['neuron_002', 'x'], 10 + np.arange(N_TIMES))
         # Exercise the real controls and plot with a headless layer model.
         app = QApplication.instance() or QApplication([])
         model = ViewerModel()
@@ -247,7 +253,7 @@ def test_explorer_selects_and_plots_signal_only_nwb(synthetic_nwb, tmp_path, ser
         ui, _ = napari_trace_explorer(data, app=app, viewer=viewer)
         try:
             if series == 'SignalDFoF':
-                assert data.final_tracks is None
+                assert 'final_track' in viewer.layers
                 assert ui.max_time == N_TIMES - 1
                 ui.zoom_next()
                 ui.zoom_previous()
@@ -261,6 +267,8 @@ def test_explorer_selects_and_plots_signal_only_nwb(synthetic_nwb, tmp_path, ser
                 ui.select_neuron(neuron)
                 assert ui.current_neuron_name == neuron
                 np.testing.assert_array_equal(ui.trace_line.get_ydata(), expected[:, i])
+                if neuron == 'neuron_002':
+                    np.testing.assert_array_equal(viewer.layers['final_track'].data[:, 2], 10 + np.arange(N_TIMES))
             np.testing.assert_array_equal(ui.tspan, np.arange(N_TIMES))
         finally:
             ui.close()

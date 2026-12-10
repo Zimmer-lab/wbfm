@@ -26,6 +26,8 @@ python wbfm/scripts/0-create_new_project_from_nwb.py with project_dir=/path/to/p
 
 For NDTiff, check the per-plane exposure in milliseconds (`physical_units.exposure_time`, normally from the raw config) and `dat/preprocessing_config.yaml` fields `raw_number_of_planes` and `starting_plane`. NWB channel order is positional. Inspect the preprocessed red and green layers and check which neurons stay visible through the recording. [NWB conventions](nwb_format.md)
 
+For a raw NWB recording shorter than ten volumes, preprocessing uses all available volumes to estimate the intensity scale.
+
 | Recording | Reference channel |
 |---|---|
 | Two channels, stable red label | Default red. Step 4 measures both fluorescence channels. |
@@ -88,6 +90,8 @@ A later back-to-back check on the shared machine used the same short preset and 
 - **Step 1.** `1-segmentation/segment_config.yaml` points to the stitched raw masks (normally `masks.zarr.zip`) and `metadata.pickle`. Keep the entire `reference_segmentation/` folder, including `segments.npz`, `tracks_stitched.h5` and every `segment_*/`. Step 4 needs the per-run measurements. Step 1 also writes `2-training_data/all_tracklets.pickle`, `3-tracking/global2tracklet.pickle` and `3-tracking/postprocessing/combined_3d_tracks.h5`.
 - **Run QC.** Read `reference_segmentation/qc_runs.csv` in run order. Volume numbers are zero-based. Each run includes its start index and excludes its end index. Compare detections before/after the cap, active tiles and `mean_presence` (fraction of run mask–volume pairs observed). A blank pre-cap count means an older saturated cache lacks that count. A drop in presence or many new identities next to few links warrants inspection. `carried` counts added masks. Check `diagnostics/maxproj.png` and compare low `single_p10` with `floor_p10` in `maxproj_summary.csv` for the same run. Inspect raw planes and masks across the suspect switch.
 - **Step 4.** In `4-traces/`, `all_matches.pickle` records assignments, `reindexed_masks.zarr.zip` contains colored masks and `red_traces.h5` / `green_traces.h5` contain raw measurements. Read `qc_blend.csv` for the actual placement, voxels, and number of neurons excluded by the distance gate at each switch. `qc_level_match.csv` has the per-neuron level factors of each switch (see below). Those neurons use one run there. Check suspect identities against their raw traces. The separate `paper_traces*.h5` files contain processed traces. Step 4 writes `raw_traces_complete.npz` after closing both raw HDFs, then generates the paper traces in the same process. Look for both completion messages in the step-4 log.
+
+NWB exports keep each retained neuron's original name in the `project_neuron_id` column of the response series' ROI table. Hybrid loading uses these IDs to attach `SignalDFoF` after paper filtering. If an older file's ROI labels do not identify the local neurons, re-export the project to enable this match. The explorer can display per-volume coordinates from a normalized-only NWB. A no-images export uses the response series' rate for a high-pass filter specified in seconds.
 
 When a local segment config points to another project’s masks and metadata, the default lookup uses the `reference_segmentation/` directory beside the borrowed masks. If the owner stored its runs elsewhere, set `output_folder` to the absolute path of the directory containing `reference_segmentation/`. Track restoration and step 4 both use that location.
 

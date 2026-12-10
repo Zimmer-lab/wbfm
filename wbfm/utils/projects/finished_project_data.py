@@ -845,6 +845,13 @@ class ProjectData:
                     from wbfm.utils.nwb.utils_nwb_export import read_nwb_dff_traces
                     project_data_nwb.nwb_dff_traces = read_nwb_dff_traces(project_data_nwb._nwb_obj)
 
+                normalized = project_data_nwb.nwb_dff_traces
+                if (normalized is not None and not normalized.attrs.get('has_project_neuron_ids', False)
+                        and any(table is not None for table in (project_data.red_traces, project_data.green_traces,
+                                                                project_data.final_tracks))):
+                    project_data.logger.warning("Skipping NWB SignalDFoF: ROI rows cannot be matched to local neurons")
+                    project_data_nwb.nwb_dff_traces = None
+
                 # First: raw data loaded from the nwb file
                 nwb_preprocessing_class = project_data_nwb.project_config.get_preprocessing_class()
                 preprocessing_class = project_data.project_config.get_preprocessing_class()
@@ -1027,6 +1034,8 @@ class ProjectData:
                 positions = obj.red_traces if obj.red_traces is not None else obj.green_traces
                 if positions is not None:
                     obj.final_tracks = positions.copy()
+                else:
+                    obj.final_tracks = both_df_traces.get('Positions')
 
         except KeyError as e:
             obj.logger.info(f"Could not load traces from NWB file: {e}")
@@ -1082,10 +1091,24 @@ class ProjectData:
 
         # Other metadata
         series = nwb_obj.acquisition.get('CalciumImageSeries') or nwb_obj.acquisition.get('RawCalciumImageSeries')
+        imaging_volume = getattr(series, 'imaging_volume', None)
+        if series is None and 'CalciumActivity' in nwb_obj.processing:
+            from wbfm.utils.nwb.utils_nwb_export import find_nwb_response_series
+            activity = nwb_obj.processing['CalciumActivity']
+            for channel, traces in [('Signal', obj.green_traces), ('Reference', obj.red_traces),
+                                    ('SignalDFoF', obj.nwb_dff_traces)]:
+                response = find_nwb_response_series(activity, channel)
+                if response is None:
+                    continue
+                if traces is not None:
+                    traces.attrs['nwb_response_rate'] = response.rate
+                if series is None and response.rate is not None:
+                    series = response
+                    imaging_volume = getattr(getattr(getattr(response, 'rois', None), 'table', None), 'imaging_plane', None)
         if series is not None:
             p = PhysicalUnitConversion()
             p.volumes_per_second = series.rate
-            grid_spacing = getattr(getattr(series, 'imaging_volume', None), 'grid_spacing', None)
+            grid_spacing = getattr(imaging_volume, 'grid_spacing', None)
             if grid_spacing is not None and len(grid_spacing) == 3:
                 if grid_spacing[0] != grid_spacing[1]:
                     obj.logger.warning(f"Unequal xy grid spacing {grid_spacing}; using the first value for xy")
@@ -1154,7 +1177,11 @@ class ProjectData:
             **kwargs
         )
         if self._trace_plotter.high_pass_sigma_seconds is not None and self._trace_plotter.volumes_per_second is None:
-            self._trace_plotter.volumes_per_second = self.physical_unit_conversion.volumes_per_second
+            traces = {'SignalDFoF': self.nwb_dff_traces, 'red': self.red_traces}.get(channel_mode, self.green_traces)
+            if traces is not None and 'nwb_response_rate' in traces.attrs:
+                self._trace_plotter.volumes_per_second = traces.attrs['nwb_response_rate']
+            elif self.physical_unit_conversion is not None:
+                self._trace_plotter.volumes_per_second = self.physical_unit_conversion.volumes_per_second
         y = self._trace_plotter.calculate_traces(neuron_name)
         return self._trace_plotter.tspan, y
 

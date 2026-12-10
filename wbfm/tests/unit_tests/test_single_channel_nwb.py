@@ -197,6 +197,65 @@ def test_single_channel_export_without_image_data(tmp_path, full_export):
         assert list(module['order_optical_channels/channels'][:].astype(str)) == ['488.0-525.0-50.0m']
 
 
+@pytest.mark.parametrize('channel_mode,calculation_mode,rate', [('green', 'integration', 3.5),
+                                                              ('SignalDFoF', 'stored', 7.0)])
+def test_no_images_high_pass_uses_response_rate(tmp_path, full_export, channel_mode, calculation_mode, rate):
+    project = _FakeProjectData(single_channel=True)
+    fname = full_export(project, tmp_path, include_image_data=False)
+    if channel_mode == 'SignalDFoF':
+        with h5py.File(fname, 'r+') as f:
+            f['processing/CalciumActivity/SignalDFoF/SignalCalciumImResponseSeries/starting_time'].attrs['rate'] = rate
+    loaded = _load(fname)
+    try:
+        options = dict(channel_mode=channel_mode, calculation_mode=calculation_mode, neuron_name=NEURONS[0],
+                       bleach_correct=False, high_pass_bleach_correct=True, high_pass_sigma_seconds=0.25)
+        _, expected = loaded.calculate_traces(**options, volumes_per_second=rate)
+        _, filtered = loaded.calculate_traces(**options)
+        assert loaded.physical_unit_conversion.volumes_per_second == 3.5
+        pd.testing.assert_series_equal(filtered, expected)
+    finally:
+        _close(loaded)
+
+
+@pytest.mark.parametrize('kept,legacy,manual_ids', [(NEURONS[1:], False, {'neuron_003': 'AVAL'}),
+                                                   (NEURONS[2:], False, {'neuron_003': 'AVAL'}),
+                                                   (NEURONS[1:], True, {}), (NEURONS[1:], True, {'neuron_003': 'AVAL'})])
+def test_hybrid_filtered_dff_keeps_project_neuron_ids(tmp_path, full_export, kept, legacy, manual_ids):
+    from wbfm.tests.fixtures.synthetic_project import make_synthetic_project
+
+    project = _FakeProjectData(single_channel=True)
+    project.neuron_name_to_manual_id_mapping = lambda **kwargs: manual_ids
+    expected = project.paper_traces[SINGLE_CHANNEL_DFF_TRACE_MODE][kept]
+    project.paper_traces = {mode: df[kept].rename(columns=manual_ids)
+                            for mode, df in project.paper_traces.items()}
+    fname = full_export(project, tmp_path, include_image_data=False)
+    if legacy:
+        with h5py.File(fname, 'r+') as f:
+            rois = f['processing/CalciumActivity/CalciumSeriesSegmentationCoords/Seg_tpoint_0']
+            del rois['project_neuron_id']
+            rois.attrs['colnames'] = [col for col in rois.attrs['colnames'] if col != 'project_neuron_id']
+
+    sp = make_synthetic_project(tmp_path, single_channel=True, num_frames=T, num_neurons=len(NEURONS))
+    local = ProjectData.load_final_project_data_from_config(str(sp.project_config_fname))
+    if len(kept) > 1:
+        local.red_traces, local.green_traces = project.red_traces, project.green_traces
+    nc = local.project_config.get_nwb_config()
+    nc.config['nwb_filename'] = str(fname)
+    nc.update_self_on_disk()
+    loaded = ProjectData.load_final_project_data(local, allow_hybrid_loading=True)
+    try:
+        if legacy and manual_ids:
+            assert loaded.nwb_dff_traces is None
+        else:
+            pd.testing.assert_frame_equal(loaded.nwb_dff_traces.sort_index(axis=1), expected)
+        if len(kept) == 1:
+            name, = kept
+            for feature in ('x', 'label'):
+                np.testing.assert_array_equal(loaded.green_traces[name, feature], project.green_traces[name, feature])
+    finally:
+        _close(loaded)
+
+
 def test_single_channel_round_trip(tmp_path, full_export):
     project = _FakeProjectData(single_channel=True)
     fname = full_export(project, tmp_path)
@@ -427,15 +486,22 @@ def test_normalized_only_nwb_keeps_signal_out_of_intensity():
 
 
 @pytest.mark.parametrize('region', [[5], [5, 2]])
-def test_nwb_response_uses_roi_region_order(region):
+@pytest.mark.parametrize('stored_ids', [False, True])
+def test_nwb_response_uses_roi_region_order(region, stored_ids):
+    from hdmf.common import DynamicTable
     from wbfm.utils.nwb.utils_nwb_export import convert_nwb_to_trace_dataframe
 
+    table = DynamicTable(name='rois', description='Response ROIs', id=list(range(6)))
+    names = [f'neuron_{i + 1:03d}' for i in range(6)]
+    if stored_ids:
+        names = names[::-1]
+        table.add_column(name='project_neuron_id', description='Project IDs', data=names)
     values = np.arange(4 * len(region)).reshape(4, len(region))
-    series = SimpleNamespace(data=values.squeeze(), rois=SimpleNamespace(data=np.array(region)))
+    series = SimpleNamespace(data=values.squeeze(), rois=SimpleNamespace(data=np.array(region), table=table))
     activity = _Activity(SignalDFoF={'SignalCalciumImResponseSeries': series},
                         SignalFluorescence={'SignalCalciumImResponseSeries': series})
     result = convert_nwb_to_trace_dataframe(SimpleNamespace(processing={'CalciumActivity': activity}))
-    expected = [f'neuron_{i + 1:03d}' for i in region]
+    expected = [names[i] for i in region]
     for df in (result['SignalDFoF'], result['Signal'].xs('intensity_image', level=1, axis=1)):
         assert list(df.columns) == expected
         np.testing.assert_array_equal(df, values)
@@ -447,6 +513,27 @@ def test_nwb_raw_handle_keeps_singleton_axes():
     prep = PreprocessingSettings()
     prep._raw_red_data = raw
     assert prep.open_raw_data_as_4d_dask().shape == raw.shape
+
+
+def test_short_raw_only_nwb_preprocessing(tmp_path, monkeypatch):
+    from wbfm.utils.general.preprocessing.utils_preprocessing import preprocess_all_frames_using_config
+
+    monkeypatch.setattr(nwb_export, 'check_all_needed_data_for_step', lambda *args, **kwargs: False)
+    project = _FakeProjectData(single_channel=True)
+    raw = np.arange(8 * Z * X * Y, dtype='uint16').reshape(8, Z, X, Y)
+    project.preprocessing.open_raw_data_as_4d_dask = lambda **kwargs: da.from_array(raw)
+    _, fname = nwb_using_project_data(project, output_folder=str(tmp_path))
+    loaded = _load(fname)
+    try:
+        prep = loaded.project_config.get_preprocessing_class()
+        prep.cfg_preprocessing = SimpleNamespace(config={}, update_self_on_disk=lambda: None)
+        prep.do_background_subtraction = False
+        result = preprocess_all_frames_using_config(loaded.project_config, which_channel='red',
+                                                    out_fname=str(tmp_path / 'short.zarr'))
+        assert prep.alpha_red == pytest.approx(200 / raw.max())
+        np.testing.assert_array_equal(result[:], raw)
+    finally:
+        _close(loaded)
 
 
 @pytest.mark.parametrize('ambiguous', [False, True])

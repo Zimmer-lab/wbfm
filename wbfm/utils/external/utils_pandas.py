@@ -1087,7 +1087,8 @@ def build_tracks_from_dataframe(df_single_track, likelihood_thresh=None, z_to_xy
         coords = ['z_dlc', 'x_dlc', 'y_dlc']
         zxy_array = df_single_track[coords].to_numpy(copy=True)
 
-    zxy_array = np.copy(zxy_array)
+    # Scaling the z axis also applies to integer coordinates from NWB voxel masks.
+    zxy_array = np.array(zxy_array, dtype=float)
 
     all_tracks_list = []
     t_array = np.expand_dims(np.arange(zxy_array.shape[0]), axis=1)

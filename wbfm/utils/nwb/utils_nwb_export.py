@@ -224,6 +224,8 @@ def nwb_using_project_data(project_data: ProjectData, include_image_data=True, o
     # Rename to use manual ids, if they exist
     id_mapping = project_data.neuron_name_to_manual_id_mapping(confidence_threshold=0,
                                                                only_include_confident_labels=True)
+    project_neuron_names = {id_mapping.get(name, name): name
+                            for name in gce_quant_dict[base_channel].columns.get_level_values(1).unique()}
     for key in gce_quant_dict.keys():
         gce_quant_dict[key].rename(columns=id_mapping, inplace=True, level=1)
     # Store just the background subtracting red or green traces, because we don't want to store the object volume
@@ -329,7 +331,8 @@ def nwb_using_project_data(project_data: ProjectData, include_image_data=True, o
                                                       session_start_time, subject_id, strain, physical_units_class,
                                                       behavior_video, behavior_time_series_dict, df_tracking,
                                                       output_fname, include_image_data,
-                                                      behavior_high_res_time_series_dict=behavior_high_res_time_series_dict)
+                                                      behavior_high_res_time_series_dict=behavior_high_res_time_series_dict,
+                                                      project_neuron_names=project_neuron_names)
     # Update in the project config. The export itself is already saved at this
     # point, so a failure here (e.g. read-only filesystem) is only a warning.
     if cfg_nwb is not None:
@@ -469,7 +472,8 @@ def nwb_from_matlab_tracker(matlab_fname, output_folder=None):
 
 def nwb_with_traces_from_components(calcium_video_dict, segmentation_video, gce_quant_dict, session_start_time, subject_id, strain,
                                     physical_units_class, behavior_video, behavior_time_series_dict, df_tracking,
-                                    output_fname, include_image_data, behavior_high_res_time_series_dict=None):
+                                    output_fname, include_image_data, behavior_high_res_time_series_dict=None,
+                                    project_neuron_names=None):
     # Initialize and populate the NWB file
     nwbfile = initialize_nwb_file(session_start_time, strain, subject_id)
 
@@ -488,7 +492,8 @@ def nwb_with_traces_from_components(calcium_video_dict, segmentation_video, gce_
 
     # Add the traces and tracking data
     nwbfile = convert_traces_and_tracking_to_nwb(
-        nwbfile, segmentation_video, gce_quant_dict, CalcImagingVolume, physical_units_class, device=device
+        nwbfile, segmentation_video, gce_quant_dict, CalcImagingVolume, physical_units_class, device=device,
+        project_neuron_names=project_neuron_names
     )
     # Finish: metadata
     nwbfile.processing['CalciumActivity'].add(order_optical_channels)
@@ -758,7 +763,7 @@ def _iter_volumes(video_data):
 
 
 def convert_traces_and_tracking_to_nwb(nwbfile, segmentation_video, gce_quant_dict, CalcImagingVolume,
-                                       physical_units_class, device, DEBUG=False):
+                                       physical_units_class, device, DEBUG=False, project_neuron_names=None):
     """
     gce_quant_dict has keys 'green' (Signal), 'ratio' (SignalDFoF) and, for two-channel data, 'red' (Reference).
     Single-channel data (no 'red' key) is written without ReferenceFluorescence; positions and IDs then come from the
@@ -774,7 +779,8 @@ def convert_traces_and_tracking_to_nwb(nwbfile, segmentation_video, gce_quant_di
 
     # Extract the blobs (with time series) from each channel
     blobquant_dict = {key: None for key in gce_quant_nwb}
-    for idx in tqdm(gce_quant_nwb[coords_key]['blob_ix'].unique(), leave=False, disable=not DEBUG,
+    roi_rows = gce_quant_nwb[coords_key].drop_duplicates('blob_ix')
+    for idx in tqdm(roi_rows['blob_ix'], leave=False, disable=not DEBUG,
                     desc="Extracting segmentation ids..."):
         for key, gce_quant in gce_quant_nwb.items():
             blobquant_dict[key] = _add_blob(gce_quant[gce_quant['blob_ix'] == idx], blobquant_dict[key])
@@ -783,8 +789,8 @@ def convert_traces_and_tracking_to_nwb(nwbfile, segmentation_video, gce_quant_di
     print("Extracting segmentation coordinates...")
     volsegs = []
     for t in tqdm(range(blobquant_coords.shape[1]), leave=False, disable=not DEBUG):
-        blobs = np.squeeze(blobquant_coords[:, t, 0:3])
-        IDs = np.squeeze(blobquant_coords[:, t, 4])
+        blobs = blobquant_coords[:, t, 0:3]
+        IDs = blobquant_coords[:, t, 4]
         labels = IDs.astype(str)
         labels = np.where(labels != 'nan', labels, '')
 
@@ -816,6 +822,10 @@ def convert_traces_and_tracking_to_nwb(nwbfile, segmentation_video, gce_quant_di
         # MCVSeriesSegmentation=CalcImSeg,
     )
 
+    # All response series reference this table. Keep the project ID even for manually named neurons.
+    if project_neuron_names is not None:
+        volsegs[0].add_column(name='project_neuron_id', description='Original neuron name in the WBFM project',
+                              data=[project_neuron_names[name] for name in roi_rows['neuron_name']])
     rt_region = volsegs[0].create_roi_table_region(
         description='Segmented neurons associated with calcium image series. This rt_region uses the location of the neurons at the first time point',
         region=list(np.arange(blobquant_coords.shape[0]))
@@ -1069,25 +1079,18 @@ def convert_tracking_dataframe_to_nwb_format(gce_quant_raw, DEBUG=False):
     gce_quant[new_columns] = gce_quant['label'].copy()
     gce_quant.loc[:, ('blob_ix', slice(None))] = gce_quant.loc[:, ('blob_ix', slice(None))].fillna(
         method='bfill').fillna(method='ffill')
-    # Expects a long single-level dataframe
-    gce_quant = gce_quant.stack(level=1, dropna=False).reset_index(level=1, drop=True)  # .dropna(how='all')
-    gce_quant.reset_index(inplace=True)
+    # Retain the source column name through gaps in its segmentation label.
+    gce_quant = gce_quant.stack(level=1, dropna=False).rename_axis(index=['T', 'neuron_name']).reset_index()
     # Replace NaN with 0's, because it has to be int in the end
     gce_quant = gce_quant.fillna(0)
     # Rename columns to be the format of this file
     gce_quant = gce_quant.rename(
-        columns={'x': 'X', 'y': 'Y', 'z': 'Z', 'intensity_image': 'gce_quant', 'label': 'ID', 'index': 'T',
-                 'blob_ix': 'blob_ix'})
+        columns={'x': 'X', 'y': 'Y', 'z': 'Z', 'intensity_image': 'gce_quant', 'label': 'ID'})
     if DEBUG:
         print(len(gce_quant['blob_ix'].unique()))  # Count the number of unique blobs in this file
         print(len(gce_quant['T'].unique()))  # Count the number of unique time points in this file
-    gce_quant = gce_quant[['X', 'Y', 'Z', 'gce_quant', 'ID', 'T', 'blob_ix']]  # Reorder columns to order we want
-
-    # Make sure the ID column the string, corresponding to the initial column name
-    # First build mapping from label to column name, using the mode (all labels should be the same, unless they don't exist)
-    label_mapping = gce_quant_raw['label'].mode().T.to_dict()[0]
-    label_mapping = {v: k for k, v in label_mapping.items()}
-    gce_quant['ID'] = gce_quant['ID'].apply(lambda x: label_mapping[x] if x != 0 else '')
+    gce_quant = gce_quant[['X', 'Y', 'Z', 'gce_quant', 'ID', 'T', 'blob_ix', 'neuron_name']]
+    gce_quant['ID'] = gce_quant['neuron_name'].where(gce_quant['ID'] != 0, '')
 
     return gce_quant
 
@@ -1137,8 +1140,12 @@ def nwb_channel_count(nwbfile):
     return None
 
 
-def _find_response_series(activity, channel, suffixes):
+def find_nwb_response_series(activity, channel):
     """Use the WBFM series name when present, or an unambiguous series from another exporter."""
+    if channel == 'SignalDFoF':
+        channel, suffixes = 'Signal', ['DFoF']
+    else:
+        suffixes = ['Fluorescence', 'RawFluor']
     for suffix in suffixes:
         interface = activity.data_interfaces.get(channel + suffix)
         if interface is None:
@@ -1153,6 +1160,19 @@ def _find_response_series(activity, channel, suffixes):
     return None
 
 
+def _roi_project_neuron_names(table):
+    if table is None:
+        return None
+    if 'project_neuron_id' in table.colnames:
+        return np.asarray(table['project_neuron_id'][:]).astype(str)
+    if 'ID_labels' in table.colnames:
+        # Older WBFM exports sometimes retained every project name in the first frame.
+        names = np.asarray(table['ID_labels'][:]).astype(str)
+        if len(set(names)) == len(names) and all(re.fullmatch(r'neuron_\d+', name) for name in names):
+            return names
+    return None
+
+
 def _response_dataframe(series):
     """Time by WBFM neuron, using the response series' indices into its NWB ROI table."""
     values = np.asarray(series.data[:])
@@ -1160,7 +1180,11 @@ def _response_dataframe(series):
         values = values[:, None]
     region = getattr(series, 'rois', None)
     indices = range(values.shape[1]) if region is None else region.data[:]
-    return pd.DataFrame(values, columns=[int2name_neuron(int(i) + 1) for i in indices])
+    names = _roi_project_neuron_names(getattr(region, 'table', None))
+    columns = names[indices] if names is not None else [int2name_neuron(int(i) + 1) for i in indices]
+    df = pd.DataFrame(values, columns=columns)
+    df.attrs['has_project_neuron_ids'] = names is not None
+    return df
 
 
 _VOXEL_MASK_FEATURES = ['x', 'y', 'z', 'weight']
@@ -1225,52 +1249,37 @@ def _int_arrays_to_position_dataframe_general(arrays: dict) -> Tuple[pd.DataFram
 def read_nwb_dff_traces(nwbfile):
     """Read the exported normalization independently of raw fluorescence and position tables."""
     activity = nwbfile.processing.get('CalciumActivity')
-    series = _find_response_series(activity, 'Signal', ['DFoF']) if activity is not None else None
+    series = find_nwb_response_series(activity, 'SignalDFoF') if activity is not None else None
     return _response_dataframe(series) if series is not None else None
 
 
 def convert_nwb_to_trace_dataframe(nwbfile):
-    """
-    Convert an NWB file to a dataframe of traces
-
-    Parameters
-    ----------
-    nwbfile
-
-    Returns
-    -------
-
-    """
-    # Rois are the same for both channels
+    """Read trace tables by channel. Return separate Positions when no raw fluorescence table carries them."""
     activity = nwbfile.processing['CalciumActivity']
-    try:
-        rois = activity['CalciumSeriesSegmentationCoords']
-    except KeyError:
-        # Flavell style
-        # This is just one time point, we need the full list... I think it doesn't exist
-        # rois = np.array(activity['CalciumSeriesSegmentation'].plane_segmentations['Aligned_neuron_coordinates']['voxel_mask'])
-        rois = None
-
+    rois = activity.data_interfaces.get('CalciumSeriesSegmentationCoords')
     df_positions = None
+    if rois is not None:
+        from wbfm.utils.nwb.utils_nwb_read import read_plane_segmentation_voxel_masks
+        voxel_masks = read_plane_segmentation_voxel_masks(rois, getattr(nwbfile, 'read_io', None))
+        if voxel_masks:
+            df_positions, row_names = _voxel_masks_to_position_dataframe(voxel_masks)
+            names = _roi_project_neuron_names(rois.plane_segmentations.get('Seg_tpoint_0'))
+            if names is not None:
+                renamed = {row_names[i]: name for i, name in enumerate(names) if row_names[i] != name}
+                df_positions.rename(columns=renamed, level=0, inplace=True)
+                for name in renamed.values():
+                    # The tracked masks use the project's numeric neuron labels.
+                    df_positions[name, 'label'] = name2int_neuron_and_tracklet(name)
     all_dfs = {}
     normalized = read_nwb_dff_traces(nwbfile)
     if normalized is not None:
         all_dfs['SignalDFoF'] = normalized
     for channel in ['Signal', 'Reference']:
-        series = _find_response_series(activity, channel, ['Fluorescence', 'RawFluor'])
+        series = find_nwb_response_series(activity, channel)
         if series is None:
             continue
         fluorescence = _response_dataframe(series)
-        if rois is not None:
-            if df_positions is None:
-                # Positions are the same for both channels; read them once
-                read_io = getattr(nwbfile, 'read_io', None)
-                if getattr(read_io, 'skipped_per_timepoint_tables', None):
-                    from wbfm.utils.nwb.utils_nwb_read import read_plane_segmentation_voxel_masks
-                    voxel_masks = read_plane_segmentation_voxel_masks(rois, read_io)
-                else:
-                    voxel_masks = {name: ps.voxel_mask.data[:] for name, ps in rois.plane_segmentations.items()}
-                df_positions, _ = _voxel_masks_to_position_dataframe(voxel_masks)
+        if df_positions is not None:
             df_traces = df_positions.loc[:, df_positions.columns.get_level_values(0).isin(fluorescence.columns)]
         else:
             labels = [int(name.split('_')[-1]) for name in fluorescence.columns]
@@ -1281,6 +1290,8 @@ def convert_nwb_to_trace_dataframe(nwbfile):
         df_traces = df_traces.join(intensities)
         all_dfs[channel] = df_traces
 
+    if df_positions is not None and 'Signal' not in all_dfs and 'Reference' not in all_dfs:
+        all_dfs['Positions'] = df_positions
     return all_dfs
 
 
