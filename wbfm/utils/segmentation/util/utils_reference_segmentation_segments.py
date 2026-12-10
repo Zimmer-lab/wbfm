@@ -1741,6 +1741,11 @@ def camera_offset(video, n_samples: int = 20, percentile: float = 10) -> float:
 BLEND_GATES = ('xy_median', 'xy_median_and_z', '3d_per_volume')
 # xy_median_and_z: the runs also disagree where their median z distance over the crossfade is at least this (planes)
 BLEND_GATE_MAX_DZ = 1.0
+# Level matching of the runs (blend_segment_traces level_match, opt-in): a neuron x boundary needs at least this many
+# volumes measured by both runs, and a ratio of the runs' median levels within [1 / max, max]; otherwise it is left
+# unmatched (beyond 25%, the runs' traces are much less correlated: see blend_segment_traces)
+LEVEL_MATCH_MIN_VOLUMES = 10
+LEVEL_MATCH_MAX_RATIO = 1.25
 # How the traces step measures and blends the runs' masks (traces config reference_traces overrides these key by key).
 # offset 'auto' (2026-12-10): the camera offset of each video (~100 on the muscle-beads recording; preprocessing
 # without a background image keeps it) instead of the flat reset_background_per_pixel (75) subtracted later, which
@@ -1811,7 +1816,8 @@ def blend_segment_traces(refseg_dir, df_red: pd.DataFrame, df_green: Optional[pd
                          placement: str = 'subpixel', voxels: str = 'fixed', subpixel_z: bool = False,
                          offset=None, max_overlap_fraction: float = 0.5, min_kept_fraction: float = 0.5,
                          all_volumes: Optional[bool] = None, assigned_sources: Optional[pd.DataFrame] = None,
-                         z_to_xy_ratio: float = 1.0, blend_gate: str = 'xy_median', qc=None):
+                         z_to_xy_ratio: float = 1.0, blend_gate: str = 'xy_median', level_match: bool = False,
+                         qc=None, level_qc=None):
     """
     Crossfade the traces of overlapping segment runs instead of switching at one volume (traces step).
     Sparse requests match full ones using the full overlap for each gate and the full assignment history for ownership.
@@ -1866,6 +1872,24 @@ def blend_segment_traces(refseg_dir, df_red: pd.DataFrame, df_green: Optional[pd
     Note that relative steps and noise of such traces are larger (the offset no longer pads the denominator). With
     an offset every volume is measured from the saved shifts (as all_volumes), so that it is subtracted everywhere.
     The pipeline default (DEFAULT_REFERENCE_TRACES) is 'auto'; this function's default stays None.
+    level_match (default False, opt-in; only with an offset): two runs measure the same neuron at slightly different
+    levels (their shared shapes and placements differ), and the crossfade turns each difference into a ramp over the
+    overlap. With level_match, per channel, neuron and boundary, the offset-subtracted sums of the later run are scaled
+    by the ratio of the two runs' medians over the volumes both measure in the crossfade, chained outwards from the
+    middle run (which keeps its level). Not matched (factor 1): gated neuron x boundaries, fewer than
+    LEVEL_MATCH_MIN_VOLUMES common volumes, non-positive medians, or a ratio beyond LEVEL_MATCH_MAX_RATIO. A request
+    for some volumes also reads the signal of every crossfade, so that its factors equal those of a full request.
+    Off by default (2026-12-10; muscle beads cap 400, static markers, and 561 worm1, single-channel GCaMP): the run
+    differences are small (median 1.4%, 90th percentile 8% per neuron x boundary), reproducible (first vs second half
+    of the crossfade: median 0.3% apart) and multiplicative (held-out residual 1.6% -> 0.5%), but the traces barely
+    change (cap 400 red and green slow sd -8%, dR/R unchanged; worm1 unchanged), and the ~3% of neuron x boundaries
+    with factors beyond 25% have much less correlated runs (0.86-0.94 against 0.995): possibly different cells, whose
+    jump matching would hide.
+    level_qc: a list that receives one row per neuron x boundary measured by both runs (switch volume, the step-1
+    stitched neuron (before curation renames), factor per channel, common volumes, status: matched / gated /
+    few_volumes / not_positive / out_of_range); only with level_match. A large factor can also mean that the runs
+    followed different cells less than max_dist px apart: check such neurons (step 4 writes these rows to
+    4-traces/qc_level_match.csv).
     Runs with carried masks (and outputs of removed variants: per-segment shapes, shared_overlap 'volume'):
     NotImplementedError when measuring from the shifts; use LABEL_VIDEO_TRACES for them.
     """
@@ -1914,15 +1938,27 @@ def blend_segment_traces(refseg_dir, df_red: pd.DataFrame, df_green: Optional[pd
         if not single:
             _subtract_offset(df_green, green_video, offset, 'green')
         return df_red, df_red.copy() if single else df_green
-    # Measure geometry across the entire positive-weight overlap of each requested boundary.
+    # Level matching (see the docstring) works on offset-subtracted sums, so it needs an offset; every run is measured
+    # from the saved shifts then (from_shifts)
+    matching = bool(level_match) and offset is not None and len(bounds) > 1
+    channel_keys = ['red'] + ([] if single else ['green'])
+    offsets = {}
+    if offset is not None:
+        offsets = {key: camera_offset(video) if offset == 'auto' else float(offset)
+                   for key, video in zip(channel_keys, (red_video, green_video))}
+    if qc is not None:
+        for row in qc:
+            row['level_match'] = matching
+    # Measure geometry across the entire positive-weight overlap of each requested boundary (with level matching:
+    # of every boundary, and its signal too, since a run's factor chains through the boundaries to the middle run)
     geometry = np.zeros(n_total, dtype=bool)
     geometry[vols] = True
     for left, right in zip(w, w[1:]):
         overlap = (left > 0) & (right > 0)
-        if overlap[vols].any():
+        if matching or overlap[vols].any():
             geometry |= overlap
     measure_vols = np.flatnonzero(geometry)
-    requested = set(vols)
+    requested = set(measure_vols) if matching else set(vols)
     keys = ['area', 'red', 'c', 'c_red'] + ([] if single else ['green', 'c_green'])
     # per run, global-labelled properties in its blended volumes (NaN where the run lacks the neuron)
     runs = []
@@ -1957,6 +1993,9 @@ def blend_segment_traces(refseg_dir, df_red: pd.DataFrame, df_green: Optional[pd
     # (blend_gate: see the docstring)
     Ws = [w[k][ts][:, None] * np.isfinite(acc['area']) for k, (ts, acc) in enumerate(runs)]
     n_gated = 0
+    # level matching: link[k][key] scales run k to the level of run k - 1 (per neuron; 1 where not matched)
+    link = [{key: np.ones(n_g + 1) for key in channel_keys} for _ in runs]
+    n_matched, log_factors = 0, []
     for k in range(1, len(runs)):
         (ta, A), (tb, B) = runs[k - 1], runs[k]
         common, ia, ib = np.intersect1d(ta, tb, return_indices=True)
@@ -1983,11 +2022,36 @@ def blend_segment_traces(refseg_dir, df_red: pd.DataFrame, df_green: Optional[pd
         n_gated += excluded
         if qc is not None:
             qc[k - 1]['neurons_not_blended'] = excluded
+        if matching:
+            crossfade = (w[k - 1][common] > 0) & (w[k][common] > 0)
+            matched = _level_factors(A, B, ia, ib, crossfade, bad.any(axis=0), offsets, link[k], level_qc,
+                                     int(ranges[k][0]))
+            n_matched += matched
+            log_factors.append(np.abs(np.log(link[k]['red'][link[k]['red'] != 1])))
+            if qc is not None:
+                qc[k - 1]['neurons_level_matched'] = matched
         # keep the run with the larger crossfade weight (on a tie, the run of the stitched output)
         wa, wb = w[k - 1][common], w[k][common]
         keep_b = ((wb > wa) | ((wb == wa) & (hard_of[common] == k)))[:, None]
         Ws[k - 1][ia] *= ~(bad & keep_b)
         Ws[k][ib] *= ~(bad & ~keep_b)
+    if matching:
+        # chain the factors outwards from the middle run, which keeps its level; scale the offset-subtracted sums
+        mid = len(runs) // 2
+        scale = [{key: np.ones(n_g + 1) for key in channel_keys} for _ in runs]
+        for k in range(mid + 1, len(runs)):
+            for key in channel_keys:
+                scale[k][key] = scale[k - 1][key] * link[k][key]
+        for k in range(mid - 1, -1, -1):
+            for key in channel_keys:
+                scale[k][key] = scale[k + 1][key] / link[k + 1][key]
+        for (_, acc), sc in zip(runs, scale):
+            for key in channel_keys:
+                dark = offsets[key] * acc['area']
+                acc[key] = sc[key][None] * (acc[key] - dark) + dark
+        lf = np.concatenate(log_factors) if log_factors else np.zeros(0)
+        logging.info(f"Level matching: {n_matched} neuron x boundaries matched (red |log factor| median "
+                     f"{np.median(lf) if len(lf) else 0:.3f}, 90% {np.quantile(lf, 0.9) if len(lf) else 0:.3f})")
     # Drop geometry-only rows after computing the gate and before accumulating trace outputs.
     if len(measure_vols) != len(vols):
         for k, (ts, acc) in enumerate(runs):
@@ -2059,13 +2123,59 @@ def blend_segment_traces(refseg_dir, df_red: pd.DataFrame, df_green: Optional[pd
                     df[col] = 0.0
                 stitched = df.iloc[rows[t], df.columns.get_loc(col)].to_numpy(dtype=float)
                 df.iloc[rows[t], df.columns.get_loc(col)] = np.where(present, values, np.where(keep, stitched, 0))
-        _subtract_offset(df, video, offset, key)
+        _subtract_offset(df, video, offsets.get(key, offset), key)
     if single:
         df_green = df_red.copy()
     logging.info(f"Blended the traces of {len(runs)} segment runs in {len(vols)} volumes; {n_gated} neurons x "
                  f"boundaries not blended (runs > {max_dist} px apart; blend_gate {blend_gate!r}); "
                  f"{n_trimmed} neuron x volumes without a displayed mask left empty")
     return df_red, df_green
+
+
+def _level_factors(A, B, ia, ib, crossfade, gated, offsets, out, level_qc=None, switch=None) -> int:
+    """
+    blend_segment_traces level matching, one boundary: per channel and neuron, the ratio of the medians of the
+    offset-subtracted sums of run A (earlier) and run B over the crossfade volumes (crossfade, over the common volumes
+    ia / ib) where both measure the neuron; written into out[key] (1 where not matched, see LEVEL_MATCH_*). A neuron
+    counts as matched only if every channel is. Rows for level_qc (see blend_segment_traces). Returns the number of
+    matched neurons.
+    """
+    import warnings
+    ok_all = None
+    factors, status, n_common = {}, None, None
+    for key, o in offsets.items():
+        a = A[key][ia] - o * A['area'][ia]
+        b = B[key][ib] - o * B['area'][ib]
+        ok = crossfade[:, None] & np.isfinite(a) & np.isfinite(b) & (A['area'][ia] > 0) & (B['area'][ib] > 0)
+        with warnings.catch_warnings(), np.errstate(invalid='ignore', divide='ignore'):
+            warnings.simplefilter('ignore', RuntimeWarning)
+            ma = np.nanmedian(np.where(ok, a, np.nan), axis=0)
+            mb = np.nanmedian(np.where(ok, b, np.nan), axis=0)
+            f = ma / mb
+        n = ok.sum(0)
+        positive = (ma > 0) & (mb > 0) & np.isfinite(f)
+        in_range = (f <= LEVEL_MATCH_MAX_RATIO) & (f >= 1 / LEVEL_MATCH_MAX_RATIO)
+        good = (n >= LEVEL_MATCH_MIN_VOLUMES) & positive & ~gated & in_range
+        good[0] = False
+        # the first failing check per neuron (over the channels)
+        st = np.select([gated, n < LEVEL_MATCH_MIN_VOLUMES, ~positive, ~in_range], ['gated', 'few_volumes',
+                                                                                     'not_positive', 'out_of_range'],
+                       'matched')
+        status = st if status is None else np.where(status == 'matched', st, status)
+        n_common = n if n_common is None else np.minimum(n_common, n)
+        factors[key] = f
+        ok_all = good if ok_all is None else ok_all & good
+    for key, f in factors.items():
+        out[key] = np.where(ok_all, f, 1.0)
+    if level_qc is not None:
+        for g in np.flatnonzero(n_common > 0):
+            if g == 0:
+                continue
+            row = dict(switch_volume=switch, stitched_neuron=f"neuron_{g:03d}", status=str(status[g]),
+                       common_volumes=int(n_common[g]))
+            row.update({f"factor_{key}": float(f[g]) for key, f in factors.items()})
+            level_qc.append(row)
+    return int(ok_all.sum())
 
 
 def _subtract_offset(df, video, offset, key):
