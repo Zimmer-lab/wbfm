@@ -165,8 +165,14 @@ def check_traces(project_config: ModularProjectConfig, verbose=0, require_matche
         return False
 
 
-def available_trace_table(project_data):
+def available_trace_table(project_data, channel_mode=None, calculation_mode=None):
     """Table supplying the neuron names and time span, including signal-only NWB recordings."""
+    if channel_mode == 'SignalDFoF':
+        return project_data.nwb_dff_traces
+    if calculation_mode == 'likelihood':
+        return project_data.final_tracks
+    if channel_mode is not None:
+        return project_data.red_traces if channel_mode == 'red' else project_data.green_traces
     for name in ('red_traces', 'green_traces', 'nwb_dff_traces'):
         traces = getattr(project_data, name, None)
         if traces is not None and not traces.empty:
