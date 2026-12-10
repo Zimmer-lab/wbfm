@@ -995,7 +995,7 @@ def write_run_provenance(seg_dir, prov: dict):
     import json
     path = Path(seg_dir) / 'run_params.json'
     owner = _owner_dir(seg_dir)
-    if owner is not None:
+    if owner is not None and 'video' in prov:  # records without a video signature are written as given
         def portable(name):
             absolute = Path(os.path.abspath(name))
             return absolute.relative_to(owner).as_posix() if owner in absolute.parents else str(absolute)
