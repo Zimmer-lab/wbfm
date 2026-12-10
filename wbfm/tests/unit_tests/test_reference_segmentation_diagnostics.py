@@ -1,5 +1,6 @@
 """The reference diagnostics must find a known residual shift between two references, and none between equal ones."""
 import numpy as np
+import pytest
 from scipy import ndimage
 
 from wbfm.utils.segmentation.util.reference_segmentation_diagnostics import tile_residuals
@@ -26,10 +27,11 @@ def test_known_shift_is_found():
 
 
 
-def test_maxproj_check_finds_a_blurred_region(tmp_path):
+def test_maxproj_check_finds_a_blurred_region(tmp_path, caplog, monkeypatch):
     """The blur map is ~1 where the corrected mean is as sharp as the middle volumes, < 1 where it is blurred
     (motion left in one half), and the uncorrected mean (blurred everywhere) is < 1 everywhere."""
     import pandas as pd
+    from matplotlib.figure import Figure
     from wbfm.utils.segmentation.util.reference_segmentation_diagnostics import maxproj_check, \
         save_maxproj_diagnostic
     mid = _blobs(shape=(6, 128, 128), n=120).max(0)
@@ -46,9 +48,66 @@ def test_maxproj_check_finds_a_blurred_region(tmp_path):
         d.mkdir()
         np.savez(d / 'maxproj.npz', corrected=corrected, raw=raw, middle=mid, start=100 * k, end=100 * k + 150,
                  **maxproj_check(corrected, raw, mid))
-    df = save_maxproj_diagnostic(tmp_path, title='test')
+    with caplog.at_level('INFO'):
+        df = save_maxproj_diagnostic(tmp_path, title='test')
     assert len(df) == 2 and (tmp_path / 'diagnostics' / 'maxproj.png').exists()
-    assert pd.read_csv(tmp_path / 'diagnostics' / 'maxproj_summary.csv').shape[0] == 2
+    summary = pd.read_csv(tmp_path / 'diagnostics' / 'maxproj_summary.csv')
+    assert dict(zip(summary.run, summary.start)) == {1: 0, 2: 100}
+    assert 'worst run 1,' in caplog.text
+    # A missing check must not change the surviving run's identifier.
+    np.savez(tmp_path / 'segments.npz', bounds=[[0, 100, 0, 150], [100, 250, 100, 250]])
+    (tmp_path / 'segment_00' / 'maxproj.npz').unlink()
+    titles = []
+    monkeypatch.setattr(Figure, 'savefig', lambda fig, *a, **kw: titles.extend(ax.get_title() for ax in fig.axes))
+    assert save_maxproj_diagnostic(tmp_path).run.tolist() == [2]
+    assert titles[0].startswith('run 2 (100-250)')
+
+
+@pytest.mark.parametrize('segmented', [True, False])
+def test_borrowed_diagnostics_use_owner_video_and_local_output(tmp_path, monkeypatch, segmented):
+    from pathlib import Path
+    from types import SimpleNamespace
+    import json
+    import pandas as pd
+    from wbfm.utils.external.utils_zarr import SummedZarrVideos
+    from wbfm.utils.projects import project_config_classes as pc
+    from wbfm.utils.segmentation.util import reference_segmentation_diagnostics as diag
+
+    project = tmp_path / 'borrower'
+    owner = tmp_path / 'owner'
+    masks = owner / '1-segmentation' / 'masks.zarr'
+    root = masks.parent / 'reference_segmentation'
+    run = root / 'segment_00' if segmented else root
+    run.mkdir(parents=True)
+    red, green = (str(owner / name) for name in ('red.zarr', 'green.zarr'))
+    (run / 'run_params.json').write_text(json.dumps({'video': [red, green],
+                                                    'params': {'sum_red_and_green_channels': 'True'}}))
+    if segmented:
+        np.savez(root / 'segments.npz', segment_masks=['segment_00/masks_shared.zarr'])
+    seg = SimpleNamespace(config={'output_masks': str(masks)}, project_dir=project,
+                          resolve_relative_path_from_config=lambda _: str(masks),
+                          resolve_relative_path=lambda name, **_: str(project / name))
+    cfg = SimpleNamespace(config={}, project_dir=project, is_single_channel=False, get_segmentation_config=lambda: seg,
+                          get_preprocessing_class=lambda: SimpleNamespace(get_path_to_preprocessed_data=
+                              lambda red_not_green: 'red.zarr' if red_not_green else 'green.zarr'))
+    monkeypatch.setattr(pc, 'ModularProjectConfig', lambda _: cfg)
+    calls = []
+
+    def record(directory, video, run_masks, out_dir=None, **kw):
+        calls.append((video, Path(out_dir) if out_dir is not None else directory / 'diagnostics'))
+        assert directory == run and Path(run_masks) == (run / 'masks_shared.zarr' if segmented else masks)
+        return pd.DataFrame({'epoch': [0]})
+
+    monkeypatch.setattr(diag, 'save_reference_diagnostics', record)
+    diag.save_reference_diagnostics_of_project(project)
+    diag.save_reference_diagnostics_of_project(project, out_dir=tmp_path / 'custom')
+    subdir = run.relative_to(root)
+    assert calls == [(SummedZarrVideos(red, green),
+                      project / '1-segmentation' / 'reference_segmentation' / subdir / 'diagnostics'),
+                     (SummedZarrVideos(red, green), tmp_path / 'custom' / subdir)]
+    (run / 'run_params.json').unlink()
+    with pytest.raises(ValueError, match='original registration video'):
+        diag.save_reference_diagnostics_of_project(project)
 
 
 def test_single_volume_sharpness(tmp_path):

@@ -46,12 +46,18 @@ from wbfm.utils.external.utils_zarr import zarr_reader_folder_or_zipstore
 MAX_LABEL = 4096
 
 
+def _volume_count(path):
+    video = zarr_reader_folder_or_zipstore(path)
+    with video.store:
+        return video.shape[0]
+
+
 @dataclass
 class ProxyInputs:
     video_fname: str
     masks: Union[str, np.ndarray]  # zarr path of a label video, or one static (z, y, x) label volume
     start: int
-    end: int
+    end: Optional[int]
     um_per_px_zyx: tuple = (1.5, 0.325, 0.325)
     window: int = 10  # volumes per window mean
     baseline_window: int = 150  # volumes; rolling window for F0 and high-pass filtering
@@ -65,6 +71,17 @@ class ProxyInputs:
     @property
     def is_static(self):
         return isinstance(self.masks, np.ndarray)
+
+    def __post_init__(self):
+        video_length = _volume_count(self.video_fname)
+        if self.end is None:
+            self.end = video_length
+        if not 0 <= self.start < self.end <= video_length:
+            raise ValueError(f"Invalid volume range [{self.start}, {self.end}) for a video of {video_length} volumes")
+        if not self.is_static:
+            mask_length = _volume_count(self.masks)
+            if self.end > mask_length:
+                raise ValueError(f"Volume range [{self.start}, {self.end}) exceeds the mask store's {mask_length} volumes")
 
 
 def _open_masks(masks):
@@ -267,8 +284,8 @@ def compute_segmentation_proxies(inp: ProxyInputs, out_dir: Optional[Path] = Non
     Vhp = _highpass(V, inp.baseline_window).rolling(3, center=True, min_periods=1).mean()
     Fhp = _highpass(F, inp.baseline_window).rolling(3, center=True, min_periods=1).mean()
 
-    rows = []
-    for j, l in enumerate(used):
+    voxel_corr = []
+    for l in used:
         cols = np.flatnonzero(owner == l)
         tr = Fhp[l]
         valid = tr.notna().values
@@ -281,15 +298,15 @@ def compute_segmentation_proxies(inp: ProxyInputs, out_dir: Optional[Path] = Non
             x = (x - x.mean(0)) / (x.std(0) + 1e-9)
             y = (y - y.mean()) / (y.std() + 1e-9)
             vc = np.median((x * y[:, None]).mean(0))
-        rows.append(dict(
-            label=l, presence=presence[j], mean_size_vox=np.nanmean(np.where(counts[:, l] > 0, counts[:, l], np.nan)),
-            footprint_vox=len(fp.get(l, [])), centroid_wander_um=wander_um[j], jump_frac=jump_frac[j],
-            rel_noise=rel_noise[l], snr=snr[l], voxel_corr=vc,
-            iou_odd_even=np.nan if inp.is_static else _iou(fps['odd'].get(l), fps['even'].get(l)),
-            iou_halves=np.nan if inp.is_static else _iou(fps['first'].get(l), fps['second'].get(l)),
-            z_um=centroid_um[j, 0], y_um=centroid_um[j, 1], x_um=centroid_um[j, 2],
-        ))
-    per_neuron = pd.DataFrame(rows).set_index('label')
+        voxel_corr.append(vc)
+    per_neuron = pd.DataFrame(dict(
+        presence=presence, mean_size_vox=counts[:, used].sum(0) / (counts[:, used] > 0).sum(0),
+        footprint_vox=[len(fp.get(l, [])) for l in used], centroid_wander_um=wander_um, jump_frac=jump_frac,
+        rel_noise=rel_noise, snr=snr, voxel_corr=voxel_corr,
+        iou_odd_even=np.nan if inp.is_static else [_iou(fps['odd'].get(l), fps['even'].get(l)) for l in used],
+        iou_halves=np.nan if inp.is_static else [_iou(fps['first'].get(l), fps['second'].get(l)) for l in used],
+        z_um=centroid_um[:, 0], y_um=centroid_um[:, 1], x_um=centroid_um[:, 2],
+    ), index=pd.Index(used, name='label'))
 
     # Neighbour correlations (high-passed dF/F, on common valid volumes)
     dff_hp = _highpass(dff, inp.baseline_window)
@@ -302,10 +319,11 @@ def compute_segmentation_proxies(inp: ProxyInputs, out_dir: Optional[Path] = Non
     adj_corr = np.array([corr.loc[labels_good[a], labels_good[b]] for a, b in pairs]) if len(pairs) else np.array([])
     rng = np.random.default_rng(0)
     far = []
-    for _ in range(3000):
-        a, b = rng.choice(len(labels_good), 2, replace=False)
-        if np.linalg.norm(xyz[good][a] - xyz[good][b]) > 20:
-            far.append(corr.loc[labels_good[a], labels_good[b]])
+    if len(labels_good) >= 2:
+        for _ in range(3000):
+            a, b = rng.choice(len(labels_good), 2, replace=False)
+            if np.linalg.norm(xyz[good][a] - xyz[good][b]) > 20:
+                far.append(corr.loc[labels_good[a], labels_good[b]])
     far = np.array(far)
     n_high = np.zeros(len(per_neuron))
     for (a, b), c in zip(pairs, adj_corr):
@@ -346,7 +364,7 @@ def compute_segmentation_proxies(inp: ProxyInputs, out_dir: Optional[Path] = Non
     return summary, per_neuron, images
 
 
-def proxy_inputs_from_project(project_path, masks='reindexed', start=0, end=None, channel=None, **kwargs) -> ProxyInputs:
+def proxy_inputs_from_project(project_path, masks='reindexed', start=None, end=None, channel=None, **kwargs) -> ProxyInputs:
     """
     masks: 'reindexed' (4-traces/reindexed_masks), a path to a label-video zarr, or a path to a .npy static volume.
     channel: 'red' / 'green'; default is the channel the project segments on.
@@ -374,7 +392,12 @@ def proxy_inputs_from_project(project_path, masks='reindexed', start=0, end=None
     units = cfg.config.get('physical_units', {})
     um = (units.get('zimmer_um_per_pixel_z', 1.5), units.get('zimmer_fluroscence_um_per_pixel_xy', 0.325),
           units.get('zimmer_fluroscence_um_per_pixel_xy', 0.325))
+    project_start = cfg.start_volume or 0
+    if start is None:
+        start = project_start
     if end is None:
-        end = p.red_data.shape[0]
+        count = cfg.num_frames
+        if count is not None:
+            end = project_start + count
     return ProxyInputs(video_fname=video_fname, masks=masks, start=start, end=end, um_per_px_zyx=um,
                        extra=dict(project=str(project_path), channel=channel), **kwargs)

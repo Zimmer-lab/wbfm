@@ -22,6 +22,7 @@ writes into <refseg_dir>/diagnostics: reference_epochs.png (xy), reference_resid
 reference_z_views.png, mask_placement.png, summary.csv / per_tile.csv / mask_placement.csv, and the epoch
 references in references.npz (reused when the function is called again with the same epochs).
 """
+import json
 import logging
 from pathlib import Path
 from types import SimpleNamespace
@@ -31,7 +32,10 @@ import numpy as np
 import pandas as pd
 from scipy import ndimage
 
-from wbfm.utils.external.utils_zarr import ZarrVideoSource, resolve_zarr_path, zarr_reader_folder_or_zipstore
+from wbfm.utils.external.utils_zarr import (
+    SummedZarrVideos, ZarrVideoSource, resolve_zarr_path, zarr_reader_folder_or_zipstore,
+)
+from wbfm.utils.segmentation.util.utils_paths import project_owns_path
 from wbfm.utils.segmentation.util.utils_reference_segmentation import (
     build_registered_reference, dog_filter, fill_tile_shifts, load_reference_labels, reference_segmentation_dir,
     reference_video_inputs,
@@ -527,11 +531,13 @@ def save_maxproj_diagnostic(refseg_dir, title: str = '') -> Optional[pd.DataFram
         return None
     out.mkdir(exist_ok=True)
     runs = [dict(np.load(f)) for f in files]
-    rows = [dict(run=k, start=int(r['start']), end=int(r['end']), n_blocks=int(np.isfinite(r['ratio']).sum()),
+    # Keep the QC run number even when an earlier segment has no max-projection check.
+    run_numbers = [1 if f.parent == refseg_dir else int(f.parent.name.split('_')[-1]) + 1 for f in files]
+    rows = [dict(run=number, start=int(r['start']), end=int(r['end']), n_blocks=int(np.isfinite(r['ratio']).sum()),
                  corrected_med=float(r['corrected_med']), corrected_p10=float(r['corrected_p10']),
                  raw_med=float(r['raw_med']), raw_p10=float(r['raw_p10']),
                  **({key: float(r[key]) for key in ('single_med', 'single_p10', 'floor_med', 'floor_p10')}
-                    if 'single_med' in r else {})) for k, r in enumerate(runs)]
+                    if 'single_med' in r else {})) for number, r in zip(run_numbers, runs)]
     df = pd.DataFrame(rows)
     df.to_csv(out / 'maxproj_summary.csv', index=False)
     # crop to the worm
@@ -552,7 +558,7 @@ def save_maxproj_diagnostic(refseg_dir, title: str = '') -> Optional[pd.DataFram
             img = r[key]
             axes[k, c].imshow(img[y0:y1, x0:x1], cmap='gray', vmin=np.percentile(img, 1),
                               vmax=np.percentile(img, 99.7))
-            axes[k, c].set_title(f"run {k} ({int(r['start'])}-{int(r['end'])}) {name}", fontsize=10)
+            axes[k, c].set_title(f"run {run_numbers[k]} ({int(r['start'])}-{int(r['end'])}) {name}", fontsize=10)
         if 'ratio_single' in r:
             b = int(r['single_block'])
             ratio = np.kron(r['ratio_single'], np.ones((b, b)))
@@ -585,21 +591,39 @@ def save_reference_diagnostics_of_project(project_dir, **kwargs) -> pd.DataFrame
     from wbfm.utils.projects.project_config_classes import ModularProjectConfig
     cfg = ModularProjectConfig(str(Path(project_dir) / 'project_config.yaml'))
     seg = cfg.get_segmentation_config()
-    _, video, _ = reference_video_inputs(seg, cfg)
     masks = seg.resolve_relative_path(seg.config['output_masks'], prepend_subfolder=False)
     kwargs.setdefault('title', Path(project_dir).name)
     root = reference_segmentation_dir(seg)
+    local_root = root if project_owns_path(project_dir, root) else Path(project_dir) / '1-segmentation' / root.name
+
+    def diagnose(run_dir, run_mask):
+        opts = kwargs.copy()
+        if opts.get('out_dir') is None:
+            opts['out_dir'] = local_root / run_dir.relative_to(root) / 'diagnostics'
+            if not project_owns_path(project_dir, opts['out_dir']):
+                raise ValueError(f"Default diagnostics folder {opts['out_dir']} points outside {project_dir}. "
+                                 "Pass a local out_dir.")
+        elif run_dir != root:
+            opts['out_dir'] = Path(opts['out_dir']) / run_dir.name
+        signature = run_dir / 'run_params.json'
+        if signature.exists():
+            video = json.loads(signature.read_text())['video']
+            if isinstance(video, list):
+                video = SummedZarrVideos(*video)
+        elif project_owns_path(project_dir, run_dir):
+            _, video, _ = reference_video_inputs(seg, cfg)
+        else:
+            raise ValueError(f"Missing {signature} for borrowed masks. Call save_reference_diagnostics "
+                             "with the original registration video and a local out_dir.")
+        return save_reference_diagnostics(run_dir, video, run_mask, **opts)
+
     manifest = root / 'segments.npz'
     if manifest.exists():
         with np.load(manifest) as s:
             run_masks = [root / str(m) for m in s['segment_masks']]
         tables = []
         for k, run_mask in enumerate(run_masks):
-            run_dir = run_mask.parent
-            opts = kwargs.copy()
-            if opts.get('out_dir') is not None:
-                opts['out_dir'] = Path(opts['out_dir']) / run_dir.name
-            table = save_reference_diagnostics(run_dir, video, run_mask, **opts)
+            table = diagnose(run_mask.parent, run_mask)
             tables.append(table.assign(run=k))
         return pd.concat(tables, ignore_index=True)
-    return save_reference_diagnostics(root, video, masks, **kwargs)
+    return diagnose(root, masks)

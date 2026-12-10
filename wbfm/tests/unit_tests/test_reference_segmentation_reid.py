@@ -68,6 +68,43 @@ def test_short_run_does_not_duplicate_frame_votes(tmp_path):
     assert len(set(raw)) == len(raw) and len(raw) <= len(movie)
 
 
+@pytest.mark.parametrize('gain,expected_gain', [(0.0236, 255), (200, 200)])
+def test_superglue_preserves_normalized_contrast(monkeypatch, gain, expected_gain):
+    from types import SimpleNamespace
+    from wbfm.utils.neuron_matching.class_reference_frame import ReferenceFrame
+    from wbfm.utils.segmentation.util.utils_reference_segmentation_reid import superglue_votes
+
+    volume = np.linspace(0, 1, 64, dtype=np.float32).reshape(1, 8, 8)
+    frames = [(volume, np.array([[0, 3, 3]]))]
+    images = []
+
+    def encode(frame):
+        images.append(frame.get_uint8_data())
+        frame.all_features = np.ones((1, 4))
+
+    monkeypatch.setattr(ReferenceFrame, 'encode_neurons_using_2d_network', encode)
+    model = SimpleNamespace(eval=lambda: None, superglue=SimpleNamespace(match_and_output_list=lambda _: [(0, 0, 1)]))
+    assert superglue_votes(frames, frames, model=model, alpha=gain) == {(0, 0): 1}
+    for image in images:
+        assert image.dtype == np.uint8
+        np.testing.assert_array_equal(image, (expected_gain * volume).astype(np.uint8))
+    # A dim integer recording and its fractional reference still use the camera-count scale.
+    images.clear()
+    superglue_votes(frames, frames, model=model, alpha=gain, source_dtype=np.uint16)
+    np.testing.assert_array_equal(images[0], (gain * volume.astype(np.uint16)).astype(np.uint8))
+
+
+def test_small_barlow_ensemble_can_confirm_a_link(tmp_path, monkeypatch):
+    from wbfm.utils.segmentation.util import utils_reference_segmentation_reid as reid
+    np.savez(tmp_path / 'mask_shifts.npz', labels=[11, 12])
+    monkeypatch.setattr(reid, 'segment_frames', lambda *args: [])
+    matchers = {'barlow': lambda *_: {(0, 0): 3, (1, 1): 2},
+                'superglue': lambda *_: {(0, 0): 6, (1, 1): 6}}
+    links, _, _, _ = reid.reid_links_between_segments(tmp_path, tmp_path, None, [], matchers=matchers,
+                                                       networks=['one', 'two', 'three'])
+    assert links == [(11, 11, -1.0)]
+
+
 @pytest.fixture
 def fake_stardist(monkeypatch):
     from wbfm.tests.fixtures.reference_detector import install_synthetic_detector

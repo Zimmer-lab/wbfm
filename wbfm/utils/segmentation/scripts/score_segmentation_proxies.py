@@ -24,8 +24,9 @@ def main():
     ap.add_argument('--project', required=True)
     ap.add_argument('--masks', default='reindexed', help="'reindexed', a label-video zarr, or a static .npy volume")
     ap.add_argument('--out', required=True)
-    ap.add_argument('--start', type=int, default=0)
-    ap.add_argument('--end', type=int, default=None)
+    ap.add_argument('--start', type=int, help='First volume to score (default: project start_volume)')
+    ap.add_argument('--end', type=int, help='Exclusive end (default: project start_volume + num_frames, '
+                                            'or the end of the video when num_frames is unset)')
     ap.add_argument('--channel', default=None, choices=[None, 'red', 'green'])
     ap.add_argument('--window', type=int, default=10)
     ap.add_argument('--baseline_window', type=int, default=150)
