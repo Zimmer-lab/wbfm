@@ -9,6 +9,7 @@ from tqdm.auto import tqdm
 import dask.array as da
 
 from wbfm.gui.utils.utils_gui import change_viewer_time_point
+from wbfm.utils.projects.utils_project_status import available_trace_table
 from wbfm.utils.external.custom_errors import MissingAnalysisError, NoBehaviorAnnotationsError
 from wbfm.utils.neuron_matching.class_frame_pair import FramePair
 import napari
@@ -376,8 +377,8 @@ class NapariLayerInitializer:
         for layer_tuple in which_layers:
             if not isinstance(layer_tuple, tuple):
                 continue
-            test_neuron = project_data.neuron_names[0]
-            num_frames = project_data.red_traces[test_neuron].shape[0]
+            label_table = available_trace_table(project_data)
+            num_frames = len(label_table)
             if project_data.worm_posture_class.has_full_kymograph:
                 try:
                     curvature = project_data.worm_posture_class.curvature(fluorescence_fps=True).iloc[0:num_frames]
@@ -385,7 +386,7 @@ class NapariLayerInitializer:
                     curvature = None
             else:
                 curvature = None
-            heat_mapper = NapariPropertyHeatMapper(project_data.red_traces, project_data.green_traces,
+            heat_mapper = NapariPropertyHeatMapper(label_table, project_data.green_traces,
                                                    curvature_fluorescence_fps=curvature,
                                                    names=project_data.neuron_names)
 

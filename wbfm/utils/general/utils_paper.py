@@ -2,6 +2,7 @@ from calendar import c
 from collections import defaultdict
 import logging
 import os
+from tempfile import TemporaryDirectory
 from typing import Dict
 from scipy import stats
 from statsmodels.stats.multitest import multipletests
@@ -445,27 +446,34 @@ class PaperDataCache:
         raise_if_two_channel_mode_on_single_channel(channel_mode, self.single_channel)
         return channel_mode
 
-    @cache_to_disk_class('invalid_indices_cache_fname',
-                         func_save_to_disk=np.save,
-                         func_load_from_disk=np.load)
     def calc_indices_to_remove_using_ppca(self):
-        from wbfm.utils.projects.utils_project_status import available_trace_table
+        path = self.invalid_indices_cache_fname()
+        if path is not None and os.path.exists(path):
+            mask = np.load(path)
+            if mask.size:  # Older versions cached failed fits as a length-zero array.
+                return mask
+        mask = self.compute_ppca_mask()
+        if path is not None and mask.size:
+            try:
+                # Publish a complete .npy even when two readers retry an old cache.
+                with TemporaryDirectory(dir=os.path.dirname(path)) as tmp:
+                    output = Path(tmp) / 'invalid_indices.npy'
+                    np.save(output, mask)
+                    os.replace(output, path)
+            except PermissionError:
+                logging.warning("Could not save PPCA mask to %s", path)
+        return mask
+
+    def compute_ppca_mask(self):
         from wbfm.utils.tracklets.postprocess_tracking import OutlierRemoval
-        names = self.project_data.neuron_names
-        coords = ['z', 'x', 'y']
-        positions = available_trace_table(self.project_data)
-        all_zxy = positions.loc[:, (slice(None), coords)].copy()
-        z_to_xy_ratio = self.project_data.physical_unit_conversion.z_to_xy_ratio
-        all_zxy.loc[:, (slice(None), 'z')] = z_to_xy_ratio * all_zxy.loc[:, (slice(None), 'z')]
-        outlier_remover = OutlierRemoval.load_from_arrays(all_zxy, coords, df_traces=None, names=names, verbose=0,
-                                                          cpu_limit=self.ppca_cpu_limit)
         try:
-            outlier_remover.iteratively_remove_outliers_using_ppca(max_iter=3)
-            to_remove = outlier_remover.total_matrix_to_remove
-        except ValueError as e:
-            logging.warning(f"PPCA failed with error: {e}, skipping outlier removal and saving empty array")
-            to_remove = np.array([])
-        return to_remove
+            remover = OutlierRemoval.load_project_positions(self.project_data, self.project_data.neuron_names,
+                                                           cpu_limit=self.ppca_cpu_limit)
+            remover.iteratively_remove_outliers_using_ppca(max_iter=3)
+            return remover.total_matrix_to_remove
+        except (ValueError, np.linalg.LinAlgError) as e:
+            logging.warning("PPCA failed with error: %s, skipping outlier removal", e)
+            return np.array([])
 
     def invalid_indices_cache_fname(self):
         if self.cache_dir is None:

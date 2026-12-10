@@ -1080,15 +1080,13 @@ def build_tracks_from_dataframe(df_single_track, likelihood_thresh=None, z_to_xy
     # Just visualize one neuron for now
     # 5 columns:
     # track_id, t, z, y, x
-    try:
-        coords = ['z', 'x', 'y']
-        zxy_array = df_single_track[coords].to_numpy(copy=True)
-    except KeyError:
-        coords = ['z_dlc', 'x_dlc', 'y_dlc']
-        zxy_array = df_single_track[coords].to_numpy(copy=True)
-
-    # Scaling the z axis also applies to integer coordinates from NWB voxel masks.
-    zxy_array = np.array(zxy_array, dtype=float)
+    for coords in (['z', 'x', 'y'], ['z_dlc', 'x_dlc', 'y_dlc']):
+        if all(c in df_single_track for c in coords):
+            # Scaling must also work for integer voxel coordinates.
+            zxy_array = df_single_track[coords].to_numpy(dtype=float, copy=True)
+            break
+    else:
+        return np.empty((0, 4)), np.empty((0, 5)), np.zeros(len(df_single_track), dtype=bool)
 
     all_tracks_list = []
     volumes = df_single_track.index

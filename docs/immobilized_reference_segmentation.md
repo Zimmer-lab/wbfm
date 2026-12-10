@@ -127,7 +127,9 @@ It is off by default. On muscle beads (cap 400) and 561 worm1, the differences w
 
 Open the trace explorer from the checkout. Select the raw mask at the suspect switch, inspect the tracklets on both sides, split or reassign the affected tracklet, save the manual matches and reopen to verify.
 
-For NWB recordings, the red and green trace views list the ROIs measured in each channel. Ratio and other two-channel views list shared ROIs. If both channels have fluorescence but share no ROIs, the explorer opens in green. With signal-only fluorescence and measured positions, **Show PPCA outliers** uses the signal positions.
+For NWB recordings, the red and green trace views list the ROIs measured in each channel. Ratio and dR/R use neurons measured in both channels. The responses must refer to the same NWB ROI table or supply matching project neuron IDs. Row numbers are local to each table. When both channels have fluorescence and no ROIs can be matched, the explorer opens in green. The available measurements follow the selected channel.
+
+**Show PPCA outliers** and **Remove PPCA outliers** use measured positions from the trace table or named centroids. With signal-only fluorescence, they use the signal neurons. With both channels, the reference mask applies to matching neurons in the selected view. Standalone NWB files keep the mask in memory. A pair of neurons needs at least ten joint observations to contribute to the fit.
 
 ```bash
 cd "$repo"
