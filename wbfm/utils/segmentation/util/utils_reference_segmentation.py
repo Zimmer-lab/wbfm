@@ -977,7 +977,7 @@ def place_masks_without_overlap(coords_list, labels, shifts_t, ok_t, shape, shif
     idx = [None] * n_masks
     for m, c in enumerate(coords_list):
         if ok_t[m]:
-            dz = 0 if shifts_z_t is None else int(round(shifts_z_t[m]))
+            dz = 0 if shifts_z_t is None or np.isnan(shifts_z_t[m]) else int(round(shifts_z_t[m]))
             idx[m] = _moved_voxels(c, shifts_t[m], dz, shape)
     dropped = np.zeros(n_masks, dtype=bool)
     n_vox = np.zeros(n_masks, dtype=np.int64)
@@ -1441,7 +1441,7 @@ def tracks_from_propagation(masks_ref: np.ndarray, labels: np.ndarray, shifts: n
         valid = np.zeros(n_total, bool)
         valid[start:start + n_t] = ok[:, m]
         full = lambda v: np.concatenate([np.full(start, np.nan), v, np.full(n_total - start - n_t, np.nan)])
-        dz = np.zeros(n_t) if shifts_z is None else np.round(shifts_z[:, m])
+        dz = np.zeros(n_t) if shifts_z is None else np.round(np.nan_to_num(shifts_z[:, m], nan=0.))
         z = np.where(valid, full(cz + dz), np.nan)
         x = np.where(valid, full(c1 + shifts[:, m, 0]), np.nan)
         y = np.where(valid, full(c2 + shifts[:, m, 1]), np.nan)

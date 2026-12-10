@@ -308,11 +308,19 @@ def match_tracks_and_tracklets_using_config(project_config: ModularProjectConfig
     no_conflict_neuron_graph = worm_obj.compose_global_neuron_and_tracklet_graph()
     logger.info("Final matching to prevent the same tracklet assigned to multiple neurons")
     final_matching_no_conflict = greedy_matching_using_node_class(no_conflict_neuron_graph, node_class_to_match=1)
-    df_new = combine_tracklets_using_matching(df_tracklets, final_matching_no_conflict)
+    # The match graph has no edge for an identity seen only in a secondary reference run.
+    identity_names = None
+    if (only_use_previous_matches
+            and project_config.get_segmentation_config().config.get('segmentation_type') == 'reference_propagation'):
+        identity_names = previous_matches.keys()
+    df_new = combine_tracklets_using_matching(df_tracklets, final_matching_no_conflict, identity_names)
 
     df_final, num_added = fill_missing_indices_with_nan(df_new, expected_max_t=num_frames)
     if num_added > 0:
         logger.warning(f"Some time points {num_added} are completely empty of tracklets, and are added as nan")
+    if identity_names is not None:
+        from wbfm.utils.tracklets.utils_identity_tracklets import restore_unrepresented_labels
+        restore_unrepresented_labels(project_data, df_final)
 
     # SAVE
     if to_save:

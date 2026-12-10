@@ -55,4 +55,4 @@ def main(_config, _run):
     consolidate_tracklets_using_config(cfg, z_threshold=z_threshold, DEBUG=DEBUG)
 
     # 4
-    full_step_4_make_traces_from_config(cfg, DEBUG)
+    full_step_4_make_traces_from_config(cfg, DEBUG, after_curation=True)

@@ -73,6 +73,11 @@ def _stitched_fallback_mask(mask, from_runs, name_mode):
     """Keep only labels needing stitched fluorescence. Counts retain the displayed-mask gate for all labels."""
     foreground = mask > 0
     labels = mask[foreground]
+    if labels.dtype.kind not in 'biu':
+        raise TypeError("Displayed mask labels must be integers")
+    if not np.can_cast(labels.dtype, np.intp) and labels.size and int(labels.max()) > np.iinfo(np.intp).max:
+        raise ValueError("Displayed mask label exceeds the platform index range")
+    labels = labels.astype(np.intp, copy=False)
     counts = np.bincount(labels)
     keep = np.zeros(len(counts), dtype=mask.dtype)
     props = {}

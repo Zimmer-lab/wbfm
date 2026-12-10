@@ -12,7 +12,7 @@ around it), after subtracting a dark level:
                (refine_footprints) only within its dilated mask minus the other neurons' masks
     C (K, T)   traces
     B (V, nb)  background shapes: component 0 is the neuropil level (the ring voxels their own reference level, the
-               mask voxels the 25th percentile of their neuron's ring, the rim voxels around a mask the lowest ring
+               mask voxels their ring level capped at the mask's temporal baseline, the rim voxels around a mask the lowest ring
                level of the neurons there), fixed in space unless update_background; components 1.. (n_background > 1)
                start from the positive part of the leading singular vectors of the residual and are always refined
     F (nb, T)  background time courses
@@ -68,7 +68,7 @@ class MaskSupports:
 class CNMFResult:
     """
     traces (T, K): C; mask_sums (T, K): the dark-subtracted sums over each mask (as step 4 in the same frame); both NaN
-    where `dropped` (T, K). footprints (V, K) and background (V, nb) over supports.voxels; background_traces (T, nb).
+    where `dropped` (T, K), including a varying ROI fitted entirely to zero. footprints (V, K) and background (V, nb) over supports.voxels; background_traces (T, nb).
     residual: ||Y - fit||^2 / ||Y||^2 after the last iteration; last_change: relative change of the objective in it.
     """
     labels: np.ndarray
@@ -386,13 +386,17 @@ def cnmf_demix(movie, masks, reference: Optional[np.ndarray] = None, refine_foot
     fallback = float(np.percentile(rv[~anymask], 25)) if (~anymask).any() else 0.0
     ringval = np.array([np.percentile(rv[in_ring[:, j]], 25) if in_ring[:, j].sum() >= 10 else fallback
                         for j in range(K)], np.float32)
-    # background component 0: ring voxels their own reference level, mask voxels their neuron's ring level, rim voxels
-    # the lowest ring level of the neurons around them
+    # Background outside the masks follows the reference in the rings and the lowest adjacent ring in the rim.
     b0 = np.full(len(rv), np.inf, np.float32)
     for j in range(K):
         b0[support[:, j] & rim] = np.minimum(b0[support[:, j] & rim], ringval[j])
     for j in range(K):
-        b0[in_mask[:, j]] = ringval[j]
+        mask = in_mask[:, j]
+        usable = ~dropped[:, j]
+        if usable.any():
+            # A bright ring can exceed even the neuron's peak. Bound its contribution by the ROI's own baseline.
+            baseline = np.percentile(sums[usable, j], 10) / mask.sum()
+            b0[mask] = np.minimum(b0[mask], min(ringval[j], baseline))
     b0[anyring & ~anymask & ~rim] = rv[anyring & ~anymask & ~rim]
     b0 = np.maximum(np.where(np.isfinite(b0), b0, 0), 0).astype(np.float32)
     # seeds: the reference minus the own neuropil level inside the own mask; support for the refinement: the dilated
@@ -420,6 +424,10 @@ def cnmf_demix(movie, masks, reference: Optional[np.ndarray] = None, refine_foot
     background = np.zeros((len(rv), n_background), np.float32)
     background[:, 0] = b0
     background[rows] = Bf
+    for j in range(K):
+        usable = ~dropped[:, j]
+        if usable.any() and not C[j, usable].any() and np.ptp(sums[usable, j]) > 0:
+            dropped[:, j] = True  # the fit missed all variation in the measured ROI
     nan_dropped = lambda X: np.where(dropped, np.nan, X)
     return CNMFResult(labels=sup.labels, traces=nan_dropped(C.T), mask_sums=nan_dropped(sums), footprints=footprints,
                       background=background, background_traces=F.T, dropped=dropped, supports=sup,

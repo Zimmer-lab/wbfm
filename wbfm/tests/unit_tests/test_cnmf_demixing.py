@@ -55,16 +55,28 @@ def test_fixed_footprints_fit_also_beats_the_sums_here():
 
 
 @pytest.mark.parametrize('refine', [True, False])
-def test_transient_in_mask_dimmer_than_neuropil(refine):
+@pytest.mark.parametrize('neuropil', [50., 100.])
+def test_transient_in_mask_dimmer_than_neuropil(refine, neuropil):
     mask = np.zeros((1, 16, 16), bool)
     mask[:, 7:9, 7:9] = True
-    movie = np.full((10,) + mask.shape, 50., np.float32)
+    movie = np.full((10,) + mask.shape, neuropil, np.float32)
     movie[:, mask] = 25.
     movie[5, mask] = 95.
     r = cnmf_demix(movie, mask.astype(np.uint16), dark_level=10., refine_footprints=refine, device='cpu')
     np.testing.assert_array_equal(r.mask_sums[[0, 5], 0], [60., 340.])
     assert not r.dropped.any()
     assert r.traces[5, 0] > r.traces[:, 0].mean()
+
+
+def test_all_zero_fit_of_varying_mask_is_flagged():
+    mask = np.zeros((1, 16, 16), bool)
+    mask[:, 7:9, 7:9] = True
+    movie = np.full((10, *mask.shape), 100., np.float32)
+    movie[:, mask] = 5.
+    movie[5, mask] = 9.  # below the dark level, so the nonnegative fit cannot follow it
+    r = cnmf_demix(movie, mask.astype(np.uint16), dark_level=10., device='cpu')
+    assert r.dropped[:, 0].all()
+    assert np.isnan(r.traces[:, 0]).all()
 
 
 def _full_volume_supports(masks, dilate_xy=2, dilate_z=1, ring=(3, 6), ring_exclusion=2):
