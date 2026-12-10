@@ -1729,15 +1729,23 @@ def camera_offset(video, n_samples: int = 20, percentile: float = 10) -> float:
     """
     T = video.shape[0]
     ts = np.unique(np.linspace(0, T - 1, min(n_samples, T)).astype(int))
-    return float(np.median([np.percentile(np.asarray(video[t])[:, ::4, ::4], percentile) for t in ts]))
+    # NaN voxels (float recordings) are ignored; a volume without any finite voxel does not vote
+    levels = [np.nanpercentile(np.asarray(video[t], dtype=np.float32)[:, ::4, ::4], percentile) for t in ts]
+    levels = [v for v in levels if np.isfinite(v)]
+    if not levels:
+        raise ValueError(f"No camera offset: none of {len(ts)} sampled volumes has a finite voxel")
+    return float(np.median(levels))
 
 
 # Which neuron x boundary pairs the crossfade gate leaves to one run (blend_segment_traces blend_gate)
 BLEND_GATES = ('xy_median', 'xy_median_and_z', '3d_per_volume')
 # xy_median_and_z: the runs also disagree where their median z distance over the crossfade is at least this (planes)
 BLEND_GATE_MAX_DZ = 1.0
-# How the traces step measures and blends the runs' masks (traces config reference_traces overrides these key by key)
-DEFAULT_REFERENCE_TRACES = dict(placement='subpixel', voxels='fixed', blend_gate='xy_median')
+# How the traces step measures and blends the runs' masks (traces config reference_traces overrides these key by key).
+# offset 'auto' (2026-12-10): the camera offset of each video (~100 on the muscle-beads recording; preprocessing
+# without a background image keeps it) instead of the flat reset_background_per_pixel (75) subtracted later, which
+# left ~25 counts of offset per voxel in every mask and shrank dR/R by ~20%
+DEFAULT_REFERENCE_TRACES = dict(placement='subpixel', voxels='fixed', blend_gate='xy_median', offset='auto')
 # The label videos' voxels (the traces before 2026-12-06; the only mode for carried masks)
 LABEL_VIDEO_TRACES = dict(placement='rounded', voxels='per_volume')
 
@@ -1853,6 +1861,7 @@ def blend_segment_traces(refseg_dir, df_red: pd.DataFrame, df_green: Optional[pd
     voxel from the sums (intensity_image = sum(raw - offset)), so that ratios / dF/F are not diluted by the offset.
     Note that relative steps and noise of such traces are larger (the offset no longer pads the denominator). With
     an offset every volume is measured from the saved shifts (as all_volumes), so that it is subtracted everywhere.
+    The pipeline default (DEFAULT_REFERENCE_TRACES) is 'auto'; this function's default stays None.
     Runs with carried masks (and outputs of removed variants: per-segment shapes, shared_overlap 'volume'):
     NotImplementedError when measuring from the shifts; use LABEL_VIDEO_TRACES for them.
     """

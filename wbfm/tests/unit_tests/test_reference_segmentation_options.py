@@ -296,7 +296,8 @@ def test_blend_gate_reaches_blend_segment_traces(tmp_path, monkeypatch, blend_ga
         return 'red', 'green'
     monkeypatch.setattr(segs, 'blend_segment_traces', fake)
     monkeypatch.setattr(R, 'reference_segmentation_dir', lambda cfg: tmp_path)
-    given = {} if blend_gate == 'xy_median' else dict(blend_gate=blend_gate)
+    # (no offset: the fake returns no tables; an offset alone does not make the measurement explicit either)
+    given = dict(offset=None) if blend_gate == 'xy_median' else dict(blend_gate=blend_gate, offset=None)
     _blend_reference_segment_traces(_fake_project(tmp_path, given), 'r', 'g', None, 0)
     assert calls[-1]['blend_gate'] == blend_gate and calls[-1]['placement'] == 'subpixel'
     # the label-video fallback keeps the gate (setting only blend_gate does not make the measurement explicit)

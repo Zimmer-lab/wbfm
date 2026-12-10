@@ -101,6 +101,16 @@ Editing mask voxels does not change the default shared-shape measurement. Correc
 reference_traces: {placement: rounded, voxels: per_volume, crossfade: false}
 ```
 
+### Offset
+
+**By default, step 4 subtracts the camera offset per voxel** (`offset: auto`). It is the median over 20 volumes of each video's 10th percentile, about 100 counts on the muscle-beads recording. `traces.subtracted_offsets` records the value, so later steps subtract nothing more; before, they subtracted the flat `reset_background_per_pixel` (75), which left about 25 counts per voxel in every mask and shrank ΔR/R by about 20%. For the raw sums with the old downstream subtraction, set:
+
+```yaml
+reference_traces: {offset: null}
+```
+
+The offset applies to every reference recording: single-reference projects, `crossfade: false` and the label-video fallback (carried masks) have it subtracted from their stitched sums. Traces extracted before this change keep the flat 75 until step 4 is rerun. Before comparing ΔR/R sizes across recordings, check `traces.subtracted_offsets` in each `4-traces/traces_config.yaml`: if it is missing, the traces have the old flat 75 subtracted.
+
 ## Curation, reruns and recovery
 
 Open the trace explorer from the checkout. Select the raw mask at the suspect switch, inspect the tracklets on both sides, split or reassign the affected tracklet, save the manual matches and reopen to verify.
