@@ -127,7 +127,96 @@ def match_segmentation_and_tracks_using_config(project_data: ProjectData,
     Path(temporary).replace(project_cfg.resolve_relative_path(relative_fname))
 
 
-def _check_reference_step1(project_data):
+def _matched_sources(matches, raw_names, min_confidence):
+    """Accepted raw label per displayed neuron and volume. A merge has multiple sources (-1)."""
+    final_ids = [name2int_neuron_and_tracklet(name) for name in raw_names]
+    data = np.zeros((len(matches), len(raw_names)), dtype=np.int32)
+    position = {idx: j for j, idx in enumerate(final_ids)}
+    for row, pairs in enumerate(matches.values()):
+        pairs = np.asarray(pairs)
+        if not pairs.size:
+            continue
+        if min_confidence is not None and pairs.shape[1] > 2:
+            pairs = pairs[pairs[:, 2] > min_confidence]
+        # Reindexing lets the last assignment of the same raw mask win. Preserve the stitched
+        # measurement if several raw masks were manually combined into one final neuron.
+        owners = {int(raw): int(dest) for dest, raw in pairs[:, :2]}
+        for raw, dest in owners.items():
+            col = position.get(dest)
+            if col is not None:
+                data[row, col] = raw if data[row, col] == 0 else -1
+    return pd.DataFrame(data, index=list(matches), columns=raw_names)
+
+
+def _published_gap_samples(project_data):
+    """Previously measured (volume, raw label, directly assigned) samples outside the displayed masks."""
+    from wbfm.utils.segmentation.util.utils_reference_segmentation import has_reference_runs, reference_segmentation_dir
+    from wbfm.utils.segmentation.util.utils_reference_segmentation_segments import _blend_source_labels
+    cfg = project_data.project_config
+    seg = cfg.get_segmentation_config()
+    if not has_reference_runs(seg.config):
+        return None
+    traces = cfg.get_traces_config()
+    folder = Path(traces.absolute_subfolder)
+    recovery = folder / '.curation_gap_samples.npy'
+    if not (folder / 'green_traces.h5').exists() and recovery.is_file():
+        # An interrupted extraction has already replaced the matches or red HDF.
+        return pd.MultiIndex.from_arrays(np.load(recovery).T)
+    paths = [traces.resolve_relative_path(traces.config['traces'].get(channel)) for channel in ('red', 'green')]
+    matches_path = traces.resolve_relative_path_from_config('all_matches')
+    if not all(path and Path(path).is_file() for path in [matches_path, *paths]):
+        return None
+    old = project_data.red_traces
+    if old is None or old.empty or 'area' not in old.columns.get_level_values(-1):
+        return None
+    areas = old.xs('area', axis=1, level=1).reindex(range(project_data.num_frames))
+    # Archived HDFs can contain secondary-run measurements even without a displayed voxel.
+    # Usually there was no stitched assignment. An index can also point to a fully occluded raw mask.
+    missing = (areas > 0).to_numpy()
+    ids = np.array([name2int_neuron_and_tracklet(name) for name in areas])
+    masks = project_data.segmentation
+    if masks is not None:
+        for i in np.flatnonzero(missing.any(axis=1)):
+            volume = np.asarray(masks[areas.index[i]])
+            missing[i] &= ~np.isin(ids, np.unique(volume[volume > 0]))
+    if not missing.any():
+        return pd.MultiIndex.from_arrays([[], [], []])
+    assigned = _matched_sources(pd.read_pickle(matches_path), areas.columns, traces.config['traces']['min_confidence'])
+    assigned = assigned.reindex(areas.index, fill_value=0)
+    if masks is None:
+        missing &= (assigned == 0).to_numpy()
+    time, neuron = np.nonzero(missing)
+    refdir = reference_segmentation_dir(seg)
+    with np.load(refdir / 'segments.npz') as manifest:
+        sources = _blend_source_labels(refdir, assigned, areas.index, int(manifest['n_global']))
+    labels = sources.to_numpy()[time, neuron]
+    direct = assigned.to_numpy()[time, neuron] > 0
+    valid = labels > 0
+    return pd.MultiIndex.from_arrays([areas.index[time[valid]], labels[valid], direct[valid]])
+
+
+def _reference_trace_options(traces_cfg, published_gaps=None):
+    from wbfm.utils.segmentation.util.utils_reference_segmentation_segments import DEFAULT_REFERENCE_TRACES
+    given = traces_cfg.config.get('reference_traces')
+    if given is not None and not isinstance(given, dict):
+        raise ValueError(f"reference_traces in the traces config must be a mapping (e.g. {{placement: subpixel}}), "
+                         f"not {given!r}")
+    opts = {**DEFAULT_REFERENCE_TRACES, **(given or {})}
+    if (published_gaps is not None and 'offset' not in (given or {})
+            and not traces_cfg.config['traces'].get('subtracted_offsets')):
+        opts['offset'] = None  # preserve the units of published raw sums during a curation rebuild
+    crossfade = opts.get('crossfade', True)
+    unknown = set(opts) - {'placement', 'voxels', 'subpixel_z', 'offset', 'blend_gate', 'level_match', 'crossfade'}
+    if unknown:
+        raise ValueError(f"Unknown reference_traces options: {sorted(unknown)}")
+    if not isinstance(crossfade, bool):
+        raise ValueError("reference_traces.crossfade must be a YAML boolean")
+    if 'level_match' in opts and not isinstance(opts['level_match'], bool):
+        raise ValueError("reference_traces.level_match must be a YAML boolean")
+    return given, opts
+
+
+def _check_reference_step1(project_data, published_gaps=None):
     project_cfg = project_data.project_config
     segment_cfg = project_cfg.get_segmentation_config()
     from wbfm.utils.segmentation.util.utils_reference_segmentation import (
@@ -137,15 +226,18 @@ def _check_reference_step1(project_data):
     refdir = reference_segmentation_dir(segment_cfg)
     check_reference_step1_marker(refdir)
     if has_reference_runs(segment_cfg.config):
-        from wbfm.utils.segmentation.util.utils_reference_segmentation_segments import validate_segment_manifest
+        from wbfm.utils.segmentation.util.utils_reference_segmentation_segments import (
+            validate_segment_manifest, _uses_saved_shifts)
         if project_cfg.start_volume != 0:
             raise ValueError("Set start_volume to 0 in project_config.yaml for reference segmentation")
-        validate_segment_manifest(refdir, project_data.num_frames)
+        _, opts = _reference_trace_options(project_cfg.get_traces_config(), published_gaps)
+        from_shifts = opts.get('crossfade', True) and _uses_saved_shifts(opts['placement'], opts['voxels'], opts['offset'])
+        validate_segment_manifest(refdir, project_data.num_frames, from_shifts=from_shifts)
 
 
 def extract_traces_using_config(project_data: ProjectData,
                                 name_mode='neuron',
-                                DEBUG=False, green_output=None):
+                                DEBUG=False, green_output=None, published_gaps=None):
     """
     Final step that loops through original data and extracts traces using labeled masks
 
@@ -153,7 +245,7 @@ def extract_traces_using_config(project_data: ProjectData,
     red and green trace files are written (both are expected by later steps)
     """
     project_cfg = project_data.project_config
-    _check_reference_step1(project_data)
+    _check_reference_step1(project_data, published_gaps)
     traces_cfg = project_cfg.get_traces_config()
     coords, reindexed_masks, frame_list, params_start_volume = \
         _unpack_configs_for_extraction(project_cfg, traces_cfg)
@@ -165,23 +257,21 @@ def extract_traces_using_config(project_data: ProjectData,
                frame_list=frame_list, params_start_volume=params_start_volume,
                red_video=project_data.red_data,
                green_video=None if single_channel else project_data.green_data)
-    try:
-        red_all_neurons, green_all_neurons = region_props_all_volumes(**opt)
-    except OSError as e:
-        project_cfg.logger.error(f"Error extracting traces: {e}; retrying with no parallelization")
-        # Retry without parallelization
-        opt['max_workers'] = 1
-        red_all_neurons, green_all_neurons = region_props_all_volumes(**opt)
 
-    df_red = _convert_nested_dict_to_dataframe(coords, frame_list, red_all_neurons)
-    if single_channel:
-        df_green = df_red.copy()
-    else:
-        df_green = _convert_nested_dict_to_dataframe(coords, frame_list, green_all_neurons)
+    def measure_stitched(from_runs=None):
+        try:
+            red, green = region_props_all_volumes(**opt, from_runs=from_runs)
+        except OSError as e:
+            project_cfg.logger.error(f"Error extracting traces: {e}; retrying with no parallelization")
+            red, green = region_props_all_volumes(**opt, from_runs=from_runs, max_workers=1)
+        df_red = _convert_nested_dict_to_dataframe(coords, frame_list, red)
+        df_green = df_red.copy() if single_channel else _convert_nested_dict_to_dataframe(coords, frame_list, green)
+        return df_red, df_green
 
     qc, level_qc = [], []
-    df_red, df_green = _blend_reference_segment_traces(project_data, df_red, df_green, coords, params_start_volume,
-                                                       name_mode=name_mode, qc=qc, level_qc=level_qc)
+    df_red, df_green = _blend_reference_segment_traces(
+        project_data, pd.DataFrame(index=frame_list), None, coords, params_start_volume,
+        name_mode=name_mode, qc=qc, level_qc=level_qc, measure_stitched=measure_stitched, published_gaps=published_gaps)
 
     offsets = {channel: df.attrs['subtracted_offset'] for channel, df in (('red', df_red), ('green', df_green))
                if 'subtracted_offset' in df.attrs}
@@ -205,7 +295,8 @@ def extract_traces_using_config(project_data: ProjectData,
 
 
 def _blend_reference_segment_traces(project_data: ProjectData, df_red, df_green, coords, params_start_volume,
-                                    name_mode='neuron', qc=None, level_qc=None):
+                                    name_mode='neuron', qc=None, level_qc=None, measure_stitched=None,
+                                    published_gaps=None):
     """
     Reference segmentation in overlapping runs (segment_volumes, the default): crossfade the traces of the
     overlapping runs instead of switching at one volume (utils_reference_segmentation_segments.blend_segment_traces).
@@ -215,12 +306,16 @@ def _blend_reference_segment_traces(project_data: ProjectData, df_red, df_green,
     """
     project_cfg = project_data.project_config
     segment_cfg = project_cfg.get_segmentation_config()
+
+    def stitched():
+        return (df_red, df_green) if measure_stitched is None else measure_stitched()
+
     if segment_cfg.config.get('segmentation_type', None) != 'reference_propagation':
-        return df_red, df_green
+        return stitched()
     params = segment_cfg.config.get('reference_segmentation_params', None) or {}
     from wbfm.utils.segmentation.util.utils_reference_segmentation import has_reference_runs, reference_segmentation_dir
     from wbfm.utils.segmentation.util.utils_reference_segmentation_segments import (
-        blend_segment_traces, DEFAULT_REFERENCE_TRACES, LABEL_VIDEO_TRACES)
+        blend_segment_traces, LABEL_VIDEO_TRACES)
     # How the masks are measured (traces config, reference_traces; see blend_segment_traces): placement 'rounded' /
     # 'subpixel', voxels 'per_volume' / 'fixed', subpixel_z, offset (None, a number or 'auto'). Not set: sub-pixel
     # placement with fixed voxels (DEFAULT_REFERENCE_TRACES; 2026-12-06, 5 recordings: steps > 5% -28 to -49%), or the
@@ -232,25 +327,14 @@ def _blend_reference_segment_traces(project_data: ProjectData, df_red, df_green,
     # offset of each video, subtracted per voxel; later steps then subtract nothing), null for the raw sums (later
     # steps subtract reset_background_per_pixel). level_match (default false, opt-in; only with an offset): match the
     # runs' levels per neuron before the crossfade (blend_segment_traces; factors in 4-traces/qc_level_match.csv)
-    given = project_cfg.get_traces_config().config.get('reference_traces', None)
-    if given is not None and not isinstance(given, dict):
-        raise ValueError(f"reference_traces in the traces config must be a mapping (e.g. {{placement: subpixel}}), "
-                         f"not {given!r}")
-    opts = {**DEFAULT_REFERENCE_TRACES, **(given or {})}
+    given, opts = _reference_trace_options(project_cfg.get_traces_config(), published_gaps)
     crossfade = opts.pop('crossfade', True)
-    unknown = set(opts) - {'placement', 'voxels', 'subpixel_z', 'offset', 'blend_gate', 'level_match'}
-    if unknown:
-        raise ValueError(f"Unknown reference_traces options: {sorted(unknown)}")
-    if not isinstance(crossfade, bool):
-        raise ValueError("reference_traces.crossfade must be a YAML boolean")
-    if 'level_match' in opts and not isinstance(opts['level_match'], bool):
-        raise ValueError("reference_traces.level_match must be a YAML boolean")
     if not has_reference_runs(segment_cfg.config):
         project_cfg.logger.info("Single-reference compatibility mode (segment_volumes disabled): measuring stitched masks")
         if qc is not None:
             qc.append(dict(switch_volume=None, neurons_not_blended=0, placement='rounded', voxels='per_volume',
                            crossfade=False, blend_gate=None))
-        return _subtract_offset_from_stitched(project_data, df_red, df_green, opts.get('offset'))
+        return _subtract_offset_from_stitched(project_data, *stitched(), offset=opts.get('offset'))
     refseg_dir = reference_segmentation_dir(segment_cfg)
     if not (refseg_dir / 'segments.npz').exists():
         raise ValueError(f"Missing {refseg_dir / 'segments.npz'}; restore step-1 outputs or rerun step 1")
@@ -263,15 +347,13 @@ def _blend_reference_segment_traces(project_data: ProjectData, df_red, df_green,
         if qc is not None:
             qc.append(dict(switch_volume=None, neurons_not_blended=0, placement='rounded', voxels='per_volume',
                            crossfade=False, blend_gate=None))
-        return _subtract_offset_from_stitched(project_data, df_red, df_green, opts.get('offset'))
+        return _subtract_offset_from_stitched(project_data, *stitched(), offset=opts.get('offset'))
     # the offset also applies to the label-video fallback (subtracted after it), so it alone does not rule it out
     given_measurement = set(given or {}) - {'blend_gate', 'crossfade', 'offset'}
     project_cfg.logger.info(f"Crossfading the traces of the overlapping segment runs ({refseg_dir}); {opts}")
     single_channel = project_data.is_single_channel
-    kw = dict(coords=coords, qc=qc, level_qc=level_qc, max_dist=float(params.get('segment_blend_max_dist', 3.0)),
-              n_workers=int(params.get('n_workers', 4) or 4),
-              max_overlap_fraction=float(params.get('max_overlap_fraction', 0.5)),
-              min_kept_fraction=float(params.get('min_kept_fraction', 0.5)))
+    kw = dict(coords=coords, qc=qc, level_qc=level_qc, measure_stitched=measure_stitched, published_gaps=published_gaps,
+              max_dist=float(params.get('segment_blend_max_dist', 3.0)), n_workers=int(params.get('n_workers', 4) or 4))
     kw['z_to_xy_ratio'] = project_data.physical_unit_conversion.z_to_xy_ratio
     final_tracks = project_data.final_tracks
     if final_tracks is not None:
@@ -285,23 +367,7 @@ def _blend_reference_segment_traces(project_data: ProjectData, df_red, df_green,
         matches_file = traces_cfg.resolve_relative_path_from_config('all_matches')
         if matches_file and Path(matches_file).is_file():
             matches = pd.read_pickle(matches_file)
-            min_confidence = traces_cfg.config['traces']['min_confidence']
-            data = np.zeros((len(matches), len(names)), dtype=np.int32)
-            position = {idx: j for j, idx in enumerate(final_ids)}
-            for row, pairs in enumerate(matches.values()):
-                pairs = np.asarray(pairs)
-                if not pairs.size:
-                    continue
-                if min_confidence is not None and pairs.shape[1] > 2:
-                    pairs = pairs[pairs[:, 2] > min_confidence]
-                # Reindexing lets the last assignment of the same raw mask win. Preserve the stitched
-                # measurement if several raw masks were manually combined into one final neuron.
-                owners = {int(raw): int(dest) for dest, raw in pairs[:, :2]}
-                for raw, dest in owners.items():
-                    col = position.get(dest)
-                    if col is not None:
-                        data[row, col] = raw if data[row, col] == 0 else -1
-            sources = pd.DataFrame(data, index=list(matches), columns=raw_names)
+            sources = _matched_sources(matches, raw_names, traces_cfg.config['traces']['min_confidence'])
         elif names:
             sources = final_tracks.xs('raw_segmentation_id', axis=1, level=1).loc[:, names]
             sources = sources.set_axis(raw_names, axis=1)
@@ -509,6 +575,7 @@ def finish_step_4_paper_traces(project_cfg, **project_kwargs):
 
 def full_step_4_make_traces_from_config(project_cfg, allow_only_global_tracker=False, match_using_indices=True,
                                         DEBUG=False, make_paper_traces=True, cpu_limit=None, debug_tracks=None,
+                                        after_curation=False,
                                         **project_kwargs):
     """Publish traces and return the tracks filename used for matching, or write a two-volume debug preview."""
     project_kwargs['verbose'] = project_kwargs.get('verbose', 0)
@@ -522,7 +589,8 @@ def full_step_4_make_traces_from_config(project_cfg, allow_only_global_tracker=F
             project_data.final_tracks = debug_tracks
         _validate_tracking_for_matching(project_data, allow_only_global_tracker, match_using_indices)
         selected_tracks = project_data.final_tracks_fname
-        _check_reference_step1(project_data)
+        published_gaps = _published_gap_samples(project_data) if after_curation else None
+        _check_reference_step1(project_data, published_gaps)
         if project_data.raw_segmentation is None or project_data.red_data is None:
             raise FileNotFoundError("Step 4 requires raw segmentation masks and the red video")
         if not project_data.is_single_channel and project_data.green_data is None:
@@ -545,6 +613,11 @@ def full_step_4_make_traces_from_config(project_cfg, allow_only_global_tracker=F
         green = Path(traces_cfg.resolve_relative_path('4-traces/green_traces.h5'))
         pending_green = green.with_suffix('.partial.h5')
         previous_green = green.with_suffix('.previous.h5')
+        gap_recovery = green.parent / '.curation_gap_samples.npy'
+        if published_gaps is not None:
+            from wbfm.utils.general.utils_filenames import atomic_output_path
+            with atomic_output_path(gap_recovery) as temporary, temporary.open('wb') as stream:
+                np.save(stream, published_gaps.to_frame(index=False).to_numpy(dtype=np.int64))
         if green.exists():
             green.replace(previous_green)
             project_cfg.logger.info(f"Moved previous green traces to {previous_green} for recovery")
@@ -573,12 +646,14 @@ def full_step_4_make_traces_from_config(project_cfg, allow_only_global_tracker=F
 
         # Reads masks from disk, and writes traces
         project_data = ProjectData.load_final_project_data(project_cfg, skip_nwb_traces=True, **project_kwargs)
-        extract_traces_using_config(project_data, name_mode='neuron', DEBUG=DEBUG, green_output=pending_green)
+        extract_traces_using_config(project_data, name_mode='neuron', DEBUG=DEBUG, green_output=pending_green,
+                                    published_gaps=published_gaps)
 
         single_channel = project_data.is_single_channel
         _mark_raw_traces_complete(marker, single_channel)
         pending_green.replace(green)
         previous_green.unlink(missing_ok=True)
+        gap_recovery.unlink(missing_ok=True)
         project_cfg.logger.info("raw traces complete")
         if not make_paper_traces:
             # A session open during extraction may have cached paper traces of the previous raw traces

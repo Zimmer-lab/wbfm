@@ -15,7 +15,7 @@ PROPS_TO_SAVE = ['area', 'weighted_centroid', 'intensity_image', 'label']
 def region_props_all_volumes(reindexed_masks, red_video, green_video,
                              frame_list,
                              params_start_volume,
-                             name_mode, max_workers=4) -> Tuple[dict, dict]:
+                             name_mode, max_workers=4, from_runs=None) -> Tuple[dict, dict]:
     """
 
     Parameters
@@ -26,6 +26,8 @@ def region_props_all_volumes(reindexed_masks, red_video, green_video,
     green_video
     frame_list
     params_start_volume
+    from_runs: optional boolean table indexed by volume and final name. For these measurements step 4
+        fills the signal and centroids from reference runs, but still needs to know where a mask is displayed.
 
     Returns
     -------
@@ -33,6 +35,7 @@ def region_props_all_volumes(reindexed_masks, red_video, green_video,
         Outer keys are volume indices, and inner keys are neuron id + property name (tuple)
         If green_video is None (single-channel projects), only the red video is read, and green_all_neurons is the
         same object as red_all_neurons
+
     """
     red_all_neurons = {}
     single_channel = green_video is None
@@ -41,21 +44,20 @@ def region_props_all_volumes(reindexed_masks, red_video, green_video,
     def _parallel_func(i_volume):
         i_mask = i_volume - params_start_volume
         this_mask_volume = reindexed_masks[i_mask, ...]
-        this_red_volume = red_video[i_volume, ...]
-        if single_channel:
-            red_all_neurons[i_volume] = regionprops_one_volume(this_mask_volume, this_red_volume,
-                                                               name_mode=name_mode, props_to_save=PROPS_TO_SAVE)
-            return
-        this_green_volume = green_video[i_volume, ...]
-        # mask2final_name = mask2final_name_per_volume[i_volume]
-        red_one_vol, green_one_vol = region_props_one_volume(
-            this_mask_volume,
-            this_red_volume,
-            this_green_volume,
-            name_mode
-        )
-        red_all_neurons[i_volume] = red_one_vol
-        green_all_neurons[i_volume] = green_one_vol
+        props = {}
+        if from_runs is not None and i_volume in from_runs.index:
+            row = from_runs.loc[i_volume]
+            this_mask_volume, props = _stitched_fallback_mask(this_mask_volume, set(row.index[row]), name_mode)
+
+        def measure_channel(video):
+            if this_mask_volume is None:
+                return props
+            measured = regionprops_one_volume(this_mask_volume, video[i_volume, ...], PROPS_TO_SAVE, name_mode)
+            return {**props, **measured} if props else measured
+
+        red_all_neurons[i_volume] = measure_channel(red_video)
+        if not single_channel:
+            green_all_neurons[i_volume] = measure_channel(green_video)
 
     with tqdm(total=len(frame_list)) as pbar:
         with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
@@ -65,6 +67,38 @@ def region_props_all_volumes(reindexed_masks, red_video, green_video,
                 pbar.update(1)
 
     return red_all_neurons, green_all_neurons
+
+
+def _stitched_fallback_mask(mask, from_runs, name_mode):
+    """Keep only labels needing stitched fluorescence. Counts retain the displayed-mask gate for all labels."""
+    foreground = mask > 0
+    labels = mask[foreground]
+    if labels.dtype.kind not in 'biu':
+        raise TypeError("Displayed mask labels must be integers")
+    if not np.can_cast(labels.dtype, np.intp) and labels.size and int(labels.max()) > np.iinfo(np.intp).max:
+        raise ValueError("Displayed mask label exceeds the platform index range")
+    labels = labels.astype(np.intp, copy=False)
+    counts = np.bincount(labels)
+    keep = np.zeros(len(counts), dtype=mask.dtype)
+    props = {}
+    for label in np.flatnonzero(counts[1:]) + 1:
+        try:
+            name = int2name_using_mode(label, name_mode)
+        except ValueError:
+            keep[label] = label  # regionprops handles unsupported names
+            continue
+        # Preserve step 4's column order even if only a subset goes through regionprops.
+        props[name, 'area'] = counts[label]
+        props[name, 'weighted_centroid'] = (0., 0., 0.)
+        props[name, 'intensity_image'] = 0.
+        props[name, 'label'] = label
+        if name not in from_runs:
+            keep[label] = label
+    if not keep.any():
+        return None, props
+    fallback = np.zeros_like(mask)
+    fallback[foreground] = keep[labels]
+    return fallback, props
 
 
 def region_props_one_volume(this_mask_volume,

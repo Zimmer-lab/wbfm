@@ -84,7 +84,7 @@ def main(_config, _run):
     z_threshold = training_cfg.config['pairwise_matching_params']['z_threshold']
     consolidate_tracklets_using_config(cfg, z_threshold=z_threshold, DEBUG=DEBUG)
 
-    selected = full_step_4_make_traces_from_config(cfg, DEBUG=DEBUG, debug_tracks=debug_tracks,
+    selected = full_step_4_make_traces_from_config(cfg, DEBUG=DEBUG, debug_tracks=debug_tracks, after_curation=True,
                                                  allow_hybrid_loading=True)
     if DEBUG:
         return

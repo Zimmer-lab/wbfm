@@ -1,7 +1,7 @@
 import unittest
 import numpy as np
-from parameterized import parameterized_class
 
+from wbfm.tests.fixtures.cluster_data import cluster_path
 from wbfm.utils.projects.finished_project_data import ProjectData
 
 
@@ -9,12 +9,10 @@ class TestWormPostureClass(unittest.TestCase):
 
     def setUp(self):
 
-        # Could use fancier things like parameterized_class, but this is a simple example
-        project_list = ["/scratch/neurobiology/zimmer/fieseler/wbfm_projects/manually_annotated/paper_data/ZIM2165_Gcamp7b_worm1-2022_11_28/project_config.yaml",
-                        '/scratch/neurobiology/zimmer/brenner/wbfm_projects/analyze/immobilized_wt/2023-09-07_16-11_CaMP7b_O2_worm1-2023-09-07/project_config.yaml']
-
-        # Example project
-        project_data = ProjectData.load_final_project_data_from_config(project_list[1], verbose=False)
+        # Freely moving, with manual behaviour annotation, centerlines and stage positions
+        fname = cluster_path("/scratch/neurobiology/zimmer/fieseler/wbfm_projects/manually_annotated/paper_data/"
+                             "ZIM2165_Gcamp7b_worm1-2022_11_28/project_config.yaml")
+        project_data = ProjectData.load_final_project_data_from_config(fname, verbose=False)
         self.project_data = project_data
         self.worm = project_data.worm_posture_class
 

@@ -95,15 +95,41 @@ When a local segment config points to another project’s masks and metadata, th
 
 **By default, step 4 uses one fixed 3-D shape per neuron per recording, shared across runs.** Optical flow places it at its subpixel lateral position in every volume (z defaults to the rounded plane). Step 4 crossfades the two measurements in an overlap where both pass the gate. The GUI raw and colored masks show one stitched run per volume, with the same placements rounded to within about half a pixel per axis. Rounded masks jump a pixel as the neuron drifts. Changes of placement and mask footprint at run switches can put steps into traces.
 
-Editing mask voxels does not change the default shared-shape measurement. Correct identities or tracklets and rebuild the matches instead. For voxel sums over **exactly the displayed masks**, set the following in `4-traces/traces_config.yaml` and rerun step 4. This brings back rounding and run-switch steps. With crossfading enabled, rounded per-volume measurements still mix both runs in the overlap.
+In a fresh extraction, a neuron needs at least one voxel in the displayed, reindexed mask for that volume. A neuron absent throughout may have no HDF columns. Removing its last voxel suppresses even a measurement supplied by a run. While the neuron remains displayed, editing its voxels leaves a run-supplied sum alone. Merged masks, hand-drawn labels outside the runs and labels missing from every contributing run use the displayed voxels as a fallback. Editing those voxels changes the fallback sum.
+
+For one neuron and channel, let `mask` be its displayed boolean mask, `image` the channel volume, and `run_sum` the accepted, offset-corrected run measurement (or `None` for a fallback). For a fresh extraction, the stored intensity is
+
+```python
+if not mask.any():
+    signal = 0.0
+elif run_sum is None:
+    signal = image[mask].sum() - offset * mask.sum()
+else:
+    signal = run_sum
+```
+
+Use zero for `offset` when extracting raw sums. Correct identities or tracklets and rebuild the matches to change the owner of a measurement. For voxel sums over **exactly the displayed masks**, set the following in `4-traces/traces_config.yaml` and rerun step 4. This brings back rounding and run-switch steps. With crossfading enabled, rounded per-volume measurements still mix both runs in the overlap.
 
 ```yaml
 reference_traces: {placement: rounded, voxels: per_volume, crossfade: false}
 ```
 
+When step 4 replays saved shifts, it uses each run’s `min_kept_fraction` and `max_overlap_fraction` from `run_params.json`. A missing threshold in the record takes the step-1 default of 0.5. For a run without a record, its propagated label video supplies the retained labels and their owned voxels, including when another project borrows the run.
+
 ### Offset
 
-**By default, step 4 subtracts the camera offset per voxel** (`offset: auto`). It is the median over 20 volumes of each video's 10th percentile, about 100 counts on the muscle-beads recording. `traces.subtracted_offsets` records the value, so later steps subtract nothing more; before, they subtracted the flat `reset_background_per_pixel` (75), which left about 25 counts per voxel in every mask and shrank ΔR/R by about 20%. For the raw sums with the old downstream subtraction, set:
+**By default, step 4 subtracts the camera offset per voxel** (`offset: auto`). For each channel it samples up to 20 evenly spaced volumes, taking every z plane and every fourth pixel along each XY axis starting at pixel zero. The following NumPy calculation reproduces the stored offset.
+
+```python
+import numpy as np
+
+n = video.shape[0]
+frames = np.linspace(0, n - 1, min(20, n)).astype(int)
+levels = [np.nanpercentile(np.asarray(video[t], dtype=np.float32)[:, ::4, ::4], 10) for t in frames]
+offset = np.median([level for level in levels if np.isfinite(level)])
+```
+
+Step 4 raises an error if every sampled percentile is nonfinite. The muscle-beads recording gave about 100 counts. `traces.subtracted_offsets` records the value, so later steps subtract nothing more; before, they subtracted the flat `reset_background_per_pixel` (75), which left about 25 counts per voxel in every mask and shrank ΔR/R by about 20%. For the raw sums with the old downstream subtraction, set:
 
 ```yaml
 reference_traces: {offset: null}
@@ -129,6 +155,8 @@ python wbfm/scripts/postprocessing/3b+update_after_manual_annotation.py with pro
 # After changing only trace settings, with the intended final tracks already selected
 python wbfm/scripts/4-make_final_traces.py with project_path="$cfg"
 ```
+
+Older raw HDFs can contain measurements from a secondary run during a gap in the displayed mask. The curation command preserves these samples for their surviving owners. If the published sums used the old default without offset subtraction, curation keeps those units unless you explicitly set `reference_traces.offset`. Running step 4 directly applies the displayed-mask rule and the selected trace settings throughout.
 
 After successful extraction, 3b checks that the project’s extraction rule declares the selected tracks and the four published trace files. It then uses Snakemake touch mode to record the run. If the workflow is locked or its rule is incompatible, 3b keeps the curated traces and warns that the next workflow run may repeat step 4. Check with `bash RUNME.sh -n -s traces` from the project’s `snakemake/` folder. With `DEBUG=True`, 3b saves the first two volumes’ matches beside the configured matches file (normally `4-traces/all_matches.debug.pickle`) and keeps the published tracks and traces.
 
