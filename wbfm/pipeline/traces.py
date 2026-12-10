@@ -172,9 +172,9 @@ def extract_traces_using_config(project_data: ProjectData,
     else:
         df_green = _convert_nested_dict_to_dataframe(coords, frame_list, green_all_neurons)
 
-    qc = []
+    qc, level_qc = [], []
     df_red, df_green = _blend_reference_segment_traces(project_data, df_red, df_green, coords, params_start_volume,
-                                                       name_mode=name_mode, qc=qc)
+                                                       name_mode=name_mode, qc=qc, level_qc=level_qc)
 
     offsets = {channel: df.attrs['subtracted_offset'] for channel, df in (('red', df_red), ('green', df_green))
                if 'subtracted_offset' in df.attrs}
@@ -185,6 +185,12 @@ def extract_traces_using_config(project_data: ProjectData,
     final_neuron_names = get_names_from_df(df_red)
 
     _save_traces_as_hdf_and_update_configs(final_neuron_names, df_green, df_red, traces_cfg, green_output)
+    level_qc_file = Path(traces_cfg.absolute_subfolder) / 'qc_level_match.csv'
+    if level_qc:
+        # per neuron x boundary: a large factor can also mean the runs followed different cells; check those neurons
+        pd.DataFrame(level_qc).to_csv(level_qc_file, index=False)
+    elif level_qc_file.exists():
+        level_qc_file.unlink()     # from an earlier extraction with other options
     if qc:
         pd.DataFrame(qc).to_csv(Path(traces_cfg.absolute_subfolder) / 'qc_blend.csv', index=False)
         project_cfg.logger.info(f"Trace QC: {qc[0]['placement']} / {qc[0]['voxels']}, "
@@ -192,11 +198,13 @@ def extract_traces_using_config(project_data: ProjectData,
 
 
 def _blend_reference_segment_traces(project_data: ProjectData, df_red, df_green, coords, params_start_volume,
-                                    name_mode='neuron', qc=None):
+                                    name_mode='neuron', qc=None, level_qc=None):
     """
     Reference segmentation in overlapping runs (segment_volumes, the default): crossfade the traces of the
     overlapping runs instead of switching at one volume (utils_reference_segmentation_segments.blend_segment_traces).
-    Single-reference recordings retain their original stitched measurements.
+    Single-reference recordings retain their original stitched measurements. Every reference recording has the
+    reference_traces offset (default: the camera offset) subtracted, also where the runs are not measured from the
+    saved shifts (single reference, crossfade: false, the label-video fallback): there from the stitched sums
     """
     project_cfg = project_data.project_config
     segment_cfg = project_cfg.get_segmentation_config()
@@ -204,51 +212,56 @@ def _blend_reference_segment_traces(project_data: ProjectData, df_red, df_green,
         return df_red, df_green
     params = segment_cfg.config.get('reference_segmentation_params', None) or {}
     from wbfm.utils.segmentation.util.utils_reference_segmentation import has_reference_runs, reference_segmentation_dir
-    if not has_reference_runs(segment_cfg.config):
-        project_cfg.logger.info("Single-reference compatibility mode (segment_volumes disabled): measuring stitched masks")
-        if qc is not None:
-            qc.append(dict(switch_volume=None, neurons_not_blended=0, placement='rounded', voxels='per_volume',
-                           crossfade=False, blend_gate=None))
-        return df_red, df_green
     from wbfm.utils.segmentation.util.utils_reference_segmentation_segments import (
         blend_segment_traces, DEFAULT_REFERENCE_TRACES, LABEL_VIDEO_TRACES)
-    refseg_dir = reference_segmentation_dir(segment_cfg)
-    if not (refseg_dir / 'segments.npz').exists():
-        raise ValueError(f"Missing {refseg_dir / 'segments.npz'}; restore step-1 outputs or rerun step 1")
-    if params_start_volume != 0:
-        raise ValueError("Set start_volume to 0 in project_config.yaml for reference segmentation")
     # How the masks are measured (traces config, reference_traces; see blend_segment_traces): placement 'rounded' /
     # 'subpixel', voxels 'per_volume' / 'fixed', subpixel_z, offset (None, a number or 'auto'). Not set: sub-pixel
     # placement with fixed voxels (DEFAULT_REFERENCE_TRACES; 2026-12-06, 5 recordings: steps > 5% -28 to -49%), or the
     # label videos where that is not possible (carried masks; outputs of removed variants); with options set
     # explicitly, such runs raise
-    # Given options override the defaults one by one ({offset: auto} keeps sub-pixel / fixed). blend_gate: which
+    # Given options override the defaults one by one ({offset: null} keeps sub-pixel / fixed). blend_gate: which
     # neuron x boundary pairs are left to one run ('xy_median', default; 'xy_median_and_z'; '3d_per_volume'; see
-    # blend_segment_traces); it applies to the label-video fallback as well
+    # blend_segment_traces); it applies to the label-video fallback as well. offset: 'auto' by default (the camera
+    # offset of each video, subtracted per voxel; later steps then subtract nothing), null for the raw sums (later
+    # steps subtract reset_background_per_pixel). level_match (default false, opt-in; only with an offset): match the
+    # runs' levels per neuron before the crossfade (blend_segment_traces; factors in 4-traces/qc_level_match.csv)
     given = project_cfg.get_traces_config().config.get('reference_traces', None)
     if given is not None and not isinstance(given, dict):
         raise ValueError(f"reference_traces in the traces config must be a mapping (e.g. {{placement: subpixel}}), "
                          f"not {given!r}")
     opts = {**DEFAULT_REFERENCE_TRACES, **(given or {})}
     crossfade = opts.pop('crossfade', True)
-    unknown = set(opts) - {'placement', 'voxels', 'subpixel_z', 'offset', 'blend_gate'}
+    unknown = set(opts) - {'placement', 'voxels', 'subpixel_z', 'offset', 'blend_gate', 'level_match'}
     if unknown:
         raise ValueError(f"Unknown reference_traces options: {sorted(unknown)}")
     if not isinstance(crossfade, bool):
         raise ValueError("reference_traces.crossfade must be a YAML boolean")
+    if 'level_match' in opts and not isinstance(opts['level_match'], bool):
+        raise ValueError("reference_traces.level_match must be a YAML boolean")
+    if not has_reference_runs(segment_cfg.config):
+        project_cfg.logger.info("Single-reference compatibility mode (segment_volumes disabled): measuring stitched masks")
+        if qc is not None:
+            qc.append(dict(switch_volume=None, neurons_not_blended=0, placement='rounded', voxels='per_volume',
+                           crossfade=False, blend_gate=None))
+        return _subtract_offset_from_stitched(project_data, df_red, df_green, opts.get('offset'))
+    refseg_dir = reference_segmentation_dir(segment_cfg)
+    if not (refseg_dir / 'segments.npz').exists():
+        raise ValueError(f"Missing {refseg_dir / 'segments.npz'}; restore step-1 outputs or rerun step 1")
+    if params_start_volume != 0:
+        raise ValueError("Set start_volume to 0 in project_config.yaml for reference segmentation")
     if not crossfade:
-        if (opts['placement'] != 'rounded' or opts['voxels'] != 'per_volume'
-                or opts.get('offset') is not None or opts.get('subpixel_z')):
-            raise ValueError("crossfade: false requires placement: rounded, voxels: per_volume and no offset or subpixel_z")
+        if opts['placement'] != 'rounded' or opts['voxels'] != 'per_volume' or opts.get('subpixel_z'):
+            raise ValueError("crossfade: false requires placement: rounded, voxels: per_volume and no subpixel_z")
         project_cfg.logger.info("Measuring displayed stitched masks (rounded / per_volume, crossfade off)")
         if qc is not None:
             qc.append(dict(switch_volume=None, neurons_not_blended=0, placement='rounded', voxels='per_volume',
                            crossfade=False, blend_gate=None))
-        return df_red, df_green
-    given_measurement = set(given or {}) - {'blend_gate', 'crossfade'}
+        return _subtract_offset_from_stitched(project_data, df_red, df_green, opts.get('offset'))
+    # the offset also applies to the label-video fallback (subtracted after it), so it alone does not rule it out
+    given_measurement = set(given or {}) - {'blend_gate', 'crossfade', 'offset'}
     project_cfg.logger.info(f"Crossfading the traces of the overlapping segment runs ({refseg_dir}); {opts}")
     single_channel = project_data.is_single_channel
-    kw = dict(coords=coords, qc=qc, max_dist=float(params.get('segment_blend_max_dist', 3.0)),
+    kw = dict(coords=coords, qc=qc, level_qc=level_qc, max_dist=float(params.get('segment_blend_max_dist', 3.0)),
               n_workers=int(params.get('n_workers', 4) or 4),
               max_overlap_fraction=float(params.get('max_overlap_fraction', 0.5)),
               min_kept_fraction=float(params.get('min_kept_fraction', 0.5)))
@@ -297,8 +310,28 @@ def _blend_reference_segment_traces(project_data: ProjectData, df_red, df_green,
             raise
         if qc is not None:
             qc.clear()
-        project_cfg.logger.warning(f"Traces from the label videos (rounded placement): {e}")
-        return blend_segment_traces(*args, **kw, **LABEL_VIDEO_TRACES, blend_gate=opts['blend_gate'])
+        if level_qc is not None:
+            level_qc.clear()
+        project_cfg.logger.warning(f"Traces from the label videos (rounded placement; offset subtracted from the "
+                                   f"blended sums): {e}")
+        # the label-video blend is linear in the sums and the voxel counts, so the offset can be subtracted after it
+        df_red, df_green = blend_segment_traces(*args, **kw, **LABEL_VIDEO_TRACES, blend_gate=opts['blend_gate'])
+        return _subtract_offset_from_stitched(project_data, df_red, df_green, opts.get('offset'))
+
+
+def _subtract_offset_from_stitched(project_data: ProjectData, df_red, df_green, offset):
+    """offset (None, a number or 'auto') per voxel from the sums of tables measured without it (stitched masks or
+    the label-video blend): sum - offset * area, recorded in df.attrs['subtracted_offset'] as blend_segment_traces
+    does. Single-channel projects: both tables from the red video."""
+    if offset is None:
+        return df_red, df_green
+    from wbfm.utils.segmentation.util.utils_reference_segmentation_segments import _subtract_offset
+    _subtract_offset(df_red, project_data.red_data, offset, 'red')
+    if project_data.is_single_channel:
+        df_green = df_red.copy()
+    else:
+        _subtract_offset(df_green, project_data.green_data, offset, 'green')
+    return df_red, df_green
 
 
 def calc_paper_traces_using_config(project_data: ProjectData,

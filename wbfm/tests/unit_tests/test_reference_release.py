@@ -236,7 +236,7 @@ def test_step4_refuses_incomplete_step1(tmp_path, damage):
 def test_explicit_single_reference_compatibility_and_displayed_masks(tmp_path, monkeypatch, caplog):
     from wbfm.tests.unit_tests.test_reference_segmentation_subpixel import _fake_project
     from wbfm.pipeline.traces import _blend_reference_segment_traces, _check_reference_step1
-    project = _fake_project(tmp_path, dict(placement='rounded', voxels='per_volume', crossfade=False))
+    project = _fake_project(tmp_path, dict(placement='rounded', voxels='per_volume', crossfade=False, offset=None))
     monkeypatch.setattr(ref, 'reference_segmentation_dir', lambda *_: tmp_path)
     qc = []
     red = pd.DataFrame({'stitched': [1234]})

@@ -160,6 +160,14 @@ def _two_runs(tmp_path, T=20):
     cols = pd.MultiIndex.from_product([[f'neuron_{g:03d}' for g in range(1, n + 1)],
                                        ['area', 'z', 'x', 'y', 'intensity_image', 'label']])
     df = pd.DataFrame(0.0, index=np.arange(T), columns=cols)
+    # step 4 measured the stitched label video before blending: each volume from the run of its stitched range
+    import zarr
+    for k, (ca, cb) in enumerate(r):
+        m = zarr.open(str(d / names[k]), mode='r')
+        for t in range(ca, cb):
+            area = np.bincount(np.asarray(m[t]).ravel(), minlength=n + 1)
+            for g in range(1, n + 1):
+                df.loc[t, (f'neuron_{g:03d}', 'area')] = float(area[g])
     return d, red, df, b, r, n
 
 
@@ -360,6 +368,8 @@ def blend_calls(tmp_path, monkeypatch):
         calls.append(kw)
         if state['fail'] and (kw.get('placement', 'rounded') != 'rounded' or kw.get('voxels', 'per_volume') != 'per_volume'):
             raise NotImplementedError('carried masks')
+        if 'tables' in state:
+            return tuple(df.copy() for df in state['tables'])
         return 'red', 'green'
     monkeypatch.setattr(segs, 'blend_segment_traces', fake)
     monkeypatch.setattr(refseg, 'reference_segmentation_dir', lambda cfg: tmp_path)
@@ -367,12 +377,13 @@ def blend_calls(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize('given, expected', [
-    ('unset', dict(placement='subpixel', voxels='fixed')),
-    (None, dict(placement='subpixel', voxels='fixed')),
-    ({}, dict(placement='subpixel', voxels='fixed')),
+    ('unset', dict(placement='subpixel', voxels='fixed', offset='auto')),
+    (None, dict(placement='subpixel', voxels='fixed', offset='auto')),
+    ({}, dict(placement='subpixel', voxels='fixed', offset='auto')),
     (dict(offset='auto'), dict(placement='subpixel', voxels='fixed', offset='auto')),
-    (dict(placement='subpixel'), dict(placement='subpixel', voxels='fixed')),
-    (dict(placement='rounded', voxels='per_volume'), dict(placement='rounded', voxels='per_volume')),
+    (dict(offset=None), dict(placement='subpixel', voxels='fixed', offset=None)),
+    (dict(placement='subpixel'), dict(placement='subpixel', voxels='fixed', offset='auto')),
+    (dict(placement='rounded', voxels='per_volume'), dict(placement='rounded', voxels='per_volume', offset='auto')),
 ])
 def test_reference_traces_options_override_the_defaults_one_by_one(tmp_path, blend_calls, given, expected):
     from wbfm.pipeline.traces import _blend_reference_segment_traces
@@ -382,16 +393,56 @@ def test_reference_traces_options_override_the_defaults_one_by_one(tmp_path, ble
     assert {k: calls[0][k] for k in ('placement', 'voxels', 'subpixel_z', 'offset') if k in calls[0]} == expected
 
 
-def test_reference_traces_fallback_only_when_nothing_was_set(tmp_path, blend_calls):
+def _stitched_tables():
+    cols = pd.MultiIndex.from_product([['neuron_001'], ['area', 'intensity_image']])
+    df = pd.DataFrame([[4.0, 1000.0], [0.0, 0.0]], columns=cols)
+    return df, df.copy()   # single channel: identical tables
+
+
+def test_reference_traces_fallback_only_when_nothing_was_set(tmp_path, blend_calls, monkeypatch):
     from wbfm.pipeline.traces import _blend_reference_segment_traces
+    from wbfm.utils.segmentation.util import utils_reference_segmentation_segments as segs
+    monkeypatch.setattr(segs, 'camera_offset', lambda video: 100.0)
     calls, state = blend_calls
     state['fail'] = True
-    assert _blend_reference_segment_traces(_fake_project(tmp_path, 'unset'), 'r', 'g', None, 0) == ('red', 'green')
+    state['tables'] = _stitched_tables()
+    red, green = _blend_reference_segment_traces(_fake_project(tmp_path, 'unset'), 'r', 'g', None, 0)
     assert len(calls) == 2 and (calls[1]['placement'], calls[1]['voxels']) == ('rounded', 'per_volume')   # label videos
+    assert calls[1].get('offset') is None          # the label videos are blended raw ...
+    assert red.loc[0, ('neuron_001', 'intensity_image')] == 600.0      # ... and the camera offset subtracted after
+    assert red.attrs['subtracted_offset'] == green.attrs['subtracted_offset'] == 100.0
+    calls.clear()
+    # an explicit offset alone still allows the fallback
+    red, _ = _blend_reference_segment_traces(_fake_project(tmp_path, dict(offset=50.0)), 'r', 'g', None, 0)
+    assert len(calls) == 2 and red.loc[0, ('neuron_001', 'intensity_image')] == 800.0
     calls.clear()
     with pytest.raises(NotImplementedError):
         _blend_reference_segment_traces(_fake_project(tmp_path, dict(placement='subpixel')), 'r', 'g', None, 0)
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize('mode', ['crossfade_off', 'single_reference'])
+@pytest.mark.parametrize('offset', ['default', None, 75.0])
+def test_offset_of_stitched_measurements(tmp_path, blend_calls, monkeypatch, mode, offset):
+    """Recordings whose traces are the stitched masks' sums (crossfade: false, a single reference) have the offset
+    subtracted too (default: the camera offset), so that all reference recordings are measured alike."""
+    from wbfm.pipeline.traces import _blend_reference_segment_traces
+    from wbfm.utils.segmentation.util import utils_reference_segmentation_segments as segs
+    monkeypatch.setattr(segs, 'camera_offset', lambda video: 100.0)
+    calls, _ = blend_calls
+    given = dict(placement='rounded', voxels='per_volume', crossfade=False) if mode == 'crossfade_off' else {}
+    if offset != 'default':
+        given['offset'] = offset
+    project = _fake_project(tmp_path, given)
+    if mode == 'single_reference':
+        project.project_config.get_segmentation_config().config['reference_segmentation_params']['segment_volumes'] = None
+    red, green = _blend_reference_segment_traces(project, *_stitched_tables(), None, 0)
+    assert not calls
+    o = 100.0 if offset == 'default' else offset
+    expected = 1000.0 - (o or 0) * 4
+    assert red.loc[0, ('neuron_001', 'intensity_image')] == green.loc[0, ('neuron_001', 'intensity_image')] == expected
+    assert red.loc[1, ('neuron_001', 'intensity_image')] == 0.0        # absent: area 0
+    assert red.attrs.get('subtracted_offset') == green.attrs.get('subtracted_offset') == o
 
 
 @pytest.mark.parametrize('given', ['subpixel', ['placement'], True])
@@ -433,6 +484,7 @@ def crossfade_gate_runs(tmp_path):
     red = np.random.default_rng(0).uniform(100, 200, (T,) + SHAPE)
     cols = pd.MultiIndex.from_product([['neuron_001'], ['area', 'z', 'x', 'y', 'intensity_image', 'label']])
     df = pd.DataFrame(0.0, index=np.arange(T), columns=cols)
+    df[('neuron_001', 'area')] = float((ref > 0).sum())   # displayed in every volume (step 4's stitched measurement)
     return d, red, df, ref, xfade
 
 
@@ -568,6 +620,10 @@ def edited_reference_project(tmp_path):
     seg.config['segmentation_type'] = 'reference_propagation'
     seg.config['reference_segmentation_params'] = dict(segment_volumes=8, segment_overlap=8, n_workers=1)
     seg.update_self_on_disk()
+    # These tests compare against raw mask sums: no offset (the default subtracts the camera offset)
+    tcfg = cfg.get_traces_config()
+    tcfg.config['reference_traces'] = {'offset': None}
+    tcfg.update_self_on_disk()
     d = reference_segmentation_dir(seg)
     b = segment_bounds(0, 16, 8, 8)
     r = stitch_ranges(b, 'middle')
@@ -608,7 +664,16 @@ def edited_reference_project(tmp_path):
     return sp, ref, t_extra
 
 
-def test_saved_traces_follow_time_varying_edits_and_retain_secondary_measurements(edited_reference_project):
+def _displayed_labels(sp):
+    from wbfm.utils.external.utils_zarr import zarr_reader_folder_or_zipstore, resolve_zarr_path
+    masks = zarr_reader_folder_or_zipstore(resolve_zarr_path(sp.project_dir / '4-traces/reindexed_masks.zarr'))
+    return [set(np.unique(np.asarray(masks[t])).tolist()) - {0} for t in range(masks.shape[0])]
+
+
+def test_saved_traces_follow_time_varying_edits_and_match_the_displayed_masks(edited_reference_project):
+    """Curated owners are followed across the edits, and a neuron has a trace exactly where the GUI shows its mask
+    (reindexed masks): not where only a secondary run has it (neuron 4 at t_extra, never displayed), nor in a gap of
+    its displayed masks (neuron 2 at t_extra, where neuron 1 of the original tracks has a gap)."""
     import zarr
     sp, ref, t_extra = edited_reference_project
     movie = zarr.open(str(sp.project_dir / 'dat/data.zarr'), mode='r')
@@ -618,12 +683,17 @@ def test_saved_traces_follow_time_varying_edits_and_retain_secondary_measurement
     matches = pd.read_pickle(sp.project_dir / '4-traces/all_matches.pickle')
     assert 15 in matches
     n1, n2, n3, n4 = sp.neuron_names
+    shown = _displayed_labels(sp)
+    for name in red.columns.get_level_values(0).unique():
+        label = int(name.split('_')[-1])
+        has_trace = red[(name, 'area')].to_numpy() > 0
+        np.testing.assert_array_equal(has_trace, [label in s for s in shown], err_msg=name)
     for t in (2, 9, t_extra, 15):
         for name, g in ((n1, 2 if t >= 9 else 1), (n2, 1 if t >= 9 else 2)):
-            assert red.loc[t, (name, 'intensity_image')] == pytest.approx(movie[t][ref == g].sum())
+            expected = 0 if (name == n2 and t == t_extra) else movie[t][ref == g].sum()
+            assert red.loc[t, (name, 'intensity_image')] == pytest.approx(expected)
         assert red.loc[t, (n3, 'area')] == (0 if t >= 9 else (ref == 3).sum())
-    assert red.loc[t_extra, (n4, 'intensity_image')] == pytest.approx(movie[t_extra][ref == 4].sum())
-    assert red.loc[t_extra, (n4, 'label')] == 4
+    assert n4 not in red.columns.get_level_values(0) or red.loc[t_extra, (n4, 'area')] == 0
 
 
 def test_displayed_mask_mode_measures_stitched_voxels_through_overlap(edited_reference_project):
@@ -638,8 +708,11 @@ def test_displayed_mask_mode_measures_stitched_voxels_through_overlap(edited_ref
     sums = pd.read_hdf(sp.project_dir / '4-traces/red_traces.h5').xs('intensity_image', axis=1, level=1)
     labels = np.asarray(project.segmentation[t])
     image = np.asarray(project.red_data[t])
+    # the default camera offset is subtracted from the displayed masks' sums too
+    o = project.project_config.get_traces_config().config['traces']['subtracted_offsets']['red']
     for name in sums:
-        assert sums.loc[t, name] == pytest.approx(image[labels == int(name.split('_')[-1])].sum())
+        mask = labels == int(name.split('_')[-1])
+        assert sums.loc[t, name] == pytest.approx(image[mask].sum() - o * mask.sum())
     qc = pd.read_csv(sp.project_dir / '4-traces/qc_blend.csv')
     assert not qc.crossfade.any() and (qc.placement == 'rounded').all()
 
@@ -649,13 +722,15 @@ def test_sparse_trace_inherits_curated_owner_across_stitched_gap(edited_referenc
     from wbfm.utils.projects.finished_project_data import ProjectData
     sp, ref, t = edited_reference_project
     project = ProjectData.load_final_project_data(str(sp.project_config_fname), verbose=0)
-    empty = pd.read_hdf(sp.project_dir / '4-traces/red_traces.h5') * 0
+    # as step 4: the measurement of the displayed (reindexed) masks goes in
+    stitched = pd.read_hdf(sp.project_dir / '4-traces/red_traces.h5')
 
     def blend(rows):
-        return _blend_reference_segment_traces(project, empty.loc[rows].copy(), None, ('z', 'x', 'y'), 0)[0]
+        return _blend_reference_segment_traces(project, stitched.loc[rows].copy(), None, ('z', 'x', 'y'), 0)[0]
 
-    full = blend(empty.index)
-    assert full.loc[t, ('neuron_002', 'intensity_image')] == project.red_data[t][ref == 1].sum() > 0
+    full = blend(stitched.index)
+    assert full.loc[t, ('neuron_001', 'intensity_image')] == project.red_data[t][ref == 2].sum() > 0
+    assert full.loc[t, ('neuron_002', 'area')] == 0     # its displayed masks have a gap there
     for rows in ([t], [15, t, 0]):
         pd.testing.assert_frame_equal(blend(rows), full.loc[rows], check_exact=True)
 
@@ -681,11 +756,19 @@ def test_offset_is_applied_once_in_loaded_integration_traces(edited_reference_pr
                                      neuron_name=sp.neuron_names[0], bleach_correct=False)
         assert np.asarray(mean)[1] == pytest.approx(expected / (ref == 1).sum())
         # Turning off extraction-time correction restores the configured downstream background.
-        cfg.config['reference_traces'] = {}
+        cfg.config['reference_traces'] = {'offset': None}
         cfg.update_self_on_disk()
         extract_traces_using_config(p)
         reloaded = ProjectData.load_final_project_data(str(sp.project_config_fname), verbose=0)
         assert reloaded.background_per_pixel == 75
+        # The default subtracts the camera offset at extraction, so nothing downstream
+        cfg.config['reference_traces'] = {}
+        cfg.update_self_on_disk()
+        extract_traces_using_config(p)
+        reloaded = ProjectData.load_final_project_data(str(sp.project_config_fname), verbose=0)
+        assert reloaded.background_per_pixel == 0
+        offsets = reloaded.project_config.get_traces_config().config['traces']['subtracted_offsets']
+        assert set(offsets) == {'red', 'green'} and offsets['red'] == offsets['green'] > 0
 
 
 
@@ -732,6 +815,18 @@ def test_blend_high_raw_id_in_saved_assignment_map(edited_reference_project):
         matches = pd.read_pickle(fname)
         matches[t] = np.vstack([matches[t], [4, 1000, 1.]])
         pd.to_pickle(matches, fname)
+        # the raw mask carries the high ID too, so neuron 4 is displayed at t
+        from wbfm.pipeline.traces import reindex_segmentation_using_config
+        from wbfm.utils.external.utils_zarr import zarr_reader_folder_or_zipstore, resolve_zarr_path
+        import zarr
+        raw_fname = resolve_zarr_path(p.project_config.get_segmentation_config().resolve_relative_path_from_config('output_masks'))
+        raw = zarr.open(str(raw_fname), mode='r+')
+        assert raw.dtype.itemsize >= 2
+        volume = np.asarray(raw[t])
+        volume[volume == 4] = 1000
+        raw[t] = volume
+        p = ProjectData.load_final_project_data(str(sp.project_config_fname), verbose=0)
+        reindex_segmentation_using_config(p)
         extract_traces_using_config(p)
         red = pd.read_hdf(sp.project_dir / '4-traces/red_traces.h5')
         assert red.loc[t, ('neuron_004', 'intensity_image')] == pytest.approx(p.red_data[t][ref == 4].sum())
@@ -849,3 +944,12 @@ def test_hand_drawn_raw_mask_beyond_manifest_survives_blending(edited_reference_
         assert all(n.startswith(name_mode + '_') for n in red.columns.get_level_values(0))
         assert red.loc[t, (expected, 'area')] == 6
         assert red.loc[t, (expected, 'intensity_image')] == pytest.approx(p.red_data[t, 0, :2, :3].sum())
+
+
+def test_camera_offset_ignores_nan_voxels():
+    from wbfm.utils.segmentation.util.utils_reference_segmentation_segments import camera_offset
+    video = np.full((5,) + SHAPE, 100.0, np.float32)
+    video[:, 0, 0, 0] = np.nan
+    assert camera_offset(video) == pytest.approx(100.0)
+    with pytest.raises(ValueError, match='No camera offset'):
+        camera_offset(np.full((3,) + SHAPE, np.nan, np.float32))
