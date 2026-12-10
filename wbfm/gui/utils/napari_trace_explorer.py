@@ -12,7 +12,7 @@ import napari
 import numpy as np
 import pandas as pd
 from PyQt5 import QtWidgets
-from PyQt5.QtCore import Qt
+from PyQt5.QtCore import Qt, QSignalBlocker
 from backports.cached_property import cached_property
 from matplotlib import pyplot as plt
 from numpy.linalg import LinAlgError
@@ -22,6 +22,7 @@ from wbfm.gui.utils.utils_gui_matplot import PlotQWidget
 from wbfm.utils.external.custom_errors import NoBehaviorAnnotationsError
 from wbfm.utils.general.postures.centerline_classes import WormFullVideoPosture
 from wbfm.utils.general.utils_behavior_annotation import BehaviorCodes
+from wbfm.utils.general.high_performance_pandas import get_names_from_df
 from wbfm.utils.external.utils_neuron_names import int2name_neuron
 from wbfm.gui.utils.utils_gui import zoom_using_layer_in_viewer, change_viewer_time_point, \
     zoom_using_viewer, add_fps_printer, on_close, NeuronNameEditor
@@ -41,22 +42,28 @@ from wbfm.utils.general.utils_custom_timeseries import (
 
 
 def _trace_explorer_modes(project):
-    """Choose channel and measurement controls supported by the loaded traces."""
+    """Return selectable neurons per channel mode, the initial mode and the measurements."""
     table = available_trace_table(project)
     if table is None:
-        return [], None, []
-    red = project.red_traces is not None and not project.red_traces.empty
-    green = project.green_traces is not None and not project.green_traces.empty
+        return {}, None, []
+
+    def names_in(traces):
+        return get_names_from_df(traces) if traces is not None and not traces.empty else []
+
+    red, green = names_in(project.red_traces), names_in(project.green_traces)
     if not (red or green):
-        return ['SignalDFoF'], 'SignalDFoF', ['stored']
+        return {'SignalDFoF': get_names_from_df(table)}, 'SignalDFoF', ['stored']
     if green and (project.is_single_channel or not red):
-        channels = ['green', 'df_over_f_50', 'df_over_f_20']
+        channels = dict.fromkeys(['green', 'df_over_f_50', 'df_over_f_20'], green)
         default = 'df_over_f_50' if project.is_single_channel else 'green'
     elif red and not green:
-        channels, default = ['red'], 'red'
+        channels, default = {'red': red}, 'red'
     else:
-        channels = ['green', 'red', 'ratio', 'linear_model', 'df_over_f_20', 'dr_over_r_20']
-        default = 'ratio'
+        shared = sorted(set(red).intersection(green))
+        channels = {'green': green, 'red': red, 'ratio': shared, 'linear_model': shared,
+                    'df_over_f_20': green, 'dr_over_r_20': shared}
+        channels = {mode: names for mode, names in channels.items() if names}
+        default = 'ratio' if shared else 'green'
     fields = table.columns.get_level_values(1) if table.columns.nlevels > 1 else []
     measurements = ['integration']
     if 'z' in fields or 'z_dlc' in fields:
@@ -136,7 +143,9 @@ class NapariTraceExplorer(QtWidgets.QWidget):
             project_data.tracklet_annotator.logger = self.logger
         self.logger.debug("Finished initializing Trace Explorer object")
 
-        self.trace_channels, self.initial_channel, self.traces_mode_calculation_options = _trace_explorer_modes(self.dat)
+        modes, self.initial_channel, self.traces_mode_calculation_options = _trace_explorer_modes(self.dat)
+        self.neurons_by_channel = modes
+        self.trace_channels = list(self.neurons_by_channel)
         self.tracklet_mode_calculation_options = ['z', 'volume', 'likelihood', 'brightness_red']
 
         self.dict_of_saved_times = dict()
@@ -178,9 +187,7 @@ class NapariTraceExplorer(QtWidgets.QWidget):
         # Load dataframe and path to outputs
         self.viewer = viewer
 
-        # Note that this is ALL neurons, including those marked invalid or anything else
-        neuron_names = self.dat.neuron_names
-        if len(neuron_names) == 0:
+        if not self.neurons_by_channel:
             msg = ("No traces found: the neuron list is empty, so the trace explorer cannot display anything. "
                    "This usually means segmentation or tracking failed, or the wrong project was loaded. "
                    "Check that earlier pipeline steps completed and that segmentation parameters "
@@ -188,14 +195,11 @@ class NapariTraceExplorer(QtWidgets.QWidget):
             self.logger.error(msg)
             show_project_sanity_problems([msg], parent=self, fatal=True)
             raise NoNeuronsError("cannot open trace explorer: no neurons/traces found")
-        self.current_neuron_name = neuron_names[0]
 
         # BOX 1: Change neurons (dropdown)
         self.groupBox1NeuronSelection = QtWidgets.QGroupBox("Selection", self.verticalLayoutWidget)
         self.vbox1 = QtWidgets.QVBoxLayout(self.groupBox1NeuronSelection)
         self.changeNeuronDropdown = QtWidgets.QComboBox()
-        self.changeNeuronDropdown.addItems(neuron_names)
-        self.changeNeuronDropdown.setItemText(0, self.current_neuron_name)
         self.changeNeuronDropdown.currentIndexChanged.connect(self._select_neuron_using_dropdown)
         self.vbox1.addWidget(self.changeNeuronDropdown)
 
@@ -301,7 +305,7 @@ class NapariTraceExplorer(QtWidgets.QWidget):
         self.changeChannelDropdown.addItems(self.trace_channels)
         self.changeChannelDropdown.setCurrentText(self.initial_channel)
         stored = self.initial_channel == 'SignalDFoF'
-        self.changeChannelDropdown.currentIndexChanged.connect(self.update_trace_subplot)
+        self.changeChannelDropdown.currentIndexChanged.connect(self._change_trace_channel)
         self.formlayout3.addRow("Trace calculation mode:", self.changeChannelDropdown)
 
         if self.load_tracklets:
@@ -379,15 +383,29 @@ class NapariTraceExplorer(QtWidgets.QWidget):
 
         # Add reference neuron trace (also allows behaviors and custom timeseries)
         self.changeReferenceTrace = QtWidgets.QComboBox()
-        neuron_names_and_none = self.dat.neuron_names.copy()
-        neuron_names_and_none.insert(0, "None")
-        neuron_names_and_none.extend(WormFullVideoPosture.beh_aliases_stable())
-        # Append custom timeseries with "custom:" prefix
-        if self.custom_timeseries is not None and not self.custom_timeseries.empty:
-            neuron_names_and_none.extend([f"custom:{n}" for n in self.custom_timeseries.columns])
-        self.changeReferenceTrace.addItems(neuron_names_and_none)
+        self._set_neuron_choices(self.neurons_by_channel[self.initial_channel])
+        self.current_neuron_name = self.changeNeuronDropdown.currentText()
         self.changeReferenceTrace.currentIndexChanged.connect(self.update_reference_trace)
         self.formlayout3.addRow("Reference trace:", self.changeReferenceTrace)
+
+    def _set_neuron_choices(self, names):
+        references = ['None', *names, *WormFullVideoPosture.beh_aliases_stable()]
+        if self.custom_timeseries is not None:
+            references.extend(f"custom:{n}" for n in self.custom_timeseries.columns)
+        for dropdown, choices in ((self.changeNeuronDropdown, names), (self.changeReferenceTrace, references)):
+            previous = dropdown.currentText()
+            # A redraw while repopulating would request an empty or out-of-channel neuron.
+            with QSignalBlocker(dropdown):
+                dropdown.clear()
+                dropdown.addItems(choices)
+                dropdown.setCurrentText(previous)
+
+    def _change_trace_channel(self):
+        if self.changeTraceTrackletDropdown.currentText() == 'traces':
+            self._set_neuron_choices(self.neurons_by_channel[self.changeChannelDropdown.currentText()])
+            if self.current_neuron_name != self.changeNeuronDropdown.currentText():
+                self._sync_selected_neuron()
+            self.update_trace_subplot()
 
     def _setup_layer_creation_buttons(self):
         self.groupBox5LayerCreation = QtWidgets.QGroupBox("New layer creation", self.verticalLayoutWidget)
@@ -612,13 +630,17 @@ class NapariTraceExplorer(QtWidgets.QWidget):
 
     def _select_neuron_using_dropdown(self):
         self.logger.debug("USER: change neuron")
+        self._sync_selected_neuron()
+        if not self._disable_callbacks:
+            self.update_trace_or_tracklet_subplot(preserve_xlims=False)
+
+    def _sync_selected_neuron(self):
         self.current_neuron_name = self.changeNeuronDropdown.currentText()
         self.update_gt_correction_interactivity()
         if not self._disable_callbacks:
             # self.update_dataframe_using_final_tracks_layer()
             self.update_neuron_in_tracklet_annotator()
             self.update_track_layers()
-            self.update_trace_or_tracklet_subplot(preserve_xlims=False)
 
     def change_tracklet_to_currently_attached_tracklet(self):
         # Get tracklet that is currently attached to the selected neuron
@@ -702,6 +724,10 @@ class NapariTraceExplorer(QtWidgets.QWidget):
         self.zoom_using_current_neuron_or_tracklet()
 
     def zoom_using_current_neuron_or_tracklet(self):
+        if self.zoom_opt['layer_name'] == 'final_track':
+            layer = self.final_track_layer
+            if layer is not None and len(layer.data) == 0:
+                return
         zoom_using_layer_in_viewer(self.viewer, **self.zoom_opt)
 
     def update_neuron_in_tracklet_annotator(self):
@@ -1532,8 +1558,13 @@ class NapariTraceExplorer(QtWidgets.QWidget):
 
         # This is a matrix, so I need the index of this neuron name
         neuron_name = self.changeNeuronDropdown.currentText()
-        neuron_index = self.dat.neuron_names.index(neuron_name)
+        names = self.dat.neuron_names
+        if neuron_name not in names:
+            return
+        neuron_index = names.index(neuron_name)
         outlier_ind = outlier_matrix[:, neuron_index]
+        if not outlier_ind.any():
+            return
         x = np.array(self.tspan)[outlier_ind]
         # Take the upper line, if there are multiple overlapping lines... but there shouldn't be
         y = self.y_min_max_on_plot[1]
@@ -1565,13 +1596,17 @@ class NapariTraceExplorer(QtWidgets.QWidget):
         # Note: Setting the value of changeTraceCalculationDropdown updates the subplot
         self._disable_callbacks = True
         if current_mode == 'tracklets':
+            self._set_neuron_choices(self.dat.neuron_names)
             self.changeTraceCalculationDropdown.addItems(self.tracklet_mode_calculation_options)
             self.changeTraceCalculationDropdown.setCurrentText('z')
             self.changeReferenceTrace.setCurrentText('None')
         elif current_mode == 'traces':
+            self._set_neuron_choices(self.neurons_by_channel[self.changeChannelDropdown.currentText()])
             self.changeTraceCalculationDropdown.addItems(self.traces_mode_calculation_options)
             self.changeTraceCalculationDropdown.setCurrentText(self.traces_mode_calculation_options[0])
         self._disable_callbacks = False
+        if self.current_neuron_name != self.changeNeuronDropdown.currentText():
+            self._sync_selected_neuron()
 
         self.initialize_trace_or_tracklet_subplot()
         # Not just updating the data because we fully cleared the axes
@@ -1971,7 +2006,7 @@ class NapariTraceExplorer(QtWidgets.QWidget):
         if trace_name is None:
             trace_name = self.current_neuron_name
 
-        if trace_name in self.dat.neuron_names:
+        if self.changeNeuronDropdown.findText(trace_name) >= 0:
             # Calculate the entire dataframe, because some options require it
             y = self.df_of_current_traces[trace_name]
             t = self.dat.x_for_plots
@@ -2024,7 +2059,8 @@ class NapariTraceExplorer(QtWidgets.QWidget):
         Note that the project data class caches these dataframes, so they should only be slow once
         """
         trace_opt = self.get_trace_opt()
-        return self.dat.calc_default_traces(**trace_opt, min_nonnan=None)
+        names = self.neurons_by_channel[trace_opt['channel_mode']]
+        return self.dat.calc_default_traces(**trace_opt, neuron_names=tuple(names), min_nonnan=None)
 
     def update_stored_tracklets_for_plotting(self):
         name = self.current_neuron_name
@@ -2115,6 +2151,9 @@ class NapariTraceExplorer(QtWidgets.QWidget):
 
     def build_tracks_from_name(self):
         neuron_name = self.current_neuron_name
+        if neuron_name not in self.dat.final_tracks:
+            # A fluorescence ROI can have a trace without a corresponding track.
+            return np.empty((0, 4)), np.empty((0, 5))
         df_single_track = self.dat.final_tracks[neuron_name]
         likelihood_threshold = self.dat.likelihood_thresh
         units = self.dat.physical_unit_conversion

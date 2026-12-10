@@ -449,10 +449,12 @@ class PaperDataCache:
                          func_save_to_disk=np.save,
                          func_load_from_disk=np.load)
     def calc_indices_to_remove_using_ppca(self):
+        from wbfm.utils.projects.utils_project_status import available_trace_table
         from wbfm.utils.tracklets.postprocess_tracking import OutlierRemoval
         names = self.project_data.neuron_names
         coords = ['z', 'x', 'y']
-        all_zxy = self.project_data.red_traces.loc[:, (slice(None), coords)].copy()
+        positions = available_trace_table(self.project_data)
+        all_zxy = positions.loc[:, (slice(None), coords)].copy()
         z_to_xy_ratio = self.project_data.physical_unit_conversion.z_to_xy_ratio
         all_zxy.loc[:, (slice(None), 'z')] = z_to_xy_ratio * all_zxy.loc[:, (slice(None), 'z')]
         outlier_remover = OutlierRemoval.load_from_arrays(all_zxy, coords, df_traces=None, names=names, verbose=0,

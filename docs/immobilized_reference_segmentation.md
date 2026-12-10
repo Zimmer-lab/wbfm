@@ -121,6 +121,8 @@ It is off by default. On muscle beads (cap 400) and 561 worm1, the differences w
 
 Open the trace explorer from the checkout. Select the raw mask at the suspect switch, inspect the tracklets on both sides, split or reassign the affected tracklet, save the manual matches and reopen to verify.
 
+For NWB recordings, the red and green trace views list the ROIs measured in each channel. Ratio and other two-channel views list shared ROIs. If both channels have fluorescence but share no ROIs, the explorer opens in green. With signal-only fluorescence and measured positions, **Show PPCA outliers** uses the signal positions.
+
 ```bash
 cd "$repo"
 python wbfm/gui/trace_explorer.py -p "$cfg" --load_tracklets --force_tracklets_to_be_sparse

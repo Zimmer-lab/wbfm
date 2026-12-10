@@ -441,6 +441,99 @@ def test_nwb_response_uses_roi_region_order(region):
         np.testing.assert_array_equal(df, values)
 
 
+@pytest.mark.parametrize('signal_rois', [[1, 2], [2]], ids=['overlap', 'disjoint'])
+def test_explorer_plots_channel_roi_memberships(tmp_path, monkeypatch, signal_rois):
+    from unittest.mock import Mock
+    from PyQt5.QtWidgets import QApplication
+    from wbfm.gui.utils.napari_trace_explorer import NapariTraceExplorer
+    from wbfm.utils.projects.project_config_classes import ModularProjectConfig
+
+    reference = np.arange(2 * T).reshape(T, 2) + 10.
+    signal = np.arange(T * len(signal_rois)).reshape(T, -1) + 30.
+    activity = _Activity()
+    for channel, rois, values in [('Reference', [0, 1], reference), ('Signal', signal_rois, signal)]:
+        series = SimpleNamespace(data=values, rois=SimpleNamespace(data=np.array(rois)))
+        activity[channel + 'Fluorescence'] = {channel + 'CalciumImResponseSeries': series}
+    tables = nwb_export.convert_nwb_to_trace_dataframe(SimpleNamespace(processing={'CalciumActivity': activity}))
+    project = ProjectData(str(tmp_path), ModularProjectConfig(None),
+                          red_traces=tables['Reference'], green_traces=tables['Signal'])
+    project.num_frames = T
+    project.final_tracks = _tracking_df(np.random.default_rng(1), 50.)[NEURONS[:2]]
+
+    monkeypatch.setenv('QT_QPA_PLATFORM', 'offscreen')
+    app = QApplication.instance() or QApplication([])
+    ui = NapariTraceExplorer(project, app)
+    try:
+        # Build the controls and compute their plot without opening a napari window.
+        viewer = Mock(layers={}, dims=Mock(current_step=(0, 0, 0, 0)))
+        ui.setup_ui(viewer)
+        overlap = 1 in signal_rois
+        assert ui.changeChannelDropdown.currentText() == ('ratio' if overlap else 'green')
+        assert ('ratio' in ui.trace_channels) == overlap
+        ui.changeBleachCorrectionCheckBox.setChecked(False)
+        ui.changeTraceFilteringDropdown.setCurrentText('no_filtering')
+        ui.changeTraceOutlierCheckBox.setChecked(False)
+
+        views = [('red', NEURONS[:2], reference),
+                 ('green', [NEURONS[i] for i in signal_rois], signal)]
+        if overlap:
+            views.insert(0, ('ratio', [NEURONS[1]], signal[:, :1] / reference[:, 1:]))
+        for channel, names, expected in views:
+            ui.changeChannelDropdown.setCurrentText(channel)
+            assert [ui.changeNeuronDropdown.itemText(i) for i in range(ui.changeNeuronDropdown.count())] == names
+            for i, name in enumerate(names):
+                ui.select_neuron(name)
+                np.testing.assert_allclose(ui.trace_line.get_ydata(), expected[:, i])
+                ui.changeReferenceTrace.setCurrentText(name)
+                np.testing.assert_allclose(ui.reference_line.get_ydata(), expected[:, i])
+        ui.changeChannelDropdown.setCurrentText('red')
+        assert ui.changeReferenceTrace.currentText() == 'None'
+
+        # A fluorescence ROI can also be absent from the spatial overlay.
+        ui.changeChannelDropdown.setCurrentText('green')
+        ui.select_neuron(NEURONS[2])
+        viewer.layers['final_track'] = Mock()
+        ui.update_track_layers()
+        assert len(ui.final_track_layer.data) == 0
+    finally:
+        ui.close()
+
+
+def test_explorer_ppca_uses_signal_positions(tmp_path, monkeypatch):
+    from matplotlib.figure import Figure
+    from wbfm.gui.utils.napari_trace_explorer import NapariTraceExplorer
+    from wbfm.tests.fixtures.synthetic_project import make_synthetic_project
+    from wbfm.utils.projects.project_config_classes import ModularProjectConfig
+    from wbfm.utils.tracklets.postprocess_tracking import OutlierRemoval
+
+    sp = make_synthetic_project(tmp_path, num_frames=T)
+    signal = _tracking_df(np.random.default_rng(7), 100.)
+    project = ProjectData(str(sp.project_dir), ModularProjectConfig(str(sp.project_config_fname)),
+                          green_traces=signal, physical_unit_conversion=SimpleNamespace(z_to_xy_ratio=5.))
+    project.data_cacher.ppca_cpu_limit = 2
+    expected_mask = np.zeros((T, len(NEURONS)), dtype=bool)
+    expected_mask[1, 2] = True
+
+    def check_ppca_input(removal, max_iter):
+        assert removal.names == NEURONS
+        xyz = np.stack([signal.xs(c, axis=1, level=1) for c in ('x', 'y', 'z')], axis=2)
+        np.testing.assert_array_equal(removal.all_zxy_3d_original, xyz * [1., 1., 5.])
+        removal.total_matrix_to_remove = expected_mask
+
+    monkeypatch.setattr(OutlierRemoval, 'iteratively_remove_outliers_using_ppca', check_ppca_input)
+    np.testing.assert_array_equal(project.calc_indices_to_remove_using_ppca(), expected_mask)
+    for i, neuron in enumerate(NEURONS):
+        y = signal[neuron, 'intensity_image']
+        plot = SimpleNamespace(dat=project, tspan=signal.index, y_min_max_on_plot=(y, y), logger=project.logger,
+                               static_ax=Figure().subplots(), remove_tracking_outliers_from_plot=lambda: None,
+                               changeNeuronDropdown=SimpleNamespace(currentText=lambda: neuron))
+        NapariTraceExplorer.add_tracking_outliers_to_plot(plot)
+        if expected_mask[:, i].any():
+            np.testing.assert_array_equal(plot.outlier_line.get_ydata(), y[expected_mask[:, i]])
+        else:
+            assert not any(len(line.get_ydata()) for line in plot.static_ax.lines)
+
+
 def test_nwb_raw_handle_keeps_singleton_axes():
     from wbfm.utils.general.preprocessing.utils_preprocessing import PreprocessingSettings
     raw = da.ones((1, 1, 8, 10))
