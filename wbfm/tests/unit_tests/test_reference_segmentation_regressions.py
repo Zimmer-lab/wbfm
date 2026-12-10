@@ -134,7 +134,9 @@ def test_no_reference_detections_keep_the_recording_timeline(tmp_path, monkeypat
     assert not np.asarray(zarr.open(str(out / 'propagated_masks.zarr'))).any()
 
 
-def test_project_diagnostics_use_manifest_runs_and_registration_channel(tmp_path, monkeypatch):
+@pytest.mark.parametrize('summed', [False, True])
+def test_project_diagnostics_use_manifest_runs_and_registration_channel(tmp_path, monkeypatch, summed):
+    from wbfm.utils.external.utils_zarr import SummedZarrVideos
     from wbfm.utils.segmentation.util import reference_segmentation_diagnostics as diag
     from wbfm.utils.projects import project_config_classes as pc
     out = tmp_path / 'reference_segmentation'
@@ -147,13 +149,17 @@ def test_project_diagnostics_use_manifest_runs_and_registration_channel(tmp_path
     np.savez(out / 'segments.npz', segment_masks=paths)
     segment = SimpleNamespace(config={'output_masks': 'masks', 'output_folder': '.'},
                               resolve_relative_path=lambda key, **kw: str(tmp_path / key))
-    cfg = SimpleNamespace(project_dir=tmp_path, config={'dataset_params': {'segment_and_track_on_green_channel': True}},
+    segment.config['segmentation_params'] = {'sum_red_and_green_channels': summed}
+    cfg = SimpleNamespace(project_dir=tmp_path, is_single_channel=False,
+                          config={'dataset_params': {'segment_and_track_on_green_channel': not summed}},
                           get_segmentation_config=lambda: segment,
                           get_preprocessing_class=lambda: SimpleNamespace(get_path_to_preprocessed_data=
                               lambda red_not_green: 'red' if red_not_green else 'green'))
     monkeypatch.setattr(pc, 'ModularProjectConfig', lambda _: cfg)
     def check(run, video, masks, **kw):
-        assert run.name.startswith('segment_') and str(video).endswith('green')
+        green = str(tmp_path / 'green')
+        expected = SummedZarrVideos(str(tmp_path / 'red'), green) if summed else green
+        assert run.name.startswith('segment_') and video == expected
         assert str(masks).endswith('masks_shared.zarr')
         return pd.DataFrame({'epoch': [0]})
     monkeypatch.setattr(diag, 'save_reference_diagnostics', check)
@@ -232,11 +238,13 @@ def test_single_run_replaces_obsolete_outputs_before_tracklet_rebuild(tmp_path, 
     zarr.save(video, np.stack([v] * 6))
     kw = dict(tile_size=64, tile_stride=32, n_workers=1, track_z=False, min_mask_quality=0.)
     R.run_reference_segmentation(video, 0, 6, out, contact_gap=True, motion_model='flow', flow_slabs=0, **kw)
-    assert (out / 'masks_ref_propagated.npy').exists()
+    assert (out / 'masks_ref_propagated.npz').is_file()
+    np.save(out / 'masks_ref_propagated.npy', masks)  # legacy copy from a previous run
     np.savez(out / 'segments.npz', ranges=[[0, 6]])
     pd.DataFrame({'old': [1]}).to_hdf(out / 'tracks_stitched.h5', 'old')
     R.run_reference_segmentation(video, 0, 6, out, contact_gap=False, motion_model='tiles', **kw)
-    assert not any((out / f).exists() for f in ('segments.npz','masks_ref_propagated.npy','flow.npz','maxproj.npz'))
+    assert not any((out / f).exists() for f in ('segments.npz', 'masks_ref_propagated.npy',
+                                               'masks_ref_propagated.npz', 'flow.npz', 'maxproj.npz'))
     pd.testing.assert_frame_equal(R.identity_tracks_from_saved_outputs(out), pd.read_hdf(out / 'tracks_propagated.h5'))
 
 

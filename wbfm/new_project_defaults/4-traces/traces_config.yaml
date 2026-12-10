@@ -33,6 +33,8 @@ traces:
 # median over the crossfade, is taken from one run only at that boundary) | xy_median_and_z (also where the median
 # |dz| is >= 1 plane) | 3d_per_volume (3D distance with z scaled by z_to_xy_ratio, and also gated in single volumes;
 # turns crossfades into one-volume switches, see blend_segment_traces)
+# For voxel sums over precisely the displayed, stitched masks (including at run switches), use
+# reference_traces: {placement: rounded, voxels: per_volume, crossfade: false}
 reference_traces: {}
 
 #########################

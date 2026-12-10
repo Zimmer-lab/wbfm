@@ -6,19 +6,7 @@ from pathlib import Path
 from tqdm.auto import tqdm
 
 from wbfm.utils.projects.project_config_classes import ModularProjectConfig
-
-
-def iter_project_configs(target):
-    target = Path(target)
-    if target.is_file() and target.name == "project_config.yaml":
-        yield target
-        return
-    for sub in sorted(target.iterdir()):
-        if not sub.is_dir():
-            continue
-        fname = sub / "project_config.yaml"
-        if fname.exists():
-            yield fname
+from wbfm.utils.projects.utils_project import iter_project_configs
 
 
 def restore_one(project_fname, overwrite=False, dry_run=False):

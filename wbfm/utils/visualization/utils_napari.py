@@ -48,7 +48,7 @@ def napari_labels_from_traces_dataframe(df, neuron_name_dict=None, label_using_c
     -------
 
     """
-    df.replace(0, np.NaN, inplace=True)  # DLC uses all zeros as failed tracks
+    df = df.replace(0, np.NaN)  # DLC zero coordinates are gaps; keep the source traces intact.
 
     if neuron_name_dict is None:
         neuron_name_dict = {}

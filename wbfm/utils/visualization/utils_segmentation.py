@@ -1,6 +1,7 @@
 import concurrent.futures
 import logging
 import os
+import shutil
 from collections import defaultdict
 from pathlib import Path
 from re import A
@@ -10,6 +11,8 @@ import pandas as pd
 import zarr
 from skimage.measure import regionprops
 
+from wbfm.utils.external.utils_zarr import get_unzipped_zarr_path, resolve_zarr_path, zarr_reader_folder_or_zipstore
+from wbfm.utils.segmentation.util.utils_paths import project_owns_path, segmentation_output_paths
 from wbfm.utils.projects.finished_project_data import ProjectData
 from wbfm.utils.external.utils_neuron_names import int2name_neuron
 from wbfm.utils.general.high_performance_pandas import get_names_from_df
@@ -62,17 +65,30 @@ def reindex_segmentation(DEBUG, all_matches, seg_masks, new_masks, min_confidenc
 
 def _unpack_config_reindexing(traces_cfg, raw_seg_masks, project_cfg):
 
-    relative_path = traces_cfg.config['reindexed_masks']
-    out_fname = project_cfg.resolve_relative_path(relative_path)
-    if str(out_fname).endswith('.zip'):
-        # Then it was already zipped, and should be written normally for this first step
-        out_fname = str(Path(out_fname).with_suffix(''))
+    configured = traces_cfg.resolve_relative_path_from_config('reindexed_masks')
+    out_fname = get_unzipped_zarr_path(configured)
+    destination = Path(out_fname).resolve()
+    if not configured or not project_owns_path(project_cfg.project_dir, destination):
+        raise ValueError(f"Reindexed masks must belong to this project: {configured}")
+    raw_folder, raw_zip, _ = segmentation_output_paths(project_cfg.get_segmentation_config())
+    archive = Path(out_fname + '.zip').resolve()
+    for raw in (Path(raw_folder).resolve(), Path(raw_zip).resolve()):
+        if raw in (destination, archive) or destination in raw.parents or raw in destination.parents:
+            raise ValueError(f"Reindexed masks at {destination} would overwrite raw masks at {raw}")
     project_cfg.logger.info(f"Saving masks at {out_fname}")
+    # Leftover of an interrupted attempt. Rename first, so that an interruption while deleting never leaves a
+    # half-deleted store under the configured name; a half-deleted stale store is finished here on the next attempt
+    stale = f"{out_fname}.stale"
+    if os.path.isdir(stale):
+        shutil.rmtree(stale)
+    if os.path.isdir(out_fname):
+        os.replace(out_fname, stale)
+        shutil.rmtree(stale)
     # Check if the raw_seg_masks are zarr or dask
     try:
         # If it is a zarr or numpy array, then we can just open it like this
         chunks = (1, ) + raw_seg_masks.shape[1:]
-        new_masks = zarr.open_like(raw_seg_masks, chunks=chunks, path=str(out_fname))
+        new_masks = zarr.open_like(raw_seg_masks, chunks=chunks, path=out_fname, mode='w', fill_value=0)
         assert new_masks.chunks[0] == 1, "Chunking must be (1, ..., ...) for safe parallel writes"
     except (AttributeError, TypeError):
         # Otherwise we need to copy the metadata manually
@@ -113,7 +129,7 @@ def create_spherical_segmentation(this_config, sphere_radius, DEBUG=False):
     with safe_cd(Path(this_config['project_path']).parent):
         # Get original segmentation, just for shaping
         seg_fname = seg_cfg['output_masks']
-        seg_masks = zarr.open(seg_fname)
+        seg_masks = zarr_reader_folder_or_zipstore(resolve_zarr_path(seg_fname))
 
         # Initialize the masks at 0
         out_fname = os.path.join("3-tracking", "segmentation_from_tracking.zarr")
@@ -284,7 +300,7 @@ def reindex_segmentation_only_training_data(cfg: ModularProjectConfig,
         segmentation_metadata = pickle_load_binary(fname)
 
         fname = segment_cfg.resolve_relative_path_from_config('output_masks')
-        masks = zarr.open(fname)
+        masks = zarr_reader_folder_or_zipstore(resolve_zarr_path(fname))
 
     logging.info("Convert dataframe to matches per frame")
     # NOTE: only works with updated tracklet dataframe

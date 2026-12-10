@@ -28,7 +28,7 @@ from wbfm.gui.utils.utils_gui import zoom_using_layer_in_viewer, change_viewer_t
 from wbfm.utils.external.utils_pandas import build_tracks_from_dataframe
 from wbfm.utils.external.custom_errors import NoNeuronsError
 from wbfm.utils.projects.finished_project_data import ProjectData
-from wbfm.utils.projects.utils_project_status import check_traces_and_segmentation_sanity
+from wbfm.utils.projects.utils_project_status import available_trace_table, check_traces_and_segmentation_sanity
 import time
 from pathlib import Path
 from wbfm.utils.general.utils_custom_timeseries import (
@@ -38,6 +38,32 @@ from wbfm.utils.general.utils_custom_timeseries import (
 )
 
 # cgitb.enable(format='text')
+
+
+def _trace_explorer_modes(project):
+    """Choose channel and measurement controls supported by the loaded traces."""
+    table = available_trace_table(project)
+    if table is None:
+        return [], None, []
+    red = project.red_traces is not None and not project.red_traces.empty
+    green = project.green_traces is not None and not project.green_traces.empty
+    if not (red or green):
+        return ['SignalDFoF'], 'SignalDFoF', ['stored']
+    if green and (project.is_single_channel or not red):
+        channels = ['green', 'df_over_f_50', 'df_over_f_20']
+        default = 'df_over_f_50' if project.is_single_channel else 'green'
+    elif red and not green:
+        channels, default = ['red'], 'red'
+    else:
+        channels = ['green', 'red', 'ratio', 'linear_model', 'df_over_f_20', 'dr_over_r_20']
+        default = 'ratio'
+    fields = table.columns.get_level_values(1) if table.columns.nlevels > 1 else []
+    measurements = ['integration']
+    if 'z' in fields or 'z_dlc' in fields:
+        measurements.append('z')
+    if 'area' in fields or 'volume' in fields:
+        measurements.append('volume')
+    return channels, default, measurements
 
 
 class NapariTraceExplorer(QtWidgets.QWidget):
@@ -68,6 +94,8 @@ class NapariTraceExplorer(QtWidgets.QWidget):
     def __init__(self, project_data: ProjectData, app: QApplication, **kwargs):
         for k, v in kwargs.items():
             setattr(self, k, v)
+        if not project_data.project_config.has_valid_self_path:
+            self.load_tracklets = False  # Standalone NWB files have no editable tracklets.
         if self.load_tracklets:
             project_data.check_data_desyncing(raise_error=True)
 
@@ -108,7 +136,7 @@ class NapariTraceExplorer(QtWidgets.QWidget):
             project_data.tracklet_annotator.logger = self.logger
         self.logger.debug("Finished initializing Trace Explorer object")
 
-        self.traces_mode_calculation_options = ['integration', 'z', 'volume']
+        self.trace_channels, self.initial_channel, self.traces_mode_calculation_options = _trace_explorer_modes(self.dat)
         self.tracklet_mode_calculation_options = ['z', 'volume', 'likelihood', 'brightness_red']
 
         self.dict_of_saved_times = dict()
@@ -270,14 +298,9 @@ class NapariTraceExplorer(QtWidgets.QWidget):
         self.formlayout3 = QtWidgets.QFormLayout(self.groupBox2TraceCalculation)
 
         self.changeChannelDropdown = QtWidgets.QComboBox()
-        if self.dat.is_single_channel:
-            # Two-channel modes (ratio, ...) raise on single-channel projects
-            self.changeChannelDropdown.addItems(['green', 'df_over_f_50', 'df_over_f_20'])
-            self.changeChannelDropdown.setCurrentText(self.dat.default_channel_mode)
-        else:
-            self.changeChannelDropdown.addItems(['green', 'red', 'ratio', 'linear_model', 'df_over_f_20',
-                                                 'dr_over_r_20'])
-            self.changeChannelDropdown.setCurrentText('ratio')
+        self.changeChannelDropdown.addItems(self.trace_channels)
+        self.changeChannelDropdown.setCurrentText(self.initial_channel)
+        stored = self.initial_channel == 'SignalDFoF'
         self.changeChannelDropdown.currentIndexChanged.connect(self.update_trace_subplot)
         self.formlayout3.addRow("Trace calculation mode:", self.changeChannelDropdown)
 
@@ -296,7 +319,7 @@ class NapariTraceExplorer(QtWidgets.QWidget):
         self.changeTraceFilteringDropdown = QtWidgets.QComboBox()
         self.changeTraceFilteringDropdown.addItems(['no_filtering', 'rolling_mean', 'linear_interpolation',
                                                     'strong_rolling_mean', 'gaussian_moving_average'])
-        self.changeTraceFilteringDropdown.setCurrentText('rolling_mean')
+        self.changeTraceFilteringDropdown.setCurrentText('no_filtering' if stored else 'rolling_mean')
         self.changeTraceFilteringDropdown.currentIndexChanged.connect(self.update_trace_subplot)
         self.formlayout3.addRow("Trace filtering:", self.changeTraceFilteringDropdown)
         # Change trace filtering (dropdown)
@@ -307,12 +330,13 @@ class NapariTraceExplorer(QtWidgets.QWidget):
         self.formlayout3.addRow("Residual Mode:", self.changeResidualModeDropdown)
         # Change trace outlier removal (checkbox)
         self.changeTraceOutlierCheckBox = QtWidgets.QCheckBox()
-        self.changeTraceOutlierCheckBox.setChecked(True)
+        self.changeTraceOutlierCheckBox.setChecked(not stored)
         self.changeTraceOutlierCheckBox.stateChanged.connect(self.update_trace_subplot)
         self.formlayout3.addRow("Remove outliers?", self.changeTraceOutlierCheckBox)
         # Do bleach correction
         self.changeBleachCorrectionCheckBox = QtWidgets.QCheckBox()
-        self.changeBleachCorrectionCheckBox.setChecked(True)
+        self.changeBleachCorrectionCheckBox.setChecked(not stored)
+        self.changeBleachCorrectionCheckBox.setEnabled(not stored)
         self.changeBleachCorrectionCheckBox.stateChanged.connect(self.update_trace_subplot)
         self.formlayout3.addRow("Do bleach correction?", self.changeBleachCorrectionCheckBox)
         # Interpolate nan or not
@@ -511,21 +535,9 @@ class NapariTraceExplorer(QtWidgets.QWidget):
         self.groupBox6SegmentationCorrection = QtWidgets.QGroupBox("Segmentation Correction", self.verticalLayoutWidget)
         self.formlayout6 = QtWidgets.QFormLayout(self.groupBox6SegmentationCorrection)
 
-        self.candidateMaskButton = QtWidgets.QPushButton("Make copy of segmentation")
-        self.candidateMaskButton.pressed.connect(self.add_candidate_mask_layer)
-        self.formlayout6.addRow("Produce candidate mask: ", self.candidateMaskButton)
-
-        self.mergeSegmentationButton = QtWidgets.QPushButton("Try to merge selected")
-        self.mergeSegmentationButton.pressed.connect(self.merge_segmentation)
-        self.formlayout6.addRow("Produce candidate mask: ", self.mergeSegmentationButton)
-
         self.clearSelectedSegmentationsButton = QtWidgets.QPushButton("Clear (r)")
         self.clearSelectedSegmentationsButton.pressed.connect(self.clear_current_segmentations)
         self.formlayout6.addRow("Remove selected segmentations: ", self.clearSelectedSegmentationsButton)
-
-        self.splitSegmentationSaveButton1 = QtWidgets.QPushButton("Save to RAM")
-        self.splitSegmentationSaveButton1.pressed.connect(self.modify_segmentation_using_manual_correction)
-        self.formlayout6.addRow("Save candidate mask: ", self.splitSegmentationSaveButton1)
 
         self.saveSegmentationStatusLabel = QtWidgets.QLabel("No segmentation loaded")
         self.formlayout6.addRow("STATUS: ", self.saveSegmentationStatusLabel)
@@ -538,9 +550,6 @@ class NapariTraceExplorer(QtWidgets.QWidget):
             self.clearSelectedSegmentationsButton,
             # self.splitSegmentationManualButton,
             # self.splitSegmentationAutomaticButton,
-            self.candidateMaskButton,
-            self.mergeSegmentationButton,
-            self.splitSegmentationSaveButton1,
             # self.mainSaveButton,
         ]
 
@@ -603,6 +612,7 @@ class NapariTraceExplorer(QtWidgets.QWidget):
 
     def _select_neuron_using_dropdown(self):
         self.logger.debug("USER: change neuron")
+        self.current_neuron_name = self.changeNeuronDropdown.currentText()
         self.update_gt_correction_interactivity()
         if not self._disable_callbacks:
             # self.update_dataframe_using_final_tracks_layer()
@@ -727,17 +737,9 @@ class NapariTraceExplorer(QtWidgets.QWidget):
         for widget in self.list_of_gt_correction_widgets:
             widget.setEnabled(to_be_interactive)
 
-    def modify_segmentation_using_manual_correction(self):
-        """Uses candidate mask layer to modify the segmentation in the GUI, but not on disk"""
-        self.dat.modify_segmentation_using_manual_correction()
-        self.dat.tracklet_annotator.update_segmentation_layer_using_buffer(self.raw_seg_layer)
-        self.dat.tracklet_annotator.clear_currently_selected_segmentations()
-        self.remove_layer_of_candidate_segmentation()
-        self.set_segmentation_layer_visible()
-
     def save_everything_to_disk(self):
         """
-        Uses segmentation as modified previously by candidate mask layer, tracklet dataframe, and manual IDs
+        Saves the tracklet dataframe, segmentation metadata, and manual IDs (the segmentation itself is read-only)
         """
         # For some reason the progress bar doesn't show up until after the first segmentation_metadata call,
         # ... even if I add sleep and etc.
@@ -745,7 +747,6 @@ class NapariTraceExplorer(QtWidgets.QWidget):
             dict_of_saving_callbacks = {
                 'segmentation_metadata': self.dat.segmentation_metadata.overwrite_original_detection_file,
                 'tracklets': self.dat.tracklet_annotator.save_manual_matches_to_disk,
-                'segmentation': self.dat.modify_segmentation_on_disk_using_buffer
             }
         else:
             dict_of_saving_callbacks = {}
@@ -789,36 +790,13 @@ class NapariTraceExplorer(QtWidgets.QWidget):
                 self.logger.info("================================================================")
             progress.setValue(len(all_flags))
 
-    def split_segmentation_manual(self):
-        # Produces candidate mask layer
-        self.remove_layer_of_candidate_segmentation()
-        self.dat.tracklet_annotator.split_current_neuron_and_add_napari_layer(self.viewer, split_method="Manual")
-        self.set_segmentation_layer_invisible()
-
-    def split_segmentation_automatic(self):
-        # Produces candidate mask layer
-        self.remove_layer_of_candidate_segmentation()
-        self.dat.tracklet_annotator.split_current_neuron_and_add_napari_layer(self.viewer, split_method="Gaussian")
-        self.set_segmentation_layer_invisible()
-
-    def merge_segmentation(self):
-        # Produces candidate mask layer
-        self.remove_layer_of_candidate_segmentation()
-        self.dat.tracklet_annotator.merge_current_neurons(self.viewer)
-        self.set_segmentation_layer_invisible()
-
-    def add_candidate_mask_layer(self):
-        # Produces simple copy of segmentation as candidate mask layer
-        self.remove_layer_of_candidate_segmentation()
-        self.dat.tracklet_annotator.update_time_of_candidate_mask(self.t)
-        self.dat.tracklet_annotator.add_candidate_mask_layer(self.viewer, new_full_mask=None)
-        self.set_segmentation_layer_invisible()
-
     def clear_current_segmentations(self):
         self.remove_layer_of_candidate_segmentation()
         self.dat.tracklet_annotator.clear_currently_selected_segmentations()
 
     def initialize_track_layers(self):
+        if self.dat.final_tracks is None:
+            return
         point_layer_data, track_layer_data = self.get_track_data()
 
         points_opt = dict(face_color='blue', size=4)
@@ -1078,7 +1056,7 @@ class NapariTraceExplorer(QtWidgets.QWidget):
 
     @property
     def max_time(self):
-        return len(self.dat.final_tracks) - 1
+        return self.dat.num_frames - 1
 
     def zoom_next(self, viewer=None, dt=1):
         change_viewer_time_point(self.viewer, dt=dt, a_max=self.max_time)
@@ -1592,7 +1570,7 @@ class NapariTraceExplorer(QtWidgets.QWidget):
             self.changeReferenceTrace.setCurrentText('None')
         elif current_mode == 'traces':
             self.changeTraceCalculationDropdown.addItems(self.traces_mode_calculation_options)
-            self.changeTraceCalculationDropdown.setCurrentText('integration')
+            self.changeTraceCalculationDropdown.setCurrentText(self.traces_mode_calculation_options[0])
         self._disable_callbacks = False
 
         self.initialize_trace_or_tracklet_subplot()
@@ -2139,7 +2117,8 @@ class NapariTraceExplorer(QtWidgets.QWidget):
         neuron_name = self.current_neuron_name
         df_single_track = self.dat.final_tracks[neuron_name]
         likelihood_threshold = self.dat.likelihood_thresh
-        z_to_xy_ratio = self.dat.physical_unit_conversion.z_to_xy_ratio
+        units = self.dat.physical_unit_conversion
+        z_to_xy_ratio = units.z_to_xy_ratio if units is not None else 1.0
         all_tracks_array, track_of_point, to_remove = build_tracks_from_dataframe(df_single_track,
                                                                                   likelihood_threshold,
                                                                                   z_to_xy_ratio)

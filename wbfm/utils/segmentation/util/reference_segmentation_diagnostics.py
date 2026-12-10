@@ -31,9 +31,11 @@ import numpy as np
 import pandas as pd
 from scipy import ndimage
 
-from wbfm.utils.external.utils_zarr import zarr_reader_folder_or_zipstore
-from wbfm.utils.segmentation.util.utils_reference_segmentation import (build_registered_reference, dog_filter,
-                                                                       fill_tile_shifts)
+from wbfm.utils.external.utils_zarr import ZarrVideoSource, resolve_zarr_path, zarr_reader_folder_or_zipstore
+from wbfm.utils.segmentation.util.utils_reference_segmentation import (
+    build_registered_reference, dog_filter, fill_tile_shifts, load_reference_labels, reference_segmentation_dir,
+    reference_video_inputs,
+)
 
 
 def load_motion_model(refseg_dir, min_tile_quality: Optional[float] = None):
@@ -84,14 +86,14 @@ def tile_residuals(ref: np.ndarray, other: np.ndarray, tiles, active, upsample: 
     return shifts, ncc
 
 
-def mask_placement_contrast(video_fname: str, masks_fname: str, times, shell: int = 2) -> pd.DataFrame:
+def mask_placement_contrast(video_fname: ZarrVideoSource, masks_fname: str, times, shell: int = 2) -> pd.DataFrame:
     """
     For each sampled volume: per mask, the mean intensity inside the propagated mask over the mean in a shell of
     `shell` px around it (xy, excluding all masks). A mask on its neuron gives a clearly higher ratio than a mask next to
     it; the ratio falling over time means that the masks drift off the neurons.
     """
     video = zarr_reader_folder_or_zipstore(video_fname)
-    masks = zarr_reader_folder_or_zipstore(masks_fname)
+    masks = zarr_reader_folder_or_zipstore(resolve_zarr_path(masks_fname))
     rows = []
     fp = np.ones((1, 2 * shell + 1, 2 * shell + 1), dtype=bool)
     for t in times:
@@ -119,7 +121,7 @@ def _norm(img, lo=1, hi=99.7):
     return np.clip((img - a) / max(b - a, 1e-6), 0, 1)
 
 
-def save_reference_diagnostics(refseg_dir, video_fname: str, masks_fname: Optional[str] = None, n_epochs: int = 4,
+def save_reference_diagnostics(refseg_dir, video_fname: ZarrVideoSource, masks_fname: Optional[str] = None, n_epochs: int = 4,
                                short_window: int = 10, n_placement_volumes: int = 60, n_workers: int = 12,
                                min_tile_quality: Optional[float] = None, out_dir=None, title: str = '',
                                min_match_ncc: float = 0.5) -> pd.DataFrame:
@@ -142,7 +144,7 @@ def save_reference_diagnostics(refseg_dir, video_fname: str, masks_fname: Option
     s3, use, grid, active, start, end = mm['shifts'], mm['use'], mm['grid'], mm['active'], mm['start'], mm['end']
     tiles = grid.tiles
     ref_full = _fill(np.load(refseg_dir / 'ref_mean.npy'))
-    masks_ref = np.load(refseg_dir / 'masks_ref.npy')
+    masks_ref = load_reference_labels(refseg_dir / 'masks_ref')
 
     def ref_of(a, b, shifts=None, use_=None):
         sh = s3[a - start:b - start] if shifts is None else shifts
@@ -231,7 +233,7 @@ def save_reference_diagnostics(refseg_dir, video_fname: str, masks_fname: Option
 
     # mask placement over time
     placement = None
-    if masks_fname is not None and Path(masks_fname).exists() and np.any(masks_ref):
+    if masks_fname is not None and resolve_zarr_path(masks_fname).exists() and np.any(masks_ref):
         times = np.linspace(start, end - 1, n_placement_volumes).round().astype(int)
         placement = mask_placement_contrast(video_fname, str(masks_fname), times)
         placement.to_csv(out_dir / 'mask_placement.csv', index=False)
@@ -411,7 +413,7 @@ def _dog_planes(v: np.ndarray) -> np.ndarray:
     return np.stack([ndimage.gaussian_filter(p, 1) - ndimage.gaussian_filter(p, 3) for p in v])
 
 
-def single_volume_sharpness(video_fname: str, ref: np.ndarray, t_anchor: int, start: int, end: int,
+def single_volume_sharpness(video_fname: ZarrVideoSource, ref: np.ndarray, t_anchor: int, start: int, end: int,
                             n_mean: int, block: int = 16, n_noise: int = 10, n_single: int = 2,
                             min_signal: float = 0.06, offsets: Optional[np.ndarray] = None, load=None) -> dict:
     """
@@ -583,12 +585,8 @@ def save_reference_diagnostics_of_project(project_dir, **kwargs) -> pd.DataFrame
     from wbfm.utils.projects.project_config_classes import ModularProjectConfig
     cfg = ModularProjectConfig(str(Path(project_dir) / 'project_config.yaml'))
     seg = cfg.get_segmentation_config()
-    pre = cfg.get_preprocessing_class()
-    on_green = cfg.config.get('dataset_params', {}).get('segment_and_track_on_green_channel', False)
-    video = pre.get_path_to_preprocessed_data(red_not_green=not on_green)
-    video = str(Path(cfg.project_dir) / video) if not Path(video).is_absolute() else str(video)
+    _, video, _ = reference_video_inputs(seg, cfg)
     masks = seg.resolve_relative_path(seg.config['output_masks'], prepend_subfolder=False)
-    from wbfm.utils.segmentation.util.utils_reference_segmentation import reference_segmentation_dir
     kwargs.setdefault('title', Path(project_dir).name)
     root = reference_segmentation_dir(seg)
     manifest = root / 'segments.npz'

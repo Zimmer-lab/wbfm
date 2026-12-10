@@ -6,7 +6,8 @@ from scipy import ndimage
 
 from wbfm.utils.segmentation.util import utils_reference_segmentation_flow as F
 from wbfm.utils.segmentation.util.utils_reference_segmentation import (TileGrid, active_tiles_2d,
-                                                                       estimate_tile_motion, interpolate_shift_at)
+                                                                       estimate_tile_motion, interpolate_shift_at,
+                                                                       load_reference_labels)
 
 NY, NX = 256, 384
 
@@ -150,7 +151,7 @@ def _placement_error(out, pos3, disp, n_t, ref_volume: int = 0):
     import zarr
     from skimage.measure import regionprops
     ms = np.load(out / 'mask_shifts.npz')
-    masks_ref = np.load(out / 'masks_ref.npy')
+    masks_ref = load_reference_labels(out / 'masks_ref')
     last = np.asarray(zarr.open(str(out / 'propagated_masks.zarr'), mode='r')[n_t - 1])
     errs = []
     for p in regionprops(masks_ref):

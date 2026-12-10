@@ -2,6 +2,7 @@
 import numpy as np
 import pytest
 
+from wbfm.utils.segmentation.util.utils_reference_segmentation import load_reference_labels
 from wbfm.utils.segmentation.util.utils_reference_segmentation_segments import (
     LABEL_VIDEO_TRACES, link_masks, run_reference_segmentation_in_segments, segment_bounds, segment_split_volumes)
 
@@ -104,6 +105,21 @@ def test_carried_mask_needs_axial_evidence_at_its_own_location(tmp_path):
     np.testing.assert_equal(result['ok'][:, 0], [False, True])
 
 
+def _write_empty_first_pass(folder, start, end, total):
+    import pandas as pd
+    folder.mkdir(parents=True)
+    mask = np.zeros((3, 5, 5), np.uint16)
+    np.savez_compressed(folder / 'masks_ref.npz', labels=mask)
+    np.save(folder / 'ref_mean.npy', np.zeros(mask.shape))
+    gate = np.zeros((end - start, 0), bool)
+    np.savez(folder / 'mask_shifts.npz', labels=np.array([], int), shifts=np.zeros((*gate.shape, 2)),
+             centroids=np.zeros((0, 2)), ok=gate, overlap=gate, quality=gate.astype(float))
+    np.savez(folder / 'motion.npz', start=start, end=end, global_offsets=[], z_shifts=[], centers=[], active=[],
+             quality=[], residual=[])
+    np.savez(folder / 'flow.npz', window_flows=[], slab_flows=[], slabs=[], step=4, window=1, window_starts=[0])
+    pd.DataFrame(index=range(total)).to_hdf(folder / 'tracks.h5', key='df')
+
+
 def test_cached_segment_rescue_reuses_the_configured_stardist_model(tmp_path, monkeypatch):
     from wbfm.utils.segmentation.util import utils_pipeline, utils_reference_segmentation_segments as segments
     store = tmp_path / 'video'
@@ -112,14 +128,7 @@ def test_cached_segment_rescue_reuses_the_configured_stardist_model(tmp_path, mo
     kw = dict(stardist_model_name='custom')
     for k, (start, end) in enumerate([(0, 7), (4, 8)]):
         d = out / f'segment_{k:02d}'
-        d.mkdir(parents=True)
-        np.save(d / 'masks_ref.npy', np.zeros((3, 5, 5), np.uint16))
-        np.save(d / 'ref_mean.npy', np.zeros((3, 5, 5)))
-        np.savez(d / 'mask_shifts.npz', labels=np.array([], int), shifts=np.zeros((end-start, 0, 2)),
-                 ok=np.zeros((end-start, 0), bool))
-        np.savez(d / 'motion.npz', start=start)
-        np.savez(d / 'flow.npz')
-        (d / 'tracks.h5').touch()
+        _write_empty_first_pass(d, start, end, 8)
         np.savez(d / 'candidates.npz', prob_thresh=.2)
         segments.write_run_provenance(d, segments.run_provenance(str(store), start, end, kw))
     class ModelRequested(Exception):
@@ -233,7 +242,8 @@ def test_stitch_empty_runs_and_recompute_after_input_replacement(tmp_path, monke
         mask = np.zeros((1, 2, 2), np.uint16)
         np.save(folder / 'masks_ref.npy', mask)
         np.savez(folder / 'mask_shifts.npz', labels=np.zeros(0, int), ok=np.zeros((end - start, 0), bool),
-                 shifts=np.zeros((end - start, 0, 2)))
+                 shifts=np.zeros((end - start, 0, 2)), overlap=np.zeros((end - start, 0), bool),
+                 quality=np.zeros((end - start, 0)))
         np.savez(folder / 'motion.npz', start=start)
         pd.DataFrame(index=range(end - start)).to_hdf(kwargs['tracks_out_fname'], key='df_with_missing')
 
@@ -256,25 +266,43 @@ def test_stitch_empty_runs_and_recompute_after_input_replacement(tmp_path, monke
     assert tracks.shape == (8, 0) and tracks.columns.nlevels == 2
     assert not np.any(zarr.open(mask_path, mode='r')[:])
     assert calls == [(0, 7), (4, 8)]
+    stitched = args[-1] / 'tracks_stitched.h5'
+    stitched.write_bytes(b'interrupted HDF write')
     stitch()
+    pd.testing.assert_frame_equal(pd.read_hdf(stitched), tracks)
+    assert pd.read_csv(args[-1] / 'qc_runs.csv').cached.all()
     assert len(calls) == 2
+    previous = stitched.read_bytes()
+
+    def interrupt(df, path, **kwargs):
+        assert path.parent == stitched.parent and kwargs['mode'] == 'w'
+        path.write_bytes(b'partial')
+        raise OSError('interrupted write')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pd.DataFrame, 'to_hdf', interrupt)
+        with pytest.raises(OSError, match='interrupted write'):
+            stitch()
+    assert stitched.read_bytes() == previous
+    # Legacy .npy files suffice even after the per-run stores have been packaged.
+    assert not list(args[-1].glob('segment_*/masks_shared.zarr'))
+    (args[-1] / 'segment_01' / 'masks_ref.npy').unlink()
+    stitch()
+    first_build = [(0, 7), (4, 8)]
+    assert calls == first_build + [(4, 8)]
     movie[5] = 3
     stitch()
-    assert calls == [(0, 7), (4, 8)] * 2
-    (args[-1] / 'segment_00' / 'mask_shifts.npz').unlink()
+    assert calls == first_build + [(4, 8)] + first_build
+    (args[-1] / 'segment_00' / 'mask_shifts.npz').write_bytes(b'truncated')
     (args[-1] / 'segment_01' / 'run_params.json').write_text('{')
     stitch()
-    assert calls == [(0, 7), (4, 8)] * 3
+    assert calls == first_build + [(4, 8)] + first_build * 2
 
 
 @pytest.fixture
 def fake_stardist(monkeypatch):
-    from scipy import ndimage
-    from wbfm.utils.segmentation.util import utils_model, utils_pipeline
-    monkeypatch.setattr(utils_pipeline, 'initialize_stardist_model', lambda *a, **k: None)
-    monkeypatch.setattr(utils_model, 'segment_with_stardist_3d',
-                        lambda vol, model: ndimage.label(vol > np.percentile(vol, 99.3))[0])
-    monkeypatch.setattr(utils_pipeline, 'perform_post_processing_3d', lambda masks, *a, **k: masks)
+    from wbfm.tests.fixtures.reference_detector import install_synthetic_detector
+    install_synthetic_detector(monkeypatch)
 
 
 def test_segments_end_to_end(tmp_path, fake_stardist):
@@ -289,6 +317,10 @@ def test_segments_end_to_end(tmp_path, fake_stardist):
     masks_fname, tracks = run_reference_segmentation_in_segments(video, 0, 40, out, segment_volumes=20, overlap=4,
                                                                  n_workers=2)
     s = np.load(out / 'segments.npz')
+    assert s['segment_masks'].tolist() == [f'segment_{k:02d}/masks_shared.zarr.zip' for k in range(2)]
+    assert all((out / str(name)).is_file() for name in s['segment_masks'])
+    assert not list(out.glob('segment_*/masks_shared.zarr'))
+    assert not list(out.glob('segment_*/ref_wmax.npy'))
     assert s['bounds'].tolist() == [[0, 20, 0, 24], [20, 40, 20, 40]]
     n0 = len(np.load(out / 'segment_00' / 'mask_shifts.npz')['labels'])
     links = s['links_01']
@@ -312,7 +344,81 @@ def test_segments_end_to_end(tmp_path, fake_stardist):
     assert linked_names and all(len(g2t[n]) >= 2 for n in linked_names)
 
 
-def test_segments_through_steps_1_and_4(tmp_path, fake_stardist):
+def test_direct_step1_rerun_reuses_runs_and_replaces_only_verified_masks(tmp_path, fake_stardist, monkeypatch):
+    from pathlib import Path
+    from zipfile import ZipFile
+    import pandas as pd
+    from wbfm.tests.fixtures.synthetic_project import make_synthetic_project
+    from wbfm.utils.external.utils_zarr import zarr_reader_folder_or_zipstore
+    from wbfm.utils.projects.project_config_classes import ModularProjectConfig
+    from wbfm.utils.segmentation.util import utils_reference_segmentation as ref
+
+    from wbfm.utils.tracklets.utils_identity_tracklets import reference_tracking_outputs
+
+    sp = make_synthetic_project(tmp_path, single_channel=True, num_frames=12)
+    cfg = ModularProjectConfig(str(sp.project_config_fname))
+    prep = cfg.get_preprocessing_config()
+    prep.config['bounding_boxes_fname'] = None
+    seg = cfg.get_segmentation_config()
+    seg.config.update(segmentation_type='reference_propagation',
+                      reference_segmentation_params=dict(segment_volumes=6, segment_overlap=4, n_workers=2,
+                                                         segment_parallel_runs=2,
+                                                         tile_size=32, tile_stride=16, z_block=4))
+    seg.update_self_on_disk()
+    (tracks, tracklets, matches), _ = reference_tracking_outputs(cfg)
+    previous_tracks = Path(tracks).read_bytes()
+
+    def run_step1():
+        ref.segment_video_using_reference(prep, seg, cfg, cpu_limit=2, outputs=[tracklets])
+
+    run_step1()
+    assert Path(tracks).read_bytes() == previous_tracks
+    assert Path(tracklets).is_file()
+    assert not Path(matches).exists()
+    archive = Path(seg.resolve_relative_path_from_config('output_masks'))
+    refdir = ref.reference_segmentation_dir(seg)
+    with ZipFile(archive, 'a') as previous:
+        previous.writestr('.zattrs', '{"prior_run": true}')
+    original = archive.read_bytes()
+    seg.config['reference_segmentation_params']['segment_shared_centre'] = 'own'
+    seg.update_self_on_disk()
+
+    def unexpected_first_pass(*args, **kwargs):
+        pytest.fail('A change to shared centres should reuse both cached runs')
+    monkeypatch.setattr(ref, 'run_reference_segmentation', unexpected_first_pass)
+    verify = ZipFile.testzip
+    def reject_stitched_zip(store):
+        path = Path(store.filename)
+        if path.name == archive.name + '.partial':
+            assert path.parent != archive.parent
+            assert archive.read_bytes() == original
+            assert not (refdir / 'segments.npz').exists()
+            return '.zarray'
+        return verify(store)
+
+    with monkeypatch.context() as failed:
+        failed.setattr(ZipFile, 'testzip', reject_stitched_zip)
+        with pytest.raises(IOError, match='CRC check'):
+            run_step1()
+    assert archive.read_bytes() == original
+    assert (refdir / ref.STEP1_INCOMPLETE).is_file()
+    assert Path(cfg.get_segmentation_config().resolve_relative_path_from_config('output_masks')) == archive
+    assert not (refdir / 'segments.npz').exists()
+
+    run_step1()
+    assert not (refdir / ref.STEP1_INCOMPLETE).exists()
+    masks = zarr_reader_folder_or_zipstore(archive)
+    try:
+        assert 'prior_run' not in masks.attrs
+        assert masks.shape == sp.masks.shape and masks[:].any()
+    finally:
+        masks.store.close()
+    with np.load(refdir / 'segments.npz') as manifest:
+        assert manifest['shared_centre'] == 'own'
+    assert list(pd.read_csv(refdir / 'qc_runs.csv').cached) == [True, True]
+
+
+def test_segments_through_steps_1_and_4(tmp_path, fake_stardist, monkeypatch):
     """The real step-1 entry point with segment_volumes set, then step 4 and loading like the GUI."""
     from pathlib import Path
     from wbfm.pipeline.traces import full_step_4_make_traces_from_config
@@ -336,19 +442,40 @@ def test_segments_through_steps_1_and_4(tmp_path, fake_stardist):
     track_cfg.config['final_3d_tracks_df'] = None
     track_cfg.update_self_on_disk()
     cfg = ModularProjectConfig(str(sp.project_config_fname))
+    # Until metadata, zipped masks and automatic tracks are finalized, step 4 must see an incomplete project.
+    from wbfm.utils.segmentation.util import utils_pipeline
+    zip_masks = utils_pipeline.zip_mask_folder_and_update_config
+    refdir = Path(sp.project_dir) / '1-segmentation' / 'reference_segmentation'
+
+    def finish_masks(*args):
+        assert (refdir / 'segments.pending.npz').is_file() and not (refdir / 'segments.npz').exists()
+        return zip_masks(*args)
+    monkeypatch.setattr(utils_pipeline, 'zip_mask_folder_and_update_config', finish_masks)
     refseg.segment_video_using_reference(cfg.get_preprocessing_config(), cfg.get_segmentation_config(), cfg)
     full_step_4_make_traces_from_config(ModularProjectConfig(str(sp.project_config_fname)))
 
-    refdir = Path(sp.project_dir) / '1-segmentation' / 'reference_segmentation'
+    assert not (refdir / 'segments.pending.npz').exists()
+    import pandas as pd
+    qc = pd.read_csv(refdir / 'qc_runs.csv')
+    assert list(qc.run) == [1, 2] and not qc.cached.any()
+    assert (qc.detections_before_cap >= qc.detections_after_cap).all()
+    assert (qc.linked_previous + qc.new_identities == qc.detections_after_cap).all()
+    assert qc.mean_presence.between(0, 1).all() and (qc.active_tiles >= 0).all()
+    assert not qc.carried.any()
+    blend = pd.read_csv(sp.project_dir / '4-traces/qc_blend.csv')
+    assert list(blend.placement) == ['subpixel'] and list(blend.voxels) == ['fixed']
     assert (refdir / 'segments.npz').exists() and (refdir / 'segment_01').exists()
     p = ProjectData.load_final_project_data(str(sp.project_config_fname), verbose=0)
+    mask_path = Path(p.project_config.get_segmentation_config().resolve_relative_path_from_config('output_masks'))
+    assert mask_path.name == 'masks.zarr.zip' and mask_path.is_file()
+    assert not mask_path.with_suffix('').exists()
+    assert p.raw_segmentation.read_only
     assert p.has_tracklets()
     tracks = p.final_tracks
     names = sorted({c[0] for c in tracks.columns})
     # final tracks = tracklets + matches; every neuron present on both sides of the boundary has >= 2 tracklets
     df_rebuilt = tracks_from_tracklets_and_matches(p.df_all_tracklets, p.global2tracklet)
     pd_cols = df_rebuilt.columns
-    import pandas as pd
     pd.testing.assert_frame_equal(df_rebuilt, tracks[pd_cols], check_names=False)
     both = [n for n in names if tracks[n]['z'].iloc[:15].notna().any() and tracks[n]['z'].iloc[15:].notna().any()]
     assert both and all(len(p.global2tracklet[n]) >= 2 for n in both)
@@ -460,13 +587,13 @@ def test_shared_mask_shapes():
     f[1:4, 2:8, 2:8] = 1
     out, _ = shared_mask_shapes([d, e, f], [np.array([1]), np.array([1, 2]), np.array([1])],
                              [g({1: 1}), g({1: 1, 2: 2}), g({1: 1})])
-    assert (out[1] == 2).sum() == 27 and (out[1] == 1).sum() == 108 - 18 and set(np.unique(out[1])) == {0, 1, 2}
+    assert (out[1] == 2).sum() == 27 - 9 and (out[1] == 1).sum() == 108 - 9 and set(np.unique(out[1])) == {0, 1, 2}
     # the full placed shapes (return_shapes, for carrying neurons), before any conflict rule
     out2, shapes, _ = shared_mask_shapes([d, e, f], [np.array([1]), np.array([1, 2]), np.array([1])],
                                          [g({1: 1}), g({1: 1, 2: 2}), g({1: 1})], return_shapes=True)
     assert all(np.array_equal(o, o2) for o, o2 in zip(out, out2))
     assert len(shapes[1][1]) == 108 and len(shapes[1][2]) == 27 and len(shapes[0][1]) == 108
-    assert len(set(map(tuple, shapes[1][2])) & set(map(tuple, shapes[1][1]))) == 18
+    assert len(set(map(tuple, shapes[1][2])) & set(map(tuple, shapes[1][1]))) == 9
 
 
 def test_shared_shapes_placed_continuously_at_the_switch():
@@ -476,7 +603,7 @@ def test_shared_shapes_placed_continuously_at_the_switch():
     shape = (6, 30, 30)
     a, b = np.zeros(shape, np.uint16), np.zeros(shape, np.uint16)
     a[1:4, 9:12, 9:12] = 1      # neuron 1, centre (2, 10, 10)
-    b[2:5, 9:12, 10:13] = 1     # neuron 1 in segment 1: own centre (3, 10, 11)
+    b[1:4, 9:12, 10:13] = 1     # neuron 1 in segment 1: own centre (2, 10, 11)
     a[1:4, 20:23, 20:23] = 2    # neuron 2, centre (2, 21, 21)
     b[1:4, 23:26, 20:23] = 2    # own centre (2, 24, 21): 3 px away from the continuous placement
     g = np.array([0, 1, 2])
@@ -519,7 +646,7 @@ def test_shared_shapes_keep_mask_sizes_across_switches(tmp_path, fake_stardist):
     # (a few still change, as within a segment: the overlap check with neighbours differs from volume to volume)
     assert len(changes) > 100 and np.mean(changes > 0) < 0.03
     # the fake segmentation's own masks differ between segments (each its own reference) ...
-    own = [np.load(out / f'segment_{k:02d}' / 'masks_ref.npy') for k in range(2)]
+    own = [load_reference_labels(out / f'segment_{k:02d}' / 'masks_ref') for k in range(2)]
     assert not np.array_equal(own[0] > 0, own[1] > 0)
     # ... but the shared shapes stay on the same voxels at the switches (a static synthetic worm; the few that move:
     # re-anchored on their own mask, more than max_dev from the continuous placement)
@@ -534,15 +661,15 @@ def test_shared_shapes_overlaps_cut_in_all_segments():
     a, b = np.zeros(shape, np.uint16), np.zeros(shape, np.uint16)
     a[1, 4:8, 2:8] = 1           # wide masks in segments 0 and 2 (the median shapes) ...
     a[1, 4:8, 12:18] = 2
-    b[1, 4:8, 4:8] = 1           # ... narrow and closer in segment 1, where the wide shapes overlap by 2 columns
+    b[1, 4:8, 4:8] = 1           # ... narrow and closer in segment 1, where the wide shapes overlap by 1 column
     b[1, 4:8, 9:13] = 2
     g = np.array([0, 1, 2])
     labs = [np.array([1, 2])] * 3
     out0, _ = shared_mask_shapes([a, b, a.copy()], labs, [g, g, g])
     out1, _ = shared_mask_shapes([a, b, a.copy()], labs, [g, g, g], cut_overlaps_all_segments=True)
     n = lambda out, lab: [int((o == lab).sum()) for o in out]
-    assert n(out0, 1) == [24, 16, 24] and n(out0, 2) == [24, 16, 24]     # per segment: the count changes
-    assert n(out1, 1) == [16, 16, 16] and n(out1, 2) == [16, 16, 16]
+    assert n(out0, 1) == [24, 20, 24] and n(out0, 2) == [24, 20, 24]     # per segment: the count changes
+    assert n(out1, 1) == [20, 20, 20] and n(out1, 2) == [20, 20, 20]
 
 
 def test_shared_shapes_with_the_gap_at_the_source():
@@ -671,8 +798,11 @@ def test_blend_segment_traces_gate(tmp_path):
     from wbfm.utils.segmentation.util.utils_reference_segmentation_segments import blend_segment_traces
     d, red, df, b, r = _blend_fixture(tmp_path, gap=5)
     green = red[:, :, ::-1, :].copy()
+    qc = []
     df_red, df_green = blend_segment_traces(d, df.copy(), df.copy(), red, green, max_dist=3.0, n_workers=2,
-                                            **LABEL_VIDEO_TRACES)
+                                            qc=qc, **LABEL_VIDEO_TRACES)
+    assert len(qc) == 1 and qc[0]['neurons_not_blended'] == 1 and qc[0]['switch_volume'] == r[1][0]
+    assert qc[0]['placement'] == 'rounded' and qc[0]['voxels'] == 'per_volume'
     s0 = red[:, :, 10:13, 10:13].sum((1, 2, 3))
     s1 = red[:, :, 10:13, 15:18].sum((1, 2, 3))
     got = df_red[('neuron_002', 'intensity_image')].to_numpy()
@@ -895,7 +1025,7 @@ def test_carry_through_the_segment_runner(tmp_path, fake_stardist):
     for k in range(len(s['bounds'])):
         if f'carried_{k:02d}' in s.files:
             c = s[f'carried_{k:02d}']
-            labs = np.load(out / f'segment_{k:02d}' / 'masks_ref_shared.npy')
+            labs = load_reference_labels(out / f'segment_{k:02d}' / 'masks_ref_shared')
             assert set(c[:, 0]) <= set(np.unique(labs)) and np.array_equal(s[f'global_of_{k:02d}'][c[:, 0]], c[:, 1])
             assert set(c[:, 2]) <= {1, 2}
 
@@ -940,3 +1070,22 @@ def test_removed_params_are_refused():
                 dict(segment_link_gated=False), dict(segment_blend_traces=False)):
         with pytest.raises(ValueError, match=next(iter(bad))):
             check_removed_params(bad)
+
+
+@pytest.mark.parametrize('product', ['motion.npz', 'mask_shifts.npz', 'tracks.h5', 'masks_ref.npz',
+                                     'flow.npz', 'ref_mean.npy'])
+def test_reuse_plan_recomputes_damaged_first_pass(tmp_path, product):
+    import zarr
+    from wbfm.utils.segmentation.util.utils_reference_segmentation_segments import (
+        plan_reference_runs, run_provenance, write_run_provenance)
+    movie = str(tmp_path / 'movie.zarr')
+    zarr.save(movie, np.ones((4, 1, 2, 2), np.uint16))
+    folder = tmp_path / 'segment_00'
+    _write_empty_first_pass(folder, 0, 4, 4)
+    carry = product == 'flow.npz'
+    reid = product == 'ref_mean.npy'
+    write_run_provenance(folder, run_provenance(movie, 0, 4, {}))
+    args = (movie, 0, 4, tmp_path, 4, 3, 3, carry, reid, None, {})
+    assert plan_reference_runs(*args)[1][0][2]
+    (folder / product).write_bytes(b'truncated')
+    assert not plan_reference_runs(*args)[1][0][2]

@@ -27,6 +27,8 @@ from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
+from wbfm.utils.segmentation.util.utils_reference_segmentation import load_reference_labels
+
 BARLOW_NETWORK_FOLDER = ('/lisc/data/scratch/neurobiology/zimmer/fieseler/barlow_track_revisions/config_files/'
                          'round_shared_v1/trial_59')
 BARLOW_NETWORKS = ('zimmer_1128', 'zimmer_1128_rep1', 'zimmer_1128_rep2', 'zimmer_1128_rep3', 'zimmer_1128_rep4',
@@ -44,7 +46,7 @@ def segment_frames(seg_dir, video, n_volumes: int = 5, step: int = 2) -> List[Tu
     seg_dir = Path(seg_dir)
     ms = np.load(seg_dir / 'mask_shifts.npz')
     t0 = int(np.load(seg_dir / 'motion.npz')['start'])
-    props = {p.label: p for p in regionprops(np.load(seg_dir / 'masks_ref.npy'))}
+    props = {p.label: p for p in regionprops(load_reference_labels(seg_dir / 'masks_ref'))}
     cent = np.array([props[int(l)].centroid for l in ms['labels']], dtype=np.float64).reshape(-1, 3)
     shifts = ms['shifts']
     shifts_z = ms['shifts_z'] if 'shifts_z' in ms.files else np.zeros(shifts.shape[:2])

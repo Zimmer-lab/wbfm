@@ -152,6 +152,19 @@ def tracks_from_tracklets_and_matches(df_tracklets: pd.DataFrame, global2trackle
                         columns=pd.MultiIndex.from_tuples(cols, names=[None, 'coords']))
 
 
+def reference_tracking_outputs(project_cfg):
+    """All automatic paths needed by the workflow, and the subset step 1 may write."""
+    from wbfm.utils.segmentation.util.utils_paths import project_owns_path
+    tracking, training = project_cfg.get_tracking_config(), project_cfg.get_training_config()
+    products = [(tracking, DEFAULT_IDENTITY_TRACKS_FNAME), (training, DEFAULT_TRACKLETS_FNAME),
+                (tracking, DEFAULT_GLOBAL2TRACKLET_FNAME)]
+    paths = [cfg.resolve_relative_path(name) for cfg, name in products]
+    owned = [path for (cfg, _), path in zip(products, paths)
+             if project_owns_path(project_cfg.project_dir, cfg.absolute_self_path)
+             and project_owns_path(project_cfg.project_dir, path)]
+    return paths, owned
+
+
 def select_automatic_output_if_unset(cfg, key, automatic_path, labels_source=None):
     """
     Keep the saved project selection, including versioned files produced by manual correction; otherwise select the
@@ -178,25 +191,30 @@ def select_automatic_output_if_unset(cfg, key, automatic_path, labels_source=Non
 
 
 def save_tracklets_and_matches_using_config(project_cfg, df_tracklets: pd.DataFrame,
-                                            global2tracklet: Dict[str, List[str]]) -> Tuple[str, str]:
+                                            global2tracklet: Dict[str, List[str]], outputs=None) -> Tuple[str, str]:
     """
     Write tracklets and matches to the automatic slots the project loader reads (training config `df_3d_tracklets`,
     tracking config `global2tracklet_matches_fname`). Refresh the standard automatic files while preserving an
     existing selection of versioned tracks or matches. Separate manual-correction slots take precedence on load.
 
+    If outputs is supplied, refresh only the declared paths. Borrowed tracking products remain inputs.
     Returns the absolute filenames (tracklets, matches).
     """
     train_cfg = project_cfg.get_training_config()
     track_cfg = project_cfg.get_tracking_config()
 
-    tracklets_fname = train_cfg.pickle_data_in_local_project(df_tracklets, DEFAULT_TRACKLETS_FNAME,
-                                                           custom_writer=pd.to_pickle)
-    # the tracklets carry the labels of the step-1 identity tracks
     labels_source = track_cfg.resolve_relative_path(DEFAULT_IDENTITY_TRACKS_FNAME)
-    select_automatic_output_if_unset(train_cfg, 'df_3d_tracklets', DEFAULT_TRACKLETS_FNAME, labels_source)
-    matches_fname = track_cfg.pickle_data_in_local_project(global2tracklet, DEFAULT_GLOBAL2TRACKLET_FNAME)
-    select_automatic_output_if_unset(track_cfg, 'global2tracklet_matches_fname', DEFAULT_GLOBAL2TRACKLET_FNAME,
-                                     labels_source)
+    tracklets_fname = train_cfg.resolve_relative_path(DEFAULT_TRACKLETS_FNAME)
+    matches_fname = track_cfg.resolve_relative_path(DEFAULT_GLOBAL2TRACKLET_FNAME)
+    if outputs is None:
+        _, outputs = reference_tracking_outputs(project_cfg)
+    if tracklets_fname in outputs:
+        train_cfg.pickle_data_in_local_project(df_tracklets, DEFAULT_TRACKLETS_FNAME, custom_writer=pd.to_pickle)
+        select_automatic_output_if_unset(train_cfg, 'df_3d_tracklets', DEFAULT_TRACKLETS_FNAME, labels_source)
+    if matches_fname in outputs:
+        track_cfg.pickle_data_in_local_project(global2tracklet, DEFAULT_GLOBAL2TRACKLET_FNAME)
+        select_automatic_output_if_unset(track_cfg, 'global2tracklet_matches_fname', DEFAULT_GLOBAL2TRACKLET_FNAME,
+                                         labels_source)
 
     for key in ['manual_correction_tracklets_df_fname', 'manual_correction_global2tracklet_fname',
                 'wiggle_split_tracklets_df_fname']:
@@ -204,6 +222,6 @@ def save_tracklets_and_matches_using_config(project_cfg, df_tracklets: pd.DataFr
         if fname is not None and Path(fname).exists():
             logging.warning(f"{key} exists ({fname}) and takes precedence over the tracklets / matches just written")
     num_tracklets = sum(len(v) for v in global2tracklet.values())
-    project_cfg.logger.info(f"Wrote {num_tracklets} tracklets for {len(global2tracklet)} neurons to {tracklets_fname} "
-                            f"and their matches to {matches_fname}")
+    project_cfg.logger.info(f"Built {num_tracklets} tracklets for {len(global2tracklet)} neurons; "
+                            f"tracking outputs: {list(outputs)}")
     return tracklets_fname, matches_fname

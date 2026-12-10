@@ -24,6 +24,7 @@ from wbfm.utils.projects.utils_project import safe_cd, update_project_config_pat
 from wbfm.utils.external.utils_yaml import edit_config, load_config
 from wbfm.utils.general.utils_hardcoded import default_raw_data_config
 from wbfm.utils.external.custom_errors import RawDataFormatError
+from wbfm.utils.projects.utils_snakemake_compatibility import check_running_snakefile_is_compatible
 
 
 @dataclass
@@ -106,7 +107,8 @@ class ConfigFileWithProjectContext:
                 self.logger.warning(f"Found Path object in config file (probably a bug), converting to string: {key}")
         self.logger.debug(f"Updated values: {self.config}")
         try:
-            edit_config(fname, self.config)
+            # The full config is written, so an empty file (e.g. from an earlier failed write) can be overwritten
+            edit_config(fname, self.config, allow_empty_file=True)
         except PermissionError as e:
             if raise_error_if_failed:
                 raise e
@@ -287,6 +289,12 @@ class ModularProjectConfig(ConfigFileWithProjectContext):
     """
 
     _preprocessing_class: RawFluorescenceData = None
+
+    def __post_init__(self):
+        super().__post_init__()
+        # A project's pipeline.smk creates this class while snakemake parses it; this crashes snakemake if that
+        # (project-local) snakefile is too old for this version of wbfm
+        check_running_snakefile_is_compatible(self.project_dir)
 
     def get_project_config_of_remote_project(self, step=None) -> Optional[str]:
         # Checks if any of the subfolder configs are absolute paths, and if so, returns the corresponding project path
@@ -1031,7 +1039,7 @@ def rename_variable_in_config(project_path: str, vars_to_rename: dict):
         else:
             # Note: this creates coupling with the naming convention...
             load_function_name = f'get_{file_key}_config'
-            loaded_cfg = getattr(cfg, load_function_name)
+            loaded_cfg = getattr(cfg, load_function_name)()
 
         for old_name0, new_name0 in vars_dict.items():
             _cfg_to_update = loaded_cfg.config
@@ -1069,7 +1077,7 @@ def update_variable_in_config(project_path: str, vars_to_update: dict):
         else:
             # Note: this creates coupling with the naming convention...
             load_function_name = f'get_{file_key}_config'
-            loaded_cfg = getattr(cfg, load_function_name)
+            loaded_cfg = getattr(cfg, load_function_name)()
 
         for key, val in vars_dict.items():
             _cfg_to_update = loaded_cfg.config

@@ -359,6 +359,46 @@ def test_hybrid_inherits_channel_count_from_acquisition(tmp_path, full_export, s
     assert ModularProjectConfig(str(sp.project_config_fname)).is_single_channel == single_channel
 
 
+@pytest.mark.parametrize('marker_mode', ['absent', 'rng_only', 'channel'])
+def test_paper_retry_channel_mode_with_nwb_video(tmp_path, full_export, monkeypatch, marker_mode):
+    from wbfm.pipeline import traces
+    from wbfm.tests.fixtures.synthetic_project import make_synthetic_project
+    from wbfm.utils.projects.project_config_classes import ModularProjectConfig
+    sp = make_synthetic_project(tmp_path, num_frames=T)
+    cfg = ModularProjectConfig(str(sp.project_config_fname))
+    del cfg.config['dataset_params']['single_channel']
+    cfg.update_self_on_disk()
+    prep = cfg.get_preprocessing_config()
+    prep.config.update(preprocessed_red_fname=None, preprocessed_green_fname=None)
+    prep.update_self_on_disk()
+    nc = cfg.get_nwb_config()
+    if marker_mode == 'channel':
+        # The saved effective mode also works when the acquisition is offline.
+        filename = tmp_path / 'offline.nwb'
+        filename.touch()
+    else:
+        filename = full_export(_FakeProjectData(single_channel=True), tmp_path)
+    nc.config['nwb_filename'] = str(filename)
+    nc.update_self_on_disk()
+    tc = cfg.get_traces_config()
+    for channel in ('red', 'green'):
+        relative = f'4-traces/{channel}_traces.h5'
+        pd.DataFrame({('local', 'intensity_image'): [123.] * T}).to_hdf(sp.project_dir / relative, key='df')
+        tc.config['traces'][channel] = relative
+    tc.update_self_on_disk()
+    if marker_mode != 'absent':
+        generator, keys, position, has_gaussian, gaussian = np.random.get_state()
+        mode = {'single_channel': True} if marker_mode == 'channel' else {}
+        np.savez(sp.project_dir / '4-traces/raw_traces_complete.npz', generator=generator, keys=keys,
+                 position=position, has_gaussian=has_gaussian, gaussian=gaussian, **mode)
+    def check(project):
+        assert project.is_single_channel
+        for table in (project.red_traces, project.green_traces):
+            assert (table['local', 'intensity_image'] == 123.).all()
+    monkeypatch.setattr(traces, 'calc_paper_traces_using_config', check)
+    traces.finish_step_4_paper_traces(cfg)
+
+
 def test_two_channel_images_with_only_signal_traces(tmp_path, full_export):
     fname = full_export(_FakeProjectData(single_channel=True), tmp_path)
     # This file has a dual acquisition, but only its signal was analyzed.

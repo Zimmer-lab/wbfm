@@ -1,7 +1,7 @@
 import os
 import zarr
 from wbfm.utils.projects.finished_project_data import ProjectData
-from wbfm.utils.external.utils_zarr import zip_raw_data_zarr
+from wbfm.utils.external.utils_zarr import zip_raw_data_zarr, get_unzipped_zarr_path
 import dask.array as da
 import argparse
 
@@ -69,17 +69,20 @@ def unpack_nwb_to_project_structure(project_dir):
         if not os.path.exists(seg_dir):
             raise FileNotFoundError(f"Expected segmentation directory at {seg_dir}")
         
-        seg_zarr_path = segment_cfg.resolve_relative_path_from_config("output_masks")
+        # Written as a zarr folder, then zipped (same format as the segmentation step produces)
+        seg_zarr_path = get_unzipped_zarr_path(segment_cfg.resolve_relative_path_from_config("output_masks"))
         os.makedirs(os.path.dirname(seg_zarr_path), exist_ok=True)
         # Save the raw segmentation as zarr, but check for dask
         if isinstance(project_data.raw_segmentation, da.Array):
             project_data.logger.info("Raw segmentation is a dask array; saving as zarr using dask's save functionality.")
             da.to_zarr(project_data.raw_segmentation, seg_zarr_path, overwrite=True)
         else:
-            zarr.save_array(seg_zarr_path, project_data.raw_segmentation, chunks=(1,)+project_data.segmentation.shape[1:])
+            zarr.save_array(seg_zarr_path, project_data.raw_segmentation,
+                            chunks=(1,)+project_data.raw_segmentation.shape[1:])
+        seg_zarr_zip_path = zip_raw_data_zarr(seg_zarr_path)
 
         # Update the config with the segmentation path
-        segment_cfg.config['segmentation_fname'] = str(seg_zarr_path)
+        segment_cfg.config['output_masks'] = str(segment_cfg.unresolve_absolute_path(seg_zarr_zip_path))
         segment_cfg.update_self_on_disk()
     else:
         project_data.logger.info("No raw segmentation data found in the NWB file.")

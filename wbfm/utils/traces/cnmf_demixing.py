@@ -24,7 +24,7 @@ overlap much (a voxel in two masks is a seed of both).
 
 The movie must already be in the frame of the masks (motion-corrected). For a reference-segmentation run,
 registered_run_volumes warps the run's volumes into its reference frame with the saved motion (masks:
-segment_XX/masks_ref_shared.npy). Voxels sampled outside the volume (NaN) are filled with their own temporal median,
+segment_XX/masks_ref_shared.npz). Voxels sampled outside the volume (NaN) are filled with their own temporal median,
 and frames where more than max_outside_fraction of a neuron's mask was outside are NaN in its traces.
 
 The fits run with numpy (float32) or, with device 'cuda' (or 'auto' and a GPU visible to torch), with torch: the same
@@ -432,7 +432,7 @@ def registered_run_volumes(run_dir: Union[str, Path], video, z_interp: Optional[
     the tile z field), as the reference was built. NaN where a pixel was sampled outside the volume (in z only with
     the run's flow_z_edge 'drop'). One volume at a
     time (serial). video: the preprocessed video (T, Z, Y, X) the run was made from. z_interp: as the run (default:
-    its run_params.json, else 'linear'). With the masks of the run (masks_ref_shared.npy) this is the input of
+    its run_params.json, else 'linear'). With the masks of the run (masks_ref_shared.npz) this is the input of
     cnmf_demix. start and end restrict the absolute volume indices to read.
     """
     import json

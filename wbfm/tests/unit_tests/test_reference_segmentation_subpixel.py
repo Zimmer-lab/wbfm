@@ -201,18 +201,15 @@ def test_step_4_with_subpixel_traces(tmp_path):
     """Steps 1 and 4 on a synthetic project, then the traces again with the traces config's reference_traces set:
     sub-pixel placement with fixed voxels gives traces close to the rounded ones, with constant voxel counts."""
     from pathlib import Path
-    from scipy import ndimage
     from wbfm.pipeline.traces import full_step_4_make_traces_from_config, extract_traces_using_config
+    from wbfm.tests.fixtures.reference_detector import install_synthetic_detector
     from wbfm.tests.fixtures.synthetic_project import make_synthetic_project
     from wbfm.utils.projects.finished_project_data import ProjectData
     from wbfm.utils.projects.project_config_classes import ModularProjectConfig
     from wbfm.utils.projects.utils_project import safe_cd
     from wbfm.utils.segmentation.util import utils_reference_segmentation as refseg
-    from wbfm.utils.segmentation.util import utils_model, utils_pipeline
     mp = pytest.MonkeyPatch()
-    mp.setattr(utils_pipeline, 'initialize_stardist_model', lambda *a, **k: None)
-    mp.setattr(utils_model, 'segment_with_stardist_3d', lambda vol, model: ndimage.label(vol > np.percentile(vol, 99.3))[0])
-    mp.setattr(utils_pipeline, 'perform_post_processing_3d', lambda masks, *a, **k: masks)
+    install_synthetic_detector(mp)
     try:
         sp = make_synthetic_project(tmp_path, single_channel=True, num_frames=30)
         cfg = ModularProjectConfig(str(sp.project_config_fname))
@@ -588,6 +585,7 @@ def edited_reference_project(tmp_path):
         else:
             ok[t_extra - ra, 0] = False  # a natural gap after neuron 1 changed owner
         _write_run(sd, ref, np.zeros((rb - ra, 4, 2)), ok=ok, start=ra)
+        propagate_shared_masks(sd, ref, ra, rb, 16, str(sd / 'masks_shared.zarr'), n_workers=1)
         names.append(f'segment_{k:02d}/masks_shared.zarr')
     np.savez(d / 'segments.npz', bounds=b, ranges=r, n_total=16, n_global=4, global_of_00=np.arange(5),
              global_of_01=np.arange(5), segment_masks=np.array(names), blend_traces=True)
@@ -626,6 +624,24 @@ def test_saved_traces_follow_time_varying_edits_and_retain_secondary_measurement
         assert red.loc[t, (n3, 'area')] == (0 if t >= 9 else (ref == 3).sum())
     assert red.loc[t_extra, (n4, 'intensity_image')] == pytest.approx(movie[t_extra][ref == 4].sum())
     assert red.loc[t_extra, (n4, 'label')] == 4
+
+
+def test_displayed_mask_mode_measures_stitched_voxels_through_overlap(edited_reference_project):
+    from wbfm.pipeline.traces import extract_traces_using_config
+    from wbfm.utils.projects.finished_project_data import ProjectData
+    sp, _, t = edited_reference_project
+    project = ProjectData.load_final_project_data(str(sp.project_config_fname), verbose=0)
+    cfg = project.project_config.get_traces_config()
+    cfg.config['reference_traces'] = dict(placement='rounded', voxels='per_volume', crossfade=False)
+    cfg.update_self_on_disk()
+    extract_traces_using_config(project)
+    sums = pd.read_hdf(sp.project_dir / '4-traces/red_traces.h5').xs('intensity_image', axis=1, level=1)
+    labels = np.asarray(project.segmentation[t])
+    image = np.asarray(project.red_data[t])
+    for name in sums:
+        assert sums.loc[t, name] == pytest.approx(image[labels == int(name.split('_')[-1])].sum())
+    qc = pd.read_csv(sp.project_dir / '4-traces/qc_blend.csv')
+    assert not qc.crossfade.any() and (qc.placement == 'rounded').all()
 
 
 def test_sparse_trace_inherits_curated_owner_across_stitched_gap(edited_reference_project):
@@ -803,6 +819,9 @@ def test_centroid_matching_uses_final_ids_with_gaps(edited_reference_project):
 
 @pytest.mark.parametrize('name_mode, expected', [('neuron', 'neuron_025'), ('tracklet', 'tracklet_0000025')])
 def test_hand_drawn_raw_mask_beyond_manifest_survives_blending(edited_reference_project, name_mode, expected):
+    import zarr
+    from wbfm.utils.projects.project_config_classes import ModularProjectConfig
+    from wbfm.utils.segmentation.util.utils_pipeline import zip_mask_folder_and_update_config
     from wbfm.pipeline.traces import (extract_traces_using_config, match_segmentation_and_tracks_using_config,
                                       reindex_segmentation_using_config)
     from wbfm.utils.projects.finished_project_data import ProjectData
@@ -810,10 +829,13 @@ def test_hand_drawn_raw_mask_beyond_manifest_survives_blending(edited_reference_
     sp, _, _ = edited_reference_project
     t, name = 3, 'neuron_025'
     with safe_cd(sp.project_dir):
+        # A legacy hand-edited store, migrated before step 4 opens the finished masks read-only.
+        cfg = ModularProjectConfig(str(sp.project_config_fname))
+        segment = cfg.get_segmentation_config()
+        mask_dir = segment.resolve_relative_path_from_config('output_masks')
+        zarr.open(mask_dir, mode='r+')[t, 0, :2, :3] = 1001
+        zip_mask_folder_and_update_config(segment, mask_dir)
         p = ProjectData.load_final_project_data(str(sp.project_config_fname), verbose=0)
-        vol = np.asarray(p.raw_segmentation[t])
-        vol[0, :2, :3] = 1001
-        p.raw_segmentation[t] = vol
         tracks = p.final_tracks.copy()
         for prop in tracks[sp.neuron_names[0]].columns:
             tracks[name, prop] = np.nan

@@ -9,6 +9,7 @@ from dask import compute, delayed
 import dask.array as da
 import numpy as np
 import scipy
+from scipy import ndimage as ndi
 # from hdmf_zarr import NWBZarrIO
 from matplotlib import pyplot as plt
 from pynwb import NWBFile, NWBHDF5IO, TimeSeries
@@ -30,6 +31,7 @@ from tqdm.auto import tqdm
 from wbfm.utils.external.utils_pandas import convert_binary_columns_to_one_hot, fill_missing_indices_with_nan
 
 import itertools
+from typing import Tuple
 from wbfm.utils.projects.finished_project_data import ProjectData
 from wbfm.utils.external.utils_neuron_names import int2name_neuron
 from wbfm.utils.projects.utils_project_status import check_all_needed_data_for_step
@@ -1161,6 +1163,72 @@ def _response_dataframe(series):
     return pd.DataFrame(values, columns=[int2name_neuron(int(i) + 1) for i in indices])
 
 
+_VOXEL_MASK_FEATURES = ['x', 'y', 'z', 'weight']
+
+
+def _voxel_mask_to_int_array(voxel_mask) -> np.ndarray:
+    """(N, 4) int array of (x, y, z, weight) per roi, cast field by field with astype(int)"""
+    voxel_mask = np.asarray(voxel_mask)
+    if voxel_mask.dtype.names is not None and len(voxel_mask.dtype.names) == 4:
+        return np.stack([voxel_mask[f].astype(int) for f in voxel_mask.dtype.names], axis=-1).reshape(-1, 4)
+    return np.array([v.astype(int) for row in voxel_mask for v in row]).reshape(-1, 4)
+
+
+def _voxel_masks_to_position_dataframe(voxel_masks: dict) -> Tuple[pd.DataFrame, dict]:
+    """
+    Build the position part of the trace dataframes from per-time-point voxel masks.
+
+    Parameters
+    ----------
+    voxel_masks: dict mapping 'Seg_tpoint_<t>' to the voxel_mask table of that time point (one row per roi)
+
+    Returns
+    -------
+    df_positions: rows are time points (sorted), columns are (neuron name, feature) with features
+        x, y, z, weight, label; zeros are replaced by nan
+    id_mapping: roi index -> neuron name
+    """
+    arrays = {int(name.split('_')[-1]): _voxel_mask_to_int_array(m) for name, m in voxel_masks.items()}
+    n_rois = {a.shape[0] for a in arrays.values()}
+    n = next(iter(n_rois)) if len(n_rois) == 1 else -1
+    if 0 < n < 1000:
+        # Same rois at every time point: build the wide dataframe in one step
+        times = sorted(arrays)
+        stacked = np.stack([arrays[t] for t in times])
+        labels = np.broadcast_to(np.arange(1, n + 1).reshape(1, n, 1), (len(times), n, 1))
+        values = np.concatenate([stacked, labels], axis=-1).reshape(len(times), n * 5)
+        id_mapping = {i: int2name_neuron(i + 1) for i in range(n)}
+        columns = pd.MultiIndex.from_product([list(id_mapping.values()), _VOXEL_MASK_FEATURES + ['label']])
+        df_positions = pd.DataFrame(values, index=pd.Index(times), columns=columns).replace(0, np.nan)
+        return df_positions, id_mapping
+    # Different numbers of rois per time point: pandas alignment fills the gaps
+    return _int_arrays_to_position_dataframe_general(arrays)
+
+
+def _int_arrays_to_position_dataframe_general(arrays: dict) -> Tuple[pd.DataFrame, dict]:
+    """Same as _voxel_masks_to_position_dataframe, for any number of rois per time point (slow: one frame each)"""
+    _all_dfs = {}
+    for t, arr in arrays.items():
+        df = pd.DataFrame()
+        df[_VOXEL_MASK_FEATURES] = arr
+        _all_dfs[t] = df
+    df_positions = pd.concat(_all_dfs, axis=1)
+    # Add labels
+    for n in df_positions.columns.get_level_values(0).unique():
+        df_positions.loc[:, (n, 'label')] = np.array(df_positions.index) + 1
+    id_mapping = {n: int2name_neuron(n + 1) for n in df_positions.index}
+    df_positions = df_positions.rename(index=id_mapping)
+    df_positions = df_positions.unstack().swaplevel(0, 2).unstack().T.replace(0, np.nan).copy()
+    return df_positions, id_mapping
+
+
+def read_nwb_dff_traces(nwbfile):
+    """Read the exported normalization independently of raw fluorescence and position tables."""
+    activity = nwbfile.processing.get('CalciumActivity')
+    series = _find_response_series(activity, 'Signal', ['DFoF']) if activity is not None else None
+    return _response_dataframe(series) if series is not None else None
+
+
 def convert_nwb_to_trace_dataframe(nwbfile):
     """
     Convert an NWB file to a dataframe of traces
@@ -1176,41 +1244,34 @@ def convert_nwb_to_trace_dataframe(nwbfile):
     # Rois are the same for both channels
     activity = nwbfile.processing['CalciumActivity']
     try:
-        rois = activity['CalciumSeriesSegmentationCoords'].plane_segmentations
+        rois = activity['CalciumSeriesSegmentationCoords']
     except KeyError:
         # Flavell style
         # This is just one time point, we need the full list... I think it doesn't exist
         # rois = np.array(activity['CalciumSeriesSegmentation'].plane_segmentations['Aligned_neuron_coordinates']['voxel_mask'])
         rois = None
 
+    df_positions = None
     all_dfs = {}
-    normalized = _find_response_series(activity, 'Signal', ['DFoF'])
+    normalized = read_nwb_dff_traces(nwbfile)
     if normalized is not None:
-        all_dfs['SignalDFoF'] = _response_dataframe(normalized)
+        all_dfs['SignalDFoF'] = normalized
     for channel in ['Signal', 'Reference']:
         series = _find_response_series(activity, channel, ['Fluorescence', 'RawFluor'])
         if series is None:
             continue
         fluorescence = _response_dataframe(series)
         if rois is not None:
-            _all_dfs = {}
-            for name, r in tqdm(rois.items()):
-                rois_list = r.voxel_mask.data[:]
-                # This loop keeps the ids
-                df = pd.DataFrame()
-                df[['x', 'y', 'z', 'weight']] = np.array([r.astype(int) for r_inner in rois_list for r in r_inner]).reshape(-1,
-                                                                                                                            4)
-                _all_dfs[int(name.split('_')[-1])] = df
-            df_traces = pd.concat(_all_dfs, axis=1)
-            # Add labels
-            for n in df_traces.columns.get_level_values(0).unique():
-                df_traces.loc[:, (n, 'label')] = np.array(df_traces.index) + 1
-            id_mapping = {n: int2name_neuron(n + 1) for n in df_traces.index}
-            df_traces = df_traces.rename(index=id_mapping)
-            df_traces = df_traces.unstack().swaplevel(0, 2).unstack().T.replace(0, np.nan).copy()
-
-            # Add traces (column name is from opencv)
-            df_traces = df_traces.loc[:, df_traces.columns.get_level_values(0).isin(fluorescence.columns)]
+            if df_positions is None:
+                # Positions are the same for both channels; read them once
+                read_io = getattr(nwbfile, 'read_io', None)
+                if getattr(read_io, 'skipped_per_timepoint_tables', None):
+                    from wbfm.utils.nwb.utils_nwb_read import read_plane_segmentation_voxel_masks
+                    voxel_masks = read_plane_segmentation_voxel_masks(rois, read_io)
+                else:
+                    voxel_masks = {name: ps.voxel_mask.data[:] for name, ps in rois.plane_segmentations.items()}
+                df_positions, _ = _voxel_masks_to_position_dataframe(voxel_masks)
+            df_traces = df_positions.loc[:, df_positions.columns.get_level_values(0).isin(fluorescence.columns)]
         else:
             labels = [int(name.split('_')[-1]) for name in fluorescence.columns]
             df_traces = pd.DataFrame(np.broadcast_to(labels, fluorescence.shape), index=fluorescence.index,
@@ -1914,6 +1975,7 @@ def segment_from_centroids_using_watershed(centroids, video, compactness=0.5, dt
         video = video[..., 0]  # Just take the red channel
     T, X, Y, Z = video.shape
 
+    from dask.distributed import get_client  # needs a running dask client (the converters create one)
     client = get_client()
     video_future = client.scatter(video, broadcast=True)
     
@@ -1925,7 +1987,9 @@ def segment_from_centroids_using_watershed(centroids, video, compactness=0.5, dt
 @delayed
 def _iter_segment_video(video, frame_centroids, t, noise_threshold, dtype, compactness):
     """Segment a single timepoint using watershed"""
-    video_frame = video[t]
+    # A copy: the dim-centroid fix below raises voxels of this frame, and `video` is the array that is also written
+    # as the image data (in eager mode the raised voxels ended up in the exported video)
+    video_frame = np.array(video[t], copy=True)
     X, Y, Z = video_frame.shape
     
     # Create markers as a full-size volume from centroids
