@@ -208,7 +208,7 @@ def nwb_using_project_data(project_data: ProjectData, include_image_data=True, o
 
     # Unpack traces and locations
     print("Calculating traces...")
-    single_channel = project_data.project_config.is_single_channel
+    single_channel = project_data.is_single_channel
     # Which paper-trace mode fills each exported channel. The 'ratio' entry is the dF/F-like trace saved as
     # SignalDFoF; the other keys are the background-subtracted channel traces.
     # Single channel: red and green are the same data, so the channel is exported once, as the Signal (no Reference),

@@ -5,6 +5,7 @@ Everything is built in memory (a few neurons, a handful of tiny volumes) and wri
 The ProjectData attributes used by nwb_using_project_data are provided by a small stand-in object, following the
 single-channel convention: red and green are the same data and two-channel trace modes raise ValueError.
 """
+from pathlib import Path
 from types import SimpleNamespace
 
 import dask.array as da
@@ -68,6 +69,7 @@ class _FakeProjectData:
 
     def __init__(self, single_channel: bool, seed=0):
         rng = np.random.default_rng(seed)
+        self.is_single_channel = single_channel
         self.shortened_name = 'synthetic_single' if single_channel else 'synthetic_two'
         self.raw_data_dir = 'not_a_parseable_name'
         self.project_config = SimpleNamespace(
@@ -430,44 +432,94 @@ def test_hybrid_inherits_channel_count_from_acquisition(tmp_path, full_export, s
     assert ModularProjectConfig(str(sp.project_config_fname)).is_single_channel == single_channel
 
 
-@pytest.mark.parametrize('marker_mode', ['absent', 'rng_only', 'channel'])
-def test_paper_retry_channel_mode_with_nwb_video(tmp_path, full_export, monkeypatch, marker_mode):
+@pytest.mark.parametrize('marker_mode,stores,override', [
+    ('absent', (), False), ('rng_only', (), False), ('saved', (), False),
+    ('absent', ('red', 'green'), True), ('absent', ('red',), False),
+    ('step4', ('red', 'green'), False), ('absent', ('red', 'green'), False), ('step4', ('green',), False),
+], ids=['nwb-only', 'rng-only', 'saved-mode-offline', 'explicit-single', 'red-store',
+        'step4-offline', 'legacy-unpacked', 'green-store-step4'])
+def test_paper_retry_channel_mode_with_nwb_video(tmp_path, full_export, monkeypatch, marker_mode, stores, override):
+    import zarr
     from wbfm.pipeline import traces
     from wbfm.tests.fixtures.synthetic_project import make_synthetic_project
+    from wbfm.utils.external.utils_zarr import zip_raw_data_zarr
     from wbfm.utils.projects.project_config_classes import ModularProjectConfig
-    sp = make_synthetic_project(tmp_path, num_frames=T)
+
+    sp = make_synthetic_project(tmp_path, single_channel=True, num_frames=24, shape_xy=(24, 24))
     cfg = ModularProjectConfig(str(sp.project_config_fname))
-    del cfg.config['dataset_params']['single_channel']
+    marker = sp.project_dir / '4-traces/raw_traces_complete.npz'
+    if marker_mode != 'step4':
+        traces.full_step_4_make_traces_from_config(cfg, allow_only_global_tracker=True, make_paper_traces=False)
+        if marker_mode == 'rng_only':
+            with np.load(marker) as state:
+                rng = {k: state[k] for k in state.files if k != 'single_channel'}
+            np.savez(marker, **rng)
+        elif marker_mode != 'saved':
+            marker.unlink()
+
+    if override or stores:
+        # The unpacker used to leave the template's false flag in place.
+        cfg.config['dataset_params']['single_channel'] = override
+    else:
+        del cfg.config['dataset_params']['single_channel']
     cfg.update_self_on_disk()
     prep = cfg.get_preprocessing_config()
     prep.config.update(preprocessed_red_fname=None, preprocessed_green_fname=None)
+    signal = np.asarray(zarr.open(str(sp.project_dir / 'dat/data.zarr'), mode='r'))
+    for color in stores:
+        path = sp.project_dir / 'dat' / f'preprocessed_{color}.zarr'
+        zarr.save(str(path), signal)
+        prep.config[f'preprocessed_{color}_fname'] = str(zip_raw_data_zarr(path).relative_to(sp.project_dir))
     prep.update_self_on_disk()
+    project = _FakeProjectData(single_channel=not override)
+    project.red_data = project.green_data
+    filename = full_export(project, tmp_path)
     nc = cfg.get_nwb_config()
-    if marker_mode == 'channel':
-        # The saved effective mode also works when the acquisition is offline.
-        filename = tmp_path / 'offline.nwb'
-        filename.touch()
-    else:
-        filename = full_export(_FakeProjectData(single_channel=True), tmp_path)
     nc.config['nwb_filename'] = str(filename)
     nc.update_self_on_disk()
-    tc = cfg.get_traces_config()
-    for channel in ('red', 'green'):
-        relative = f'4-traces/{channel}_traces.h5'
-        pd.DataFrame({('local', 'intensity_image'): [123.] * T}).to_hdf(sp.project_dir / relative, key='df')
-        tc.config['traces'][channel] = relative
-    tc.update_self_on_disk()
-    if marker_mode != 'absent':
-        generator, keys, position, has_gaussian, gaussian = np.random.get_state()
-        mode = {'single_channel': True} if marker_mode == 'channel' else {}
-        np.savez(sp.project_dir / '4-traces/raw_traces_complete.npz', generator=generator, keys=keys,
-                 position=position, has_gaussian=has_gaussian, gaussian=gaussian, **mode)
-    def check(project):
-        assert project.is_single_channel
-        for table in (project.red_traces, project.green_traces):
-            assert (table['local', 'intensity_image'] == 123.).all()
-    monkeypatch.setattr(traces, 'calc_paper_traces_using_config', check)
-    traces.finish_step_4_paper_traces(cfg)
+    if marker_mode == 'step4':
+        monkeypatch.setattr(traces, 'make_default_summary_plots_using_config', lambda _: None)
+        traces.full_step_4_make_traces_from_config(ModularProjectConfig(str(sp.project_config_fname)),
+                                                   allow_only_global_tracker=True, allow_hybrid_loading=True)
+        assert np.ptp(pd.read_hdf(sp.project_dir / '4-traces/paper_traces.h5').iloc[:, 0]) > 0.1
+    if marker_mode in ('step4', 'saved'):
+        # The retry and the next reader must both work from the mode recorded at extraction.
+        Path(filename).unlink()
+    traces.finish_step_4_paper_traces(ModularProjectConfig(str(sp.project_config_fname)))
+    paper = pd.read_hdf(sp.project_dir / '4-traces/paper_traces.h5')
+    assert np.ptp(paper.iloc[:, 0]) > 0.1
+    if marker_mode == 'saved':
+        # The cache and marker remain readable after the raw tables have been archived.
+        for color in ('red', 'green'):
+            (sp.project_dir / '4-traces' / f'{color}_traces.h5').unlink()
+    reopened = ProjectData.load_final_project_data(str(sp.project_config_fname))
+    pd.testing.assert_frame_equal(reopened.calc_paper_traces('df_over_f_50'), paper)
+    with pytest.raises(ValueError, match='single-channel'):
+        reopened.calc_paper_traces('dr_over_r_50')
+    if marker_mode == 'absent' and len(stores) == 2 and not override:
+        # The batch rebuild and NWB export are also consumers of the local paper cache.
+        from wbfm.scripts.hardcoded_protocols.trace_exporting.create_paper_traces import load_project_and_create_traces
+        rebuilt = load_project_and_create_traces(str(sp.project_config_fname), keep_old_traces=False)
+        pd.testing.assert_frame_equal(rebuilt['result']['paper_traces'], paper)
+        exported = full_export(reopened, tmp_path, include_image_data=False)
+        with h5py.File(exported, 'r') as f:
+            dff = f['processing/CalciumActivity/SignalDFoF/SignalCalciumImResponseSeries/data']
+            np.testing.assert_allclose(dff[:], paper)
+
+
+@pytest.mark.parametrize('optical_list,single_channel', [(True, False), (False, False), (False, True)])
+def test_paper_retry_reads_traces_only_nwb_metadata(tmp_path, full_export, monkeypatch, optical_list, single_channel):
+    from pynwb import NWBHDF5IO
+    from wbfm.utils.projects.finished_project_data import _nwb_paper_channel_count
+    fname = full_export(_FakeProjectData(single_channel=single_channel), tmp_path, include_image_data=False)
+    with h5py.File(fname, 'r+') as f:
+        activity = f['processing/CalciumActivity']
+        if optical_list:
+            del activity['ReferenceFluorescence']  # A two-channel list takes precedence over signal-only traces.
+        else:
+            del activity['order_optical_channels']
+    monkeypatch.setattr(NWBHDF5IO, 'read', lambda *_: pytest.fail('constructed the entire NWBFile'))
+    assert _nwb_paper_channel_count(fname) == (1 if single_channel else 2)
 
 
 def test_two_channel_images_with_only_signal_traces(tmp_path, full_export):

@@ -775,11 +775,16 @@ def test_offset_is_applied_once_in_loaded_integration_traces(edited_reference_pr
 def test_missing_green_in_dual_channel_cannot_write_duplicate_traces(edited_reference_project):
     from wbfm.pipeline.traces import extract_traces_using_config
     from wbfm.utils.projects.finished_project_data import ProjectData
+    from wbfm.utils.projects.project_config_classes import ModularProjectConfig
     from wbfm.utils.projects.utils_project import safe_cd
     sp, _, _ = edited_reference_project
     with safe_cd(sp.project_dir):
+        # Two-channel on disk (the loaded project resolves its channel mode once), but no green video
+        cfg = ModularProjectConfig(str(sp.project_config_fname))
+        cfg.config['dataset_params']['single_channel'] = False
+        cfg.update_self_on_disk()
         p = ProjectData.load_final_project_data(str(sp.project_config_fname), verbose=0)
-        p.project_config.config['dataset_params']['single_channel'] = False
+        assert not p.is_single_channel
         p.green_data = None
         with pytest.raises(FileNotFoundError, match='green'):
             extract_traces_using_config(p)

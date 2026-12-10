@@ -81,6 +81,8 @@ def cache_to_disk_class(cache_filename_method: str,
                 try:
                     func_save_to_disk(cache_filename, output)
                 except (PermissionError, AttributeError, TypeError, HDF5ExtError):
+                    if getattr(self, 'raise_on_cache_write_error', False):
+                        raise
                     logging.warning(f'Could not save cache file {cache_filename} to disk. '
                                     f'Permission denied. Continuing without saving.')
                 return output
