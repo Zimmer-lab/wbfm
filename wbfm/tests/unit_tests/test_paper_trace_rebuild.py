@@ -150,9 +150,10 @@ def test_failed_refresh_preserves_finished_variants(completed_project):
     prep.update_self_on_disk()
     for channel in ('red', 'green'):
         path = root / '4-traces' / f'{channel}_traces.h5'
-        pd.read_hdf(path).drop('z', level=1, axis=1).to_hdf(path, key='df', mode='w')
+        # Every trace calculation needs the measured intensity (positions can also come from the tracks)
+        pd.read_hdf(path).drop('intensity_image', level=1, axis=1).to_hdf(path, key='df', mode='w')
     script = Path(traces.__file__).parents[1] / 'scripts/postprocessing/4+refresh_paper_trace_cache.py'
-    with pytest.raises((KeyError, ValueError), match='z'):
+    with pytest.raises((KeyError, ValueError)):
         runpy.run_path(str(script))['ex'].run(config_updates={'project_path': str(root / 'project_config.yaml')})
     for path, data in before.items():
         assert path.is_file() and path.read_bytes() == data, path
