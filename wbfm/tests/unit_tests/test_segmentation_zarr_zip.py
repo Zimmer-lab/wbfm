@@ -249,6 +249,19 @@ def test_postprocessed_masks_do_not_reuse_segmentation_folder_name(tmp_path):
     assert not os.path.exists(new_name)
 
 
+def test_postprocessing_skips_folder_and_zip_suffixes(tmp_path):
+    from wbfm.utils.segmentation.util.utils_postprocessing import _get_new_masks_folder_name
+
+    (tmp_path / 'masks.zarr.zip').touch()
+    (tmp_path / 'masks-1.zarr.zip').touch()
+    (tmp_path / 'masks-2.zarr').mkdir()
+    for source in ('masks.zarr.zip', 'masks-1.zarr.zip', 'masks-2.zarr'):
+        assert _get_new_masks_folder_name(str(tmp_path / source)) == str(tmp_path / 'masks-3.zarr')
+    # A dangling (e.g. unreadable for this user) archive link also reserves its suffix
+    (tmp_path / 'masks-3.zarr.zip').symlink_to(tmp_path / 'missing' / 'masks.zarr.zip')
+    assert _get_new_masks_folder_name(str(tmp_path / 'masks.zarr.zip')) == str(tmp_path / 'masks-4.zarr')
+
+
 def test_zip_with_missing_keys_keeps_original(tmp_path, monkeypatch):
     """If the zip does not contain everything, the original folder must not be deleted"""
     folder = tmp_path / 'masks.zarr'
@@ -682,6 +695,34 @@ def test_migration_script_keeps_snakemake_from_rerunning_later_steps(tmp_path):
     assert os.stat(mask_zip).st_mtime == 1e9
 
 
+@pytest.mark.parametrize('spelling', ['relative', 'absolute', 'colon', 'dotdot', 'missing-dotdot', 'trailing-dot',
+                                      'trailing-backslash'])
+def test_migration_skips_relative_masks_symlink(tmp_path, spelling):
+    seg, folder, expected, _ = _make_old_project_with_snakemake_records(tmp_path)
+    parent = folder.parent / 'run-12:30' if spelling == 'colon' else folder.parent
+    parent.mkdir(exist_ok=True)
+    link = parent / 'linked.zarr'
+    link.symlink_to(os.path.relpath(folder, parent), target_is_directory=True)
+    if spelling == 'dotdot':
+        # 'current/..' is followed by the filesystem (to the link's parent), not collapsed by the guard
+        (tmp_path / 'current').symlink_to(parent, target_is_directory=True)
+    configured = {'relative': '1-segmentation/linked.zarr/', 'absolute': str(link) + '/',
+                  'colon': '1-segmentation/run-12:30/linked.zarr', 'dotdot': 'current/../1-segmentation/linked.zarr',
+                  'missing-dotdot': 'removed/../1-segmentation/linked.zarr',
+                  'trailing-dot': '1-segmentation/linked.zarr/.', 'trailing-backslash': '1-segmentation/linked.zarr/\\'}
+    seg.config['output_masks'] = configured[spelling]
+    seg.update_self_on_disk()
+
+    status = _load_zip_script().zip_raw_segmentation_of_project(tmp_path / 'project_config.yaml')
+    assert status.startswith('skipped, PROBLEM'), status
+    assert ('symlink' if spelling in ('relative', 'absolute', 'colon', 'trailing-backslash') else "'.' or '..'") in status
+    assert folder.is_dir()
+    assert not Path(get_zipped_zarr_path(folder)).exists()
+    assert _load_yaml(seg.absolute_self_path)['output_masks'] == seg.config['output_masks']
+    np.testing.assert_array_equal(zarr.open(str(link), mode='r')[:], expected)
+    assert not Path(get_zipped_zarr_path(folder)).exists()
+
+
 def test_migration_script_finishes_after_crash(tmp_path, monkeypatch):
     import json
     import shutil
@@ -935,3 +976,37 @@ def test_snakemake_records_behind_dangling_link_are_not_treated_as_missing(tmp_p
     os.replace(tmp_path / 'other_project_snakemake', tmp_path / 'other' / 'snakemake')
     with pytest.raises(IOError, match='Could not list'):
         segmentation_records_need_zip_conversion(str(tmp_path / 'other'))
+
+
+def test_migration_accepts_leading_backslash_relative_path(tmp_path):
+    """dev resolves '\\1-segmentation\\masks.zarr' inside the project on Linux; the symlink guard must agree"""
+    seg, folder, _, _ = _make_old_project_with_snakemake_records(tmp_path)
+    seg.config['output_masks'] = '\\' + str(folder.relative_to(tmp_path)).replace('/', '\\')
+    seg.update_self_on_disk()
+    status = _load_zip_script().zip_raw_segmentation_of_project(tmp_path / 'project_config.yaml', dryrun=True)
+    assert 'PROBLEM' not in status, status
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='a backslash is a filename character only on Linux/macOS')
+def test_migration_skips_symlink_named_with_trailing_backslash(tmp_path):
+    seg, folder, _, _ = _make_old_project_with_snakemake_records(tmp_path)
+    link = folder.parent / 'linked.zarr\\'
+    link.symlink_to(folder.name, target_is_directory=True)
+    seg.config['output_masks'] = '1-segmentation/linked.zarr\\'
+    seg.update_self_on_disk()
+    status = _load_zip_script().zip_raw_segmentation_of_project(tmp_path / 'project_config.yaml')
+    assert status.startswith('skipped, PROBLEM') and 'symlink' in status, status
+    assert folder.is_dir() and not Path(get_zipped_zarr_path(folder)).exists()
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='a backslash is a filename character only on Linux/macOS')
+def test_migration_skips_symlink_below_folder_with_backslash(tmp_path):
+    seg, folder, _, _ = _make_old_project_with_snakemake_records(tmp_path)
+    parent = tmp_path / 'run\\01'
+    parent.mkdir()
+    (parent / 'linked.zarr').symlink_to(folder, target_is_directory=True)
+    seg.config['output_masks'] = 'run\\01/linked.zarr'
+    seg.update_self_on_disk()
+    status = _load_zip_script().zip_raw_segmentation_of_project(tmp_path / 'project_config.yaml')
+    assert status.startswith('skipped, PROBLEM') and 'symlink' in status, status
+    assert folder.is_dir() and not Path(get_zipped_zarr_path(folder)).exists()
