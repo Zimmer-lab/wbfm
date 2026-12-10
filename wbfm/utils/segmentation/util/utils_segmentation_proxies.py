@@ -360,6 +360,10 @@ def proxy_inputs_from_project(project_path, masks='reindexed', start=0, end=None
     if channel is None:
         on_green = cfg.config.get('dataset_params', {}).get('segment_and_track_on_green_channel', False)
         channel = 'green' if on_green else 'red'
+        segment_params = cfg.get_segmentation_config().config.get('segmentation_params') or {}
+        if segment_params.get('sum_red_and_green_channels', False):
+            logging.warning("This project segments on the sum of red and green; scoring only the red channel. "
+                            "Pass channel='green' to score the green channel")
     video_fname = cfg.get_preprocessing_class(do_background_subtraction=False).get_path_to_preprocessed_data(
         red_not_green=(channel == 'red'))
     video_fname = str(Path(cfg.project_dir) / video_fname) if not Path(video_fname).is_absolute() else video_fname

@@ -409,3 +409,18 @@ def test_reference_channel_config_and_cache(tmp_path):
         with pytest.raises(ValueError, match='input video'):
             segments.check_cached_run(tmp_path, changed)
         segments.write_run_provenance(tmp_path, changed)
+
+
+def test_summed_reader_does_not_wrap_uint16(tmp_path):
+    import numpy as np
+    import zarr
+    from wbfm.utils.external.utils_zarr import SummedZarrVideos, zarr_reader_folder_or_zipstore
+    paths = {}
+    for color, value in [('red', 40000), ('green', 30000)]:
+        paths[color] = str(tmp_path / f'{color}.zarr')
+        z = zarr.open(paths[color], mode='w', shape=(2, 2, 3, 3), chunks=(1, 2, 3, 3), dtype='uint16')
+        z[:] = value
+    summed = zarr_reader_folder_or_zipstore(SummedZarrVideos(**paths))
+    volume = summed[0]
+    assert summed.dtype == np.uint32 and volume.dtype == np.uint32
+    assert int(volume.max()) == 70000

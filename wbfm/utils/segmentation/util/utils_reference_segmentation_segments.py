@@ -45,6 +45,7 @@ of every mask), tracks_stitched.h5 (the final tracks).
 The "Why" notes cite experiment scripts as flow_tests/...: these are in the git history under
 experiments/immobilized_segmentation/ (commit ea3edca3, removed again in the next commit).
 """
+import os
 import logging
 import time
 from pathlib import Path
@@ -1021,7 +1022,15 @@ def check_cached_run(seg_dir, prov: dict):
         if k in params and k not in prov['params'] and (same is None or params[k] == same):
             del params[k]
     old['params'] = params
-    diff = {k: (old.get(k), prov[k]) for k in ('video', 'start', 'end', 'params') if old.get(k) != prov[k]}
+    def _same(key):
+        a, b = old.get(key), prov[key]
+        if key == 'video':
+            # Equivalent spellings of a path (e.g. a trailing slash) are the same input; the fingerprint is checked above
+            norm = lambda v: ({k: norm(x) for k, x in v.items()} if isinstance(v, dict)
+                              else os.path.normpath(v) if isinstance(v, str) else v)
+            a, b = norm(a), norm(b)
+        return a == b
+    diff = {k: (old.get(k), prov[k]) for k in ('video', 'start', 'end', 'params') if not _same(k)}
     if diff:
         if 'params' in diff:
             o, n = diff['params']

@@ -127,11 +127,13 @@ class _SummedZarrArray:
         if self.red.shape != self.green.shape:
             raise ValueError(f"Preprocessed red and green channel shapes differ: {self.red.shape} and {self.green.shape}")
         self.shape = self.red.shape
-        self.dtype = np.result_type(self.red.dtype, self.green.dtype)
+        dtype = np.result_type(self.red.dtype, self.green.dtype)
+        # Widen small integers so that bright voxels do not wrap around (uint16 + uint16 can exceed 65535)
+        self.dtype = np.promote_types(dtype, np.uint32 if dtype.kind == 'u' else np.int32) \
+            if dtype.kind in 'ui' and dtype.itemsize <= 2 else dtype
 
     def __getitem__(self, index):
-        # Match the lazy elementwise addition used by segment_video_using_config_3d.
-        return np.add(self.red[index], self.green[index])
+        return np.add(self.red[index], self.green[index], dtype=self.dtype)
 
 
 def zarr_reader_folder_or_zipstore(fname: ZarrVideoSource, depth: int = 0):
