@@ -207,6 +207,7 @@ def segment_with_stardist_3d(volume: np.array, model: stardist.models.StarDist3D
     img = normalize(volume, 1, 99.8, axis=axis_norm)
 
     # run the prediction
-    labels, details = model.predict_instances(img, show_tile_progress=False, **instance_kwargs)
+    instance_kwargs.setdefault('show_tile_progress', False)
+    labels, details = model.predict_instances(img, **instance_kwargs)
 
     return labels

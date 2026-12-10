@@ -440,6 +440,8 @@ def registered_run_volumes(run_dir: Union[str, Path], video, z_interp: Optional[
     run_dir = Path(run_dir)
     with np.load(run_dir / 'motion.npz') as mo, np.load(run_dir / 'flow.npz') as fl:
         run_start, run_end, step = int(mo['start']), int(mo['end']), int(fl['step'])
+        legacy_motion = mo.get('motion_convention_version', 0) < 1
+        n_t = None if legacy_motion else run_end - run_start
         slabs = [tuple(int(v) for v in s) for s in fl['slabs']] or None
         flows = fl['slab_flows'] if slabs else fl['window_flows']
         starts, window = fl['window_starts'], int(fl['window'])
@@ -460,10 +462,10 @@ def registered_run_volumes(run_dir: Union[str, Path], video, z_interp: Optional[
         nz, ny, nx = vol.shape
         if grid is None:
             grid = F._grid((ny, nx))
-        f = F.volume_flow(flows, starts, window, i, run_end - run_start).astype(np.float32)
+        f = F.volume_flow(flows, starts, window, i, n_t).astype(np.float32)
         f = np.stack([np.stack([F.upsample_grid(c, step, (ny, nx)) for c in s]) for s in f.reshape(-1, 2, *f.shape[-2:])])
         f = F.plane_fields(f, slabs, nz) if slabs else f[0]
         f = f + offsets[i].astype(np.float32)[..., None, None]
         zf = F.dense_z_field(z_shifts[i], centers, (ny, nx))
-        w, valid = F.warp_volume(vol, f, zf, grid, z_interp=z_interp, z_edge=z_edge)
+        w, valid = F.warp_volume(vol, f, zf, grid, z_interp=z_interp, z_edge=z_edge, legacy_nearest=legacy_motion)
         yield np.where(valid, w, np.nan)

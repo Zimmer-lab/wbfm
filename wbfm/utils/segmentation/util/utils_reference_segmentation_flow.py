@@ -29,13 +29,14 @@ The "Why" notes cite experiment scripts as flow_tests/...: these are in the git 
 experiments/immobilized_segmentation/ (commit ea3edca3, removed again in the next commit).
 """
 import logging
+from functools import lru_cache
 from typing import Optional, Tuple
 
 import numpy as np
 from scipy import ndimage
 
 from wbfm.utils.external.utils_zarr import ZarrVideoSource, zarr_reader_folder_or_zipstore
-from wbfm.utils.segmentation.util.utils_reference_segmentation import window_centers
+from wbfm.utils.segmentation.util.utils_reference_segmentation import frame_neighbourhood, window_centers
 
 # Farneback parameters (cv2.calcOpticalFlowFarneback: pyr_scale, levels, winsize, iterations, poly_n, poly_sigma),
 # chosen on emccd worm1 / worm12 (2026-12-04): larger windows were worse in the deforming head
@@ -321,9 +322,9 @@ def flow_volume_quality(mips: np.ndarray, window_flows: np.ndarray, window_start
     (the volume with its interpolated field, the window mean with the window field), and the residual shift between
     the two (phase correlation): a twitch (fast motion in a single volume) shows up as low quality or a large
     residual. mips: jump-corrected (as for chained_window_flows).
-    With per-volume fields (window 1, e.g. flow_adaptive_step) the window mean would be the volume itself (quality 1
-    everywhere: the twitch gate was off, 2026-12-05); the volume is compared with the mean of the `neighbourhood`
-    volumes around it instead (each warped with its own field, the volume included, as in a window of that size).
+    With a single volume in the window (including a short last window), the window mean would be the volume itself.
+    Compare it with the mean of the `neighbourhood` volumes around it, each warped with its own field
+    (the volume included, as in a window of that size).
     Returns quality (n_t, n_tiles), residual (n_t, n_tiles, 2), NaN for inactive tiles.
     """
     from wbfm.utils.segmentation.util.utils_reference_segmentation import dog2d, _ncc, _residual_shift
@@ -342,21 +343,16 @@ def flow_volume_quality(mips: np.ndarray, window_flows: np.ndarray, window_start
             resid[t, j] = r if np.max(np.abs(r)) <= max_residual else 0
             quality[t, j] = _ncc(ref, cur, np.ones(ref.shape, dtype=bool))
 
-    if window == 1 and neighbourhood > 1:
-        h = neighbourhood // 2
-        cache = {}
-        for t in range(n_t):
-            lo, hi = max(0, t - h), min(n_t, t + h + 1)
-            if hi - lo < neighbourhood:   # at the run edges: a full neighbourhood on one side
-                lo, hi = (0, min(n_t, neighbourhood)) if lo == 0 else (max(0, n_t - neighbourhood), n_t)
-            for s in [s for s in cache if s < lo]:
-                del cache[s]
-            for s in range(lo, hi):
-                if s not in cache:
-                    cache[s] = dog2d(warp2d(mips[s], volume_flow(window_flows, window_starts, 1, s, n_t), grid=g))
-            compare(t, np.mean([cache[s] for s in range(lo, hi)], axis=0), cache[t])
-        return quality, resid
+    @lru_cache(maxsize=2 * (int(neighbourhood) // 2) + 1)
+    def registered(t):
+        f = volume_flow(window_flows, window_starts, window, t, n_t)
+        return dog2d(warp2d(mips[t], f, grid=g))
+
     for k, a in enumerate(window_starts):
+        if min(window, n_t - a) == 1 and neighbourhood > 1:
+            near = frame_neighbourhood(a, n_t, neighbourhood)
+            compare(a, np.mean([registered(s) for s in near], axis=0), registered(a))
+            continue
         wm = dog2d(warp2d(mips[a:a + window].astype(np.float32).mean(0), window_flows[k], grid=g))
         for t in range(a, min(a + window, n_t)):
             compare(t, wm, dog2d(warp2d(mips[t], volume_flow(window_flows, window_starts, window, t, n_t), grid=g)))
@@ -589,7 +585,7 @@ FLOW_Z_EDGES = ('clamp', 'drop')
 
 
 def warp_volume(vol: np.ndarray, flow_yx: np.ndarray, z_field: Optional[np.ndarray] = None, grid=None,
-                z_interp: str = 'linear', z_edge: str = 'clamp'):
+                z_interp: str = 'linear', z_edge: str = 'clamp', legacy_nearest: bool = False):
     """Sample vol(z + dz(r), r + F_z(r)) (linear in xy; in z linear or, with z_interp 'nearest', the nearest plane),
     with the xy field F indexed by the reference (output) plane z, as in mask placement; flow_yx: one field (2, y, x)
     for all planes or one per plane (nz, 2, y, x). Returns the warped image and the in-bounds mask of its source
@@ -616,10 +612,12 @@ def warp_volume(vol: np.ndarray, flow_yx: np.ndarray, z_field: Optional[np.ndarr
         return warped, valid
     valid = np.broadcast_to(valid, vol.shape).copy()
     warped = np.empty(vol.shape, np.float32)
-    if z_interp == 'nearest':
+    if z_interp == 'nearest' and not legacy_nearest:
         z_field = np.rint(z_field)  # round the displacement as in mask placement, independent of plane parity
     for z in range(nz):
         source_z = z + z_field
+        if z_interp == 'nearest' and legacy_nearest:
+            source_z = np.rint(source_z)  # unversioned references rounded the absolute source plane
         if z_edge == 'drop':
             valid[z] &= (source_z >= 0) & (source_z <= nz - 1)
         coords = [np.clip(source_z, 0, nz - 1), sy[z] if per_plane else sy, sx[z] if per_plane else sx]
