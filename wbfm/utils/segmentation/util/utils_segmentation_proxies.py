@@ -41,20 +41,28 @@ from scipy import ndimage
 from scipy.spatial import cKDTree
 from skimage.feature import peak_local_max
 
-from wbfm.utils.external.utils_zarr import zarr_reader_folder_or_zipstore
+from wbfm.utils.external.utils_zarr import SummedZarrVideos, ZarrVideoSource, zarr_reader_folder_or_zipstore
 
 MAX_LABEL = 4096
 
 
 def _volume_count(path):
-    video = zarr_reader_folder_or_zipstore(path)
-    with video.store:
-        return video.shape[0]
+    def shape(fname):
+        video = zarr_reader_folder_or_zipstore(fname)
+        with video.store:
+            return video.shape
+
+    if isinstance(path, SummedZarrVideos):
+        red, green = shape(path.red), shape(path.green)
+        if red != green:
+            raise ValueError(f"Preprocessed red and green channel shapes differ: {red} and {green}")
+        return red[0]
+    return shape(path)[0]
 
 
 @dataclass
 class ProxyInputs:
-    video_fname: str
+    video_fname: ZarrVideoSource
     masks: Union[str, np.ndarray]  # zarr path of a label video, or one static (z, y, x) label volume
     start: int
     end: Optional[int]

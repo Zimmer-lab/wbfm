@@ -599,3 +599,13 @@ def test_unsearchable_paper_cache_refuses_raw_publication(tmp_path):
         assert green.read_bytes() == before
     finally:
         cache.chmod(0o700)
+
+
+def test_empty_barlow_ensemble_rejected_only_when_enabled(inputs):
+    seg, project = inputs
+    params = seg.config['reference_segmentation_params']
+    params.update(segment_link_reid=['superglue'], segment_link_reid_barlow_networks=[])
+    ref.preflight_reference_segmentation(seg, project)
+    params['segment_link_reid'].append('barlow')
+    with pytest.raises(ValueError, match='segment_link_reid_barlow_networks'):
+        ref.preflight_reference_segmentation(seg, project)

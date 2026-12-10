@@ -72,3 +72,44 @@ def test_proxy_report_without_label_pairs(tmp_path, n_labels):
         assert neurons.loc[1, 'presence'] == 1 and neurons.loc[1, 'mean_size_vox'] == 1
         assert neurons.loc[1, 'iou_halves'] == 1 and neurons.loc[1, 'voxel_corr'] == pytest.approx(1)
         assert neurons.loc[1, 'n_neighbours_corr_gt_0.9'] == 0
+
+
+def test_proxy_range_from_legacy_project_config(tmp_path):
+    from wbfm.tests.fixtures.synthetic_project import make_synthetic_project
+    from wbfm.utils.projects.project_config_classes import ModularProjectConfig
+    sp = make_synthetic_project(tmp_path, num_frames=12)
+    cfg = ModularProjectConfig(str(sp.project_config_fname))
+    cfg.config['deprecated_dataset_params'].update(start_volume=3, num_frames=4)
+    cfg.update_self_on_disk()
+    traces = cfg.get_traces_config()
+    traces.config['reindexed_masks'] = '4-traces/reindexed_masks.zarr.zip'
+    traces.update_self_on_disk()
+    with zarr.ZipStore(traces.resolve_relative_path_from_config('reindexed_masks'), mode='w') as store:
+        zarr.save_array(store, sp.masks)
+    # The scorer reads the range exactly as preprocessing did: the legacy key only replaces an explicit null
+    # (a missing key has always meant volume 0 for every pipeline step)
+    for current, expected in [('missing', 0), (None, 3), (0, 0), (1, 1)]:
+        if current != 'missing':
+            cfg.config['dataset_params']['start_volume'] = current
+            cfg.update_self_on_disk()
+        inp = proxy_inputs_from_project(sp.project_dir)
+        assert (inp.start, inp.end) == (expected, expected + 4)
+
+
+def test_proxy_scores_summed_video(tmp_path):
+    from wbfm.utils.external.utils_zarr import SummedZarrVideos
+    movie = np.random.default_rng(42).integers(50, 100, size=(40, 2, 8, 8), dtype=np.uint16)
+    red, green = str(tmp_path / 'red.zarr'), str(tmp_path / 'green.zarr.zip')
+    zarr.save(red, movie)
+    with zarr.ZipStore(green, mode='w') as store:
+        zarr.save_array(store, movie + 12)
+    masks = np.zeros(movie.shape[1:], np.uint16)
+    masks[:, 3:5, 3:5] = 4
+    inp = ProxyInputs(SummedZarrVideos(red, green), masks, 0, None, n_workers=1, baseline_window=8)
+    summary, neurons, images = compute_segmentation_proxies(inp)
+    assert summary.n_volumes == 40 and neurons.index.tolist() == [4]
+    np.testing.assert_allclose(images['mean'], (2 * movie + 12).mean(0))
+    with zarr.ZipStore(green, mode='w') as store:
+        zarr.save_array(store, movie[:-1])
+    with pytest.raises(ValueError, match='shape'):
+        ProxyInputs(SummedZarrVideos(red, green), masks, 0, 10)

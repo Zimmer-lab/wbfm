@@ -504,6 +504,13 @@ def single_volume_sharpness(video_fname: ZarrVideoSource, ref: np.ndarray, t_anc
                 floor_p10=float(np.median([stat(h, 10) for h in held])) if held else np.nan, single_block=block)
 
 
+def _manifest_run_masks(root):
+    with np.load(root / 'segments.npz') as s:
+        if 'segment_masks' in s:
+            return [root / str(name) for name in s['segment_masks']]
+        return [root / f'segment_{k:02d}' / 'masks_shared.zarr' for k in range(len(s['bounds']))]
+
+
 def save_maxproj_diagnostic(refseg_dir, title: str = '') -> Optional[pd.DataFrame]:
     """
     Figure and table of the max-projection check (maxproj_check) of a reference segmentation: one row per run
@@ -514,12 +521,14 @@ def save_maxproj_diagnostic(refseg_dir, title: str = '') -> Optional[pd.DataFram
     import matplotlib
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
-    refseg_dir = Path(refseg_dir)
-    manifest = refseg_dir / 'segments.npz'
-    if manifest.exists():
-        with np.load(manifest) as s:
-            files = [refseg_dir / f'segment_{k:02d}' / 'maxproj.npz' for k in range(len(s['bounds']))]
-        files = [f for f in files if f.exists()]
+    refseg_dir = Path(refseg_dir).resolve()
+    # A direct call on one segment uses its position in the same manifest as the project report.
+    manifest_root = refseg_dir if (refseg_dir / 'segments.npz').exists() else refseg_dir.parent
+    numbers = {}
+    if (manifest_root / 'segments.npz').exists():
+        numbers = {mask.parent: k for k, mask in enumerate(_manifest_run_masks(manifest_root), 1)}
+    if manifest_root == refseg_dir:
+        files = [d / 'maxproj.npz' for d in numbers if (d / 'maxproj.npz').is_file()]
     elif (refseg_dir / 'motion.npz').exists():
         files = list(refseg_dir.glob('maxproj.npz'))
     else:
@@ -532,7 +541,12 @@ def save_maxproj_diagnostic(refseg_dir, title: str = '') -> Optional[pd.DataFram
     out.mkdir(exist_ok=True)
     runs = [dict(np.load(f)) for f in files]
     # Keep the QC run number even when an earlier segment has no max-projection check.
-    run_numbers = [1 if f.parent == refseg_dir else int(f.parent.name.split('_')[-1]) + 1 for f in files]
+    def run_number(folder):
+        if folder in numbers:
+            return numbers[folder]
+        prefix, _, index = folder.name.rpartition('_')
+        return int(index) + 1 if prefix == 'segment' and index.isdigit() else 1
+    run_numbers = [run_number(f.parent) for f in files]
     rows = [dict(run=number, start=int(r['start']), end=int(r['end']), n_blocks=int(np.isfinite(r['ratio']).sum()),
                  corrected_med=float(r['corrected_med']), corrected_p10=float(r['corrected_p10']),
                  raw_med=float(r['raw_med']), raw_p10=float(r['raw_p10']),
@@ -589,6 +603,7 @@ def save_maxproj_diagnostic(refseg_dir, title: str = '') -> Optional[pd.DataFram
 def save_reference_diagnostics_of_project(project_dir, **kwargs) -> pd.DataFrame:
     """save_reference_diagnostics with the paths of a project whose step 1 was the reference segmentation."""
     from wbfm.utils.projects.project_config_classes import ModularProjectConfig
+    from wbfm.utils.segmentation.util.utils_reference_segmentation_segments import recorded_video_paths
     cfg = ModularProjectConfig(str(Path(project_dir) / 'project_config.yaml'))
     seg = cfg.get_segmentation_config()
     masks = seg.resolve_relative_path(seg.config['output_masks'], prepend_subfolder=False)
@@ -607,7 +622,7 @@ def save_reference_diagnostics_of_project(project_dir, **kwargs) -> pd.DataFrame
             opts['out_dir'] = Path(opts['out_dir']) / run_dir.name
         signature = run_dir / 'run_params.json'
         if signature.exists():
-            video = json.loads(signature.read_text())['video']
+            video = recorded_video_paths(run_dir, json.loads(signature.read_text()))
             if isinstance(video, list):
                 video = SummedZarrVideos(*video)
         elif project_owns_path(project_dir, run_dir):
@@ -619,11 +634,9 @@ def save_reference_diagnostics_of_project(project_dir, **kwargs) -> pd.DataFrame
 
     manifest = root / 'segments.npz'
     if manifest.exists():
-        with np.load(manifest) as s:
-            run_masks = [root / str(m) for m in s['segment_masks']]
         tables = []
-        for k, run_mask in enumerate(run_masks):
+        for k, run_mask in enumerate(_manifest_run_masks(root)):
             table = diagnose(run_mask.parent, run_mask)
-            tables.append(table.assign(run=k))
+            tables.append(table.assign(run=k + 1, segment_index=k))
         return pd.concat(tables, ignore_index=True)
-    return diagnose(root, masks)
+    return diagnose(root, masks).assign(run=1)

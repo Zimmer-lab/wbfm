@@ -156,3 +156,52 @@ def test_segments_with_reid_check(tmp_path, fake_stardist):
     # segment_frames: reference + 5 volumes, rows = mask labels
     fr = segment_frames(tmp_path / 'agree' / 'segment_00', zarr.open(video, mode='r'))
     assert len(fr) == 6 and all(p.shape == (n0, 3) for _, p in fr) and fr[0][0].shape == vols.shape[1:]
+
+
+@pytest.mark.parametrize('channel', ['summed', 'green', 'red'])
+def test_project_superglue_encodes_selected_signal(tmp_path, monkeypatch, fake_stardist, channel):
+    from concurrent.futures import ThreadPoolExecutor
+    from functools import partial
+    from types import SimpleNamespace
+    import zarr
+    from wbfm.tests.fixtures.synthetic_project import make_synthetic_project
+    from wbfm.utils.neuron_matching.class_reference_frame import ReferenceFrame
+    from wbfm.utils.projects.project_config_classes import ModularProjectConfig
+    from wbfm.utils.segmentation.util import utils_reference_segmentation as ref
+    from wbfm.utils.segmentation.util import utils_reference_segmentation_reid as reid
+
+    sp = make_synthetic_project(tmp_path, num_frames=12, shape_xy=(48, 48))
+    cfg = ModularProjectConfig(str(sp.project_config_fname))
+    seg, prep = cfg.get_segmentation_config(), cfg.get_preprocessing_config()
+    seg.config.update(segmentation_type='reference_propagation',
+                      reference_segmentation_params=dict(segment_volumes=6, segment_overlap=4, segment_parallel_runs=1,
+                                                         n_workers=1, track_z=False, flow_slabs=0, min_tile_quality=-1,
+                                                         segment_link_reid=['superglue'], write_identity_tracks=False))
+    cfg.config['dataset_params']['segment_and_track_on_green_channel'] = channel == 'green'
+    seg.config['segmentation_params']['sum_red_and_green_channels'] = channel == 'summed'
+    prep.config.update(alpha_red={'green': 5080, 'summed': 0.0236, 'red': 1.0}[channel], alpha_green=200)
+    volume = zarr.open(str(sp.project_dir / 'dat' / 'green.zarr'), mode='r')[0].astype(np.float32)
+    movie = np.stack([volume / volume.max()] * 12)
+    movie[6:] *= 0.5
+    for color, scale in [('red', 0.75 if channel == 'summed' else 1), ('green', 1)]:
+        zarr.save(str(sp.project_dir / 'dat' / f'{color}.zarr'), scale * movie)
+
+    peaks, levels = set(), set()
+
+    def compute(image, keypoints):
+        assert image.dtype == np.uint8
+        peaks.add(int(image.max()))
+        levels.add(np.unique(image).size)
+        return keypoints, np.ones((len(keypoints), 4), dtype=np.float32)
+
+    model = SimpleNamespace(eval=lambda: None, superglue=SimpleNamespace(match_and_output_list=lambda _: []))
+    monkeypatch.setattr(ReferenceFrame, 'get_default_base_2d_encoder', lambda _: SimpleNamespace(compute=compute))
+    monkeypatch.setattr(reid, 'superglue_votes', partial(reid.superglue_votes, model=model))
+    monkeypatch.setattr(ref, 'process_pool', lambda *args, **kw: ThreadPoolExecutor(1))
+    ref.segment_video_using_reference(prep, seg, cfg, cpu_limit=1)
+    # A two-fold difference in the original frames must survive the shared 8-bit conversion.
+    peak = max(peaks)
+    assert max(levels) > 16
+    assert peak >= 150 and any(abs(2 * p - peak) <= 2 for p in peaks)
+    if channel == 'green':
+        assert peak == pytest.approx(200, abs=1)

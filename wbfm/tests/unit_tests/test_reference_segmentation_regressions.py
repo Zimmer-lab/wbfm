@@ -164,7 +164,8 @@ def test_project_diagnostics_use_manifest_runs_and_registration_channel(tmp_path
         return pd.DataFrame({'epoch': [0]})
     monkeypatch.setattr(diag, 'save_reference_diagnostics', check)
     result = diag.save_reference_diagnostics_of_project(tmp_path)
-    assert result['run'].tolist() == [0, 1]
+    assert result['run'].tolist() == [1, 2]
+    assert result['segment_index'].tolist() == [0, 1]
 
 
 def test_empty_tracklets_and_metadata_keep_the_timeline():

@@ -62,7 +62,7 @@ def segment_frames(seg_dir, video, n_volumes: int = 5, step: int = 2) -> List[Tu
     return frames
 
 
-def superglue_votes(frames_a, frames_b, model=None, alpha: float = 0.0236, z_depth: int = 3,
+def superglue_votes(frames_a, frames_b, model=None, alpha: Optional[float] = None, z_depth: int = 3,
                     source_dtype=None) -> Dict[tuple, int]:
     """(i, j) -> number of frame pairs (frames_a[n], frames_b[n]) in which SuperGlue matches mask row i of A with
     row j of B. alpha: preprocessing gain for the VGG features. source_dtype: recording dtype before segment_frames
@@ -80,18 +80,24 @@ def superglue_votes(frames_a, frames_b, model=None, alpha: float = 0.0236, z_dep
     model.eval()
     unp = SuperGlueUnpackerWithTemplate(project_data=None)
 
-    # segment_frames supplies float32 even for camera counts. Use one scale for both runs.
-    normalized = (source_dtype is None or np.dtype(source_dtype).kind == 'f') and all(
-        vol.dtype.kind == 'f' and vol.max() <= 1 and vol.min() >= 0
-        for frames in (frames_a, frames_b) for vol, _ in frames)
+    # segment_frames also promotes integer camera counts to floats. Only rescale floating-point sources here.
+    volumes = [vol for frames in (frames_a, frames_b) for vol, _ in frames]
+    float_source = (np.dtype(source_dtype).kind == 'f' if source_dtype is not None
+                    else all(vol.dtype.kind == 'f' for vol in volumes))
+    gain = float(alpha or 0.0236)
+    if float_source:
+        peak = max((float(vol.max()) for vol in volumes), default=0.)
+        if peak > 0:
+            # Keep a calibrated gain within the byte range. An absent or one-bit gain uses the shared peak.
+            peak_gain = 255. / peak
+            gain = peak_gain if alpha is None or peak * gain < 2 else min(gain, peak_gain)
 
     def frame(vol, locs):
-        if normalized:
-            # A sub-unit camera-count gain would quantize the entire normalized range to zero.
-            raw = np.clip(vol * (alpha if alpha >= 1 else 255), 0, 255).astype(np.uint8)
+        if float_source:
+            raw = np.clip(vol * gain, 0, 255).astype(np.uint8)
         else:
             raw = np.clip(vol, 0, 65535).astype(np.uint16)
-        f = ReferenceFrame(frame_ind=0, vol_shape=vol.shape, z_depth=z_depth, alpha_red=alpha, _raw_data=raw)
+        f = ReferenceFrame(frame_ind=0, vol_shape=vol.shape, z_depth=z_depth, alpha_red=gain, _raw_data=raw)
         f.neuron_locs = np.asarray(locs, dtype=float)
         f.copy_neurons_to_keypoints_locs()
         f.encode_neurons_using_2d_network()
@@ -243,7 +249,7 @@ def reid_links_between_segments(seg_dir_a, seg_dir_b, video, iou_links, methods:
     for m in methods:
         if m not in matchers:
             if m == 'superglue':
-                matchers[m] = lambda x, y: superglue_votes(x, y, alpha=kwargs.get('alpha', 0.0236),
+                matchers[m] = lambda x, y: superglue_votes(x, y, alpha=kwargs.get('alpha'),
                                                            source_dtype=getattr(video, 'dtype', None))
             elif m == 'barlow':
                 matchers[m] = lambda x, y: barlow_votes(x, y, networks=networks,
