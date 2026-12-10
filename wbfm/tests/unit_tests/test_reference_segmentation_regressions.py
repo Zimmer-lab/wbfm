@@ -304,6 +304,27 @@ def test_shallow_fields_keep_observable_xy_motion(tmp_path, monkeypatch, nz):
     assert (shifts['shifts_z'] == 0).all()
 
 
+@pytest.mark.parametrize('adaptive_step', [None, 2.0])
+def test_middle_anchor_recovers_active_tile_after_dim_opening(tmp_path, monkeypatch, adaptive_step):
+    import zarr
+    from wbfm.tests.fixtures.reference_detector import install_synthetic_detector
+    install_synthetic_detector(monkeypatch)
+    vol = np.zeros((1, 64, 64), np.float32)
+    for y, x in [(20, 20), (20, 40), (40, 20), (40, 40)]:
+        vol[0, y, x] = 4000
+    vol = ndimage.gaussian_filter(vol, (0, 1, 1))
+    movie = np.zeros((120,) + vol.shape, np.float32)
+    movie[20:] = vol
+    video, out = str(tmp_path / 'video.zarr'), tmp_path / 'run'
+    zarr.save(video, movie)
+    R.run_reference_segmentation(video, 0, len(movie), out, motion_model='flow', anchor='middle',
+                                 flow_slabs=0, flow_adaptive_step=adaptive_step, masks_out_fname=False, n_workers=1)
+    with np.load(out / 'motion.npz') as motion:
+        assert motion['active'].tolist() == [True]
+    with np.load(out / 'mask_shifts.npz') as shifts:
+        assert len(shifts['labels']) == 4 and shifts['ok'][60].all()
+
+
 def test_dense_cropped_somata_yield_a_nonempty_reference(tmp_path, monkeypatch):
     import zarr
     from wbfm.utils.segmentation.util import utils_model, utils_pipeline

@@ -418,6 +418,50 @@ def test_direct_step1_rerun_reuses_runs_and_replaces_only_verified_masks(tmp_pat
     assert list(pd.read_csv(refdir / 'qc_runs.csv').cached) == [True, True]
 
 
+def test_direct_step1_rerun_preserves_directory_masks_until_verified(tmp_path, monkeypatch):
+    from pathlib import Path
+    from zipfile import ZipFile
+    import zarr
+    from wbfm.tests.fixtures.synthetic_project import make_synthetic_project
+    from wbfm.utils.projects.project_config_classes import ModularProjectConfig
+    from wbfm.utils.segmentation.util.utils_reference_segmentation import _reference_mask_output
+
+    sp = make_synthetic_project(tmp_path, single_channel=True, num_frames=3)
+    cfg = ModularProjectConfig(str(sp.project_config_fname))
+    seg = cfg.get_segmentation_config()
+    original = Path(seg.resolve_relative_path_from_config('output_masks'))
+    folder = original.with_name('masks-1.zarr')
+    original.rename(folder)
+    seg.config['output_masks'] = seg.unresolve_absolute_path(str(folder))
+    seg.update_self_on_disk()
+    archive = folder.with_suffix('.zarr.zip')
+
+    def selected():
+        return Path(cfg.get_segmentation_config().resolve_relative_path_from_config('output_masks'))
+
+    with pytest.raises(OSError, match='interrupted stitch'):
+        with _reference_mask_output(seg, archive) as destination:
+            zarr.open(destination, mode='w', shape=sp.masks.shape, dtype=sp.masks.dtype)
+            raise OSError('interrupted stitch')
+    assert selected() == folder
+    np.testing.assert_array_equal(zarr.open(str(folder), mode='r')[:], sp.masks)
+
+    replacement = sp.masks + 1
+    with monkeypatch.context() as failed:
+        failed.setattr(ZipFile, 'testzip', lambda store: '.zarray')
+        with pytest.raises(IOError, match='CRC check'):
+            with _reference_mask_output(seg, archive) as destination:
+                zarr.save(destination, replacement)
+    assert selected() == folder and not archive.exists()
+    np.testing.assert_array_equal(zarr.open(str(folder), mode='r')[:], sp.masks)
+
+    with _reference_mask_output(seg, archive) as destination:
+        zarr.save(destination, replacement)
+    assert selected() == archive and not folder.exists()
+    with zarr.ZipStore(str(archive), mode='r') as store:
+        np.testing.assert_array_equal(zarr.open(store, mode='r')[:], replacement)
+
+
 def test_segments_through_steps_1_and_4(tmp_path, fake_stardist, monkeypatch):
     """The real step-1 entry point with segment_volumes set, then step 4 and loading like the GUI."""
     from pathlib import Path
@@ -1008,6 +1052,40 @@ def test_link_across_gaps(tmp_path):
     assert link_across_gaps(args[0], bounds, ranges, *args[1:], max_runs=2) == [] and args[2][2][5] == 6
     args = setup('two', extra=(14, 16))
     assert link_across_gaps(args[0], bounds, ranges, *args[1:], max_runs=2) == []
+
+
+def test_gap_linked_detections_keep_constant_crossfaded_fluorescence(tmp_path):
+    import pandas as pd
+    import zarr
+    from wbfm.utils.segmentation.util import utils_reference_segmentation_segments as segments
+
+    movie = np.full((20, 4, 32, 32), 100, np.uint16)
+    movie[:, 1:3, 13:20, 13:20] += 1
+    video = str(tmp_path / 'video.zarr')
+    zarr.save(video, movie)
+    out = tmp_path / 'runs'
+    params = dict(motion_model='flow', anchor='middle')
+    for k, (_, _, start, end) in enumerate(segment_bounds(0, 20, 10, 10)):
+        d = _flow_run(out / f'segment_{k:02d}', start, end, lambda w: (0, 0), labels=[1], centroids=[[16, 16]])
+        # Concentric 18- and 98-voxel detections have IoU below 0.3.
+        radius = (1, 3)[k]
+        mask = np.zeros(movie.shape[1:], np.uint16)
+        span = slice(16 - radius, 17 + radius)
+        mask[1:3, span, span] = 1
+        np.save(d / 'masks_ref.npy', mask)
+        pd.DataFrame(index=range(20)).to_hdf(d / 'tracks.h5', key='df')
+        segments.write_run_provenance(d, segments.run_provenance(video, start, end, params))
+
+    _, tracks = run_reference_segmentation_in_segments(video, 0, 20, out, segment_volumes=10, overlap=10,
+                                                       carry_runs=2, n_workers=1, **params)
+    with np.load(out / 'segments.npz') as manifest:
+        assert not len(manifest['links_01']) and manifest['gap_links'].tolist() == [1]
+        assert not any(key.startswith('carried_') for key in manifest)
+    df = tracks.rename(columns={'volume': 'area'}, level=1)
+    red, _ = segments.blend_segment_traces(out, df, None, movie, None, n_workers=1, **segments.DEFAULT_REFERENCE_TRACES)
+    np.testing.assert_allclose(red[('neuron_001', 'intensity_image')], 18)
+    for k in range(2):
+        assert np.count_nonzero(load_reference_labels(out / f'segment_{k:02d}' / 'masks_ref_shared')) == 18
 
 
 def test_carry_through_the_segment_runner(tmp_path, fake_stardist):

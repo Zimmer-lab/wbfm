@@ -52,7 +52,7 @@ In `1-segmentation/segment_config.yaml`, `segmentation_type: reference_propagati
 | `segment_volumes` / `segment_overlap` | **150 / 150**. Start a run every 150 core volumes and extend it into the next core by up to 150. A short tail joins the previous core. Shorten both for excessive drift within a run or to reduce peak memory. Keep enough overlap for at least three sampled volumes per link. |
 | `segment_parallel_runs` | **auto** (also YAML `null`). Compute uncached first passes concurrently. A positive integer sets the maximum simultaneous runs. Set **1** for sequential execution. Changing this option reuses successful run caches. |
 | `max_number_of_objects` | **220** brightest detections per reference, ranked by mean intensity. Inspect dim objects when the cap is hit. If they are real neurons in dense dual-label data, try **400**. A high recording-wide identity count can also come from broken links. |
-| `segment_carry_runs` | **0**. Try **2** to bridge intermittent detections. Check the recovered identities. If masks are actually carried, step 4 automatically uses rounded per-volume measurements with crossfading. |
+| `segment_carry_runs` | **0**. Try **2** to bridge intermittent detections. Detections joined across a gap share one mask shape before any masks are carried. Check the recovered identities. If masks are actually carried, step 4 automatically uses rounded per-volume measurements with crossfading. |
 | `segment_shared_centre` / `segment_shared_centre_tol` | **chain_tight / 0.75**. Chain placement from the previous run while the shared centroid stays within 0.75 z planes of the local detection. Otherwise recenter on the local mask. Inspect axial jumps at run switches. Changing the centre can reuse first-pass motion and detections. |
 
 ## Launch and monitor
@@ -132,7 +132,9 @@ python wbfm/scripts/4-make_final_traces.py with project_path="$cfg"
 
 Copying a newer `pipeline.smk` into a finished project changes Snakemake’s code fingerprints. On the first run after copying, pass `--rerun-triggers mtime params software-env` or expect finished rules to rerun.
 
-After a timeout, confirm the previous job has stopped. If a finished mask ZIP already exists, rerun step 1 directly. To recover from a backup, restore the mask ZIP, metadata, `reference_segmentation/` directory and automatic tracking products from the same completed run. Snakemake 7.32 removes declared outputs before a scheduled rule starts. The direct script keeps the existing ZIP until its replacement passes verification. It reuses first-pass runs with matching signatures. For a cache-settings mismatch, archive the affected run directory named in the error before retrying.
+After a timeout, confirm the previous job has stopped. If a finished mask store already exists, rerun step 1 directly. To recover from a backup, restore the mask store, metadata, `reference_segmentation/` directory and automatic tracking products from the same completed run. Snakemake 7.32 removes declared outputs before a scheduled rule starts. The direct script keeps the existing ZIP or Zarr directory readable until the replacement ZIP passes verification. It reuses first-pass runs with matching signatures. For a cache-settings mismatch, archive the affected run directory named in the error before retrying.
+
+Middle-anchored runs select active tiles from both the first 20 volumes and the anchor window. If an older cached run missed neurons after a dim opening, move its `reference_segmentation/segment_XX/` directory aside before rerunning steps 1 and 4 so that step 1 recomputes its reference.
 
 ```bash
 python "$repo/wbfm/scripts/1-segment_video.py" with project_path="$cfg"

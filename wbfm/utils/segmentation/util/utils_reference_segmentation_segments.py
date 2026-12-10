@@ -1284,15 +1284,20 @@ def run_reference_segmentation_in_segments(video_fname: ZarrVideoSource, start: 
         t = int(ranges[k][0])
         t = t if t < bounds[k - 1][3] else t - 1
         switch.append((rounded_shifts_at(seg_dirs[k - 1], t), rounded_shifts_at(seg_dirs[k], t)))
-    new_refs, shapes, (n_chained, n_own) = shared_mask_shapes(
-        refs, labels_of, global_of, switch_shifts=switch, return_shapes=True,
-        contact_gap=bool(kwargs.get('contact_gap', False)), max_dev=tuple(int(v) for v in shared_max_dev),
-        cut_overlaps_all_segments=shared_cut_overlaps, centre=shared_centre, centre_tol=float(shared_centre_tol))
-    logging.info(f"Shared mask shapes (centre {shared_centre!r}"
-                 f"{f', tolerance {shared_centre_tol} planes' if shared_centre == 'chain_tight' else ''}): "
-                 f"{n_chained} masks placed continuously at the switches, {n_own} on their own mask")
-    n_changed = sum(int((a != b).sum()) for a, b in zip(refs, new_refs))
-    logging.info(f"Shared mask shapes: {n_changed} of {sum(r.size for r in refs)} reference voxels changed")
+
+    def place_shared_shapes():
+        new_refs, shapes, (n_chained, n_own) = shared_mask_shapes(
+            refs, labels_of, global_of, switch_shifts=switch, return_shapes=True,
+            contact_gap=bool(kwargs.get('contact_gap', False)), max_dev=tuple(int(v) for v in shared_max_dev),
+            cut_overlaps_all_segments=shared_cut_overlaps, centre=shared_centre, centre_tol=float(shared_centre_tol))
+        logging.info(f"Shared mask shapes (centre {shared_centre!r}"
+                     f"{f', tolerance {shared_centre_tol} planes' if shared_centre == 'chain_tight' else ''}): "
+                     f"{n_chained} masks placed continuously at the switches, {n_own} on their own mask")
+        n_changed = sum(int((a != b).sum()) for a, b in zip(refs, new_refs))
+        logging.info(f"Shared mask shapes: {n_changed} of {sum(r.size for r in refs)} reference voxels changed")
+        return new_refs, shapes
+
+    new_refs, shapes = place_shared_shapes()
     extras = [None] * len(seg_dirs)
     if carry_runs and len(seg_dirs) > 1:
         ck = dict(carry_kwargs or {})
@@ -1308,6 +1313,10 @@ def run_reference_segmentation_in_segments(video_fname: ZarrVideoSource, start: 
             n_global = len(used)
             carry_info['gap_links'] = np.array(sorted(int(renum[keep]) for keep, _ in joined), dtype=np.int64)
             logging.info(f"Linked across runs that lack the neuron: {len(joined)} identities joined")
+            if joined:
+                # The flow matched the provisional shapes. Choose one shape per final identity before carrying.
+                del new_refs, shapes
+                new_refs, shapes = place_shared_shapes()
         rescue_prob = ck.pop('rescue_prob', None)
         if rescue_prob:
             model_name = kwargs.get('stardist_model_name', 'students_and_lukas_3d_zarr')

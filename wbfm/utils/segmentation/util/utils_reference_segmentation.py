@@ -1186,9 +1186,9 @@ def run_reference_segmentation(video_fname: ZarrVideoSource, start: int, end: in
     from skimage.measure import regionprops
     if motion_model not in ('tiles', 'flow'):
         raise ValueError(f"motion_model must be 'tiles' or 'flow', not {motion_model}")
-    from wbfm.utils.segmentation.util.utils_reference_segmentation_flow import FLOW_Z_EDGES
-    if flow_z_edge not in FLOW_Z_EDGES:
-        raise ValueError(f"flow_z_edge must be one of {FLOW_Z_EDGES}, not {flow_z_edge!r}")
+    from wbfm.utils.segmentation.util import utils_reference_segmentation_flow as F
+    if flow_z_edge not in F.FLOW_Z_EDGES:
+        raise ValueError(f"flow_z_edge must be one of {F.FLOW_Z_EDGES}, not {flow_z_edge!r}")
     if anchor not in ('start', 'middle'):
         raise ValueError(f"anchor must be 'start' or 'middle', not {anchor}")
     if anchor != 'start' and motion_model != 'flow':
@@ -1216,13 +1216,19 @@ def run_reference_segmentation(video_fname: ZarrVideoSource, start: int, end: in
         mips, blocks = compute_mips(video_fname, start, end, n_workers=n_workers), None
     grid = TileGrid((nz,) + mips.shape[1:], size=tile_size, stride=tile_stride)
     active = active_tiles_2d(mips[:20].astype(np.float32).mean(0), grid, intensity_unit=intensity_unit)
+    if anchor == 'middle' and not active.all():
+        # A dim opening can hide tiles that are bright in the flow's reference frame.
+        width = 1 if flow_adaptive_step else window
+        starts = range(0, n_t, width)
+        first = starts[F.anchor_window(len(starts), anchor)]
+        anchor_mip = mips[first:first + width].mean(0, dtype=np.float32)
+        active |= active_tiles_2d(anchor_mip, grid, intensity_unit=intensity_unit)
     logging.info(f"{len(grid.tiles)} tiles, {active.sum()} active")
     # Global jumps (stage / sample moves) are removed per volume before the window-based tracking; ws and the mask
     # window shifts below are in that jump-corrected frame, the per-volume shifts include the offsets again
     timer.start("motion estimation")
     z_window = window
     if motion_model == 'flow':
-        from wbfm.utils.segmentation.util import utils_reference_segmentation_flow as F
         flow_threads = min(8, n_workers)
         ws, wq, starts, vs, vq, vr, offsets, mips_c, wflows, nodes = F.estimate_flow_motion(
             mips, grid, active, window=window, anchor=anchor, chain=flow_chain, refine=flow_refine,
@@ -1843,13 +1849,15 @@ def check_reference_run_cache(segment_cfg, project_cfg):
 
 @contextmanager
 def _reference_mask_output(segment_cfg, mask_zip):
-    """Keep an existing ZIP readable while restitching from the persistent run cache."""
+    """Keep the previous masks readable while restitching from the persistent run cache."""
     from wbfm.utils.external.utils_zarr import get_unzipped_zarr_path, zip_raw_data_zarr
     from wbfm.utils.projects.utils_snakemake_compatibility import raise_if_project_snakefile_is_outdated
     from wbfm.utils.segmentation.util.utils_pipeline import (
-        _prepare_unzipped_mask_folder, update_output_masks_in_config, zip_mask_folder_and_update_config,
+        _prepare_unzipped_mask_folder, _select_zipped_masks_and_remove_folder,
+        update_output_masks_in_config, zip_mask_folder_and_update_config,
     )
-    if not mask_zip.exists():
+    previous_dir = Path(get_unzipped_zarr_path(mask_zip))
+    if not mask_zip.exists() and not previous_dir.is_dir():
         mask_dir = _prepare_unzipped_mask_folder(segment_cfg, str(mask_zip), None)
         yield mask_dir
         zip_mask_folder_and_update_config(segment_cfg, mask_dir)
@@ -1857,12 +1865,16 @@ def _reference_mask_output(segment_cfg, mask_zip):
 
     raise_if_project_snakefile_is_outdated(segment_cfg.project_dir)
     with TemporaryDirectory(dir=mask_zip.parent, prefix='.reference-masks-') as staging:
-        mask_dir = Path(staging) / Path(get_unzipped_zarr_path(mask_zip)).name
+        mask_dir = Path(staging) / previous_dir.name
         yield str(mask_dir)
         # zip_raw_data_zarr verifies the store keys and ZIP CRCs before returning.
         verified = zip_raw_data_zarr(mask_dir)
-        update_output_masks_in_config(segment_cfg, str(mask_zip))
-        verified.replace(mask_zip)
+        if mask_zip.exists():
+            update_output_masks_in_config(segment_cfg, str(mask_zip))
+            verified.replace(mask_zip)
+        else:
+            verified.replace(mask_zip)
+            _select_zipped_masks_and_remove_folder(segment_cfg, str(previous_dir), str(mask_zip))
 
 
 def segment_video_using_reference(preprocessing_cfg, segment_cfg, project_cfg, continue_from_frame=None,
