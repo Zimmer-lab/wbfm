@@ -31,7 +31,7 @@ from tqdm.auto import tqdm
 from wbfm.utils.external.utils_pandas import convert_binary_columns_to_one_hot, fill_missing_indices_with_nan
 
 import itertools
-from typing import Tuple
+from wbfm.utils.nwb.utils_nwb_read import iter_plane_segmentation_tables
 from wbfm.utils.projects.finished_project_data import ProjectData
 from wbfm.utils.external.utils_neuron_names import int2name_neuron
 from wbfm.utils.projects.utils_project_status import check_all_needed_data_for_step
@@ -1160,139 +1160,199 @@ def find_nwb_response_series(activity, channel):
     return None
 
 
-def _roi_project_neuron_names(table):
-    if table is None:
-        return None
-    if 'project_neuron_id' in table.colnames:
-        return np.asarray(table['project_neuron_id'][:]).astype(str)
-    if 'ID_labels' in table.colnames:
-        # Older WBFM exports sometimes retained every project name in the first frame.
-        names = np.asarray(table['ID_labels'][:]).astype(str)
-        if len(set(names)) == len(names) and all(re.fullmatch(r'neuron_\d+', name) for name in names):
-            return names
-    return None
+def _roi_labels(table, indices, coords, read_io):
+    if 'ID_labels' not in table.colnames:
+        return [''] * len(indices)
+    labels = np.asarray(table['ID_labels'][:]).astype(str)
+    selected = labels[indices]
+    if '' not in selected or coords is None or coords.plane_segmentations.get(table.name) is not table:
+        return selected
+
+    # Recover a gap only when the same WBFM ROI ID consistently supplies an unclaimed label.
+    ids = np.asarray(table.id[:])[indices]
+    candidates = {roi_id: set() for roi_id in ids[selected == '']}
+    for name, columns in iter_plane_segmentation_tables(coords, read_io):
+        if name.startswith('Seg_tpoint_') and 'ID_labels' in columns:
+            for roi_id, label in zip(columns['id'][:], np.asarray(columns['ID_labels'][:]).astype(str)):
+                if roi_id in candidates and label:
+                    candidates[roi_id].add(label)
+    claimed = set(labels)
+    recovered = {roi_id: names.pop() for roi_id, names in candidates.items()
+                 if len(names) == 1 and names.isdisjoint(claimed)}
+    return [label or recovered.get(i, '') for i, label in zip(ids, selected)]
 
 
-def _response_dataframe(series):
+def _project_names(labels):
+    return [label if re.fullmatch(r'neuron_\d+', label) else '' for label in labels]
+
+
+def nwb_response_timebase(series):
+    """Read the response clock. Fixed-width filters need a uniform sampling interval."""
+    rate = getattr(series, 'rate', None)
+    timestamps = getattr(series, 'timestamps', None)
+    if timestamps is not None:
+        timestamps = np.asarray(timestamps[:], dtype=float)
+        steps = np.diff(timestamps)
+        if len(steps) and np.isfinite(steps).all() and np.all(steps > 0) and np.allclose(steps, steps[0], atol=0):
+            rate = 1 / steps.mean()
+    return rate, timestamps
+
+
+def _response_dataframe(series, coords, read_io):
     """Time by WBFM neuron, using the response series' indices into its NWB ROI table."""
     values = np.asarray(series.data[:])
     if values.ndim == 1:
         values = values[:, None]
     region = getattr(series, 'rois', None)
-    indices = range(values.shape[1]) if region is None else region.data[:]
-    names = _roi_project_neuron_names(getattr(region, 'table', None))
-    columns = names[indices] if names is not None else [int2name_neuron(int(i) + 1) for i in indices]
+    indices = np.arange(values.shape[1]) if region is None else np.asarray(region.data[:])
+    table = getattr(region, 'table', None)
+    if table is None:
+        names = [''] * len(indices)
+    elif 'project_neuron_id' in table.colnames:
+        names = np.asarray(table['project_neuron_id'][:]).astype(str)[indices]
+    else:
+        names = _project_names(_roi_labels(table, indices, coords, read_io))
+    identified = all(names) and len(set(names)) == len(names)
+    columns = names if identified else [int2name_neuron(int(i) + 1) for i in indices]
     df = pd.DataFrame(values, columns=columns)
-    df.attrs['has_project_neuron_ids'] = names is not None
+    rate, timestamps = nwb_response_timebase(series)
+    df.attrs.update(has_project_neuron_ids=identified, nwb_response_rate=rate,
+                    nwb_starting_time=getattr(series, 'starting_time', None))
+    if timestamps is not None:
+        df.attrs['nwb_timestamps'] = tuple(timestamps)
     return df
+
+
+def identified_nwb_table(name, table):
+    """Positional ROI numbers are safe only within their own unnamed recording."""
+    if table is not None and not table.attrs.get('has_project_neuron_ids', False):
+        logging.warning("Skipping NWB %s: ROI identities cannot be matched to named neurons. "
+                        "Re-export the project to preserve neuron IDs.", name)
+        return None
+    return table
 
 
 _VOXEL_MASK_FEATURES = ['x', 'y', 'z', 'weight']
 
 
-def _voxel_mask_to_int_array(voxel_mask) -> np.ndarray:
-    """(N, 4) int array of (x, y, z, weight) per roi, cast field by field with astype(int)"""
-    voxel_mask = np.asarray(voxel_mask)
-    if voxel_mask.dtype.names is not None and len(voxel_mask.dtype.names) == 4:
-        return np.stack([voxel_mask[f].astype(int) for f in voxel_mask.dtype.names], axis=-1).reshape(-1, 4)
-    return np.array([v.astype(int) for row in voxel_mask for v in row]).reshape(-1, 4)
+def _roi_centroids(columns):
+    voxels = np.asarray(columns['voxel_mask'][:])
+    if voxels.dtype.names:
+        voxels = np.column_stack([voxels[field] for field in _VOXEL_MASK_FEATURES])
+    points = voxels.astype(float).reshape(-1, 4)
+    ends = np.asarray(columns['voxel_mask_index'][:], dtype=int)
+    if np.array_equal(ends, np.arange(1, len(points) + 1)):
+        # WBFM encodes a missing detection as a single (0, 0, 0) point.
+        points[(points[:, :3] == 0).all(axis=1)] = np.nan
+        return points
+    centroids = np.full((len(ends), 4), np.nan)
+    for i, (start, end) in enumerate(zip(np.r_[0, ends[:-1]], ends)):
+        roi = points[start:end]
+        weight = roi[:, 3].sum()
+        if weight > 0 and not (len(roi) == 1 and (roi[0, :3] == 0).all()):
+            centroids[i, :3] = np.average(roi[:, :3], axis=0, weights=roi[:, 3])
+            centroids[i, 3] = weight
+    return centroids
 
 
-def _voxel_masks_to_position_dataframe(voxel_masks: dict) -> Tuple[pd.DataFrame, dict]:
-    """
-    Build the position part of the trace dataframes from per-time-point voxel masks.
+def _read_nwb_positions(coords, read_io):
+    """Build one position per volume and ROI, resolving each volume's labels before aligning rows."""
+    first = coords.plane_segmentations.get('Seg_tpoint_0')
+    project_ids, aliases, positional = {}, {}, {}
+    if first is not None:
+        ids = first.id[:]
+        labels = _roi_labels(first, np.arange(len(ids)), coords, read_io)
+        if 'project_neuron_id' in first.colnames:
+            names = np.asarray(first['project_neuron_id'][:]).astype(str)
+        else:
+            names = _project_names(labels)
+        project_ids = dict(zip(ids, names))
+        aliases = {label: n for label, n in zip(labels, names) if label and n}
+        positional = {roi_id: int2name_neuron(i + 1) for i, roi_id in enumerate(ids)}
 
-    Parameters
-    ----------
-    voxel_masks: dict mapping 'Seg_tpoint_<t>' to the voxel_mask table of that time point (one row per roi)
-
-    Returns
-    -------
-    df_positions: rows are time points (sorted), columns are (neuron name, feature) with features
-        x, y, z, weight, label; zeros are replaced by nan
-    id_mapping: roi index -> neuron name
-    """
-    arrays = {int(name.split('_')[-1]): _voxel_mask_to_int_array(m) for name, m in voxel_masks.items()}
-    n_rois = {a.shape[0] for a in arrays.values()}
-    n = next(iter(n_rois)) if len(n_rois) == 1 else -1
-    if 0 < n < 1000:
-        # Same rois at every time point: build the wide dataframe in one step
-        times = sorted(arrays)
-        stacked = np.stack([arrays[t] for t in times])
-        labels = np.broadcast_to(np.arange(1, n + 1).reshape(1, n, 1), (len(times), n, 1))
-        values = np.concatenate([stacked, labels], axis=-1).reshape(len(times), n * 5)
-        id_mapping = {i: int2name_neuron(i + 1) for i in range(n)}
-        columns = pd.MultiIndex.from_product([list(id_mapping.values()), _VOXEL_MASK_FEATURES + ['label']])
-        df_positions = pd.DataFrame(values, index=pd.Index(times), columns=columns).replace(0, np.nan)
-        return df_positions, id_mapping
-    # Different numbers of rois per time point: pandas alignment fills the gaps
-    return _int_arrays_to_position_dataframe_general(arrays)
-
-
-def _int_arrays_to_position_dataframe_general(arrays: dict) -> Tuple[pd.DataFrame, dict]:
-    """Same as _voxel_masks_to_position_dataframe, for any number of rois per time point (slow: one frame each)"""
-    _all_dfs = {}
-    for t, arr in arrays.items():
-        df = pd.DataFrame()
-        df[_VOXEL_MASK_FEATURES] = arr
-        _all_dfs[t] = df
-    df_positions = pd.concat(_all_dfs, axis=1)
-    # Add labels
-    for n in df_positions.columns.get_level_values(0).unique():
-        df_positions.loc[:, (n, 'label')] = np.array(df_positions.index) + 1
-    id_mapping = {n: int2name_neuron(n + 1) for n in df_positions.index}
-    df_positions = df_positions.rename(index=id_mapping)
-    df_positions = df_positions.unstack().swaplevel(0, 2).unstack().T.replace(0, np.nan).copy()
-    return df_positions, id_mapping
+    values, times, names, identified = [], [], [], []
+    for name, columns in iter_plane_segmentation_tables(coords, read_io):
+        time = re.fullmatch(r'Seg_tpoint_(\d+)', name)
+        if time is None or 'voxel_mask' not in columns:
+            continue
+        ids = columns['id'][:]
+        labels = np.asarray(columns['ID_labels'][:]).astype(str) if 'ID_labels' in columns else [''] * len(ids)
+        if 'project_neuron_id' in columns:
+            row_names = np.asarray(columns['project_neuron_id'][:]).astype(str)
+        else:
+            # A label belongs to this volume, even if the previous occupant of its row was named.
+            row_names = [aliases.get(label, canonical) if label else project_ids.get(i, '')
+                         for i, label, canonical in zip(ids, labels, _project_names(labels))]
+        for roi_id, neuron in zip(ids, row_names):
+            identified.append(bool(neuron))
+            if not neuron:
+                if roi_id not in positional:
+                    positional[roi_id] = int2name_neuron(len(positional) + 1)
+                neuron = positional[roi_id]
+            names.append(neuron)
+        times.extend([int(time[1])] * len(ids))
+        values.append(_roi_centroids(columns))
+    if not values:
+        return None
+    index = pd.MultiIndex.from_arrays([times, names])
+    positions = pd.DataFrame(np.concatenate(values), index=index, columns=_VOXEL_MASK_FEATURES)
+    if any(identified):
+        # Positional names can collide with real names after the exporter filters neurons.
+        positions = positions.loc[identified]
+    positions = positions.loc[~positions.index.duplicated(keep=False)]
+    positions['label'] = [name2int_neuron_and_tracklet(n) for n in positions.index.get_level_values(1)]
+    positions = positions.unstack().swaplevel(axis=1).sort_index(axis=1, level=0, sort_remaining=False)
+    positions.attrs['has_project_neuron_ids'] = any(identified)
+    return positions
 
 
 def read_nwb_dff_traces(nwbfile):
     """Read the exported normalization independently of raw fluorescence and position tables."""
     activity = nwbfile.processing.get('CalciumActivity')
     series = find_nwb_response_series(activity, 'SignalDFoF') if activity is not None else None
-    return _response_dataframe(series) if series is not None else None
+    if series is not None:
+        coords = activity.data_interfaces.get('CalciumSeriesSegmentationCoords')
+        return _response_dataframe(series, coords, getattr(nwbfile, 'read_io', None))
 
 
 def convert_nwb_to_trace_dataframe(nwbfile):
     """Read trace tables by channel. Return separate Positions when no raw fluorescence table carries them."""
     activity = nwbfile.processing['CalciumActivity']
-    rois = activity.data_interfaces.get('CalciumSeriesSegmentationCoords')
-    df_positions = None
-    if rois is not None:
-        from wbfm.utils.nwb.utils_nwb_read import read_plane_segmentation_voxel_masks
-        voxel_masks = read_plane_segmentation_voxel_masks(rois, getattr(nwbfile, 'read_io', None))
-        if voxel_masks:
-            df_positions, row_names = _voxel_masks_to_position_dataframe(voxel_masks)
-            names = _roi_project_neuron_names(rois.plane_segmentations.get('Seg_tpoint_0'))
-            if names is not None:
-                renamed = {row_names[i]: name for i, name in enumerate(names) if row_names[i] != name}
-                df_positions.rename(columns=renamed, level=0, inplace=True)
-                for name in renamed.values():
-                    # The tracked masks use the project's numeric neuron labels.
-                    df_positions[name, 'label'] = name2int_neuron_and_tracklet(name)
-    all_dfs = {}
-    normalized = read_nwb_dff_traces(nwbfile)
-    if normalized is not None:
-        all_dfs['SignalDFoF'] = normalized
-    for channel in ['Signal', 'Reference']:
+    coords = activity.data_interfaces.get('CalciumSeriesSegmentationCoords')
+    read_io = getattr(nwbfile, 'read_io', None)
+    responses = {}
+    for channel in ('SignalDFoF', 'Signal', 'Reference'):
         series = find_nwb_response_series(activity, channel)
-        if series is None:
+        if series is not None:
+            responses[channel] = _response_dataframe(series, coords, read_io)
+    positions = _read_nwb_positions(coords, read_io) if coords is not None else None
+
+    # Centroids and segmentation IDs are named independently of response-table row numbers.
+    if ('NeuronCentroids' in activity.data_interfaces or 'NeuronSegmentationID' in activity.data_interfaces
+            or any(df.attrs['has_project_neuron_ids'] for df in responses.values())
+            or (positions is not None and positions.attrs['has_project_neuron_ids'])):
+        responses = {k: df for k, df in responses.items() if identified_nwb_table(k, df) is not None}
+        positions = identified_nwb_table('positions', positions)
+
+    for channel in ('Signal', 'Reference'):
+        fluorescence = responses.get(channel)
+        if fluorescence is None:
             continue
-        fluorescence = _response_dataframe(series)
-        if df_positions is not None:
-            df_traces = df_positions.loc[:, df_positions.columns.get_level_values(0).isin(fluorescence.columns)]
+        if positions is not None:
+            metadata = positions.loc[:, positions.columns.get_level_values(0).isin(fluorescence.columns)]
         else:
-            labels = [int(name.split('_')[-1]) for name in fluorescence.columns]
-            df_traces = pd.DataFrame(np.broadcast_to(labels, fluorescence.shape), index=fluorescence.index,
-                                     columns=pd.MultiIndex.from_product([fluorescence.columns, ['label']]))
+            labels = [name2int_neuron_and_tracklet(name) for name in fluorescence.columns]
+            metadata = pd.DataFrame(np.broadcast_to(labels, fluorescence.shape), index=fluorescence.index,
+                                    columns=pd.MultiIndex.from_product([fluorescence.columns, ['label']]))
 
         intensities = pd.concat({'intensity_image': fluorescence}, axis=1).swaplevel(0, 1, axis=1)
-        df_traces = df_traces.join(intensities)
-        all_dfs[channel] = df_traces
+        traces = metadata.reindex(fluorescence.index).join(intensities)
+        traces.attrs = fluorescence.attrs.copy()
+        responses[channel] = traces
 
-    if df_positions is not None and 'Signal' not in all_dfs and 'Reference' not in all_dfs:
-        all_dfs['Positions'] = df_positions
-    return all_dfs
+    if positions is not None and 'Signal' not in responses and 'Reference' not in responses:
+        responses['Positions'] = positions
+    return responses
 
 
 def nwb_from_pedro_format(folder_name: str, output_folder=None):
@@ -1817,7 +1877,7 @@ def load_per_neuron_position(nwbfile_module):
     df = pd.DataFrame(data_dict, index=timestamps)
 
     # Currently the Leifer data is stored just as xyz positions in a very tall dataframe, and it should be converted to a multiindex
-    if df.shape[1] == 3:
+    if df.shape[1] == 3 and len(nwbfile_module.spatial_series) == 1 and series.control is not None:
         logging.warning("Detected single-series (tall) format for centroids, converting to multiindex format")
         # Reshape from (objects per time)*(time) x 3 and seg IDs to (time) x (objects per time) x 4
 

@@ -1091,7 +1091,10 @@ def build_tracks_from_dataframe(df_single_track, likelihood_thresh=None, z_to_xy
     zxy_array = np.array(zxy_array, dtype=float)
 
     all_tracks_list = []
-    t_array = np.expand_dims(np.arange(zxy_array.shape[0]), axis=1)
+    volumes = df_single_track.index
+    if not pd.api.types.is_numeric_dtype(volumes.dtype):
+        volumes = pd.RangeIndex(len(volumes))
+    t_array = volumes.to_numpy()[:, None]
 
     if likelihood_thresh is not None and 'likelihood' in df_single_track:
         to_remove = df_single_track['likelihood'] < likelihood_thresh

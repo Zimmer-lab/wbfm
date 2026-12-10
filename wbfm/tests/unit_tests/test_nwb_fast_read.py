@@ -14,9 +14,7 @@ from dateutil import tz
 from pynwb import NWBHDF5IO
 
 from wbfm.utils.nwb import utils_nwb_read
-from wbfm.utils.nwb.utils_nwb_export import (nwb_with_traces_from_components, convert_nwb_to_trace_dataframe,
-                                             _voxel_mask_to_int_array, _voxel_masks_to_position_dataframe,
-                                             _int_arrays_to_position_dataframe_general)
+from wbfm.utils.nwb.utils_nwb_export import nwb_with_traces_from_components, convert_nwb_to_trace_dataframe
 from wbfm.utils.nwb.utils_nwb_read import (single_type_map_copy, NWBHDF5IOSkipPerTimepointTables,
                                            read_plane_segmentation_voxel_masks)
 
@@ -99,20 +97,16 @@ def test_voxel_masks_and_traces_match_full_read(synthetic_nwb):
         io_fast.close()
 
 
-def test_fast_and_general_position_builders_agree(synthetic_nwb):
+def test_single_voxel_tracking_gaps_remain_missing(synthetic_nwb):
     io, nwb = _read(synthetic_nwb, NWBHDF5IO)
     try:
-        coords = nwb.processing['CalciumActivity']['CalciumSeriesSegmentationCoords']
-        vm = read_plane_segmentation_voxel_masks(coords)
+        table = convert_nwb_to_trace_dataframe(nwb)['Signal']
+        for i in range(N_NEURONS):
+            xyz = table[f'neuron_{i + 1:03d}'][['x', 'y', 'z']]
+            assert xyz.iloc[i].isna().all()
+            assert xyz.drop(index=i).notna().all().all()
     finally:
         io.close()
-    df_fast, map_fast = _voxel_masks_to_position_dataframe(vm)
-    arrays = {int(k.split('_')[-1]): _voxel_mask_to_int_array(v) for k, v in vm.items()}
-    df_general, map_general = _int_arrays_to_position_dataframe_general(arrays)
-    assert map_fast == map_general
-    pd.testing.assert_frame_equal(df_fast, df_general, check_exact=True)
-    # Tracking gaps (nan -> 0 on write) come back as nan
-    assert df_fast.isna().any().any()
 
 
 def test_project_data_identical_with_and_without_full_read(synthetic_nwb, monkeypatch):
@@ -274,3 +268,90 @@ def test_explorer_selects_and_plots_signal_only_nwb(synthetic_nwb, tmp_path, ser
             ui.close()
     finally:
         data._nwb_io.close()
+
+
+def _normalized_mask_file(tmp_path, volumes, region):
+    from pynwb import NWBFile
+    from pynwb.ophys import DfOverF, OpticalChannel, ImageSegmentation, RoiResponseSeries
+
+    nwb = NWBFile(session_description='ROI time series', identifier='roi-test',
+                  session_start_time=datetime(2022, 12, 10, tzinfo=tz.tzutc()))
+    activity = nwb.create_processing_module(name='CalciumActivity', description='calcium response series')
+    seg = ImageSegmentation(name='CalciumSeriesSegmentationCoords')
+    activity.add(seg)
+    plane = nwb.create_imaging_plane(name='testplane', optical_channel=OpticalChannel(
+        name='green', description='green', emission_lambda=500.), description='test',
+        device=nwb.create_device(name='microscope'), excitation_lambda=488., indicator='GCaMP', location='head')
+    for t, (mask_type, rows) in volumes.items():
+        table = seg.create_plane_segmentation(name=f'Seg_tpoint_{t}', description='cell positions', imaging_plane=plane)
+        for roi_id, name, mask in rows:
+            table.add_roi(id=roi_id, **{mask_type: mask})
+        if any(name for _, name, _ in rows):
+            table.add_column(name='ID_labels', description='tracked cells', data=[name for _, name, _ in rows])
+        if t == 0:
+            rois = table.create_roi_table_region(region=region, description='selected cells')
+    values = np.arange((max(volumes) + 1) * len(region)).reshape(-1, len(region))
+    response = RoiResponseSeries(name='SignalCalciumImResponseSeries', data=values, unit='dF/F', rois=rois, rate=3.5)
+    activity.add(DfOverF(name='SignalDFoF', roi_response_series=response))
+    path = tmp_path / 'normalized.nwb'
+    with NWBHDF5IO(str(path), 'w') as io:
+        io.write(nwb)
+    return path, values
+
+
+@pytest.mark.parametrize('full_read', [True, False])
+def test_normalized_pixel_mask_can_open(tmp_path, full_read):
+    from wbfm.utils.projects.finished_project_data import ProjectData
+    rows = [(0, '', [(2, 3, 1.)]), (1, '', [(4, 5, 1.)])]
+    path, values = _normalized_mask_file(tmp_path, {t: ('pixel_mask', rows) for t in range(3)}, [1, 0])
+    project = ProjectData.load_final_project_data_from_nwb(path, full_pynwb_read=full_read)
+    try:
+        np.testing.assert_array_equal(project.nwb_dff_traces[['neuron_002', 'neuron_001']], values)
+        assert project.final_tracks is None
+    finally:
+        project._nwb_io.close()
+
+
+@pytest.mark.parametrize('full_read', [True, False])
+def test_volume_tracks_follow_roi_labels(tmp_path, full_read):
+    from wbfm.utils.projects.finished_project_data import ProjectData
+    rows = [(0, 'neuron_002', [(1, 2, 1, 1.)]), (1, 'neuron_004', [(4, 3, 1, 1.)])]
+    # Row IDs are local to each PlaneSegmentation. Here only the labels track cells through a reorder.
+    swapped = [(0, rows[1][1], rows[1][2]), (1, rows[0][1], rows[0][2])]
+    path, _ = _normalized_mask_file(tmp_path, {0: ('voxel_mask', rows), 1: ('voxel_mask', swapped)}, [0, 1])
+    project = ProjectData.load_final_project_data_from_nwb(path, full_pynwb_read=full_read)
+    try:
+        np.testing.assert_array_equal(project.final_tracks['neuron_002', 'x'], [1, 1])
+        np.testing.assert_array_equal(project.final_tracks['neuron_004', 'x'], [4, 4])
+    finally:
+        project._nwb_io.close()
+
+
+@pytest.mark.parametrize('full_read', [True, False])
+def test_ragged_voxel_masks_have_one_centroid_per_roi(tmp_path, full_read):
+    from wbfm.utils.projects.finished_project_data import ProjectData
+    rows = [(0, '', [(2, 3, 1, 0.25), (4, 3, 1, 0.75)]), (1, '', [(20, 7, 1, 1.)])]
+    path, _ = _normalized_mask_file(tmp_path, {t: ('voxel_mask', rows) for t in range(2)}, [0, 1])
+    project = ProjectData.load_final_project_data_from_nwb(path, full_pynwb_read=full_read)
+    try:
+        assert set(project.final_tracks.columns.get_level_values(0)) == {'neuron_001', 'neuron_002'}
+        np.testing.assert_array_equal(project.final_tracks['neuron_001', 'x'], [3.5, 3.5])
+        np.testing.assert_array_equal(project.final_tracks['neuron_002', 'x'], [20, 20])
+    finally:
+        project._nwb_io.close()
+
+
+@pytest.mark.parametrize('missing_volume', [False, True])
+def test_viewer_tracks_keep_zero_planes_and_volume_indices(tmp_path, missing_volume):
+    from wbfm.utils.external.utils_pandas import build_tracks_from_dataframe
+    from wbfm.utils.projects.finished_project_data import ProjectData
+    times = [0, 2, 3] if missing_volume else [0, 1, 2, 3]
+    z = 1 if missing_volume else 0
+    volumes = {t: ('voxel_mask', [(0, 'neuron_001', [(t + 1, 2, z, 1.)])]) for t in times}
+    path, _ = _normalized_mask_file(tmp_path, volumes, [0])
+    project = ProjectData.load_final_project_data_from_nwb(path)
+    try:
+        points, _, _ = build_tracks_from_dataframe(project.final_tracks['neuron_001'])
+        np.testing.assert_array_equal(points, [[t, z, t + 1, 2] for t in times])
+    finally:
+        project._nwb_io.close()
