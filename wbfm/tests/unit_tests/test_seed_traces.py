@@ -134,3 +134,10 @@ def test_stitch_runs_leaves_unmatched_runs_unscaled():
     values = [np.c_[np.zeros(100), np.ones(100)], np.full((150, 2), 4.0)]
     _, factors = st.stitch_runs(times, values, [(0, 75), (75, 200)], n_volumes=200)
     assert factors[1].tolist() == [1.0, 0.25]                   # a zero median: no scaling
+
+
+def test_workers_open_summed_sources_as_such(monkeypatch):
+    from wbfm.utils.external import utils_zarr
+    summed = utils_zarr.SummedZarrVideos('/x/red.zarr', '/x/green.zarr')
+    monkeypatch.setattr(utils_zarr, 'zarr_reader_folder_or_zipstore', lambda v: ('opened', v))
+    assert st._is_source(summed) and st._open(summed) == ('opened', summed)
