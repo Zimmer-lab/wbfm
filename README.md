@@ -101,4 +101,4 @@ Please also check (via search) the open and closed issues on github.
 
 [Paper datasets (GCaMP, GFP, mutant, immobilized; FAQ and Excel summaries)](docs/paper_datasets.md)
 
-If you would like to contribute, see [how to contribute](docs/how_to_contribute.md)
+If you would like to contribute, see [how to contribute](docs/how_to_contribute.md) and the [integration test](docs/integration_test.md)
