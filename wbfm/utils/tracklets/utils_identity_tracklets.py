@@ -54,7 +54,7 @@ def tracklets_from_identity_tracks(df_tracks: pd.DataFrame, segmentation_metadat
                                    split_before: Optional[Dict[str, List[int]]] = None
                                    ) -> Tuple[pd.DataFrame, Dict[str, List[str]]]:
     """
-    One tracklet per run of consecutive volumes in which a neuron is present (non-NaN z), matched to that neuron.
+    One tracklet per run of consecutive volumes in which a neuron has a position or a positive raw label, matched to that neuron.
     split_before: neuron name -> positions (in df_tracks' rows) where a new tracklet starts even if the neuron is
         present on both sides (e.g. where its identity is uncertain); the tracklets are still matched to the neuron.
 
@@ -91,7 +91,8 @@ def tracklets_from_identity_tracks(df_tracks: pd.DataFrame, segmentation_metadat
     for neuron in neuron_names:
         df_neuron = df_tracks[neuron]
         global2tracklet[neuron] = []
-        valid = df_neuron['z'].notna().to_numpy()
+        # Index-based matching can measure a labelled ROI even when its position is missing.
+        valid = (df_neuron['z'].notna() | df_neuron['raw_segmentation_id'].gt(0)).to_numpy()
         runs = _runs_of_true(valid)
         if split_before and split_before.get(neuron):
             cuts = sorted(set(int(c) for c in split_before[neuron]))
@@ -150,6 +151,40 @@ def tracks_from_tracklets_and_matches(df_tracklets: pd.DataFrame, global2trackle
             data.append(combined[c].to_numpy(dtype=float))
     return pd.DataFrame(np.column_stack(data) if data else None, index=df_tracklets.index,
                         columns=pd.MultiIndex.from_tuples(cols, names=[None, 'coords']))
+
+
+def restore_unrepresented_labels(project_data, rebuilt):
+    """Keep archived index assignments that were never represented by an editable tracklet."""
+    from wbfm.utils.general.utils_filenames import pandas_read_any_filetype
+    previous = project_data.final_tracks
+    if previous is None or previous.empty or rebuilt.empty:
+        return
+    new_ids = rebuilt.xs('raw_segmentation_id', axis=1, level=1)
+    old_ids = previous.xs('raw_segmentation_id', axis=1, level=1).reindex_like(new_ids)
+    untracked = old_ids.gt(0)
+    if 'raw_tracklet_id' in previous.columns.get_level_values(1):
+        untracked &= previous.xs('raw_tracklet_id', axis=1, level=1).reindex_like(new_ids).isna()
+    missing = untracked.to_numpy() & new_ids.isna().to_numpy()
+    if not missing.any():
+        return
+
+    # An unassigned tracklet, or a detection deleted from an original tracklet, is an explicit removal.
+    tracklets = [project_data.df_all_tracklets]
+    fname = project_data.project_config.get_training_config().resolve_relative_path_from_config('df_3d_tracklets')
+    if fname != project_data.df_all_tracklets_fname:
+        tracklets.append(pandas_read_any_filetype(fname))
+    ids = [table.xs('raw_segmentation_id', axis=1, level=1) for table in tracklets
+           if table is not None and not table.empty]
+    for row in np.flatnonzero(missing.any(axis=1)):
+        t = new_ids.index[row]
+        represented = [label for table in ids if t in table.index for label in table.loc[t].dropna()]
+        missing[row] &= ~old_ids.iloc[row].isin(represented).to_numpy()
+
+    for j in np.flatnonzero(missing.any(axis=0)):
+        name = new_ids.columns[j]
+        for prop in rebuilt[name].columns.intersection(previous[name].columns):
+            col = (name, prop)
+            rebuilt[col] = np.where(missing[:, j], previous[col].reindex(rebuilt.index), rebuilt[col])
 
 
 def reference_tracking_outputs(project_cfg):

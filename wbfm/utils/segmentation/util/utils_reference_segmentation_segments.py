@@ -1687,7 +1687,42 @@ def _validate_run_placement(folder, spatial_shape, start, end, first_pass=False)
                 raise ValueError(f"Invalid {key} in {folder}: {shape}, {dtype}; expected {expected}")
 
 
-def validate_segment_manifest(refseg_dir, n_frames):
+def _placement_thresholds(folder):
+    """The thresholds used to propagate this run, or None for a run predating the record."""
+    import json
+    path = folder / 'run_params.json'
+    try:
+        with path.open() as stream:
+            params = json.load(stream)['params']
+        if not isinstance(params, dict):
+            raise ValueError("params must be a mapping")
+        thresholds = {}
+        for key in ('min_kept_fraction', 'max_overlap_fraction'):
+            value = params.get(key, 0.5)
+            if isinstance(value, bool) or not 0 <= float(value) <= 1:
+                raise ValueError(f"{key} must be a fraction between 0 and 1, got {value!r}")
+            thresholds[key] = float(value)
+        return thresholds
+    except FileNotFoundError:
+        return None
+    except (OSError, KeyError, TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"Invalid placement parameters in {path}: {exc}") from exc
+
+
+def _uses_saved_shifts(placement, voxels, offset, all_volumes=False):
+    return placement != 'rounded' or voxels != 'per_volume' or bool(all_volumes) or offset is not None
+
+
+def _shift_replay_unavailable(manifest):
+    if any(f.startswith('carried_') for f in manifest.files):
+        return "carried masks have no saved motion"
+    if (str(manifest.get('shared_overlap', 'reference')) != 'reference'
+            or any(not Path(name).name.startswith('masks_shared') for name in manifest['segment_masks'])):
+        return "replay needs shared mask shapes propagated from the reference"
+    return None
+
+
+def validate_segment_manifest(refseg_dir, n_frames, from_shifts=False):
     """Check the manifest and the run products needed for step 4, before replacing any trace outputs."""
     from zipfile import BadZipFile
     from tables import HDF5ExtError
@@ -1718,12 +1753,15 @@ def validate_segment_manifest(refseg_dir, n_frames):
                 columns = tracks.select(keys[0], start=0, stop=0).columns
                 if rows != total or (len(columns) and 'raw_segmentation_id' not in columns.get_level_values(-1)):
                     raise ValueError("Invalid stitched tracks or frame count")
+            read_thresholds = from_shifts and not _shift_replay_unavailable(s)
             for k, name in enumerate(s['segment_masks']):
                 lut = s[f'global_of_{k:02d}']
                 if (lut.ndim != 1 or not len(lut) or lut.dtype.kind not in 'iu' or lut[0] != 0
                         or np.any((lut < 0) | (lut > n_global))):
                     raise ValueError(f"invalid global identity map in run {k + 1}")
                 path = resolve_zarr_path(manifest.parent / str(name))
+                if read_thresholds:
+                    _placement_thresholds(path.parent)
                 if not path.exists():
                     raise FileNotFoundError(path)
                 masks = zarr_reader_folder_or_zipstore(path)
@@ -1835,7 +1873,7 @@ class RunPlacement:
         self.ok = ms['ok'] | ms['overlap']
         self.n_labels = int(self.labels.max()) + 1 if len(self.labels) else 1
 
-    def gate(self, i: int, max_overlap_fraction: float = 0.5, min_kept_fraction: float = 0.5):
+    def gate(self, i: int, max_overlap_fraction: float = 0.5, min_kept_fraction: float = 0.5, saved_mask=None):
         """
         Volume i of the run (0-based): the rounded moved voxels (flat indices, -1 outside the volume), whether each
         voxel is the mask's own (claimed by no other kept mask) and the masks left out - exactly as
@@ -1849,6 +1887,12 @@ class RunPlacement:
         inside = np.all((q >= 0) & (q < np.array(self.shape)), axis=1)
         flat = np.full(len(q), -1, dtype=np.int64)
         flat[inside] = np.ravel_multi_index(tuple(q[inside].T), self.shape)
+        if saved_mask is not None:
+            # A recordless run already resolved overlaps and edges in its propagated label video.
+            own = inside.copy()
+            own[inside] = saved_mask.ravel()[flat[inside]] == self.labels[self.ids[inside]]
+            kept = np.bincount(self.ids[own], minlength=n) > 0
+            return flat, own, kept
         use = self.ok[i].copy()
         dropped = np.zeros(n, dtype=bool)
         size = int(np.prod(self.shape))
@@ -1867,7 +1911,8 @@ class RunPlacement:
         return flat, own, use & ~dropped
 
     def volume_props(self, i: int, vols: list, placement: str = 'subpixel', voxels: str = 'fixed',
-                     subpixel_z: bool = False, max_overlap_fraction: float = 0.5, min_kept_fraction: float = 0.5):
+                     subpixel_z: bool = False, max_overlap_fraction: float = 0.5, min_kept_fraction: float = 0.5,
+                     saved_mask=None):
         """
         Volume i of the run: per local label (0 .. n_labels - 1) the voxel count, the sum of each volume in vols
         (red [, green]), the geometric centroid and the weighted centroids (as _run_props_one_volume).
@@ -1885,7 +1930,7 @@ class RunPlacement:
         from scipy import ndimage
         if placement not in TRACE_PLACEMENTS or voxels not in TRACE_VOXELS:
             raise ValueError(f"placement must be in {TRACE_PLACEMENTS}, voxels in {TRACE_VOXELS}")
-        flat, own, kept = self.gate(i, max_overlap_fraction, min_kept_fraction)
+        flat, own, kept = self.gate(i, max_overlap_fraction, min_kept_fraction, saved_mask)
         n_l = self.n_labels
         if voxels == 'per_volume':
             sel = own
@@ -2024,7 +2069,7 @@ def blend_segment_traces(refseg_dir, df_red: pd.DataFrame, df_green: Optional[pd
                          offset=None, max_overlap_fraction: float = 0.5, min_kept_fraction: float = 0.5,
                          all_volumes: Optional[bool] = None, assigned_sources: Optional[pd.DataFrame] = None,
                          z_to_xy_ratio: float = 1.0, blend_gate: str = 'xy_median', level_match: bool = False,
-                         qc=None, level_qc=None):
+                         qc=None, level_qc=None, measure_stitched=None, published_gaps=None):
     """
     Crossfade the traces of overlapping segment runs instead of switching at one volume (traces step).
     Sparse requests match full ones using the full overlap for each gate and the full assignment history for ownership.
@@ -2059,7 +2104,12 @@ def blend_segment_traces(refseg_dir, df_red: pd.DataFrame, df_green: Optional[pd
 
     df_red / df_green: the step-4 traces (columns (neuron_XXX, area / z / x / y / intensity_image / label), index the
     volumes), changed in place in the blended volumes and returned. df_green / green_video None: single channel.
+    With measure_stitched, only df_red.index is needed. The callback reads the stitched tables, taking an optional
+    boolean frame-by-final-name table where a run supplies the signal and only the displayed area is needed.
     coords: the names of the centroid columns for the array axes 0, 1, 2 (as in the traces step).
+    max_overlap_fraction / min_kept_fraction: thresholds for stand-alone replay without a parameter record or saved label video.
+    published_gaps: for curation, previously measured (volume, raw label, directly assigned) samples outside the
+        displayed masks. Direct step-4 extraction uses the displayed-mask gate throughout.
 
     placement / voxels: 'subpixel' / 'fixed' (default, DEFAULT_REFERENCE_TRACES) or 'rounded' / 'per_volume'
     (LABEL_VIDEO_TRACES: the label videos' voxels, measured only in the blended volumes; the other volumes keep the
@@ -2106,21 +2156,18 @@ def blend_segment_traces(refseg_dir, df_red: pd.DataFrame, df_green: Optional[pd
     refseg_dir = Path(refseg_dir)
     s = np.load(refseg_dir / 'segments.npz')
     if not ('blend_traces' in s.files and bool(s['blend_traces'])):
+        if measure_stitched is not None:
+            df_red, df_green = measure_stitched()
         return df_red, df_red.copy() if green_video is None else df_green
     # an offset is subtracted in every volume, so all volumes must be measured here (the label-video path only
     # measures the blended ones; the others would keep their raw sums and the trace would step at each overlap edge)
-    from_shifts = placement != 'rounded' or voxels != 'per_volume' or bool(all_volumes) or offset is not None
+    from_shifts = _uses_saved_shifts(placement, voxels, offset, all_volumes)
     if placement not in TRACE_PLACEMENTS or voxels not in TRACE_VOXELS:
         raise ValueError(f"placement must be in {TRACE_PLACEMENTS}, voxels in {TRACE_VOXELS}")
-    if from_shifts and any(f.startswith('carried_') for f in s.files):
-        raise NotImplementedError("Traces from the saved shifts: carried masks have no saved motion")
-    if from_shifts and 'shared_overlap' in s.files and str(s['shared_overlap']) == 'none':
-        raise NotImplementedError("Traces from the saved shifts need shared mask shapes (mask_shapes 'shared'); "
-                                  "these runs have per-segment shapes")
-    if from_shifts and 'shared_overlap' in s.files and str(s['shared_overlap']) != 'reference':
-        # 'volume': the full shapes were propagated and their overlaps resolved per moved volume, not masks_ref_shared
-        raise NotImplementedError(f"Traces from the saved shifts need shared_overlap 'reference', not "
-                                  f"{str(s['shared_overlap'])!r}")
+    if from_shifts:
+        reason = _shift_replay_unavailable(s)
+        if reason:
+            raise NotImplementedError(f"Traces from the saved shifts: {reason}")
     bounds, ranges = s['bounds'], s['ranges']
     n_total = int(s['n_total'])
     if qc is not None:
@@ -2141,6 +2188,8 @@ def blend_segment_traces(refseg_dir, df_red: pd.DataFrame, df_green: Optional[pd
     vols = vols[np.isin(vols, df_red.index.values)]
     if len(vols) == 0:
         # nothing to blend in the requested volumes, but the offset still applies to them (as in a full request)
+        if measure_stitched is not None:
+            df_red, df_green = measure_stitched()
         _subtract_offset(df_red, red_video, offset, 'red')
         if not single:
             _subtract_offset(df_green, green_video, offset, 'green')
@@ -2288,16 +2337,32 @@ def blend_segment_traces(refseg_dir, df_red: pd.DataFrame, df_green: Optional[pd
     # (all volumes of the runs and of the saved assignments, which may extend past the runs)
     history = (pd.RangeIndex(n_total).union(assigned_sources.index) if assigned_sources is not None else vols)
     source = _blend_source_labels(refseg_dir, assigned_sources, history, n_g).loc[vols]
+    if measure_stitched is not None:
+        # Merged, hand-drawn and run-missing masks still need their stitched signal and weighted centroid.
+        labels = source.to_numpy(dtype=int)
+        available = (labels > 0) & (labels <= n_g) & ~absent[np.arange(len(vols))[:, None], labels.clip(0, n_g)]
+        df_red, df_green = measure_stitched(pd.DataFrame(available, index=vols, columns=source.columns))
     rows = df_red.index.get_indexer(vols)
     # The incoming traces were measured from the stitched label video, which the GUI displays. A neuron is
     # measured only where its displayed mask exists: without this, a neuron that only one of two overlapping runs
     # has (e.g. at the end of its carry) kept a trace for up to half an overlap past the run switch, while the
     # GUI showed no mask there (muscle beads cap 400: 284 of 559 neurons, 27008 volumes, median 74 each).
     displayed = {}
+    if published_gaps is not None and len(published_gaps):
+        # A previously explicit assignment must still be explicit. A deleted one must not become an inferred gap.
+        direct = published_gaps.get_level_values(2).astype(bool)
+        historical = published_gaps.droplevel(2)
+        inferred_gaps, assigned_gaps = historical[~direct], historical[direct]
+        assigned = assigned_sources.reindex(vols)
     for name in source.columns:
         col = (name, 'area')
         area = df_red[col].to_numpy(dtype=float)[rows] if col in df_red.columns else np.zeros(len(vols))
         displayed[name] = np.nan_to_num(area) > 0
+        if published_gaps is not None and len(published_gaps):
+            # Before the displayed-mask gate, secondary runs could supply measured samples in natural gaps.
+            # The current ownership history still excludes deletions and resolves swaps.
+            pairs = pd.MultiIndex.from_arrays([vols, source[name]])
+            displayed[name] |= pairs.isin(inferred_gaps) | (pairs.isin(assigned_gaps) & assigned[name].gt(0).to_numpy())
     n_trimmed = 0
     channels = [(df_red, 'red', red_video)]
     if not single:
@@ -2407,10 +2472,14 @@ def _run_props_from_shifts(refseg_dir, s, bounds, vols, keys, n_g, red_video, gr
     places, luts, accs, local = [], [], [], []
     for k, b in enumerate(bounds):
         name = str(s['segment_masks'][k])
-        if not Path(name).name.startswith('masks_shared'):
-            # per-segment shapes: the run's own propagation may have cut a contact gap after masks_ref.npz was saved
-            raise NotImplementedError(f"Traces from the saved shifts need shared mask shapes, not {name}")
-        places.append(RunPlacement(refseg_dir / Path(name).parent, 'masks_ref_shared'))
+        path = resolve_zarr_path(refseg_dir / name)
+        thresholds = _placement_thresholds(path.parent)
+        masks = None
+        if thresholds is None and path.exists():
+            masks = zarr_reader_folder_or_zipstore(path)
+        options = dict(kwargs, **(thresholds or {}))
+        places.append((RunPlacement(path.parent, 'masks_ref_shared'), options, masks))
+        logging.info(f"Measuring segment {k} from its saved shifts: {options}")
         luts.append(s[f'global_of_{k:02d}'].astype(np.int64))
         ts = vols[(vols >= b[2]) & (vols < b[3])]
         local.append({t: i for i, t in enumerate(ts)})
@@ -2426,8 +2495,9 @@ def _run_props_from_shifts(refseg_dir, s, bounds, vols, keys, n_g, red_video, gr
         for k, b in enumerate(bounds):
             if not (b[2] <= t < b[3]):
                 continue
-            pl, lut = places[k], luts[k]
-            p = pl.volume_props(int(t) - pl.t0, vv, **kwargs)
+            pl, options, masks = places[k]
+            lut = luts[k]
+            p = pl.volume_props(int(t) - pl.t0, vv, saved_mask=None if masks is None else masks[t], **options)
             m = min(len(lut), len(p['area']))
             present = np.zeros(len(lut), dtype=bool)
             present[:m] = (p['area'][:m] > 0) & (lut[:m] > 0)
@@ -2438,5 +2508,5 @@ def _run_props_from_shifts(refseg_dir, s, bounds, vols, keys, n_g, red_video, gr
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=n_workers) as ex:
         list(ex.map(one, vols))
-    logging.info(f"Traces from the saved shifts ({kwargs}): {len(vols)} volumes, {len(bounds)} runs")
+    logging.info(f"Traces from the saved shifts: {len(vols)} volumes, {len(bounds)} runs")
     return accs

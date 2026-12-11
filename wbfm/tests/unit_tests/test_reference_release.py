@@ -202,7 +202,8 @@ def test_step4_refuses_incomplete_step1(tmp_path, damage):
     if d.name != 'reference_segmentation':
         d = d.rename(d.with_name('reference_segmentation'))
         manifest = d / 'segments.npz'
-    cfg = SimpleNamespace(get_segmentation_config=lambda: seg, start_volume=0)
+    cfg = SimpleNamespace(get_segmentation_config=lambda: seg, get_traces_config=lambda: SimpleNamespace(config={}),
+                          start_volume=0)
     project = SimpleNamespace(project_config=cfg, num_frames=len(red))
     _check_reference_step1(project)
     if damage == 'missing manifest':

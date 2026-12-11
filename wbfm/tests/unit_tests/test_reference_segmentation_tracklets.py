@@ -92,6 +92,19 @@ def test_tracklets_split_at_gaps_and_match_their_neuron():
     pd.testing.assert_frame_equal(df_rebuilt, df_tracks[df_rebuilt.columns], check_names=False)
 
 
+def test_kept_label_without_axial_estimate_uses_its_reference_plane(tmp_path):
+    masks = np.zeros((3, 4, 4), np.uint16)
+    masks[1:, 1:3, 1:3] = 1
+    # Saved runs can lack a local axial estimate for an otherwise valid lateral placement.
+    np.save(tmp_path / 'masks_ref.npy', masks)
+    np.savez(tmp_path / 'motion.npz', start=0)
+    np.savez(tmp_path / 'mask_shifts.npz', labels=[1], ok=[[True]], quality=[[1.]],
+             shifts=np.zeros((1, 1, 2)), shifts_z=[[np.nan]])
+    tracks = refseg.identity_tracks_from_saved_outputs(tmp_path)
+    assert tracks.loc[0, ('neuron_001', 'raw_segmentation_id')] == 1
+    assert tracks.loc[0, ('neuron_001', 'z')] == np.where(masks == 1)[0].mean()
+
+
 def test_tracklets_without_metadata():
     df_tracks = _hand_made_tracks()
     df_tracklets, g2t = tracklets_from_identity_tracks(df_tracks)
@@ -103,7 +116,7 @@ def test_tracklets_without_metadata():
 ## Synthetic project; step 1 with a stand-in for the image processing
 ##
 
-def _run_update_after_manual_annotation(sp):
+def _run_update_after_manual_annotation(sp, make_paper_traces=True):
     """The steps of wbfm/scripts/postprocessing/3b+update_after_manual_annotation.py"""
     from wbfm.pipeline.traces import full_step_4_make_traces_from_config
     from wbfm.pipeline.tracking import match_tracks_and_tracklets_using_config
@@ -115,7 +128,7 @@ def _run_update_after_manual_annotation(sp):
     match_tracks_and_tracklets_using_config(cfg)
     z_threshold = cfg.get_training_config().config['pairwise_matching_params']['z_threshold']
     consolidate_tracklets_using_config(cfg, z_threshold=z_threshold)
-    full_step_4_make_traces_from_config(cfg, False)
+    full_step_4_make_traces_from_config(cfg, after_curation=True, make_paper_traces=make_paper_traces)
 
 
 def _raw_traces(project_data):
@@ -284,7 +297,7 @@ def test_tracklets_split_before():
     cols = pd.MultiIndex.from_product([['neuron_001', 'neuron_002'],
                                        ['z', 'x', 'y', 'likelihood', 'raw_segmentation_id', 'volume']])
     df = pd.DataFrame(1.0, index=np.arange(n), columns=cols)
-    df.loc[5, ('neuron_002', 'z')] = np.nan   # absent in volume 5
+    df.loc[5, 'neuron_002'] = np.nan   # absent in volume 5
     tr, g2t = tracklets_from_identity_tracks(df, split_before={'neuron_001': [4, 8], 'neuron_002': [5, 9]})
     assert len(g2t['neuron_001']) == 3 and len(g2t['neuron_002']) == 3   # 0-3, 4-7, 8-11 / 0-4, 6-8, 9-11
     runs = [tuple(np.flatnonzero(tr[t]['z'].notna().to_numpy())[[0, -1]]) for t in g2t['neuron_002']]

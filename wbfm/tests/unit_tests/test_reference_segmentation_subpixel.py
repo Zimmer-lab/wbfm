@@ -399,6 +399,53 @@ def _stitched_tables():
     return df, df.copy()   # single channel: identical tables
 
 
+@pytest.mark.parametrize('edge', [True, False], ids=['min_kept', 'max_overlap'])
+def test_borrowed_masks_use_recorded_placement_thresholds(tmp_path, edge):
+    from wbfm.pipeline.traces import _blend_reference_segment_traces
+    from wbfm.utils.segmentation.util.utils_reference_segmentation_segments import write_run_provenance
+
+    project = _fake_project(tmp_path, dict(offset=None))
+    seg = project.project_config.get_segmentation_config()
+    seg.project_dir = tmp_path / 'borrower'
+    masks = tmp_path / 'owner' / 'masks.zarr'
+    seg.config['output_masks'] = str(masks)
+    seg.resolve_relative_path = lambda path, **kw: seg.project_dir / path
+    seg.resolve_relative_path_from_config = lambda key: seg.config[key]
+    d = masks.parent / 'reference_segmentation'
+    ref = np.zeros(SHAPE, np.uint16)
+    ref[1, 4, :5] = 1
+    shifts = [[0., -2.75]]
+    if not edge:
+        ref[1, 4, 5:10] = 2
+        shifts = [[0., 0.], [0., -3.]]
+    run = d / 'segment_00'
+    _write_run(run, ref, np.array([shifts]))
+    write_run_provenance(run, dict(params=dict(min_kept_fraction='0.25', max_overlap_fraction='0.75')))
+    np.savez(d / 'segments.npz', bounds=[[0, 1, 0, 1]], ranges=[[0, 1]], n_total=1, n_global=len(shifts),
+             global_of_00=np.arange(len(shifts) + 1), segment_masks=['segment_00/masks_shared.zarr'], blend_traces=True)
+    # The displayed mask has two voxels. Its rounded sum differs from the edge interpolation / fixed footprint.
+    project.red_data = np.broadcast_to(100. + np.arange(SHAPE[-1]), (1,) + SHAPE)
+    df = pd.DataFrame({('neuron_001', 'area'): [2.], ('neuron_001', 'intensity_image'): [201.]})
+
+    def trace():
+        red, _ = _blend_reference_segment_traces(project, df.copy(), None, ('z', 'x', 'y'), 0)
+        return red.loc[0, ('neuron_001', 'intensity_image')]
+
+    expected = 201.5 if edge else 510.
+    assert trace() == pytest.approx(expected)
+    (run / 'run_params.json').unlink()
+    propagate_shared_masks(run, ref, 0, 1, 1, str(run / 'masks_shared.zarr'), n_workers=1,
+                           min_kept_fraction=0.25, max_overlap_fraction=0.75)
+    assert trace() == pytest.approx(expected)  # no record, and the borrower still has its defaults
+    write_run_provenance(run, dict(params={}))
+    assert trace() == 201.  # the owner used the step-1 defaults, so only the stitched fallback survives
+    (run / 'run_params.json').unlink()
+    propagate_shared_masks(run, ref, 0, 1, 1, str(run / 'masks_shared.zarr'), n_workers=1)
+    seg.config['reference_segmentation_params'].update(min_kept_fraction=0.25, max_overlap_fraction=0.75)
+    assert trace() == 201.  # a permissive borrower cannot revive a mask absent from the saved run
+
+
+
 def test_reference_traces_fallback_only_when_nothing_was_set(tmp_path, blend_calls, monkeypatch):
     from wbfm.pipeline.traces import _blend_reference_segment_traces
     from wbfm.utils.segmentation.util import utils_reference_segmentation_segments as segs
@@ -696,6 +743,226 @@ def test_saved_traces_follow_time_varying_edits_and_match_the_displayed_masks(ed
     assert n4 not in red.columns.get_level_values(0) or red.loc[t_extra, (n4, 'area')] == 0
 
 
+@pytest.mark.parametrize('archived_tracklets', ['new', 'cached', 'all_missing'])
+def test_unchanged_tracklet_rebuild_preserves_raw_hdf(edited_reference_project, archived_tracklets):
+    from wbfm.tests.unit_tests.test_reference_segmentation_tracklets import _run_update_after_manual_annotation
+    from wbfm.utils.projects.finished_project_data import ProjectData
+    from wbfm.utils.segmentation.util.utils_reference_segmentation import write_reference_tracklets_using_config
+
+    sp, _, _ = edited_reference_project
+    project = ProjectData.load_final_project_data(str(sp.project_config_fname), verbose=0)
+    name = 'neuron_003'
+    tracks = project.final_tracks.copy()
+    tracks[name, 'z'] = np.nan  # archived index-based tracks can lack positions
+    if archived_tracklets == 'all_missing':
+        tracks.loc[:, pd.IndexSlice[:, 'z']] = np.nan
+    tracks.to_hdf(project.final_tracks_fname, key='df_with_missing', mode='w')
+    tracklet_input = tracks.copy()
+    if archived_tracklets != 'new':
+        # Reproduce the old tracklet cache, which omitted every assigned row without z.
+        for neuron in sp.neuron_names:
+            tracklet_input.loc[tracks[neuron, 'z'].isna(), neuron] = np.nan
+    write_reference_tracklets_using_config(project.project_config, df_tracks=tracklet_input)
+    files = [sp.project_dir / f'4-traces/{channel}_traces.h5' for channel in ('red', 'green')]
+    before = [pd.read_hdf(f) for f in files]
+    assert tracks.loc[0, (name, 'raw_segmentation_id')] == 3 and 3 in _displayed_labels(sp)[0]
+    assert before[0].loc[0, (name, 'intensity_image')] > 0
+    # The second rebuild consumes the consolidated tracklets from the first one.
+    for _ in range(2):
+        _run_update_after_manual_annotation(sp, make_paper_traces=False)
+        for path, original in zip(files, before):
+            pd.testing.assert_frame_equal(pd.read_hdf(path), original)
+
+
+@pytest.mark.parametrize('edit', ['unchanged', 'remove_tracklet', 'assigned_without_voxels'])
+def test_curation_preserves_pre_display_gate_measurements(edited_reference_project, edit, monkeypatch):
+    from wbfm.tests.unit_tests.test_reference_segmentation_tracklets import _run_update_after_manual_annotation
+    from wbfm.utils.projects.finished_project_data import ProjectData
+    from wbfm.utils.segmentation.util.utils_reference_segmentation import write_reference_tracklets_using_config
+
+    sp, ref, t = edited_reference_project
+    project = ProjectData.load_final_project_data(str(sp.project_config_fname), verbose=0)
+    cfg = project.project_config
+    tracks = project.final_tracks.copy()
+    if edit == 'remove_tracklet':
+        tracks['neuron_003', 'z'] = np.nan  # still editable, since its generated tracklet includes the raw label
+    if edit == 'assigned_without_voxels':
+        import zarr
+        # The cached index assignment exists, but the raw stitched mask has no voxels for it.
+        tracks.loc[t, ('neuron_004', 'raw_segmentation_id')] = 4
+        raw = zarr.open(str(sp.project_dir / '1-segmentation/masks.zarr'), mode='r+')
+        volume = raw[t]
+        volume[volume == 4] = 0
+        raw[t] = volume
+        mapping = sp.project_dir / '4-traces/all_matches.pickle'
+        accepted = pd.read_pickle(mapping)
+        accepted[t] = np.vstack([accepted[t], [4, 4, 1.]])
+        pd.to_pickle(accepted, mapping)
+    tracks.to_hdf(project.final_tracks_fname, key='df_with_missing', mode='w')
+    _, matches = write_reference_tracklets_using_config(cfg, df_tracks=tracks)
+    # Before #1172 the secondary run supplied both missing masks at the switch (raw 1 now belongs to neuron 2).
+    # Construct that published HDF from the actual secondary voxels, including its weighted centroids.
+    files = [sp.project_dir / f'4-traces/{channel}_traces.h5' for channel in ('red', 'green')]
+    old = pd.read_hdf(files[0])
+    for raw_id, name in [(1, 'neuron_002'), (4, 'neuron_004')]:
+        assert int(name[-1]) not in _displayed_labels(sp)[t]
+        pixels = np.where(ref == raw_id)
+        values = np.asarray(project.red_data[t])[pixels]
+        for prop, value in zip(['area', 'z', 'x', 'y', 'intensity_image', 'label'],
+                               [len(values), *np.average(pixels, axis=1, weights=values), values.sum(), int(name[-1])]):
+            if (name, prop) not in old:
+                old[name, prop] = 0.
+            old.loc[t, (name, prop)] = value
+        assert old.loc[t, (name, 'intensity_image')] > 0
+    for path in files:
+        old.to_hdf(path, key='df_with_missing', mode='w')
+    # The original default was raw sums. A curation update must not silently switch their offset either.
+    traces_cfg = cfg.get_traces_config()
+    traces_cfg.config.pop('reference_traces')
+    traces_cfg.update_self_on_disk()
+
+    if edit == 'remove_tracklet':
+        g2t = pd.read_pickle(matches)
+        g2t['neuron_003'] = []
+        manual = '3-tracking/manual_matches.pickle'
+        pd.to_pickle(g2t, sp.project_dir / manual)
+        track_cfg = cfg.get_tracking_config()
+        track_cfg.config['manual_correction_global2tracklet_fname'] = manual
+        track_cfg.update_self_on_disk()
+        # Retry after the new matches were written. The previous green and the new match pickle describe
+        # different assignments at this point.
+        from wbfm.pipeline import traces
+        with monkeypatch.context() as patch:
+            def interrupt(*args, **kwargs):
+                raise OSError('interrupted reindexing')
+            patch.setattr(traces, 'reindex_segmentation_using_config', interrupt)
+            with pytest.raises(OSError, match='interrupted reindexing'):
+                _run_update_after_manual_annotation(sp, make_paper_traces=False)
+    _run_update_after_manual_annotation(sp, make_paper_traces=False)
+    for path in files:
+        after = pd.read_hdf(path)
+        if edit == 'remove_tracklet':
+            assert (after.get(('neuron_003', 'area'), pd.Series(dtype=float)) == 0).all()
+        names = ['neuron_001', 'neuron_002', 'neuron_004'] if edit == 'remove_tracklet' else list(sp.neuron_names)
+        pd.testing.assert_frame_equal(after[names].sort_index(axis=1), old[names].sort_index(axis=1))
+
+
+@pytest.mark.parametrize('record', ['{', '[]', '{"params": []}', '{"params": {"min_kept_fraction": "nan"}}',
+                                    '{"params": {"max_overlap_fraction": 1.1}}'])
+def test_bad_run_record_preserves_published_outputs(edited_reference_project, record):
+    from wbfm.pipeline.traces import full_step_4_make_traces_from_config
+    from wbfm.utils.projects.project_config_classes import ModularProjectConfig
+    from wbfm.utils.segmentation.util.utils_reference_segmentation import reference_segmentation_dir
+
+    sp, _, _ = edited_reference_project
+    cfg = ModularProjectConfig(str(sp.project_config_fname))
+    path = reference_segmentation_dir(cfg.get_segmentation_config()) / 'segment_01/run_params.json'
+    path.write_text(record)
+    outputs = [sp.project_dir / f'4-traces/{name}' for name in ('red_traces.h5', 'green_traces.h5', 'all_matches.pickle')]
+    before = [f.read_bytes() for f in outputs]
+    with pytest.raises(ValueError) as error:
+        full_step_4_make_traces_from_config(cfg, make_paper_traces=False)
+    assert str(path) in str(error.value)
+    assert [f.read_bytes() for f in outputs] == before
+
+
+@pytest.mark.parametrize('mode', ['displayed', 'label_video', 'carried'])
+def test_unused_run_record_does_not_block_extraction(edited_reference_project, mode):
+    from wbfm.pipeline.traces import full_step_4_make_traces_from_config
+    from wbfm.utils.projects.project_config_classes import ModularProjectConfig
+    from wbfm.utils.segmentation.util.utils_reference_segmentation import reference_segmentation_dir
+
+    sp, _, _ = edited_reference_project
+    cfg = ModularProjectConfig(str(sp.project_config_fname))
+    refdir = reference_segmentation_dir(cfg.get_segmentation_config())
+    (refdir / 'segment_01/run_params.json').write_text('{')
+    if mode == 'carried':
+        path = refdir / 'segments.npz'
+        with np.load(path) as manifest:
+            contents = dict(manifest)
+        np.savez(path, **contents, carried_00=[1])
+    else:
+        traces = cfg.get_traces_config()
+        traces.config['reference_traces'] = dict(placement='rounded', voxels='per_volume', offset=None,
+                                                 crossfade=mode != 'displayed')
+        traces.update_self_on_disk()
+    full_step_4_make_traces_from_config(cfg, make_paper_traces=False)
+    assert pd.read_hdf(sp.project_dir / '4-traces/green_traces.h5')['neuron_001', 'area'].max() > 0
+
+
+def test_selective_extraction_rejects_unrepresentable_label():
+    from wbfm.utils.general.postprocessing.utils_metadata import region_props_all_volumes
+
+    masks = np.full((1, 1, 1, 1), np.uint64(np.iinfo(np.intp).max) + np.uint64(1), dtype=np.uint64)
+    with pytest.raises(ValueError, match='label.*index range'):
+        region_props_all_volumes(masks, np.ones_like(masks), None, [0], 0, 'neuron', max_workers=1,
+                                 from_runs=pd.DataFrame({'neuron_001': [True]}))
+
+
+def test_selective_extraction_accepts_uint64_cached_masks(edited_reference_project):
+    import zarr
+    from wbfm.pipeline.traces import extract_traces_using_config
+    from wbfm.utils.projects.finished_project_data import ProjectData
+
+    sp, _, _ = edited_reference_project
+    project = ProjectData.load_final_project_data(str(sp.project_config_fname), verbose=0)
+    selected = '4-traces/cached_masks.zarr'
+    zarr.save_array(str(sp.project_dir / selected), np.asarray(project.segmentation).astype(np.uint64))
+    cfg = project.project_config.get_traces_config()
+    cfg.config['reindexed_masks'] = selected
+    cfg.update_self_on_disk()
+    path = sp.project_dir / '4-traces/red_traces.h5'
+    before = pd.read_hdf(path)
+    extract_traces_using_config(project)
+    pd.testing.assert_frame_equal(pd.read_hdf(path), before)
+
+
+def test_saved_shifts_measure_only_stitched_fallbacks(edited_reference_project, monkeypatch):
+    from wbfm.pipeline.traces import _blend_reference_segment_traces, extract_traces_using_config
+    from wbfm.utils.general.postprocessing import utils_metadata
+    from wbfm.utils.projects.finished_project_data import ProjectData
+    from wbfm.utils.segmentation.util.utils_reference_segmentation import reference_segmentation_dir
+
+    sp, _, _ = edited_reference_project
+    project = ProjectData.load_final_project_data(str(sp.project_config_fname), verbose=0)
+    d = reference_segmentation_dir(project.project_config.get_segmentation_config())
+    from wbfm.utils.segmentation.util.utils_reference_segmentation_segments import write_run_provenance
+    write_run_provenance(d / 'segment_00', dict(params={}))
+    path = d / 'segment_00/mask_shifts.npz'
+    with np.load(path) as archive:
+        motion = dict(archive)
+    motion['ok'][0, 1] = False  # keep the displayed mask of neuron 2, but remove its only run measurement
+    motion['shifts'][0, 0, 1] = 0.25
+    np.savez(path, **motion)
+    # Two channels in memory (the loaded project resolved its channel mode once)
+    project.project_config.config['dataset_params']['single_channel'] = False
+    project._is_single_channel = False
+    project.green_data = np.asarray(project.red_data) * 2. + 10.
+    traces_cfg = project.project_config.get_traces_config()
+    traces_cfg.config.pop('reference_traces')
+    traces_cfg.update_self_on_disk()
+    frames, coords = list(range(project.num_frames)), ('z', 'x', 'y')
+    full = utils_metadata.region_props_all_volumes(project.segmentation, project.red_data, project.green_data,
+                                                  frames, 0, 'neuron', max_workers=1)
+    tables = [utils_metadata._convert_nested_dict_to_dataframe(coords, frames, props) for props in full]
+    expected = _blend_reference_segment_traces(project, *tables, coords, 0)
+    assert expected[0].loc[0, ('neuron_002', 'area')] > 0
+    measured = []
+    measure = utils_metadata.regionprops_one_volume
+
+    def record(*args, **kwargs):
+        result = measure(*args, **kwargs)
+        measured.extend(name for name, prop in result if prop == 'intensity_image')
+        return result
+
+    monkeypatch.setattr(utils_metadata, 'regionprops_one_volume', record)
+    extract_traces_using_config(project)
+    for channel, table in zip(('red', 'green'), expected):
+        pd.testing.assert_frame_equal(pd.read_hdf(sp.project_dir / f'4-traces/{channel}_traces.h5'), table,
+                                      check_exact=True)
+    assert measured == ['neuron_002', 'neuron_002']  # one stitched fallback in each channel
+
+
 def test_displayed_mask_mode_measures_stitched_voxels_through_overlap(edited_reference_project):
     from wbfm.pipeline.traces import extract_traces_using_config
     from wbfm.utils.projects.finished_project_data import ProjectData
@@ -949,6 +1216,51 @@ def test_hand_drawn_raw_mask_beyond_manifest_survives_blending(edited_reference_
         assert all(n.startswith(name_mode + '_') for n in red.columns.get_level_values(0))
         assert red.loc[t, (expected, 'area')] == 6
         assert red.loc[t, (expected, 'intensity_image')] == pytest.approx(p.red_data[t, 0, :2, :3].sum())
+
+
+def _guide_example(section):
+    """Run the guide's calculation with the same inputs as the extraction."""
+    from pathlib import Path
+    guide = Path(__file__).resolve().parents[3] / 'docs/immobilized_reference_segmentation.md'
+    body = guide.read_text().split('### ' + section + '\n', 1)[1].split('\n### ', 1)[0]
+    assert '```python\n' in body, f"Missing calculation in the guide section {section!r}"
+    return body.split('```python\n', 1)[1].split('```', 1)[0]
+
+
+def test_documented_display_gate_and_stitched_fallback(tmp_path):
+    from wbfm.utils.general.postprocessing.utils_metadata import regionprops_one_volume, PROPS_TO_SAVE
+
+    d, red, _, _, _, _ = _two_runs(tmp_path)
+    # A displayed merge uses its stitched voxels. A run-supplied neuron loses its measurement with its last voxel.
+    name, t = 'neuron_001', 0
+    run = RunPlacement(d / 'segment_00', 'masks_ref_shared')
+    image = red[t]
+    offset = 10.
+    props = run.volume_props(t, [image])
+    shared_sum = props['red'][1] - offset * props['area'][1]
+    mask = np.zeros_like(image, dtype=bool)
+    mask[1, 2, 3:6] = True
+    example = _guide_example('Why does a voxel sum over the GUI mask differ from my trace?')
+    for count, source in [(3, -1), (2, -1), (1, 1), (0, 1)]:
+        mask[1, 2, 3 + count:6] = False
+        measured = regionprops_one_volume(mask.astype(np.uint16), image, PROPS_TO_SAVE, 'neuron')
+        df = pd.DataFrame({(name, p): [measured.get((name, p), 0.)] for p in ('area', 'intensity_image')}, index=[t])
+        result, _ = blend_segment_traces(d, df, None, red, None, offset=offset, n_workers=1,
+                                         assigned_sources=pd.DataFrame({name: [source]}, index=[t]))
+        inputs = dict(image=image, mask=mask, offset=offset, run_sum=shared_sum if source == 1 else None)
+        exec(example, inputs)
+        assert inputs['signal'] == pytest.approx(result.loc[t, (name, 'intensity_image')])
+
+
+def test_documented_camera_offset_reproduces_step4():
+    from wbfm.utils.segmentation.util.utils_reference_segmentation_segments import camera_offset
+
+    video = np.broadcast_to(np.arange(100, 116, dtype=np.float32), (23, 2, 16, 16)).copy()
+    video += np.arange(len(video))[:, None, None, None]
+    video[0] = np.nan
+    inputs = dict(video=video, np=np)
+    exec(_guide_example('Offset'), inputs)
+    assert inputs['offset'] == camera_offset(video)
 
 
 def test_camera_offset_ignores_nan_voxels():
