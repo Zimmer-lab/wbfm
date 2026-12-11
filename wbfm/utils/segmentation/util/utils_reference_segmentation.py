@@ -1186,9 +1186,9 @@ def run_reference_segmentation(video_fname: ZarrVideoSource, start: int, end: in
     from skimage.measure import regionprops
     if motion_model not in ('tiles', 'flow'):
         raise ValueError(f"motion_model must be 'tiles' or 'flow', not {motion_model}")
-    from wbfm.utils.segmentation.util.utils_reference_segmentation_flow import FLOW_Z_EDGES
-    if flow_z_edge not in FLOW_Z_EDGES:
-        raise ValueError(f"flow_z_edge must be one of {FLOW_Z_EDGES}, not {flow_z_edge!r}")
+    from wbfm.utils.segmentation.util import utils_reference_segmentation_flow as F
+    if flow_z_edge not in F.FLOW_Z_EDGES:
+        raise ValueError(f"flow_z_edge must be one of {F.FLOW_Z_EDGES}, not {flow_z_edge!r}")
     if anchor not in ('start', 'middle'):
         raise ValueError(f"anchor must be 'start' or 'middle', not {anchor}")
     if anchor != 'start' and motion_model != 'flow':
@@ -1215,18 +1215,26 @@ def run_reference_segmentation(video_fname: ZarrVideoSource, start: int, end: in
     else:
         mips, blocks = compute_mips(video_fname, start, end, n_workers=n_workers), None
     grid = TileGrid((nz,) + mips.shape[1:], size=tile_size, stride=tile_stride)
+    registered = None
     active = active_tiles_2d(mips[:20].astype(np.float32).mean(0), grid, intensity_unit=intensity_unit)
+    if anchor == 'middle' and not active.all():
+        # A dim opening can hide tiles that are bright in the flow's reference frame.
+        width = 1 if flow_adaptive_step else window
+        starts = range(0, n_t, width)
+        first = starts[F.anchor_window(len(starts), anchor)]
+        registered = F.register_flow_mips(mips)
+        anchor_mip = registered[1][first:first + width].mean(0, dtype=np.float32)
+        active |= active_tiles_2d(anchor_mip, grid, intensity_unit=intensity_unit)
     logging.info(f"{len(grid.tiles)} tiles, {active.sum()} active")
     # Global jumps (stage / sample moves) are removed per volume before the window-based tracking; ws and the mask
     # window shifts below are in that jump-corrected frame, the per-volume shifts include the offsets again
     timer.start("motion estimation")
     z_window = window
     if motion_model == 'flow':
-        from wbfm.utils.segmentation.util import utils_reference_segmentation_flow as F
         flow_threads = min(8, n_workers)
         ws, wq, starts, vs, vq, vr, offsets, mips_c, wflows, nodes = F.estimate_flow_motion(
             mips, grid, active, window=window, anchor=anchor, chain=flow_chain, refine=flow_refine,
-            adaptive_step=flow_adaptive_step, n_threads=flow_threads)
+            adaptive_step=flow_adaptive_step, n_threads=flow_threads, registered=registered)
         if nodes is not None:
             window = 1   # adaptive time resolution: per-volume fields from here on (the z model keeps z_window)
         slabs, sflows = None, None
@@ -1531,7 +1539,7 @@ def restore_reference_tracks_using_config(project_cfg, outputs):
 
 
 def write_reference_tracklets_using_config(project_cfg, df_tracks=None, check_final_tracks: bool = True,
-                                          manifest_name='segments.npz', outputs=None):
+                                          manifest_name='segments.npz', outputs=None, metadata_fname=None):
     """
     Tracklets and tracklet matches for a `reference_propagation` project, so that the tracklet machinery (trace
     explorer GUI with tracklets, manual correction, 3b+update_after_manual_annotation.py) works although steps 2 and 3
@@ -1559,7 +1567,9 @@ def write_reference_tracklets_using_config(project_cfg, df_tracks=None, check_fi
         df_tracks = identity_tracks_from_saved_outputs(refseg_dir)
         if check_final_tracks:
             _compare_with_final_tracks(project_cfg, df_tracks)
-    metadata = DetectedNeurons(segment_cfg.resolve_relative_path_from_config('output_metadata'))
+    if metadata_fname is None:
+        metadata_fname = segment_cfg.resolve_relative_path_from_config('output_metadata')
+    metadata = DetectedNeurons(metadata_fname)
     from wbfm.utils.segmentation.util.utils_reference_segmentation_segments import segment_split_volumes
     split_before = segment_split_volumes(reference_segmentation_dir(segment_cfg), manifest_name)
     if split_before is not None:
@@ -1843,13 +1853,15 @@ def check_reference_run_cache(segment_cfg, project_cfg):
 
 @contextmanager
 def _reference_mask_output(segment_cfg, mask_zip):
-    """Keep an existing ZIP readable while restitching from the persistent run cache."""
+    """Keep the previous masks readable while restitching from the persistent run cache."""
     from wbfm.utils.external.utils_zarr import get_unzipped_zarr_path, zip_raw_data_zarr
     from wbfm.utils.projects.utils_snakemake_compatibility import raise_if_project_snakefile_is_outdated
     from wbfm.utils.segmentation.util.utils_pipeline import (
-        _prepare_unzipped_mask_folder, update_output_masks_in_config, zip_mask_folder_and_update_config,
+        _prepare_unzipped_mask_folder, _select_zipped_masks_and_remove_folder,
+        update_output_masks_in_config, zip_mask_folder_and_update_config,
     )
-    if not mask_zip.exists():
+    previous_dir = Path(get_unzipped_zarr_path(mask_zip))
+    if not mask_zip.exists() and not previous_dir.is_dir():
         mask_dir = _prepare_unzipped_mask_folder(segment_cfg, str(mask_zip), None)
         yield mask_dir
         zip_mask_folder_and_update_config(segment_cfg, mask_dir)
@@ -1857,12 +1869,16 @@ def _reference_mask_output(segment_cfg, mask_zip):
 
     raise_if_project_snakefile_is_outdated(segment_cfg.project_dir)
     with TemporaryDirectory(dir=mask_zip.parent, prefix='.reference-masks-') as staging:
-        mask_dir = Path(staging) / Path(get_unzipped_zarr_path(mask_zip)).name
+        mask_dir = Path(staging) / previous_dir.name
         yield str(mask_dir)
         # zip_raw_data_zarr verifies the store keys and ZIP CRCs before returning.
         verified = zip_raw_data_zarr(mask_dir)
-        update_output_masks_in_config(segment_cfg, str(mask_zip))
+        # Both stores can exist after an interruption. Keep the persisted selection through the install.
         verified.replace(mask_zip)
+        if previous_dir.is_dir():
+            _select_zipped_masks_and_remove_folder(segment_cfg, str(previous_dir), str(mask_zip))
+        else:
+            update_output_masks_in_config(segment_cfg, str(mask_zip))
 
 
 def segment_video_using_reference(preprocessing_cfg, segment_cfg, project_cfg, continue_from_frame=None,
@@ -2027,6 +2043,7 @@ def segment_video_using_reference(preprocessing_cfg, segment_cfg, project_cfg, c
             import pandas as pd
             source = tracks_fname or out_dir / ('tracks_stitched.h5' if segment_volumes else 'tracks_propagated.h5')
             write_reference_tracklets_using_config(project_cfg, df_tracks=pd.read_hdf(source), outputs=owned,
+                                                  metadata_fname=metadata_fname,
                                                   manifest_name=manifest_name if segment_volumes else 'segments.npz')
     if segment_volumes:
         # Publish only after masks, metadata and the requested automatic tracks/tracklets are all on disk.
