@@ -32,6 +32,12 @@ def main(_config, _run, _log):
         experimenter=C
         # OPTIONAL:
         neuropal_path='/scratch/neurobiology/zimmer/ulises/wbfm/20220824/data/ZIM2319_worm2/20220824_ZIM2319_worm2_gfp_neuropal.h5'
+
+    Single-channel recordings: if the parent folder contains only one channel (*_Ch0 or *_Ch1), the project is
+    created as single-channel automatically (dataset_params.single_channel: true, red_fname == green_fname).
+    To force this when both channels exist (Ch0 is then used), add:
+        dataset_params.single_channel=True
+    See docs/single_channel_design.md
     """
     sacred.commands.print_config(_run)
 

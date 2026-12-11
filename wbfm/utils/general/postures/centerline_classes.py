@@ -307,7 +307,15 @@ class WormFullVideoPosture:
 
     def template_vector(self, fluorescence_fps=False, **kwargs) -> pd.Series:
         """Defines the expected length for the behavioral vectors, with all nan"""
-        df = pd.Series(index=range(self.num_high_res_frames))
+        try:
+            num_high_res_frames = self.num_high_res_frames
+        except NoBehaviorAnnotationsError:
+            if not fluorescence_fps or self.num_volumes is None:
+                raise
+            # No high-resolution behaviour data (e.g. immobilized recordings): one entry per volume
+            df = pd.Series(index=range(self.num_volumes), dtype=float)
+            return self.convert_index_to_physical_time(df, True, kwargs.get('use_physical_time'))
+        df = pd.Series(index=range(num_high_res_frames))
         force_downsampling = kwargs.pop('force_downsampling', fluorescence_fps)
         df = self._validate_and_downsample(df, fluorescence_fps, force_downsampling=force_downsampling,
                                            **kwargs)

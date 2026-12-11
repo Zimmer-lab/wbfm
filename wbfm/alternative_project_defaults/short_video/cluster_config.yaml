@@ -22,6 +22,10 @@ segmentation:
     mem: 256G
     cpus_per_task: 40
 
+alt_segmentation:
+    mem: 256G
+    cpus_per_task: 40
+
 match_frame_pairs:
     mem: 128G
     gres: gpu:1
@@ -90,3 +94,8 @@ coil_unet:
 
 binarize:
     cpus_per_task: 8
+
+# Step 4; the GPU is for the seed traces (traces config seed_traces), whose footprint fits are much slower on the CPU
+extract_full_traces:
+    gres: gpu:1
+    constraint: "l40s|a30|t4|l4"

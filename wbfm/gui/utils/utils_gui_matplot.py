@@ -101,12 +101,11 @@ class ClickableGridPlot:
     def __init__(self, project_data, verbose=3, editor=None):
 
         # Set up grid plot
-        opt = dict(channel_mode='ratio',
-                   calculation_mode='integration',
+        opt = dict(calculation_mode='integration',
                    filter_mode='rolling_mean',
                    to_save=False, 
                    remove_invalid_neurons=False,
-                   high_pass_bleach_correct=True,
+                   trace_kwargs=dict(high_pass_bleach_correct=True),
                    lw=0.5)
 
         mplstyle.use('fast')

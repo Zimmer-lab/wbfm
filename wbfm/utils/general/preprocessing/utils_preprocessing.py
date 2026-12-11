@@ -3,6 +3,7 @@ import concurrent.futures
 import dataclasses
 import logging
 import pickle
+from pathlib import Path
 import threading
 from dataclasses import dataclass, field
 from typing import List, Optional
@@ -20,13 +21,15 @@ from scipy import ndimage as ndi
 from tifffile import tifffile
 from tqdm.auto import tqdm
 from types import SimpleNamespace
+from pathlib import Path
 
 from wbfm.utils.external.utils_zarr import zarr_reader_folder_or_zipstore
 from wbfm.utils.external.custom_errors import MustBeFiniteError, TiffFormatError
 from wbfm.utils.general.preprocessing.deconvolution import ImageScaler, CustomPSF, sharpen_volume_using_dog, \
     sharpen_volume_using_bilateral
 from wbfm.utils.external.utils_rigid_alignment import align_stack_to_middle_slice, \
-    cumulative_alignment_of_stack, apply_alignment_matrix_to_stack, calculate_alignment_matrix_two_stacks
+    cumulative_alignment_of_stack, apply_alignment_matrix_to_stack, calculate_alignment_matrix_two_stacks, \
+    estimate_camera_alignment_tiles, check_camera_alignment, CameraAlignmentFitError
 from wbfm.utils.projects.project_config_classes import ModularProjectConfig, ConfigFileWithProjectContext
 from wbfm.utils.general.utils_filenames import add_name_suffix
 from wbfm.utils.external.utils_yaml import edit_config
@@ -113,12 +116,18 @@ class PreprocessingSettings(RawFluorescenceData):
     do_rigid_alignment: bool = False
 
     # Rigid alignment (green to red channel)
+    # camera_alignment_method: 'data' (default): a similarity transform (rotation, scale, translation) fit with RANSAC
+    #   to local tile shifts between max projections of the two channels (estimate_camera_alignment_tiles), checked
+    #   against bounds (camera_alignment_qc; a warning if it fails them); 'data_ecc': the previous method, one ECC fit
+    #   of a full affine model (gauss_filt_sigma, max_project_across_time apply only to it); 'dots' / 'grid':
+    #   calibration recordings
     align_green_red_cameras: bool = True
     camera_alignment_method: str = 'data'
     _camera_alignment_matrix: np.array = None
     path_to_camera_alignment_matrix: str = None
     gauss_filt_sigma: float = None
     max_project_across_time: bool = True
+    camera_alignment_qc: dict = field(default_factory=dict)
 
     # Deconvolution and other things (experimental)
     do_deconvolution: bool = False
@@ -158,6 +167,18 @@ class PreprocessingSettings(RawFluorescenceData):
         if not self.alpha_is_ready:
             if self.cfg_preprocessing is not None:
                 self.cfg_preprocessing.logger.warning("Alpha is not set in the yaml; will have to be calculated from data")
+
+    @property
+    def is_single_channel(self) -> bool:
+        """
+        True if the project has only one fluorescence channel (see ModularProjectConfig.is_single_channel)
+
+        In that case the one channel is processed as 'red', and the red and green keys (background, alpha, preprocessed
+        data) hold the same values
+        """
+        if self.cfg_project is None:
+            return False
+        return self.cfg_project.is_single_channel
 
     @property
     def background_is_ready(self):
@@ -200,6 +221,9 @@ class PreprocessingSettings(RawFluorescenceData):
 
         folder_for_background = self.cfg_project.get_folder_with_background()
         logging.info(f"Attempting to find new background files in parent folder {folder_for_background}")
+        if self.is_single_channel:
+            self._find_single_channel_background_file(folder_for_background)
+            return
 
         for subfolder in folder_for_background.iterdir():
 
@@ -240,6 +264,54 @@ class PreprocessingSettings(RawFluorescenceData):
         # Actually load data
         _, _ = self.background_red, self.background_green
 
+    def _single_channel_raw_index(self) -> int:
+        """Which raw channel (0 or 1) a single-channel project uses; read from the raw data name (default 0)"""
+        fname, is_btf = self.cfg_project.get_raw_data_fname(red_not_green=True)
+        if fname is None:
+            return 0
+        fname = Path(fname)
+        # ndtiff: the raw 'filename' is the channel folder; btf: the file is inside the channel folder
+        names = [fname.name, fname.parent.name] if is_btf else [fname.name]
+        for n in names:
+            if n.endswith('_Ch1') or '_Ch1bigtiff' in n or '_Ch1_bigtiff' in n:
+                return 1
+        return 0
+
+    def _find_single_channel_background_file(self, folder_for_background):
+        """
+        Like the two-channel search in find_background_files_from_raw_data_path, but only requires the background of
+        the one raw channel, and stores it under both the red and green keys
+        """
+        channel_index = self._single_channel_raw_index()
+        background_fname = None
+        for subfolder in folder_for_background.iterdir():
+            n = subfolder.name
+            if 'BH' in n or not subfolder.is_dir():
+                continue
+            is_this_channel = ('background' in n and f'_Ch{channel_index}' in n) or \
+                              (f'background-channel-{channel_index}' in n)
+            if not is_this_channel:
+                continue
+            for file in subfolder.iterdir():
+                if file.is_file() and 'background' in file.name and file.name.endswith('.btf'):
+                    background_fname = str(file)
+                    logging.info(f"Found single-channel (Ch{channel_index}) background at: {file}")
+                    break
+            else:
+                raise FileNotFoundError(f"Could not find Ch{channel_index} background file within "
+                                        f"{folder_for_background}")
+        if background_fname is None:
+            raise FileNotFoundError(f"Could not find a Ch{channel_index} background folder in {folder_for_background}")
+
+        self.background_fname_red = background_fname
+        self.background_fname_green = background_fname
+        self.cfg_preprocessing.config['background_fname_red'] = background_fname
+        self.cfg_preprocessing.config['background_fname_green'] = background_fname
+        self.cfg_preprocessing.update_self_on_disk()
+
+        # Actually load data (only once; the green background is the same file)
+        _ = self.background_red
+
     def load_background(self, background_fname):
         num_frames = 10
         try:
@@ -268,6 +340,9 @@ class PreprocessingSettings(RawFluorescenceData):
 
     @property
     def alpha_is_ready(self):
+        if self.is_single_channel:
+            # Only one channel; the green alpha is a copy of the red one
+            return self.alpha_red is not None
         if self.alpha_red is not None and self.alpha_green is not None:
             return True
         else:
@@ -294,6 +369,10 @@ class PreprocessingSettings(RawFluorescenceData):
         if which_channel == 'red':
             self.alpha_red = alpha
             self.cfg_preprocessing.config['alpha_red'] = alpha
+            if self.is_single_channel:
+                # Same data under both names
+                self.alpha_green = alpha
+                self.cfg_preprocessing.config['alpha_green'] = alpha
         elif which_channel == 'green':
             self.alpha_green = alpha
             self.cfg_preprocessing.config['alpha_green'] = alpha
@@ -317,12 +396,33 @@ class PreprocessingSettings(RawFluorescenceData):
         # warp_mat = get_precalculated_camera_alignment_matrix()
 
     def calculate_warp_mat(self, project_config):
-        valid_methods = ['data', 'dots', 'grid']
+        self.camera_alignment_qc = {}
+        if self.is_single_channel:
+            logging.info("Single-channel project; there is no camera alignment to calculate")
+            self._camera_alignment_matrix = None
+            return
+        valid_methods = ['data', 'data_ecc', 'dots', 'grid']
         assert self.camera_alignment_method in valid_methods, \
             f"Invalid method found {self.camera_alignment_method}, must be one of {valid_methods}"
+        if not self.align_green_red_cameras:
+            logging.info("align_green_red_cameras is False; not calculating a camera alignment")
+            return
 
+        mirrored = False
+        if project_config is not None:
+            mirrored = bool(project_config.config.get('dataset_params', {}).get('red_and_green_mirrored', False))
         if self.camera_alignment_method == 'data':
-            self.calculate_warp_mat_from_btf_files()
+            try:
+                self.calculate_warp_mat_from_tiles(green_is_mirrored=mirrored)
+            except CameraAlignmentFitError as e:
+                # Too little common structure in the two channels (e.g. a very dim green): keep the pipeline running
+                # with the previous method, but loudly
+                logging.warning(f"CHECK THE CAMERA ALIGNMENT: the tile-based fit failed ({e}); falling back to the "
+                                f"single ECC fit ('data_ecc'), which is not validated")
+                self.calculate_warp_mat_from_btf_files(green_is_mirrored=mirrored)
+                self.camera_alignment_qc = dict(problems=[f"tile-based fit failed ({e}); used 'data_ecc'"])
+        elif self.camera_alignment_method == 'data_ecc':
+            self.calculate_warp_mat_from_btf_files(green_is_mirrored=mirrored)
         elif self.camera_alignment_method == 'dots':
             self.calculate_warp_mat_from_dot_overlay(project_config)
         if self.camera_alignment_method == 'grid':
@@ -403,17 +503,55 @@ class PreprocessingSettings(RawFluorescenceData):
         # Save in this object
         self._camera_alignment_matrix = warp_mat
 
-    def calculate_warp_mat_from_btf_files(self):
+    def calculate_warp_mat_from_tiles(self, green_is_mirrored: bool = False, every_n_volumes: int = 50,
+                                      max_volumes: int = 20):
+        """
+        Camera alignment from the data: max projections (over z) of up to max_volumes volumes, every every_n_volumes;
+        local tile shifts between red and green, one similarity transform fit to all of them with RANSAC
+        (estimate_camera_alignment_tiles). The green images are mirrored first if the green channel will be mirrored
+        in preprocessing (red_and_green_mirrored), because the matrix is applied to the mirrored green volumes.
+
+        The quality (rotation, scale, residual, inliers) is kept in camera_alignment_qc; a warning if it is outside
+        the bounds of check_camera_alignment.
+        """
+        red_dat = self.open_raw_data_as_4d_dask(red_not_green=True)
+        green_dat = self.open_raw_data_as_4d_dask(red_not_green=False)
+        num_frames = red_dat.shape[0]
+        tspan = np.arange(min(10, num_frames - 1), num_frames, every_n_volumes, dtype=int)[:max_volumes]
+        red_mips = [np.asarray(np.max(red_dat[t], axis=0), dtype=np.float32) for t in tspan]
+        green_mips = [np.asarray(np.max(green_dat[t], axis=0), dtype=np.float32) for t in tspan]
+        if green_is_mirrored:
+            green_mips = [np.flip(g, axis=-1) for g in green_mips]
+        warp_mat, qc = estimate_camera_alignment_tiles(red_mips, green_mips)
+        qc['volumes'] = [int(t) for t in tspan]
+        qc['problems'] = check_camera_alignment(qc)
+        self._camera_alignment_matrix = warp_mat
+        self.camera_alignment_qc = qc
+        msg = (f"Camera alignment (tiles): rotation {qc['rotation_deg']:.3f} deg, scale {qc['scale']:.4f}, "
+               f"translation ({qc['translation_x']:.2f}, {qc['translation_y']:.2f}) px, residual median / p90 "
+               f"{qc['residual_median_px']:.2f} / {qc['residual_p90_px']:.2f} px, {qc['n_tiles']} tiles "
+               f"({100 * qc['inlier_fraction']:.0f}% inliers)")
+        if qc['problems']:
+            logging.warning(msg + "; CHECK THE ALIGNMENT: " + "; ".join(qc['problems']))
+        else:
+            logging.info(msg)
+
+    def calculate_warp_mat_from_btf_files(self, green_is_mirrored: bool = False):
+        """The previous camera alignment from the data (camera_alignment_method 'data_ecc'): one ECC fit of a full
+        affine model to max projections; unvalidated, and pulled by content that differs between the channels.
+        Green is mirrored first if it will be in preprocessing (the matrix is applied to the mirrored volume)"""
         # Directly read and subsample
         red_dat = self.open_raw_data_as_4d_dask(red_not_green=True)
         green_dat = self.open_raw_data_as_4d_dask(red_not_green=False)
         num_frames = red_dat.shape[0]
 
-        tspan = np.arange(10, num_frames, 50, dtype=int)
+        tspan = np.arange(min(10, num_frames - 1), num_frames, 50, dtype=int)
 
         # Max project across z
         red_vol_subset = np.array(np.max(red_dat[tspan], axis=1))
         green_vol_subset = np.array(np.max(green_dat[tspan], axis=1))
+        if green_is_mirrored:
+            green_vol_subset = np.flip(green_vol_subset, axis=-1)
 
         if self.max_project_across_time:
             # Alignment is more stable for large misalignments if we max project across time as well as z
@@ -431,11 +569,19 @@ class PreprocessingSettings(RawFluorescenceData):
     def write_to_yaml(self, fname):
         edit_config(fname, dataclasses.asdict(self))
 
-    def save_all_warp_matrices(self):
-        with open(self.path_to_previous_warp_matrices, 'wb') as f:
-            pickle.dump(self.all_warp_matrices, f)
-        with open(self.path_to_camera_alignment_matrix, 'wb') as f:
-            pickle.dump(self.camera_alignment_matrix, f)
+    def save_all_warp_matrices(self, save_per_volume=True):
+        if save_per_volume:
+            with open(self.path_to_previous_warp_matrices, 'wb') as f:
+                pickle.dump(self.all_warp_matrices, f)
+        if self.path_to_camera_alignment_matrix is not None:
+            # Not set for single-channel projects, which have no camera alignment
+            with open(self.path_to_camera_alignment_matrix, 'wb') as f:
+                pickle.dump(self.camera_alignment_matrix, f)
+            if self.camera_alignment_qc:
+                p = Path(self.path_to_camera_alignment_matrix)
+                qc_fname = p.with_name(p.stem + '_qc.yaml')
+                with open(qc_fname, 'w') as f:
+                    YAML().dump(dict(self.camera_alignment_qc), f)
 
     def load_all_warp_matrices(self):
         """
@@ -517,6 +663,10 @@ class PreprocessingSettings(RawFluorescenceData):
 
     def open_raw_data_as_4d_dask(self, red_not_green=True, DEBUG=False) -> Optional[da.Array]:
         """Opens the raw fluorescence data as a 4d dask array, with shape (time, z, y, x)"""
+        # NWB arrays have already been split and transposed to TZXY. T and Z may be singleton.
+        nwb_data = self._raw_red_data if red_not_green else self._raw_green_data
+        if nwb_data is not None:
+            return nwb_data
         dat = self._open_raw_data(red_not_green, DEBUG=DEBUG)
         if dat is None:
             return None
@@ -528,8 +678,7 @@ class PreprocessingSettings(RawFluorescenceData):
     @property
     def has_raw_data(self):
         try:
-            _ = self.open_raw_data_as_4d_dask()
-            return True
+            return self.open_raw_data_as_4d_dask() is not None
         except FileNotFoundError:
             return False
 
@@ -588,11 +737,14 @@ class PreprocessingSettings(RawFluorescenceData):
             num_slices = dat.shape[0]
         return num_slices
 
-    def get_path_to_preprocessed_data(self, red_not_green=True, DEBUG=False) -> str:
+    def get_path_to_preprocessed_data(self, red_not_green=True, DEBUG=False) -> Optional[str]:
         """
         Like get_raw_data_fname, but for preprocessed data
 
         Was previously just a direct config file lookup, but it has been moved and now checks both places
+
+        Returns None if neither the new nor the old style key is set (previously this returned the string "None")
+        For single-channel projects, both channels point to the same file
 
         Parameters
         ----------
@@ -613,13 +765,15 @@ class PreprocessingSettings(RawFluorescenceData):
                                                       f"Checking old style")
             # Then check old style
             if red_not_green:
-                fname = str(self.cfg_project.resolve_relative_path_from_config('preprocessed_red'))
+                fname = self.cfg_project.resolve_relative_path_from_config('preprocessed_red')
             else:
-                fname = str(self.cfg_project.resolve_relative_path_from_config('preprocessed_green'))
+                fname = self.cfg_project.resolve_relative_path_from_config('preprocessed_green')
         else:
             if DEBUG:
                 self.cfg_preprocessing.logger.warning(f"Found preprocessed data using new style at {fname}")
 
+        if fname is None:
+            return None
         return str(fname)
 
     def __repr__(self):
@@ -704,6 +858,16 @@ def perform_preprocessing(single_volume_raw: np.ndarray,
     if s.do_mirroring:
         single_volume_raw = np.flip(single_volume_raw, axis=-1)
 
+    if s.align_green_red_cameras and which_channel == 'green':
+        # Matrix should be precalculated. First, before the per-plane rigid alignment: the matrix maps the green
+        # camera onto the red one (it was fit on raw images), and the rigid per-plane matrices were computed on red,
+        # in red's frame
+        alignment_mat = s.camera_alignment_matrix
+        if alignment_mat is None:
+            logging.warning("Requested red-green alignment, but no matrix was found")
+        else:
+            single_volume_raw = apply_alignment_matrix_to_stack(single_volume_raw, alignment_mat)
+
     if s.do_rigid_alignment:
         if not s.to_use_previous_warp_matrices:
             import cv2
@@ -722,14 +886,6 @@ def perform_preprocessing(single_volume_raw: np.ndarray,
             warp_matrices_dict = s.all_warp_matrices[which_frame]
             if len(warp_matrices_dict) > 0:
                 single_volume_raw = cumulative_alignment_of_stack(single_volume_raw, warp_matrices_dict)
-
-    if s.align_green_red_cameras and which_channel == 'green':
-        # Matrix should be precalculated
-        alignment_mat = s.camera_alignment_matrix
-        if alignment_mat is None:
-            logging.warning("Requested red-green alignment, but no matrix was found")
-        else:
-            single_volume_raw = apply_alignment_matrix_to_stack(single_volume_raw, alignment_mat)
 
     # if s.do_deconvolution:
     #     single_volume_raw = s.psf.deconvolve_single_volume_2d(single_volume_raw)
@@ -843,7 +999,7 @@ def preprocess_all_frames(video_dat_4d: da, p: PreprocessingSettings, which_chan
     frame_list = list(range(num_total_frames))
 
     # Note: this saves alpha to disk
-    p.calculate_alpha_from_data(video_dat_4d, which_channel=which_channel, num_volumes_to_load=10)
+    p.calculate_alpha_from_data(video_dat_4d, which_channel=which_channel, num_volumes_to_load=min(10, num_total_frames))
     start_volume = 0
 
     with tqdm(total=num_total_frames) as pbar:

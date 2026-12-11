@@ -112,7 +112,7 @@ Preparation:
 ..* In particular, manually check the video quality to make sure start_volume and num_frames are reasonable
 ..* For now, num_slices must be set manually
 4. Open 1-segmentation/preprocessing_config.yaml and change the variables marked CHANGE ME
-5. For now, 1-segmentation/segmentation_config.yaml should not need to be updated
+5. For now, 1-segmentation/segment_config.yaml should not need to be updated
 
 Command:
 ```bash
@@ -122,8 +122,9 @@ python scripts/1-segment_video.py with project_path=PATH-TO-YOUR-PROJECT
 Speed: Slowest step; 3-12 hours
 
 Output, in 1-segmentation:
-1. masks.zarr
-..* .zarr is the data type, similar to btf but faster
+1. masks.zarr.zip
+..* .zarr is the data type, similar to btf but faster. It is zipped into a single file once segmentation finishes
+..* While segmentation is running (or if it crashed), the masks are in an unzipped masks.zarr folder
 2. metadata.pickle
 ..* This is the centroids and brightnesses of the identified neurons
 

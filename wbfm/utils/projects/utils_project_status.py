@@ -2,7 +2,7 @@ import logging
 import os.path as osp
 from tqdm.auto import tqdm
 
-from wbfm.utils.external.utils_zarr import zarr_reader_folder_or_zipstore
+from wbfm.utils.external.utils_zarr import resolve_zarr_path, zarr_reader_folder_or_zipstore
 from wbfm.utils.external.custom_errors import AnalysisOutOfOrderError, IncompleteConfigFileError
 from wbfm.utils.projects.project_config_classes import ModularProjectConfig
 from wbfm.utils.projects.utils_project import safe_cd
@@ -77,7 +77,7 @@ def check_segmentation(project_config: ModularProjectConfig, verbose=0):
 
     try:
         all_to_check = [
-            cfg_segment.resolve_relative_path_from_config('output_masks'),
+            resolve_zarr_path(cfg_segment.resolve_relative_path_from_config('output_masks')),
             cfg_segment.resolve_relative_path_from_config('output_metadata')
         ]
         all_exist = _check_and_print(all_to_check, 'segmentation', verbose)
@@ -142,19 +142,73 @@ def check_tracking(project_config: ModularProjectConfig, verbose=0):
         return False
 
 
-def check_traces(project_config: ModularProjectConfig, verbose=0):
+def check_traces(project_config: ModularProjectConfig, verbose=0, require_matches=True):
     try:
         with safe_cd(project_config.project_dir):
             traces_cfg = project_config.get_traces_config()
-            file_names = ['all_matches.pickle', 'green_traces.h5', 'red_traces.h5']
-            # file_names = ['reindexed_masks.zarr.zip', 'all_matches.pickle', 'green_traces.h5', 'red_traces.h5']
-            make_full_name = lambda file: traces_cfg.resolve_relative_path(file, prepend_subfolder=True)
-            all_to_check = list(map(make_full_name, file_names))
+            if osp.exists(osp.join(traces_cfg.absolute_subfolder, 'raw_traces_complete.partial.npz')):
+                return False
+            all_to_check = []
+            for channel in ('red', 'green'):
+                configured = traces_cfg.config.get('traces', {}).get(channel)
+                path = (traces_cfg.resolve_relative_path(configured) if configured else
+                        traces_cfg.resolve_relative_path(f'{channel}_traces.h5', prepend_subfolder=True))
+                all_to_check.append(path)
+            if require_matches:
+                matched = traces_cfg.config.get('all_matches')
+                all_to_check.append(traces_cfg.resolve_relative_path(matched) if matched else
+                                    traces_cfg.resolve_relative_path('all_matches.pickle', prepend_subfolder=True))
             all_exist = _check_and_print(all_to_check, 'traces', verbose)
 
             return all_exist
     except (AssertionError, TypeError):
         return False
+
+
+def available_trace_table(project_data, channel_mode=None, calculation_mode=None):
+    """Table supplying the neuron names and time span, including signal-only NWB recordings."""
+    if channel_mode == 'SignalDFoF':
+        return project_data.nwb_dff_traces
+    if calculation_mode == 'likelihood':
+        return project_data.final_tracks
+    if channel_mode is not None:
+        return project_data.red_traces if channel_mode == 'red' else project_data.green_traces
+    for name in ('red_traces', 'green_traces', 'nwb_dff_traces'):
+        traces = getattr(project_data, name, None)
+        if traces is not None and not traces.empty:
+            return traces
+    return None
+
+
+def trace_tables_share_neuron_ids(first, second):
+    """Row-based NWB names can only be joined within their source ROI table."""
+    if first is None or second is None:
+        return False
+    if first is second or all(t.attrs.get('has_project_neuron_ids', True) for t in (first, second)):
+        return True
+    source = first.attrs.get('nwb_roi_table_id')
+    return source is not None and source == second.attrs.get('nwb_roi_table_id')
+
+
+def trace_neuron_names(project_data, channel_mode, calculation_mode='integration'):
+    from wbfm.utils.general.high_performance_pandas import get_names_from_df
+    from wbfm.utils.general.utils_paper import channel_mode_requires_two_channels
+
+    traces = available_trace_table(project_data, channel_mode, calculation_mode)
+    if traces is None or traces.empty:
+        return []
+    names = get_names_from_df(traces)
+    if (channel_mode != 'SignalDFoF' and calculation_mode != 'likelihood'
+            and channel_mode_requires_two_channels(channel_mode)):
+        reference = project_data.red_traces
+        if not trace_tables_share_neuron_ids(reference, traces):
+            return []
+        names = [name for name in names if name in reference]
+        if channel_mode == 'linear_model':
+            predictors = ('area', 'intensity_image', 'x', 'y')
+            names = [name for name in names if all((name, field) in reference for field in predictors)
+                     and (name, 'intensity_image') in traces]
+    return names
 
 
 def check_traces_and_segmentation_sanity(project_data, max_frames_to_sample: int = 20,
@@ -183,7 +237,7 @@ def check_traces_and_segmentation_sanity(project_data, max_frames_to_sample: int
     - No objects found in segmentation metadata
     - Too many objects per frame (segmentation likely failed, e.g. unsuited dataset or
       parameters): object count saturates the configured max_number_of_objects, or is
-      implausibly high even when no cap is configured
+      implausibly high (> 500) when no cap is configured or for reference segmentation (its cap is per run reference)
     - Most frames have zero detected objects (nearly-empty segmentation)
     """
     import numpy as np
@@ -191,19 +245,13 @@ def check_traces_and_segmentation_sanity(project_data, max_frames_to_sample: int
     problems = []
 
     # --- No traces ---------------------------------------------------------
-    if check_traces:
-        red_traces = getattr(project_data, 'red_traces', None)
-        try:
-            n_traces = 0 if red_traces is None else int(red_traces.shape[1])
-        except Exception:
-            n_traces = 0
-        if n_traces == 0:
-            problems.append(
-                "No traces found: the traces table is empty (or missing). "
-                "This usually means segmentation or tracking failed, or the wrong project was loaded. "
-                "Check that earlier pipeline steps completed and that segmentation parameters "
-                "match this dataset."
-            )
+    if check_traces and available_trace_table(project_data) is None:
+        problems.append(
+            "No traces found: the traces table is empty (or missing). "
+            "This usually means segmentation or tracking failed, or the wrong project was loaded. "
+            "Check that earlier pipeline steps completed and that segmentation parameters "
+            "match this dataset."
+        )
 
     # --- Object counts from segmentation metadata --------------------------
     if not check_segmentation:
@@ -244,12 +292,15 @@ def check_traces_and_segmentation_sanity(project_data, max_frames_to_sample: int
     max_count = int(max(counts))
     median_count = float(np.median(counts))
 
-    # Configured cap, if available
+    # Configured cap, if available. Reference segmentation (reference_propagation) caps each run's reference, not each
+    # frame: a frame holds the masks of the runs covering it plus carried masks, so it can exceed the cap without any
+    # failure (muscle beads, cap 300: up to 325 per frame); only the implausibility fallback applies there.
     max_allowed = None
     try:
         cfg = getattr(project_data, 'project_config', None)
         seg_cfg = cfg.get_segmentation_config()
-        max_allowed = seg_cfg.config.get('postprocessing_params', {}).get('max_number_of_objects')
+        if seg_cfg.config.get('segmentation_type') != 'reference_propagation':
+            max_allowed = seg_cfg.config.get('postprocessing_params', {}).get('max_number_of_objects')
     except Exception:
         max_allowed = None
 

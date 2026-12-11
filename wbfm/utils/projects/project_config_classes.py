@@ -24,6 +24,7 @@ from wbfm.utils.projects.utils_project import safe_cd, update_project_config_pat
 from wbfm.utils.external.utils_yaml import edit_config, load_config
 from wbfm.utils.general.utils_hardcoded import default_raw_data_config
 from wbfm.utils.external.custom_errors import RawDataFormatError
+from wbfm.utils.projects.utils_snakemake_compatibility import check_running_snakefile_is_compatible
 
 
 @dataclass
@@ -106,7 +107,8 @@ class ConfigFileWithProjectContext:
                 self.logger.warning(f"Found Path object in config file (probably a bug), converting to string: {key}")
         self.logger.debug(f"Updated values: {self.config}")
         try:
-            edit_config(fname, self.config)
+            # The full config is written, so an empty file (e.g. from an earlier failed write) can be overwritten
+            edit_config(fname, self.config, allow_empty_file=True)
         except PermissionError as e:
             if raise_error_if_failed:
                 raise e
@@ -288,6 +290,12 @@ class ModularProjectConfig(ConfigFileWithProjectContext):
 
     _preprocessing_class: RawFluorescenceData = None
 
+    def __post_init__(self):
+        super().__post_init__()
+        # A project's pipeline.smk creates this class while snakemake parses it; this crashes snakemake if that
+        # (project-local) snakefile is too old for this version of wbfm
+        check_running_snakefile_is_compatible(self.project_dir)
+
     def get_project_config_of_remote_project(self, step=None) -> Optional[str]:
         # Checks if any of the subfolder configs are absolute paths, and if so, returns the corresponding project path
         remote_project_dir = None
@@ -380,6 +388,11 @@ class ModularProjectConfig(ConfigFileWithProjectContext):
         if fname is None:
             raise FileNotFoundError
         fname = Path(fname).joinpath('config.yaml')
+        if not fname.exists():
+            # Some raw data only has the config inside the (red) channel ndtiff folder itself
+            red_fname, is_btf = self.get_raw_data_fname(red_not_green=True)
+            if red_fname is not None and not is_btf:
+                fname = Path(red_fname).joinpath('config.yaml')
         if not fname.exists():
             raise FileNotFoundError
         return str(fname)
@@ -656,6 +669,18 @@ class ModularProjectConfig(ConfigFileWithProjectContext):
         Original function is now in PreprocessingSettings, which works in 99% of cases when fluorescence data is uncorrupted
         """
         return self.get_preprocessing_class().get_num_slices_robust()
+
+    @property
+    def is_single_channel(self) -> bool:
+        """
+        True for recordings with only one fluorescence channel (dataset_params.single_channel).
+
+        Convention: the one channel is preprocessed once and stored under BOTH the red and green keys (same file), so
+        structural code that reads "red" and activity code that reads "green" both work. Two-channel trace modes
+        (ratio, dr_over_r_*, ...) are meaningless for such projects and must not be used; see
+        docs/single_channel_design.md.
+        """
+        return bool(self.config.get('dataset_params', {}).get('single_channel', False))
 
     @property
     def num_frames(self):
@@ -1014,7 +1039,7 @@ def rename_variable_in_config(project_path: str, vars_to_rename: dict):
         else:
             # Note: this creates coupling with the naming convention...
             load_function_name = f'get_{file_key}_config'
-            loaded_cfg = getattr(cfg, load_function_name)
+            loaded_cfg = getattr(cfg, load_function_name)()
 
         for old_name0, new_name0 in vars_dict.items():
             _cfg_to_update = loaded_cfg.config
@@ -1052,7 +1077,7 @@ def update_variable_in_config(project_path: str, vars_to_update: dict):
         else:
             # Note: this creates coupling with the naming convention...
             load_function_name = f'get_{file_key}_config'
-            loaded_cfg = getattr(cfg, load_function_name)
+            loaded_cfg = getattr(cfg, load_function_name)()
 
         for key, val in vars_dict.items():
             _cfg_to_update = loaded_cfg.config

@@ -1,23 +1,35 @@
 import os
+import re
 import nrrd
 import numpy as np
 from pynwb import NWBFile, NWBHDF5IO
-from pynwb.ophys import OpticalChannel
 from ndx_multichannel_volume import MultiChannelVolumeSeries
 from datetime import datetime
+from dateutil import tz
 from hdmf.backends.hdf5.h5_utils import H5DataIO
 import glob
 import argparse
-from wbfm.utils.nwb.utils_nwb_export import CustomDataChunkIterator, build_optical_channel_objects, _zimmer_microscope_device, add_centroid_data_to_df_tracking, df_to_nwb_tracking
+from wbfm.utils.nwb.utils_nwb_export import CustomDataChunkIterator, build_optical_channel_objects, add_centroid_data_to_df_tracking, df_to_nwb_tracking, \
+    unrecorded_optics_channel_metadata, parse_session_start_time
 import dask.array as da
 from tqdm import tqdm
 import json
 import pandas as pd
+from wbfm.utils.nwb.nwb_names import UNTRACKED_SEGMENTATION_NAME, SEGMENTATION_UNIT
+
+
+# Volume rate of the Flavell recordings (Atanas et al. 2023, Cell)
+FLAVELL_VOLUMES_PER_SECOND = 1.7
+# The Flavell lab is at MIT (Cambridge, MA); used to place the recording date (no time of day is recorded)
+FLAVELL_TIME_ZONE = 'America/New_York'
 
 
 def iter_volumes(base_dir, n_start, n_timepoints, channel=None, segmentation=False):
-    """Yield 3D volumes for a given channel. If a file is missing, yield an array of zeros with the correct shape."""
-    zero_shape = None
+    """
+    Yield 3D volumes for a given channel. If a file is missing, yield zeros with the shape and dtype of the source
+    files (see missing_flavell_frames to list those volumes).
+    """
+    zero_shape, zero_dtype = None, None
     for t in tqdm(range(n_start, n_timepoints), leave=False, desc=f"Iterating through volumes from video: channel={channel}, segmentation={segmentation}"):
         pattern = get_flavell_timepoint_pattern(base_dir, t, channel, segmentation)
         matches = glob.glob(pattern)
@@ -26,22 +38,58 @@ def iter_volumes(base_dir, n_start, n_timepoints, channel=None, segmentation=Fal
             if os.path.exists(path):
                 data, _ = nrrd.read(path)
                 if zero_shape is None:
-                    zero_shape = data.shape
+                    zero_shape, zero_dtype = data.shape, data.dtype
                 yield data
                 continue
         # If file is missing, yield zeros
         if zero_shape is not None:
-            yield np.zeros(zero_shape, dtype=np.float32)
+            yield np.zeros(zero_shape, dtype=zero_dtype)
         else:
             # Try to infer shape from the first available file in the directory
             fallback_pattern = get_flavell_channel_pattern(base_dir, channel, segmentation)
             fallback_matches = glob.glob(fallback_pattern)
             if fallback_matches:
                 fallback_data, _ = nrrd.read(fallback_matches[0])
-                zero_shape = fallback_data.shape
-                yield np.zeros(zero_shape, dtype=np.float32)
+                zero_shape, zero_dtype = fallback_data.shape, fallback_data.dtype
+                yield np.zeros(zero_shape, dtype=zero_dtype)
             else:
                 raise RuntimeError(f"Cannot determine shape for channel {channel} at time {t}. No files found.")
+
+
+def missing_flavell_frames(base_dir, n_start, n_timepoints, channel=None, segmentation=False):
+    """Volumes (as indices into the written series, i.e. t - n_start) that have no source file."""
+    return [t - n_start for t in range(n_start, n_timepoints)
+            if not glob.glob(get_flavell_timepoint_pattern(base_dir, t, channel, segmentation))]
+
+
+def read_flavell_grid_spacing(base_dir):
+    """
+    Voxel size in um, in data axis order (x, y, z), from the NRRD 'space directions' headers.
+
+    Checks the first file of each channel and of the segmentation: each must be axis-aligned (diagonal) and all must
+    agree, otherwise raises ValueError (FileNotFoundError if there are no NRRD files).
+    """
+    spacings = {}
+    for name, (channel, segmentation) in {'ch1': (1, False), 'ch2': (2, False), 'segmentation': (None, True)}.items():
+        matches = sorted(glob.glob(get_flavell_channel_pattern(base_dir, channel, segmentation)))
+        if not matches:
+            continue
+        header = nrrd.read_header(matches[0])
+        directions = np.asarray(header.get('space directions'), dtype=float)
+        if directions.shape != (3, 3):
+            raise ValueError(f"Expected 3x3 'space directions' in {matches[0]}, found {directions}")
+        if not np.allclose(directions, np.diag(np.diag(directions))):
+            raise ValueError(f"Expected axis-aligned voxels in {matches[0]}, found 'space directions' {directions}")
+        spacing = np.abs(np.diag(directions))
+        if not np.all(spacing > 0):
+            raise ValueError(f"Expected positive voxel sizes in {matches[0]}, found {spacing}")
+        spacings[name] = spacing
+    if not spacings:
+        raise FileNotFoundError(f"No NRRD files found in {base_dir} to read the voxel size from")
+    first = next(iter(spacings.values()))
+    if not all(np.allclose(v, first) for v in spacings.values()):
+        raise ValueError(f"NRRD voxel sizes differ: {spacings}")
+    return tuple(float(v) for v in first)
 
 
 def get_flavell_channel_pattern(base_dir, channel=0, segmentation=False):
@@ -172,7 +220,7 @@ def dask_stack_volumes(volume_iter, frame_shape):
     return da.stack(volume_iter, axis=0)
 
 
-def create_nwb_file_only_images(session_description, identifier, session_start_time, device_name, imaging_rate):
+def create_nwb_file_only_images(session_description, identifier, session_start_time, device_name):
     nwbfile = NWBFile(
         session_description=session_description,
         identifier=identifier,
@@ -180,35 +228,84 @@ def create_nwb_file_only_images(session_description, identifier, session_start_t
         lab='Flavell lab',
         institution='MIT'
     )
-    device = nwbfile.create_device(name=device_name)
-    opt_ch_green = OpticalChannel('GFP', 'green channel', 488.0)
-    opt_ch_red = OpticalChannel('RFP', 'red channel', 561.0)
-    imaging_plane = nwbfile.create_imaging_plane(
-        name='ImagingPlane',
-        optical_channel=[opt_ch_green, opt_ch_red],
-        description='Dummy imaging plane',
-        device=device,
-        excitation_lambda=488.0,
-        imaging_rate=imaging_rate,
-        indicator='GFP/RFP',
-        location='unknown'
-    )
-    return nwbfile, imaging_plane
+    device = nwbfile.create_device(
+        name=device_name,
+        description="Microscope of the Flavell lab (MIT) used for these recordings, see Atanas et al. 2023 (Cell); "
+                    "model and optics are not recorded in the source data")
+    return nwbfile, device
+
+
+def flavell_recording_name(base_dir):
+    """
+    Name of the recording, e.g. '2022-03-31-01', from the tracking file '<name>_inv_map.json'.
+
+    The NRRD volumes are named '<name>_tXXXX_chN.nrrd'; if they carry a different name, raises.
+    """
+    tracking_file = os.path.basename(get_flavell_tracking_file(base_dir))
+    name = tracking_file[:-len('_inv_map.json')] if tracking_file.endswith('_inv_map.json') else ''
+    if not name:
+        raise ValueError(f"Cannot read the recording name from the tracking file {tracking_file}; "
+                         f"expected '<name>_inv_map.json'")
+    nrrd_names = {re.sub(r'_t\d{4}_ch\d+\.nrrd$', '', os.path.basename(f))
+                  for f in glob.glob(f'{base_dir}/NRRD_cropped/*_ch[12].nrrd')}
+    if nrrd_names and nrrd_names != {name}:
+        raise ValueError(f"Recording name {name!r} (from {tracking_file}) differs from the NRRD file names {nrrd_names}")
+    return name
+
+
+def flavell_session_start_time(recording_name):
+    """
+    Date of a Flavell recording named 'YYYY-MM-DD-NN' (NN: recording number of that day), or None.
+
+    The time of day is not recorded, so this is midnight in the lab's local time zone (Cambridge, MA).
+    """
+    match = re.fullmatch(r'(\d{4})-(\d{2})-(\d{2})-\d{2}', recording_name or '')
+    if match is None:
+        return None
+    try:
+        return datetime(*(int(g) for g in match.groups()), tzinfo=tz.gettz(FLAVELL_TIME_ZONE))
+    except ValueError:
+        return None
+
+
+def flavell_channel_metadata():
+    """Optical channel entries for the Flavell data; the source NRRD files do not record the optics."""
+    return unrecorded_optics_channel_metadata("Red channel (NRRD ch2), reference",
+                                              "Green channel (NRRD ch1), GCaMP signal")
 
 
 def convert_flavell_to_nwb(
     base_dir,
     output_path,
-    session_description='Dummy Flavell data conversion',
-    identifier='flavell_dummy',
+    session_description=None,
+    identifier=None,
+    session_start_time=None,
     device_name='Microscope',
-    imaging_rate=1.0,
+    imaging_rate=FLAVELL_VOLUMES_PER_SECOND,
     DEBUG=False
 ):
-    session_start_time = datetime.now()
-    nwbfile, imaging_plane = create_nwb_file_only_images(
-        session_description, identifier, session_start_time, device_name, imaging_rate
-    )
+    """
+    identifier: by default the recording name (see flavell_recording_name), e.g. '2022-03-31-01'.
+    session_start_time: by default the date in the recording name 'YYYY-MM-DD-NN', at midnight lab time, because the
+        time of day is not recorded (the session description says so). Required if the name has no date.
+    """
+    recording_name = flavell_recording_name(base_dir)
+    if identifier is None:
+        identifier = recording_name
+    time_note = ""
+    if session_start_time is None:
+        session_start_time = flavell_session_start_time(recording_name)
+        if session_start_time is None:
+            raise ValueError(f"Recording name {recording_name!r} has no date 'YYYY-MM-DD-NN'; "
+                             f"pass session_start_time (--session_start_time)")
+        time_note = (f" session_start_time is the recording date from its name ({recording_name}); the time of day "
+                     f"is unknown and set to 00:00 {FLAVELL_TIME_ZONE}.")
+    if session_start_time.tzinfo is None:
+        raise ValueError(f"session_start_time needs a time zone, got {session_start_time}")
+    if session_description is None:
+        session_description = f"Flavell lab recording {recording_name} (Atanas et al. 2023, Cell), converted to NWB."
+    session_description += time_note
+    nwbfile, device = create_nwb_file_only_images(session_description, identifier, session_start_time, device_name)
 
     # Count valid frames for each channel
     if DEBUG:
@@ -231,6 +328,17 @@ def convert_flavell_to_nwb(
     except StopIteration:
         raise RuntimeError("No green channel volumes found. Check your input data and n_frames value.")
     frame_shape = first_green.shape
+
+    # Volumes without a source file are written as zeros; record which
+    missing = {'red': missing_flavell_frames(base_dir, start_frame, end_frame, 2),
+               'green': missing_flavell_frames(base_dir, start_frame, end_frame, 1),
+               'segmentation': missing_flavell_frames(base_dir, start_frame, end_frame, segmentation=True)}
+    for key, frames in missing.items():
+        if frames:
+            print(f"{len(frames)} {key} volumes have no source file and are written as zeros: {frames}")
+
+    def _missing_note(keys):
+        return " ".join(f"Volumes (0-based) with no {k} source file, written as zeros: {missing[k]}." for k in keys)
 
     # Build dask arrays for each channel
     green_dask = dask_stack_volumes(iter_volumes(base_dir, start_frame, end_frame, 1), frame_shape)
@@ -260,21 +368,21 @@ def convert_flavell_to_nwb(
     )
 
     # Build metadata objects
-    grid_spacing = (0.3, 0.3, 0.3)  # Flavell data is isotropic
-    device = _zimmer_microscope_device(nwbfile)
-    CalcImagingVolume, _ = build_optical_channel_objects(device, grid_spacing, ['red', 'green'])
+    grid_spacing = read_flavell_grid_spacing(base_dir)  # x, y, z in um (0.54 isotropic for the published data)
+    CalcImagingVolume, _ = build_optical_channel_objects(device, grid_spacing, ['red', 'green'],
+                                                         channel_metadata=flavell_channel_metadata())
     # Add directly to the file to prevent hdmf.build.errors.OrphanContainerBuildError
     nwbfile.add_imaging_plane(CalcImagingVolume)
 
     nwbfile.add_acquisition(MultiChannelVolumeSeries(
         name="CalciumImageSeries",
         description="Series of calcium imaging data",
-        comments="Calcium imaging data from Flavell lab",
+        comments="Calcium imaging data from Flavell lab; channel 0 = red (NRRD ch2), 1 = green (NRRD ch1). "
+                 + _missing_note(['red', 'green']),
         data=green_red_data,  # data here should be series of indexed masks
         # Elements below can be kept the same as the CalciumImageSeries defined above
         device=device,
         unit="Voxel gray counts",
-        scan_line_rate=2995.,
         dimension=frame_shape,  # Gives a warning; what should this be?
         resolution=1.,
         # smallest meaningful difference (in specified unit) between values in data: i.e. level of precision
@@ -287,14 +395,13 @@ def convert_flavell_to_nwb(
         description='Calcium time series metadata, segmentation, and fluorescence data'
     )
     calcium_imaging_module.add(MultiChannelVolumeSeries(
-        name="CalciumSeriesSegmentationUntracked",
+        name=UNTRACKED_SEGMENTATION_NAME,
         description="Series of indexed masks associated with calcium segmentation",
-        comments="Segmentation masks for calcium imaging data from Flavell lab",
+        comments="Segmentation masks for calcium imaging data from Flavell lab. " + _missing_note(['segmentation']),
         data=seg_data,  # data here should be series of indexed masks
         # Elements below can be kept the same as the CalciumImageSeries defined above
         device=device,
-        unit="Voxel gray counts",
-        scan_line_rate=2995.,
+        unit=SEGMENTATION_UNIT,
         dimension=frame_shape,  # Gives a warning; what should this be?
         resolution=1.,
         # smallest meaningful difference (in specified unit) between values in data: i.e. level of precision
@@ -309,7 +416,7 @@ def convert_flavell_to_nwb(
     
     df_tracking = add_centroid_data_to_df_tracking(seg_dask, df_tracking)
     
-    position, dt = df_to_nwb_tracking(df_tracking)
+    position, dt = df_to_nwb_tracking(df_tracking, rate=imaging_rate)
     if position is not None:
         calcium_imaging_module.add(position)
     else:
@@ -328,10 +435,17 @@ if __name__ == "__main__":
     parser.add_argument('--base_dir', type=str, required=True, help='Base directory containing input data, including: NRRD_cropped and img_roi_watershed folders and' \
         '.json files with tracking data')
     parser.add_argument('--output_path', type=str, required=False, help='Output NWB file path')
-    parser.add_argument('--session_description', type=str, default='Flavell Lab Data', help='Session description')
-    parser.add_argument('--identifier', type=str, default='flavell_001', help='NWB file identifier')
+    parser.add_argument('--session_description', type=str, default=None,
+                        help='Session description; default names the recording and the paper')
+    parser.add_argument('--identifier', type=str, default=None,
+                        help='NWB file identifier; default is the recording name, e.g. 2022-03-31-01')
+    parser.add_argument('--session_start_time', type=str, default=None,
+                        help='ISO 8601 date and time with a time zone, e.g. 2022-03-31T14:05:00-04:00. Default: the '
+                             'date in the recording name (YYYY-MM-DD-NN), time of day unknown; required if the '
+                             'name has no date')
     parser.add_argument('--device_name', type=str, default='FlavellMicroscope', help='Device name')
-    parser.add_argument('--imaging_rate', type=float, default=1.0, help='Imaging rate (Hz)')
+    parser.add_argument('--imaging_rate', type=float, default=FLAVELL_VOLUMES_PER_SECOND,
+                        help='Volume rate (Hz); default 1.7 (Atanas et al. 2023)')
     parser.add_argument('--debug', action='store_true', help='If set, only convert the first 10 time points')
 
     args = parser.parse_args()
@@ -348,6 +462,7 @@ if __name__ == "__main__":
         output_path=args.output_path,
         session_description=args.session_description,
         identifier=args.identifier,
+        session_start_time=None if args.session_start_time is None else parse_session_start_time(args.session_start_time),
         device_name=args.device_name,
         imaging_rate=args.imaging_rate,
         DEBUG=args.debug

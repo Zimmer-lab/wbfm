@@ -1,33 +1,38 @@
-import unittest
+"""
+Random sequences of tracklet annotator operations (the GUI's correction mode), checked against invariants.
+
+Runs on the synthetic reference-segmentation project of wbfm.tests.fixtures.reference_tracklet_project (built once per
+session in a temporary folder; every example starts from a fresh load). Needs the optional `hypothesis` package.
+"""
 import random
-import hypothesis.strategies as st
+import tempfile
+import unittest
+
+import pytest
+
+st = pytest.importorskip('hypothesis.strategies')
 from hypothesis import Verbosity, note, event, assume
 from hypothesis.stateful import RuleBasedStateMachine, rule, invariant
 
+from wbfm.tests.fixtures.reference_tracklet_project import _load_like_gui, make_reference_tracklet_project
 from wbfm.utils.external.utils_pandas import get_times_of_conflicting_dataframes
-from wbfm.utils.projects.finished_project_data import ProjectData
-from wbfm.utils.projects.project_config_classes import ModularProjectConfig
 from wbfm.utils.general.high_performance_pandas import get_names_from_df
+
+_PROJECT = []
+
+
+def _synthetic_project():
+    if not _PROJECT:
+        _PROJECT.append(make_reference_tracklet_project(tempfile.mkdtemp(prefix='wbfm_hypothesis_')))
+    return _PROJECT[0]
 
 
 class AnnotatorTests(RuleBasedStateMachine):
     # See https://hypothesis.readthedocs.io/en/latest/stateful.html
     def __init__(self):
         super().__init__()
-        project_path = "/home/charles/dlc_stacks/project_pytest/project_config.yaml"
-        opt = {'log_to_file': False}
-        cfg = ModularProjectConfig(project_path, **opt)
-        initialization_kwargs = dict(use_custom_padded_dataframe=False, force_tracklets_to_be_sparse=False,
-                                     verbose=0)
-        project_data = ProjectData.load_final_project_data_from_config(cfg,
-                                                                       to_load_tracklets=True,
-                                                                       to_load_segmentation_metadata=True,
-                                                                       to_load_frames=True,
-                                                                       initialization_kwargs=initialization_kwargs,
-                                                                       verbose=0)
+        project_data = _load_like_gui(_synthetic_project())
         project_data.use_custom_padded_dataframe = False
-        # Load the gui-related tracklet saving objects
-        project_data.load_interactive_properties()
 
         self.project_data = project_data
         self.tracklet_names = get_names_from_df(self.project_data.df_all_tracklets)

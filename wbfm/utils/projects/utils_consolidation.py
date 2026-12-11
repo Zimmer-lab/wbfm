@@ -29,7 +29,8 @@ def save_consolidated_tracklets(df_new, new_neuron2tracklets, track_cfg):
 
 
 def consolidate_tracklets(df_all_tracklets, global2tracklet, neuron_names, num_time_points, unmatched_tracklet_names,
-                          z_threshold, DEBUG):
+                          z_threshold, DEBUG, keep_labelled_rows=False):
+    """keep_labelled_rows: (reference identity tracklets) a row with a raw label is kept even without a position"""
     # Generate names for new tracklets that don't conflict with the old ones
     name_gen = get_next_name_generator(df_all_tracklets, name_mode='tracklet')
     new_neuron2tracklets = dict()
@@ -37,7 +38,20 @@ def consolidate_tracklets(df_all_tracklets, global2tracklet, neuron_names, num_t
     consolidated_tracklets = []
     for neuron in tqdm(neuron_names):
         these_tracklets_names = global2tracklet[neuron]
-        these_tracklets = [df_all_tracklets[n].dropna(axis=0) for n in these_tracklets_names]
+        if not these_tracklets_names:
+            new_neuron2tracklets[neuron] = []
+            continue
+        if not keep_labelled_rows:
+            these_tracklets = [df_all_tracklets[n].dropna(axis=0) for n in these_tracklets_names]
+        else:
+            # A missing position or optional metadata does not invalidate a raw label assignment.
+            these_tracklets = []
+            for name in these_tracklets_names:
+                tracklet = df_all_tracklets[name]
+                present = tracklet['z'].notna()
+                if 'raw_segmentation_id' in tracklet:
+                    present = present | tracklet['raw_segmentation_id'].gt(0)
+                these_tracklets.append(tracklet.loc[present])
         [unmatched_tracklet_names.remove(n) for n in these_tracklets_names]
 
         new_tracklet_name = next(name_gen)

@@ -18,10 +18,11 @@ from scipy import signal
 from scipy.signal import detrend
 from sklearn.decomposition import PCA
 
-from wbfm.utils.general.utils_paper import PaperDataCache, apply_figure_settings, paper_trace_settings
+from wbfm.utils.general.utils_paper import PaperDataCache, apply_figure_settings, paper_trace_settings, \
+    default_channel_mode, channel_mode_for_project
 from wbfm.utils.general.utils_behavior_annotation import BehaviorCodes
 from wbfm.utils.external.utils_jupyter import executing_in_notebook
-from wbfm.utils.external.utils_zarr import zarr_reader_folder_or_zipstore
+from wbfm.utils.external.utils_zarr import get_unzipped_zarr_path, resolve_zarr_path, zarr_reader_folder_or_zipstore
 from wbfm.utils.external.custom_errors import NoMatchesError, NoNeuronsError, NoBehaviorAnnotationsError, \
     IncompleteConfigFileError, DataSynchronizationError, MissingAnalysisError
 from wbfm.utils.general.postprocessing.utils_imputation import impute_missing_values_in_dataframe
@@ -48,7 +49,8 @@ from wbfm.utils.external.utils_pandas import dataframe_to_numpy_zxy_single_frame
     ffill_using_raw_data
 from wbfm.utils.neuron_matching.class_frame_pair import FramePair
 from wbfm.utils.projects.physical_units import PhysicalUnitConversion
-from wbfm.utils.projects.utils_project_status import get_project_status
+from wbfm.utils.projects.utils_project_status import (available_trace_table, get_project_status, trace_neuron_names,
+                                                     trace_tables_share_neuron_ids)
 from wbfm.utils.traces.residuals import calculate_residual_subtract_pca, calculate_residual_subtract_nmf
 from wbfm.utils.general.high_performance_pandas import get_names_from_df
 from wbfm.utils.tracklets.utils_tracklets import fix_global2tracklet_full_dict, check_for_unmatched_tracklets
@@ -57,8 +59,9 @@ from wbfm.utils.tracklets.tracklet_class import DetectedTrackletsAndNeurons
 from wbfm.utils.projects.plotting_classes import TracePlotter, TrackletAndSegmentationAnnotator
 from wbfm.utils.segmentation.util.utils_metadata import DetectedNeurons
 from wbfm.utils.projects.project_config_classes import ModularProjectConfig, SubfolderConfigFile
+from wbfm.utils.nwb.nwb_names import UNTRACKED_SEGMENTATION_NAME
 from wbfm.utils.general.utils_filenames import add_name_suffix, read_if_exists, pickle_load_binary, \
-    load_file_according_to_precedence, pandas_read_any_filetype, get_sequential_filename
+    load_file_according_to_precedence, pandas_read_any_filetype, get_sequential_filename, atomic_output_path
 from wbfm.utils.projects.utils_project import safe_cd
 # from functools import cached_property # Only from python>=3.8
 from backports.cached_property import cached_property
@@ -67,19 +70,97 @@ from wbfm.utils.visualization.filtering_traces import fast_slow_decomposition, f
     fill_nan_in_dataframe
 
 
-def _nwb_segmentation_to_tzxy(dat, lazy: bool) -> da.Array:
-    """NWB segmentation (TXYZ, possibly with trailing singleton axes) to a dask array in TZXY, one chunk per volume.
+PAPER_TRACE_FILENAMES = ('paper_traces.h5', 'paper_traces_red.h5', 'paper_traces_green.h5',
+                        'paper_traces_no_interpolation.h5')
 
-    lazy=False reproduces the old behaviour: da.squeeze on the raw h5py dataset reads all of it into memory.
-    lazy=True wraps the dataset in dask first, so volumes are read on access.
+
+def _nwb_paper_channel_count(path):
+    """Use the same precedence as nwb_channel_count without loading images, traces or segmentation tables."""
+    import h5py
+    with h5py.File(path, 'r') as f:
+        for name in ('CalciumImageSeries', 'RawCalciumImageSeries'):
+            data = f.get(f'acquisition/{name}/data')
+            if data is not None and data.ndim in (4, 5):
+                return data.shape[-1] if data.ndim == 5 else 1
+        activity = f.get('processing/CalciumActivity')
+        if activity is not None:
+            channels = activity.get('order_optical_channels/channels')
+            if channels is not None:
+                return len(channels)
+            if any(name.startswith('Reference') for name in activity):
+                return 2
+            if any(name.startswith('Signal') for name in activity):
+                return 1
+    return None
+
+
+def resolve_trace_channel_mode(cfg, *, for_extraction=False):
+    """Choose the fluorescence mode for local step-4 measurements, including legacy NWB imports."""
+    if cfg.is_single_channel:
+        # A two-channel acquisition may deliberately use just its first channel for extraction.
+        return True
+    if not for_extraction:
+        marker = Path(cfg.get_traces_config().absolute_subfolder) / 'raw_traces_complete.npz'
+        if marker.is_file():
+            with np.load(marker) as state:
+                if 'single_channel' in state:
+                    return bool(state['single_channel'])
+
+    prep = cfg.get_preprocessing_class(do_background_subtraction=False)
+    videos = [prep.get_path_to_preprocessed_data(red_not_green=red) for red in (True, False)]
+    unpacked = any(Path(get_unzipped_zarr_path(path)).name in ('preprocessed_red.zarr', 'preprocessed_green.zarr')
+                   for path in videos if path)
+    # The unpacker wrote both stores, even for one-channel NWBs with the old template's false flag.
+    if any(videos) and not unpacked:
+        return False
+    try:
+        nwb = cfg.get_nwb_config(make_subfolder=False)
+    except (FileNotFoundError, PermissionError):
+        return False
+    path = nwb.resolve_relative_path_from_config('nwb_filename')
+    return bool(path and Path(path).is_file() and _nwb_paper_channel_count(path) == 1)
+
+
+def read_step4_traces(path, channel):
+    """Read the configured raw measurements before any single-channel or NWB fallback."""
+    try:
+        table = pd.read_hdf(path)
+        if not isinstance(table, pd.DataFrame):
+            raise ValueError("expected a DataFrame")
+        if len(table.columns):
+            columns = table.columns
+            if (columns.nlevels != 2 or not columns.is_unique or
+                    any((name, 'intensity_image') not in columns for name in columns.unique(level=0))):
+                raise ValueError("expected one intensity measurement per neuron")
+        return table
+    except Exception as exc:
+        raise ValueError(f"Cannot read step-4 {channel} raw traces at {path}. "
+                         f"Finish raw extraction before rebuilding paper traces. {exc}") from exc
+
+
+_NWB_READER_OPTIONS = ('load_traces', 'lazy_segmentation', 'full_pynwb_read')
+
+
+def _nwb_segmentation_to_tzxy(dat, lazy: bool) -> da.Array:
+    """NWB segmentation (TXYZ, or TXYZC with one channel) to a dask array in TZXY, one chunk per volume.
+
+    Only the channel axis is dropped, so recordings with one volume (T = 1) or one plane (Z = 1) keep their shape.
+
+    lazy=False reads the whole dataset into memory (the old behaviour).
+    lazy=True wraps the dataset in dask, so volumes are read on access.
     """
-    if lazy:
-        dat = da.squeeze(da.from_array(dat, chunks=(1,) + tuple(dat.shape[1:])))
-    else:
-        dat = da.squeeze(dat)
-    chunks = (1, ) + dat.shape[1:]
-    return da.from_array(dat, chunks=chunks).transpose((0, 3, 1, 2)) if not isinstance(dat, da.Array) \
-        else dat.rechunk(chunks).transpose((0, 3, 1, 2))
+    shape = tuple(dat.shape)
+    if len(shape) == 5:
+        if shape[-1] != 1:
+            raise ValueError(f"Expected a single-channel segmentation (TXYZ or TXYZ1), found shape {shape}")
+    elif len(shape) != 4:
+        raise ValueError(f"Expected a segmentation with 4 (TXYZ) or 5 (TXYZ1) dimensions, found shape {shape}")
+    if not lazy:
+        dat = np.asarray(dat[()])
+    dat = da.from_array(dat, chunks=(1,) + shape[1:])
+    if dat.ndim == 5:
+        dat = dat[..., 0]
+    return dat.transpose((0, 3, 1, 2))
 
 
 @dataclass
@@ -121,6 +202,8 @@ class ProjectData:
     raw_segmentation: zarr.Array = None  # Full-sized segmentation (before tracking)
     segmentation: zarr.Array = None  # Full-sized segmentation (after tracking -> colors are aligned)
     segmentation_metadata: DetectedNeurons = None  # Easy conversion between segmentation ID and position
+    # True if raw_segmentation is only a stand-in for the tracked segmentation (an NWB file without an untracked one)
+    raw_segmentation_is_tracked: bool = False
 
     # OLD
     df_training_tracklets: pd.DataFrame = None
@@ -165,8 +248,13 @@ class ProjectData:
     use_custom_padded_dataframe: bool = False
     _use_physical_time: bool = False  # Relies on hardcoded volumes per second
 
+    # Effective mode of the loaded traces, including imported NWB acquisitions.
+    _is_single_channel: Optional[bool] = None
+    nwb_dff_traces: Optional[pd.DataFrame] = None  # As stored in SignalDFoF (time by neuron).
+
     # Caching
     data_cacher: PaperDataCache = None
+    _standalone_ppca_mask = None
 
     def __post_init__(self):
         """
@@ -440,7 +528,6 @@ class ProjectData:
             tracking_cfg=tracking_cfg,
             training_cfg=training_cfg,
             z_to_xy_ratio=self.physical_unit_conversion.z_to_xy_ratio,
-            buffer_masks=zarr.zeros_like(self.raw_segmentation),
             to_setup_interactivity=self.set_up_tracklet_interactivity,
             logger=self.logger,
             verbose=self.verbose,
@@ -495,6 +582,10 @@ class ProjectData:
             except (AttributeError, FileNotFoundError):
                 num_frames = None
 
+        if num_frames is None:
+            traces = available_trace_table(self)
+            if traces is not None:
+                num_frames = len(traces)
         if num_frames is None:
             if posture_class is None:
                 posture_class = self._worm_posture_class
@@ -626,12 +717,13 @@ class ProjectData:
                                 to_load_frames=False,
                                 to_load_segmentation_metadata=False,
                                 initialization_kwargs=None,
-                                verbose=1):
+                                verbose=1, require_step4_traces=False):
         """Load all data (Dataframes, etc.) from disk using filenames defined in config files"""
         # Initialize object in order to use cached properties
         if initialization_kwargs is None:
             initialization_kwargs = {}
         else:
+            initialization_kwargs = {k: v for k, v in initialization_kwargs.items() if k not in _NWB_READER_OPTIONS}
             cfg.logger.debug(f"Initialized project with custom settings: {initialization_kwargs}")
 
         obj = ProjectData(project_dir, cfg, **initialization_kwargs)
@@ -641,24 +733,25 @@ class ProjectData:
 
         red_dat_fname = preprocessing_settings.get_path_to_preprocessed_data(red_not_green=True)
         green_dat_fname = preprocessing_settings.get_path_to_preprocessed_data(red_not_green=False)
-        red_traces_fname = traces_cfg.resolve_relative_path(traces_cfg.config['traces']['red'])
-        green_traces_fname = traces_cfg.resolve_relative_path(traces_cfg.config['traces']['green'])
+        red_traces_fname = traces_cfg.resolve_relative_path(traces_cfg.config['traces'].get('red'))
+        green_traces_fname = traces_cfg.resolve_relative_path(traces_cfg.config['traces'].get('green'))
 
         # df_training_tracklets_fname = train_cfg.resolve_relative_path_from_config('df_training_3d_tracks')
         # reindexed_masks_training_fname = train_cfg.resolve_relative_path_from_config('reindexed_masks')
 
         # final_tracks_fname = tracking_cfg.resolve_relative_path_from_config('final_3d_tracks_df')
         seg_fname_raw = segment_cfg.resolve_relative_path_from_config('output_masks')
+        if seg_fname_raw is not None:
+            seg_fname_raw = str(resolve_zarr_path(seg_fname_raw))
         seg_fname = traces_cfg.resolve_relative_path_from_config('reindexed_masks')
 
         # Metadata uses class from wbfm.utils.segmentation package, which does lazy loading itself
         seg_metadata_fname = segment_cfg.resolve_relative_path_from_config('output_metadata')
         obj.segmentation_metadata = DetectedNeurons(seg_metadata_fname)
-        obj.physical_unit_conversion = PhysicalUnitConversion.load_from_config(cfg)
+        obj.physical_unit_conversion = PhysicalUnitConversion.load_from_config(cfg, volume_only=require_step4_traces)
 
         # Read ahead of time because they may be needed for classes in the threading environment
         _ = obj.final_tracks
-        zarr_reader_readwrite = lambda fname: zarr.open(fname, mode='r+')
         cfg.logger.debug("Starting threads to read data...")
 
         with safe_cd(cfg.project_dir):
@@ -671,22 +764,55 @@ class ProjectData:
                     ex.submit(obj.load_frame_related_properties)
                 if to_load_segmentation_metadata:
                     ex.submit(obj.load_segmentation_related_properties)
-                red_data = ex.submit(read_if_exists, red_dat_fname, zarr_reader_folder_or_zipstore).result()
-                green_data = ex.submit(read_if_exists, green_dat_fname, zarr_reader_folder_or_zipstore).result()
-                red_traces = ex.submit(read_if_exists, red_traces_fname).result()
-                green_traces = ex.submit(read_if_exists, green_traces_fname).result()
-                raw_segmentation = ex.submit(read_if_exists, seg_fname_raw, zarr_reader_readwrite).result()
+                if require_step4_traces:
+                    # A paper rebuild needs only the configured measurements, even if a video cannot be opened.
+                    red_data = green_data = None
+                    red_traces = read_step4_traces(red_traces_fname, 'red')
+                    green_traces = read_step4_traces(green_traces_fname, 'green')
+                    if not red_traces.index.equals(green_traces.index):
+                        raise ValueError(f"Different volume indices in step-4 raw traces at "
+                                         f"{red_traces_fname} and {green_traces_fname}")
+                    if set(red_traces.columns) != set(green_traces.columns):
+                        raise ValueError(f"Different neuron or measurement columns in step-4 raw traces at "
+                                         f"{red_traces_fname} and {green_traces_fname}")
+                else:
+                    red_data = ex.submit(read_if_exists, red_dat_fname, zarr_reader_folder_or_zipstore).result()
+                    green_data = ex.submit(read_if_exists, green_dat_fname, zarr_reader_folder_or_zipstore).result()
+                    red_traces = ex.submit(read_if_exists, red_traces_fname).result()
+                    green_traces = ex.submit(read_if_exists, green_traces_fname).result()
+                raw_segmentation = ex.submit(read_if_exists, seg_fname_raw, zarr_reader_folder_or_zipstore).result()
                 segmentation = ex.submit(read_if_exists, seg_fname, zarr_reader_folder_or_zipstore).result()
 
-            if red_traces is not None:
-                red_traces.replace(0, np.nan, inplace=True)
-                green_traces.replace(0, np.nan, inplace=True)
+            for traces in (red_traces, green_traces):
+                if traces is None:
+                    continue
+                if isinstance(traces.columns, pd.MultiIndex) and 'area' in traces.columns.get_level_values(1):
+                    # An empty mask marks missing data. Valid intensities and edge centroids can be exactly zero.
+                    areas = traces.xs('area', axis=1, level=1)
+                    for name in areas.columns:
+                        traces.loc[~(areas[name] > 0), name] = np.nan
+                else:
+                    traces.replace(0, np.nan, inplace=True)
+
+        have_local_fluorescence = any(x is not None for x in (red_data, green_data, red_traces, green_traces))
+        if have_local_fluorescence and obj.is_single_channel:
+            # One channel, aliased to both names (docs/single_channel_design.md); normally both config keys already
+            # point to the same files, but be robust if only one of them is set or written
+            if green_data is None:
+                green_data = red_data
+            elif red_data is None:
+                red_data = green_data
+            if green_traces is None and red_traces is not None:
+                green_traces = red_traces.copy()
+            elif red_traces is None and green_traces is not None:
+                red_traces = green_traces.copy()
 
         obj.all_used_fnames.extend([red_dat_fname, green_dat_fname, red_traces_fname, green_traces_fname,
                                     seg_fname_raw, seg_fname])
         cfg.logger.debug(f"Read all data from files: {obj.all_used_fnames}")
 
-        background_per_pixel = preprocessing_settings.reset_background_per_pixel
+        background_per_pixel = (0.0 if traces_cfg.config['traces'].get('subtracted_offsets')
+                                else preprocessing_settings.reset_background_per_pixel)
         likelihood_thresh = traces_cfg.config['visualization']['likelihood_thresh']
 
         # Return a full object
@@ -717,6 +843,9 @@ class ProjectData:
 
         If it is already a project, return it as-is
 
+        initialization_kwargs accepts ProjectData constructor arguments and NWB reader options
+        (load_traces, lazy_segmentation, full_pynwb_read). Reader options apply only to NWB reads
+        and take precedence over the automatic hybrid defaults.
 
         Parameters
         ----------
@@ -728,6 +857,9 @@ class ProjectData:
 
         """
         loaded_via_nwb = False
+        # Internal reloads that do not use the fluorescence (e.g. step 4 while its outputs are being replaced) skip
+        # reading it from the NWB file, as long as the project has its own final tracks
+        skip_nwb_traces = kwargs.pop('skip_nwb_traces', False)
         if isinstance(project_path, str):
             if project_path.endswith('.nwb'):
                 # Most kwargs are ignored here
@@ -755,23 +887,58 @@ class ProjectData:
             nwb_filename = cfg_nwb.resolve_relative_path_from_config('nwb_filename')
             if nwb_filename is not None and os.path.exists(nwb_filename):
                 project_data.logger.info(f"Found nwb file at {nwb_filename}; attempting to load additional data or analysis")
-                initialization_kwargs = kwargs.get('initialization_kwargs', dict())
-                project_data_nwb = ProjectData.load_final_project_data_from_nwb(nwb_filename, **initialization_kwargs)
-                
+                initialization_kwargs = kwargs.get('initialization_kwargs') or {}
+                nwb_kwargs = {k: v for k, v in initialization_kwargs.items() if k in _NWB_READER_OPTIONS}
+                if project_data.segmentation is not None and project_data.raw_segmentation is not None:
+                    # The nwb segmentations are only copied over if the project lacks them (fields_to_load below);
+                    # do not read them into memory just to discard them (2 x ~20 GB for a 1667-volume Zimmer file)
+                    nwb_kwargs.setdefault('lazy_segmentation', True)
+                have_local_traces = all(getattr(project_data, f, None) is not None
+                                        for f in ('red_traces', 'green_traces', 'final_tracks'))
+                load_normalized_only = have_local_traces and nwb_kwargs.get('load_traces', True)
+                if have_local_traces or (skip_nwb_traces and project_data.final_tracks is not None):
+                    # Same for the traces: they would be discarded. intermediate_global_tracks (the nwb centroids)
+                    # does not depend on them
+                    nwb_kwargs.setdefault('load_traces', False)
+                project_data_nwb = ProjectData.load_final_project_data_from_nwb(nwb_filename, **nwb_kwargs)
+
+                if load_normalized_only:
+                    # SignalDFoF is NWB-only. Keep it even when the local fluorescence and positions suffice.
+                    from wbfm.utils.nwb.utils_nwb_export import read_nwb_dff_traces
+                    project_data_nwb.nwb_dff_traces = read_nwb_dff_traces(project_data_nwb._nwb_obj)
+
+                if any(getattr(project_data, field) is not None for field in
+                       ('red_traces', 'green_traces', 'final_tracks', 'intermediate_global_tracks')):
+                    from wbfm.utils.nwb.utils_nwb_export import identified_nwb_table
+                    for field in ('red_traces', 'green_traces', 'nwb_dff_traces', 'final_tracks'):
+                        table = getattr(project_data_nwb, field, None)
+                        if table is not None and 'has_project_neuron_ids' in table.attrs:
+                            setattr(project_data_nwb, field, identified_nwb_table(field, table))
+
                 # First: raw data loaded from the nwb file
                 nwb_preprocessing_class = project_data_nwb.project_config.get_preprocessing_class()
                 preprocessing_class = project_data.project_config.get_preprocessing_class()
+
+                # Older NWB-backed configs lack the channel flag. Also set it on the in-memory
+                # config consumed by preprocessing and output naming, without modifying a project on load.
+                has_local_raw = preprocessing_class.has_raw_data
+                if (not has_local_raw and project_data.red_data is None and project_data.green_data is None
+                        and project_data._is_single_channel is None and project_data_nwb._is_single_channel is not None):
+                    params = project_data.project_config.config.setdefault('dataset_params', {})
+                    project_data._is_single_channel = project_data_nwb.is_single_channel
+                    params['single_channel'] = project_data._is_single_channel
+                if (project_data.red_traces is None and project_data.green_traces is None
+                        and project_data_nwb.green_traces is not None):
+                    project_data.background_per_pixel = project_data_nwb.background_per_pixel
 
                 def _update_project_with_nwb_file_handles():
                     project_data._nwb_io = project_data_nwb._nwb_io
                     project_data._nwb_obj = project_data_nwb._nwb_obj
 
-                if not preprocessing_class.has_raw_data:
+                if not has_local_raw:
                     if nwb_preprocessing_class.has_raw_data:
-                        # Merge the classes (data from nwb, proper config file links from project)
-                        nwb_preprocessing_class.cfg_preprocessing = preprocessing_class.cfg_preprocessing
-                        nwb_preprocessing_class.cfg_project = preprocessing_class.cfg_project
-                        project_data.project_config._preprocessing_class = nwb_preprocessing_class
+                        preprocessing_class._raw_red_data = nwb_preprocessing_class._raw_red_data
+                        preprocessing_class._raw_green_data = nwb_preprocessing_class._raw_green_data
                         _update_project_with_nwb_file_handles()
                         project_data.logger.info(f"Successfully imported raw data from nwb file")
                     else:
@@ -783,6 +950,7 @@ class ProjectData:
                     ("green_data", True),
                     ("red_traces", True),
                     ("green_traces", True),
+                    ("nwb_dff_traces", False),
                     ("segmentation", True),
                     ("raw_segmentation", True),
                     ("final_tracks", False),
@@ -794,6 +962,8 @@ class ProjectData:
                         nwb_value = getattr(project_data_nwb, field, None)
                         if nwb_value is not None:
                             setattr(project_data, field, nwb_value)
+                            if field == 'raw_segmentation':
+                                project_data.raw_segmentation_is_tracked = project_data_nwb.raw_segmentation_is_tracked
                             if update_handles:
                                 _update_project_with_nwb_file_handles()
                             project_data.logger.info(
@@ -849,7 +1019,7 @@ class ProjectData:
 
     @staticmethod
     def load_final_project_data_from_nwb(nwb_path: Union[str, os.PathLike], lazy_segmentation: Optional[bool] = None,
-                                         **kwargs):
+                                         full_pynwb_read: Optional[bool] = None, load_traces: bool = True, **kwargs):
         """
         Like load_final_project_data_from_config, but for NWB files
 
@@ -857,29 +1027,39 @@ class ProjectData:
 
         Parameters
         ----------
-        lazy_segmentation: if True, the (tracked and untracked) segmentation stays a lazy dask array backed by the
+        lazy_segmentation: if True, the tracked segmentation stays a lazy dask array backed by the
             h5py dataset, read one volume at a time. If False (default), the whole segmentation is read into memory
             on load (tens of GB for long recordings). If None, read the environment variable
             WBFM_NWB_LAZY_SEGMENTATION ('1'/'true' to enable).
             Lazy image data has crashed napari before (2f409136), so this stays opt-in.
+            The untracked segmentation (raw_segmentation, CalciumSeriesSegmentationUntracked) is always lazy, so
+            that a default load does not hold two full segmentations in memory.
+        full_pynwb_read: True (default) uses the standard PyNWB reader and constructs the complete NWBFile.
+            False enables the experimental WBFM reader, which patches the type map, substitutes an h5py file,
+            and omits unreferenced per-time-point centroid tables from the raw NWBFile.
+            If None, WBFM_NWB_FULL_READ overrides the default ('0'/'false'/'no' selects the experimental reader).
+        load_traces: if False, do not build red_traces / green_traces (and final_tracks falls back to the centroids
+            only). Used by hybrid loading when the project already has its own traces.
         """
         if lazy_segmentation is None:
             lazy_segmentation = os.environ.get('WBFM_NWB_LAZY_SEGMENTATION', '').strip().lower() in ('1', 'true', 'yes')
+        if full_pynwb_read is None:
+            full_pynwb_read = os.environ.get('WBFM_NWB_FULL_READ', '').strip().lower() not in ('0', 'false', 'no')
 
         # Do not use a with block in order to keep the file open
         # This allows "weak" closing of the file
         # https://docs.h5py.org/en/stable/high/file.html#closing-files
 
-        from pynwb import NWBHDF5IO, NWBFile
+        from pynwb import NWBHDF5IO
         from wbfm.utils.general.preprocessing.utils_preprocessing import PreprocessingSettings
         from wbfm.utils.nwb.utils_nwb_export import convert_nwb_to_trace_dataframe
 
-        nwb_io = NWBHDF5IO(nwb_path, mode='r', load_namespaces=True)
-        if isinstance(nwb_io, NWBFile):
-            obj.logger.debug('NWB file loaded successfully')
-            nwb_obj = nwb_io
-        else:
+        if full_pynwb_read:
+            nwb_io = NWBHDF5IO(nwb_path, mode='r', load_namespaces=True)
             nwb_obj = nwb_io.read()
+        else:
+            from wbfm.utils.nwb.utils_nwb_read import read_experimental_nwb
+            nwb_io, nwb_obj = read_experimental_nwb(nwb_path)
 
         # Dummy project_config class (will give warnings)
         project_config = ModularProjectConfig(None)
@@ -888,47 +1068,42 @@ class ProjectData:
         # Fluorescence data
         preprocessing_settings = PreprocessingSettings()
         obj.project_config._preprocessing_class = preprocessing_settings
+        from wbfm.utils.nwb.utils_nwb_export import nwb_calcium_data_to_red_green, nwb_channel_count
+        count = nwb_channel_count(nwb_obj)
+        if count is not None:
+            obj._is_single_channel = count == 1
         if 'CalciumImageSeries' in nwb_obj.acquisition:
-            # Transpose data from TXYZC to TZXY (splitting the channel)
-            dat = nwb_obj.acquisition['CalciumImageSeries'].data
-            chunks = (1, ) + dat.shape[1:-1] + (1,)
-            if len(dat.shape) == 5 and dat.shape[-1] >= 2:
-                obj.red_data = da.from_array(dat, chunks=chunks)[..., 0].transpose((0, 3, 1, 2))
-                obj.green_data = da.from_array(dat, chunks=chunks)[..., 1].transpose((0, 3, 1, 2))
-                obj.logger.debug(f"Loaded red and green data from NWB file: {obj.red_data.shape}")
-
-                # Load this into the raw data as well; needed for certain steps
-                preprocessing_settings._raw_red_data = da.from_array(dat, chunks=chunks)[..., 0].transpose((0, 3, 1, 2))
-                preprocessing_settings._raw_green_data = da.from_array(dat, chunks=chunks)[..., 1].transpose((0, 3, 1, 2))
-
-                if dat.shape[-1] > 2:
-                    obj.logger.warning(f"Expected 1 or 2 channels in CalciumImageSeries, found {dat.shape[-1]}; ignoring extras")
-            elif (len(dat.shape) == 5 and dat.shape[-1] == 1) or (len(dat.shape) == 4):
-                # Then only one channel present; set both to be this data
-                obj.red_data = da.from_array(dat, chunks=chunks).squeeze().transpose((0, 3, 1, 2))
-                obj.green_data = da.from_array(dat, chunks=chunks).squeeze().transpose((0, 3, 1, 2))
-
-                preprocessing_settings._raw_red_data = da.from_array(dat, chunks=chunks).squeeze().transpose((0, 3, 1, 2))
-                preprocessing_settings._raw_green_data = da.from_array(dat, chunks=chunks).squeeze().transpose((0, 3, 1, 2))
-                obj.logger.debug("WARNING, only one video channel found; setting both channels as this data")
-                obj.logger.debug(f"Loaded data from NWB file: {obj.red_data.shape}")
+            # Transpose data from TXYZC (or TXYZ) to TZXY, splitting the channels; one channel is used for both
+            red, green, n_channels = nwb_calcium_data_to_red_green(nwb_obj.acquisition['CalciumImageSeries'].data)
+            obj.red_data, obj.green_data = red, green
+            # Load this into the raw data as well; needed for certain steps
+            preprocessing_settings._raw_red_data, preprocessing_settings._raw_green_data = red, green
+            if n_channels == 1:
+                obj.logger.debug("Only one video channel found; using it as both red and green (single channel)")
+            elif n_channels > 2:
+                obj.logger.warning(f"Expected 1 or 2 channels in CalciumImageSeries, found {n_channels}; ignoring extras")
+            obj.logger.debug(f"Loaded data from NWB file: {obj.red_data.shape}")
 
         if 'RawCalciumImageSeries' in nwb_obj.acquisition:
             # Load this, but it's not actually part of the main ProjectData class
-            # Transpose data from TXYZC to TZXY (splitting the channel)
-            chunks = (1, ) + nwb_obj.acquisition['RawCalciumImageSeries'].data.shape[1:-1] + (1,)
-            preprocessing_settings._raw_red_data = da.from_array(nwb_obj.acquisition['RawCalciumImageSeries'].data, chunks=chunks)[..., 0].transpose((0, 3, 1, 2))
-            preprocessing_settings._raw_green_data = da.from_array(nwb_obj.acquisition['RawCalciumImageSeries'].data, chunks=chunks)[..., 1].transpose(
-                (0, 3, 1, 2))
+            red, green, n_channels = nwb_calcium_data_to_red_green(nwb_obj.acquisition['RawCalciumImageSeries'].data)
+            preprocessing_settings._raw_red_data, preprocessing_settings._raw_green_data = red, green
 
         # Traces
         try:
-            # Load the traces, and the tracks using the same dataframes (they should all have xyz info)
-            both_df_traces = convert_nwb_to_trace_dataframe(nwb_obj)
-            # There may not be a reference, but there is always the signal
-            obj.green_traces = both_df_traces['Signal']
-            obj.red_traces = both_df_traces.get('Reference', obj.green_traces.copy())
-            obj.final_tracks = obj.red_traces.copy()
+            if load_traces:
+                # Load the traces, and the tracks using the same dataframes (they should all have xyz info)
+                both_df_traces = convert_nwb_to_trace_dataframe(nwb_obj)
+                obj.nwb_dff_traces = both_df_traces.get('SignalDFoF')
+                obj.green_traces = both_df_traces.get('Signal')
+                obj.red_traces = both_df_traces.get('Reference')
+                if obj.is_single_channel and obj.green_traces is not None and obj.red_traces is None:
+                    obj.red_traces = obj.green_traces.copy()
+                positions = obj.red_traces if obj.red_traces is not None else obj.green_traces
+                if positions is not None:
+                    obj.final_tracks = positions.copy()
+                else:
+                    obj.final_tracks = both_df_traces.get('Positions')
 
         except KeyError as e:
             obj.logger.info(f"Could not load traces from NWB file: {e}")
@@ -943,6 +1118,9 @@ class ProjectData:
             obj.intermediate_global_tracks = df_tracking
         except KeyError as e:
             obj.logger.debug(f"Could not load tracks (centroids) from NWB file: {e}")
+        except (TypeError, ValueError) as e:
+            # The centroids exist but their time axis cannot be read (e.g. neither timestamps nor rate)
+            obj.logger.warning(f"Could not read the NWB centroids (NeuronCentroids), keeping the trace positions: {e}")
 
         try:
             activity = nwb_obj.processing['CalciumActivity']
@@ -952,7 +1130,9 @@ class ProjectData:
             df_seg_id.columns = pd.MultiIndex.from_product([df_seg_id.columns, ['raw_segmentation_id']])
             df_tracking = obj.final_tracks
             if df_tracking is not None:
-                df_seg_id.index = df_tracking.index
+                # SpatialSeries may use physical timestamps. Voxel-mask tables already use volume IDs.
+                if obj.intermediate_global_tracks is not None and len(df_seg_id) == len(df_tracking):
+                    df_seg_id.index = df_tracking.index
                 df_tracking = pd.concat([df_tracking, df_seg_id], axis=1)
             else:
                 obj.logger.info("No final tracks found, saving only segmentation ids")
@@ -972,26 +1152,43 @@ class ProjectData:
 
         try:
             activity = nwb_obj.processing['CalciumActivity']
-            # Transpose data from TXYZ to TZXY
-            obj.raw_segmentation = _nwb_segmentation_to_tzxy(activity['CalciumSeriesSegmentationUntracked'].data, lazy_segmentation)
+            # Transpose data from TXYZ to TZXY. Always lazy: it is as large as the tracked segmentation, and reading
+            # both eagerly would double the memory of a default load (~2 x 20 GB for a 1667-volume Zimmer file)
+            obj.raw_segmentation = _nwb_segmentation_to_tzxy(activity[UNTRACKED_SEGMENTATION_NAME].data,
+                                                             lazy=True)
         except (KeyError, AttributeError) as e:
             # Set to be equal to the segmentation, if it exists
             if obj.segmentation is not None:
                 obj.raw_segmentation = obj.segmentation
+                obj.raw_segmentation_is_tracked = True
                 obj.logger.info(f"Could not load raw segmentation from NWB file ({e}); using tracked segmentation instead")
             else:
                 obj.logger.info(f"Could not load raw segmentation from NWB file: {e}")
 
         # Other metadata
-        p = PhysicalUnitConversion()
-        if 'CalciumImageSeries' in nwb_obj.acquisition:
-            p.volumes_per_second = nwb_obj.acquisition['CalciumImageSeries'].rate
-            grid_spacing = nwb_obj.acquisition['CalciumImageSeries'].imaging_volume.grid_spacing
-            if len(grid_spacing) == 3 and not grid_spacing[0] == grid_spacing[1]:
-                logging.error(f"Grid should be isotropic in xy; found {grid_spacing}. Ignoring position 1, so errors in visualization may occur")
-            xy_spacing = grid_spacing[0]
-            p.zimmer_fluroscence_um_per_pixel_xy = xy_spacing
-            p.zimmer_um_per_pixel_z = grid_spacing[-1]
+        series = nwb_obj.acquisition.get('CalciumImageSeries') or nwb_obj.acquisition.get('RawCalciumImageSeries')
+        imaging_volume = getattr(series, 'imaging_volume', None)
+        rate = getattr(series, 'rate', None)
+        if series is None and 'CalciumActivity' in nwb_obj.processing:
+            from wbfm.utils.nwb.utils_nwb_export import find_nwb_response_series, nwb_response_timebase
+            activity = nwb_obj.processing['CalciumActivity']
+            for channel in ('Signal', 'Reference', 'SignalDFoF'):
+                response = find_nwb_response_series(activity, channel)
+                if response is not None:
+                    rate, _ = nwb_response_timebase(response)
+                    if rate is not None:
+                        series = response
+                        imaging_volume = getattr(response.rois.table, 'imaging_plane', None)
+                        break
+        if series is not None:
+            p = PhysicalUnitConversion()
+            p.volumes_per_second = rate
+            grid_spacing = getattr(imaging_volume, 'grid_spacing', None)
+            if grid_spacing is not None and len(grid_spacing) == 3:
+                if grid_spacing[0] != grid_spacing[1]:
+                    obj.logger.warning(f"Unequal xy grid spacing {grid_spacing}; using the first value for xy")
+                p.zimmer_fluroscence_um_per_pixel_xy = grid_spacing[0]
+                p.zimmer_um_per_pixel_z = grid_spacing[-1]
             obj.physical_unit_conversion = p
 
         # Save the raw object
@@ -1015,7 +1212,8 @@ class ProjectData:
 
         Parameters
         ----------
-        channel_mode - red, green, ratio, df_over_f_20, ratio_df_over_f_20, dr_over_r_20, linear_model
+        channel_mode - red, green, ratio, df_over_f_20, df_over_f_50, ratio_df_over_f_20, dr_over_r_20, linear_model
+            Single-channel projects (self.is_single_channel) only allow red, green, df_over_f_20 and df_over_f_50
         calculation_mode - integration (raw sum of pixels), volume, mean, z, likelihood (from the tracks dataframe)
         neuron_name - example: 'neuron_001'
         remove_outliers - try to remove spiking outliers
@@ -1049,25 +1247,73 @@ class ProjectData:
             filter_mode=filter_mode,
             bleach_correct=bleach_correct,
             alternate_dataframe_folder=alternate_dataframe_folder,
+            single_channel=self.is_single_channel,
+            nwb_dff_traces=self.nwb_dff_traces,
             **kwargs
         )
+        if self._trace_plotter.high_pass_sigma_seconds is not None and self._trace_plotter.volumes_per_second is None:
+            traces = available_trace_table(self, channel_mode, calculation_mode)
+            if traces is not None and 'nwb_response_rate' in traces.attrs:
+                self._trace_plotter.volumes_per_second = traces.attrs['nwb_response_rate']
+            elif self.physical_unit_conversion is not None:
+                self._trace_plotter.volumes_per_second = self.physical_unit_conversion.volumes_per_second
         y = self._trace_plotter.calculate_traces(neuron_name)
         return self._trace_plotter.tspan, y
 
     @property
     def neuron_names(self):
         """All names of neurons"""
-        return get_names_from_df(self.red_traces)
+        traces = available_trace_table(self)
+        return get_names_from_df(traces) if traces is not None else []
+
+    @property
+    def is_single_channel(self) -> bool:
+        """
+        True for projects with only one fluorescence channel; see ModularProjectConfig.is_single_channel
+
+        Then red_data / green_data (and red_traces / green_traces) are the same data, and two-channel trace modes
+        (ratio, dr_over_r_*, ...) raise a ValueError.
+
+        Loaders can supply the extraction or acquisition mode directly. Local readers resolve it once,
+        including when only the paper cache and extraction marker are available.
+        """
+        if self._is_single_channel is not None:
+            return bool(self._is_single_channel)
+        cfg = self.project_config
+        if cfg is None or not getattr(cfg, 'has_valid_self_path', False):
+            return False
+        try:
+            self._is_single_channel = resolve_trace_channel_mode(cfg)
+            return self._is_single_channel
+        except (AttributeError, FileNotFoundError, IncompleteConfigFileError):
+            return False
+        except Exception as e:
+            # E.g. an old preprocessing config: the inference is only needed for legacy NWB imports
+            self.logger.warning(f"Could not infer the trace channel mode ({e!r}); using the project config flag")
+            try:
+                return bool(cfg.is_single_channel)
+            except (AttributeError, FileNotFoundError, IncompleteConfigFileError):
+                return False
+
+    @property
+    def default_channel_mode(self) -> str:
+        """'dr_over_r_50' for two-channel projects, 'df_over_f_50' (bleach-corrected dF/F) for single-channel"""
+        return default_channel_mode(self.is_single_channel)
 
     def well_tracked_neuron_names(self, min_nonnan=0.5, remove_invalid_neurons=False,
                                   confidence_threshold=1,
-                                  rename_neurons_using_manual_ids=False, always_keep_manual_ids=False):
+                                  rename_neurons_using_manual_ids=False, always_keep_manual_ids=False, traces=None):
         """
         Subset of neurons that pass a given tracking threshold
         """
 
-        min_nonnan = int(min_nonnan * self.num_frames)
-        df_tmp = self.red_traces.dropna(axis=1, thresh=min_nonnan)
+        if traces is None:
+            traces = available_trace_table(self)
+        if traces is None:
+            return []
+        is_response = traces is self.nwb_dff_traces or 'nwb_response_rate' in traces.attrs
+        num_frames = len(traces) if is_response else self.num_frames
+        df_tmp = traces.dropna(axis=1, thresh=int(min_nonnan * num_frames))
         neuron_names = get_names_from_df(df_tmp)
         if remove_invalid_neurons:
             invalid_names = self.finished_neuron_names(finished_not_invalid=False)
@@ -1194,7 +1440,7 @@ class ProjectData:
 
         Uses the currently recommended 'best' settings (which are the default):
         opt = dict(
-            channel_mode='dr_over_r_50',
+            channel_mode='dr_over_r_50',  # 'df_over_f_50' for single-channel projects (self.default_channel_mode)
             calculation_mode='integration',
             remove_outliers=True,
             filter_mode='rolling_mean',
@@ -1215,7 +1461,9 @@ class ProjectData:
             tracking failure, and removes all activity at those times
         nan_using_ppca_manifold: Uses a dimensionality heuristic to remove single-neuron mistakes. See OutlierRemover
             Note: iterative algorithm that takes around a minute
-        high_pass_bleach_correct: Filters by removing very slow drifts, i.e. a gaussian of sigma = num_frames / 5
+        high_pass_bleach_correct: Filters by removing very slow drifts, i.e. a gaussian of sigma = num_frames / 5, or of
+            sigma = high_pass_sigma_seconds (a TracePlotter option, passed in kwargs) so it does not depend on the
+            recording length
         remove_tail_neurons: Removes neurons that are annotated with "tail" in the manual annotation
         remove_invalid_neurons: Removes neurons that are annotated with "invalid" in the Notes column of the manual annotation
         verbose
@@ -1230,7 +1478,7 @@ class ProjectData:
         # There are currently several cached versions of the data, depending on the residual, interpolation,
         # and channel options
         if use_paper_options:
-            channel_mode = kwargs.get('channel_mode', 'dr_over_r_50')
+            channel_mode = kwargs.get('channel_mode', self.default_channel_mode)
             df = self.calc_paper_traces(channel_mode=channel_mode, residual_mode=residual_mode,
                                         interpolate_nan=interpolate_nan)
             # Most postprocessing is not done on these traces, but these are allowed
@@ -1245,17 +1493,27 @@ class ProjectData:
             return df
 
         opt = dict(
-            channel_mode='dr_over_r_50',
+            channel_mode=self.default_channel_mode,
             calculation_mode='integration',
             remove_outliers=True,
             filter_mode='rolling_mean',
             high_pass_bleach_correct=False
         )
         opt.update(kwargs)
+        traces = available_trace_table(self, opt['channel_mode'], opt['calculation_mode'])
+        if traces is None:
+            raise ValueError(f"No trace table for {opt['channel_mode']} ({opt['calculation_mode']})")
+        nwb_response = opt['channel_mode'] == 'SignalDFoF' or 'nwb_response_rate' in traces.attrs
 
         if neuron_names is None:
             user_passed_neuron_names = False
-            neuron_names = tuple(self.neuron_names)
+            # An NWB response table may hold a subset of the project's neurons
+            nwb_channels = any(t is not None and 'has_project_neuron_ids' in t.attrs
+                               for t in (self.red_traces, self.green_traces))
+            if nwb_response or nwb_channels:
+                neuron_names = tuple(trace_neuron_names(self, opt['channel_mode'], opt['calculation_mode']))
+            else:
+                neuron_names = tuple(self.neuron_names)
         else:
             user_passed_neuron_names = True
         if remove_invalid_neurons:
@@ -1263,16 +1521,19 @@ class ProjectData:
             neuron_names = tuple([n for n in neuron_names if n not in invalid_names])
 
         # TODO: this doesn't work if the only neuron name passed is a manually id'ed name
+        if not neuron_names:
+            raise NoNeuronsError(f"No corresponding neurons for {opt['channel_mode']}")
         df = self.calc_raw_traces(neuron_names, **opt).copy()
 
         # Shorten dataframe to only use expected number of time points
-        df = df.iloc[:self.num_frames, :]
+        if not nwb_response:
+            df = df.iloc[:self.num_frames, :]
 
         # Optional: check neurons to remove
         if min_nonnan is not None:
             if not user_passed_neuron_names:
                 names = self.well_tracked_neuron_names(min_nonnan, remove_invalid_neurons,
-                                                       always_keep_manual_ids=always_keep_manual_ids)
+                                                       always_keep_manual_ids=always_keep_manual_ids, traces=traces)
                 df_drop = select_if_present(df, names)
                 # df_drop = df[names].copy()
             else:
@@ -1305,17 +1566,11 @@ class ProjectData:
 
         if nan_using_ppca_manifold:
             try:
-                to_remove_all_names = self.calc_indices_to_remove_using_ppca()
-                # Subset the full removal matrix to only the neurons in this dataframe
-                # to_remove_all_names is a matrix, so we can't directly index using pandas syntax
-                if to_remove_all_names is not None and len(to_remove_all_names) > 0:
-                    # We can cache a failure as None or empty matrix, so we need to check for that
-                    names = get_names_from_df(df)
-                    original_names = self.neuron_names
-                    # Get the mapping between the names that have survived so far and the original names
-                    name_ind = [original_names.index(n) for n in names]
-                    to_remove = to_remove_all_names[:, name_ind]
-                    df[to_remove] = np.nan
+                flags = self.ppca_flags_for_channel(opt['channel_mode'], opt['calculation_mode'])
+                if not flags.empty:
+                    # Cache rows are volumes even for traces with a custom index.
+                    # num_frames may retain only the first rows of the raw trace table.
+                    df[flags.reindex(columns=df.columns, fill_value=False).to_numpy()[:len(df)]] = np.nan
             except ValueError as e:
                 self.logger.warning(f"PPCA failed with error: {e}, skipping manifold-based outlier removal")
 
@@ -1341,23 +1596,18 @@ class ProjectData:
             # Finally, really make sure there are no nan
             df = fill_nan_in_dataframe(df, do_filtering=False)
 
-        # Optional: reindex to physical time
-        df.index = self.x_for_plots
-        if use_physical_time:
-            # Force reindexing, even if the class doesn't have the flag set
-            df.index = self._x_physical_time
-
         # Optional: substract a dominant mode to get a residual
         if residual_mode is not None and residual_mode != 'none':
+            n_components = min(2, *df.shape)
             if residual_mode == 'pca':
-                df, _ = calculate_residual_subtract_pca(df, n_components=2)
+                df, _ = calculate_residual_subtract_pca(df, n_components=n_components)
             elif residual_mode == 'pca_global':
-                _, df = calculate_residual_subtract_pca(df, n_components=2)
+                _, df = calculate_residual_subtract_pca(df, n_components=n_components)
             elif residual_mode == 'nmf':
                 df, _ = calculate_residual_subtract_nmf(df, n_components=2)
             elif 'pca_global' in residual_mode:
                 # Then assume there is a number after pca, separate by an underscore
-                n_components = int(residual_mode.split('_')[-1])
+                n_components = min(int(residual_mode.split('_')[-1]), *df.shape)
                 _, df = calculate_residual_subtract_pca(df, n_components=n_components)
             else:
                 raise NotImplementedError(f"Unrecognized residual mode: {residual_mode}")
@@ -1388,16 +1638,43 @@ class ProjectData:
                                                             only_include_confident_labels=only_keep_confident_ids)
             df = df.rename(columns=mapping)
 
-        # Optional: set the index to be physical units
-        if self.use_physical_time:
-            df.index = self.x_for_plots
+        if not nwb_response:
+            df.index = self._x_physical_time if use_physical_time else self.x_for_plots
+        elif use_physical_time or self.use_physical_time:
+            # The response may start later or have a different sample count than the acquisition.
+            if 'nwb_timestamps' in traces.attrs:
+                df.index = np.asarray(traces.attrs['nwb_timestamps'])[traces.index]
+            else:
+                rate = traces.attrs.get('nwb_response_rate')
+                if rate is None and self.physical_unit_conversion is not None:
+                    rate = self.physical_unit_conversion.volumes_per_second
+                if not rate:
+                    raise ValueError("Physical time for NWB traces requires timestamps or a response rate")
+                df.index = (traces.attrs.get('nwb_starting_time') or 0.) + traces.index.to_numpy() / rate
 
         return df
 
-    def calc_indices_to_remove_using_ppca(self):
-        return self.data_cacher.calc_indices_to_remove_using_ppca()
+    def ppca_flags_for_channel(self, channel_mode, calculation_mode='integration'):
+        traces = available_trace_table(self, channel_mode, calculation_mode)
+        if trace_tables_share_neuron_ids(traces, available_trace_table(self)):
+            mask = self.calc_indices_to_remove_using_ppca()
+            if mask is not None and mask.size:
+                return pd.DataFrame(mask, columns=self.neuron_names)
+        return pd.DataFrame()
 
-    def calc_paper_traces(self, channel_mode='dr_over_r_50', residual_mode=None, **kwargs):
+    def calc_indices_to_remove_using_ppca(self):
+        if self.data_cacher is not None:
+            return self.data_cacher.calc_indices_to_remove_using_ppca()
+        # A standalone NWB has no project cache directory. Reuse its fit across redraws.
+        if self._standalone_ppca_mask is None:
+            mask = PaperDataCache(self).compute_ppca_mask()
+            if not mask.size:
+                return mask
+            self._standalone_ppca_mask = mask
+        return self._standalone_ppca_mask
+
+    def calc_paper_traces(self, channel_mode=None, residual_mode=None, **kwargs):
+        """channel_mode=None means self.default_channel_mode; see PaperDataCache.paper_trace_dispatcher"""
         return self.data_cacher.paper_trace_dispatcher(channel_mode=channel_mode, residual_mode=residual_mode, **kwargs)
 
     def calc_all_paper_traces(self):
@@ -1407,15 +1684,21 @@ class ProjectData:
         return all_traces_dict
 
     def copy_paper_traces_to_main_folder(self):
-        """Copy all paper traces from the .cache folder to the traces folder"""
+        """
+        Copy all paper traces from the .cache folder to the traces folder
+
+        paper_traces.h5 holds the default traces (self.default_channel_mode: dR/R for two-channel projects,
+        bleach-corrected dF/F for single-channel projects); see PaperDataCache.list_of_paper_trace_methods
+        """
         source_folder = self.data_cacher.cache_dir
         target_folder = self.project_config.get_traces_config().absolute_subfolder
         # Copy a set of .h5 files
         for fname in os.listdir(source_folder):
-            if fname in ['paper_traces.h5', 'paper_traces_red.h5', 'paper_traces_green.h5', 'paper_traces_no_interpolation.h5']:
+            if fname in PAPER_TRACE_FILENAMES:
                 source_path = os.path.join(source_folder, fname)
                 target_path = os.path.join(target_folder, fname)
-                shutil.copy(source_path, target_path)
+                with atomic_output_path(target_path) as staged:
+                    shutil.copy(source_path, staged)
 
     @lru_cache(maxsize=16)
     def calc_raw_traces(self, neuron_names: tuple, **opt: dict):
@@ -1581,7 +1864,8 @@ class ProjectData:
                                                              confidence_threshold=0)
         original_neuron_name = name_mapping.get(neuron_name, neuron_name)
 
-        df = self.calc_default_traces(channel_mode='ratio', calculation_mode='integration',
+        channel_mode = channel_mode_for_project('ratio', self.is_single_channel)
+        df = self.calc_default_traces(channel_mode=channel_mode, calculation_mode='integration',
                                       neuron_names=(original_neuron_name, ), **kwargs)
         # At this point, get the name of the neuron that was actually used
         t, y = df.index, df[original_neuron_name]
@@ -1593,7 +1877,7 @@ class ProjectData:
                        aspect='auto', vmin=-0.06, vmax=0.06)
         axes[0].set_ylabel("Segment (0=nose)")
         axes[1].plot(t, y)
-        axes[1].set_ylabel("Ratio (green/red)")
+        axes[1].set_ylabel("Ratio (green/red)" if channel_mode == 'ratio' else channel_mode)
         plt.xlabel("Time (frames)")
         plt.xlim(0, self.num_frames)
         self.shade_axis_using_behavior()
@@ -1669,91 +1953,6 @@ class ProjectData:
             matches = obj.modify_confidences_using_image_features(**opt)
             obj.final_matches = matches
 
-    def modify_segmentation_using_manual_correction(self, t=None, new_mask=None):
-        """
-        Modifies single segmentation, but does NOT update the disk, but rather a buffer zarr array in the
-        tracklet_annotator class
-
-        NOTE: will invalidate raw_frames and raw_matches if a new mask is created (not if one is just modified)
-
-        Parameters
-        ----------
-        t
-        new_mask
-
-        Returns
-        -------
-
-        """
-        if new_mask is None or t is None:
-            new_mask = self.tracklet_annotator.candidate_mask
-            t = self.tracklet_annotator.time_of_candidate
-        if new_mask is None:
-            self.logger.warning("Modification attempted, but no valid candidate mask exists; aborting")
-            self.logger.warning("HINT: if you produce a mask but then click different neurons, it invalidates the mask!")
-            self.logger.warning("===================================================================")
-            self.logger.warning("DID NOT SAVE ANYTHING!!!")
-            self.logger.warning("===================================================================")
-            return
-        if t is None:
-            self.logger.warning("Modification attempted, but no valid time exists; aborting")
-            self.logger.warning("===================================================================")
-            self.logger.warning("DID NOT SAVE ANYTHING!!!")
-            self.logger.warning("===================================================================")
-            return
-
-        affected_masks = self.tracklet_annotator.indices_of_original_neurons
-        if len(affected_masks) == 0:
-            self.logger.info("No saved affected masks found; this is fine if masks were changed manually")
-            this_seg = self.raw_segmentation[t, ...]
-            affected_ind = (this_seg - new_mask) != 0
-            affected_masks = np.hstack([np.unique(this_seg[affected_ind]),np.unique(new_mask[affected_ind])])
-
-        self.logger.info(f"Updating raw segmentation at t = {t}; affected masks={affected_masks}")
-        self.tracklet_annotator.modify_buffer_segmentation(t, new_mask)
-        # self.raw_segmentation[t, ...] = new_mask
-
-        self.logger.info(f"Updating metadata at t, but NOT writing to disk...")
-        red_volume = self.red_data[t, ...]
-        self.segmentation_metadata.modify_segmentation_metadata(t, new_mask, red_volume)
-
-        self.logger.info("Updating affected tracklets, but NOT writing to disk")
-        for m in affected_masks:
-            if m == 0:
-                continue
-            # Explicitly check to see if there actually was a tracklet before the segmentation was changed
-            # Note that this metadata refers to the old masks, even if the mask is deleted above
-            tracklet_name = self.tracklets_and_neurons_class.get_tracklet_from_segmentation_index(t, m)
-            if tracklet_name is not None:
-                self.tracklets_and_neurons_class.update_tracklet_metadata_using_segmentation_metadata(
-                    t, tracklet_name=tracklet_name, mask_ind=m, likelihood=1.0, verbose=1
-                )
-                self.logger.info(f"Updating {tracklet_name} corresponding to segmentation {m}")
-            else:
-                self.logger.info(f"No tracklet corresponding to segmentation {m}; not updated")
-        self.logger.debug("Segmentation and tracklet metadata modified successfully")
-
-    def modify_segmentation_on_disk_using_buffer(self):
-        """
-        Modifies single segmentation ON DISK using tracklet_annotator class
-
-        NOTE: invalidates raw_frames and raw_matches!!
-
-        See: modify_segmentation_using_manual_correction
-
-        """
-
-        if self.tracklet_annotator.segmentation_updated:
-            self.logger.info(f"Updating masks at t = {self.tracklet_annotator.t_buffer_masks}")
-            self.logger.warning(f"Invalidates raw_frames and raw_matches; if tracking is needed, re-run all steps after"
-                                f" segmentation")
-            for t in self.tracklet_annotator.t_buffer_masks:
-                self.raw_segmentation[t, ...] = self.tracklet_annotator.buffer_masks[t, ...]
-            return True
-        else:
-            self.logger.info("No segmentation changes to save")
-            return None
-
     def shade_axis_using_behavior(self, ax=None, plotly_fig=None, **kwargs):
         """
         Shades the currently active matplotlib axis using externally annotated behavior annotation
@@ -1763,7 +1962,7 @@ class ProjectData:
 
         Example with a loaded project:
 
-        t, y = project_data.calculate_traces(channel_mode='ratio',
+        t, y = project_data.calculate_traces(channel_mode=project_data.default_channel_mode,
                                              calculation_mode='integration',
                                              neuron_name='neuron_001')
         plt.plot(t, y)
@@ -3039,7 +3238,7 @@ def rename_manual_ids_from_excel_in_project(project_data: ProjectData, dryrun=Fa
 
     # Instead of using the dictionary (which has updates), use the current (outdated) columns of the trace dataframe
     # Then convert back to original names, then finally to the new updated names
-    opt = paper_trace_settings()
+    opt = paper_trace_settings(single_channel=project_data.is_single_channel)
     df_old_manual_names = project_data.calc_default_traces(**opt)
     opt['rename_neurons_using_manual_ids'] = False
     df_raw_names = project_data.calc_default_traces(**opt)
@@ -3124,6 +3323,10 @@ def slice_time_like_object(
     - load_cached=True will attempt to materialize properties/cached-properties before slicing.
     """
     new_obj = copy(obj) if copy_obj else obj
+    # methodtools' lru_cache keeps its per-instance cache in the instance __dict__ ('__wire|Class|method'), which a
+    # shallow copy shares: the sliced object would return the results cached on the full-length object
+    for nm in [k for k in vars(new_obj) if k.startswith('__wire|')]:
+        vars(new_obj).pop(nm)
 
     # materialize only known descriptors if requested
     if load_cached:
@@ -3350,7 +3553,7 @@ def split_project_data_in_time(project_data: "ProjectData",
                     setattr(new_pd.worm_posture_class, attr_name, new_attr_val)
 
         new_pd.num_frames = stop - start
-        for cache_name in ("_trace_plotter", "data_cacher", "_nwb_io", "_nwb_obj"):
+        for cache_name in ("_trace_plotter", "data_cacher", "_standalone_ppca_mask", "_nwb_io", "_nwb_obj"):
             if hasattr(new_pd, cache_name):
                 setattr(new_pd, cache_name, None)
 

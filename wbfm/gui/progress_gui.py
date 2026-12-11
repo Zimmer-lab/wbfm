@@ -19,7 +19,7 @@ from wbfm.gui.utils.napari_trace_explorer import show_project_sanity_problems, f
 from wbfm.gui.utils.file_dialog_widget import FileDialog
 from wbfm.utils.projects.utils_project import safe_cd
 from wbfm.utils.projects.utils_project_status import check_all_needed_data_for_step, \
-    check_traces_and_segmentation_sanity
+    check_traces, check_traces_and_segmentation_sanity
 from wbfm.utils.projects.finished_project_data import ProjectData
 
 
@@ -218,7 +218,7 @@ class UiMainWindow(object):
             self.trackingProgress.setValue(100)
         else:
             self.trackingProgress.setValue(0)
-        traces_status = check_all_needed_data_for_step(self.cfg, 4, raise_error=False)
+        traces_status = check_traces(self.cfg, require_matches=False)
         if traces_status:
             self.tracesProgress.setValue(100)
         else:

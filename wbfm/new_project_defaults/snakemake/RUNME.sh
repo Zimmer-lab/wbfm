@@ -2,12 +2,13 @@
 
 # Add help function
 function usage {
-    echo "Usage: $0 [-s rule] [-n] [-c] [-h] [-R restart_rule]"
+    echo "Usage: $0 [-s rule] [-n] [-c] [-h] [-R restart_rule] [--rerun-triggers trigger ...]"
     echo "  -s: snakemake rule to run until, i.e. target rule (default: traces; other options: traces_and_behavior, behavior)"
     echo "  -R: snakemake rule to restart from (default: None)"
     echo "  -n: dry run (default: false)"
     echo "  -f: force only one rule (default: false)"
     echo "  -c: do NOT use cluster (default: false, i.e. run on cluster)"
+    echo "  --rerun-triggers: pass the listed triggers to Snakemake"
     echo "  -h: display help (this message)"
     exit 1
 }
@@ -23,8 +24,9 @@ USE_CLUSTER="True"
 RULE="traces"
 RESTART_RULE=""
 FORCE_ONLY_ONE_RULE="False"
+RERUN_TRIGGERS=()
 
-while getopts :s:R:nfch flag
+while getopts :s:R:nfch-: flag
 do
     case "${flag}" in
         s) RULE=${OPTARG};;
@@ -33,6 +35,18 @@ do
         f) FORCE_ONLY_ONE_RULE="True";;
         c) USE_CLUSTER="";;
         h) usage;;
+        -)
+            if [[ $OPTARG != rerun-triggers ]]; then
+                echo "Unknown flag --$OPTARG"
+                usage
+            fi
+            RERUN_TRIGGERS=(--rerun-triggers)
+            while (( OPTIND <= $# )) && [[ ${!OPTIND} != -* ]]; do
+                RERUN_TRIGGERS+=("${!OPTIND}")
+                ((OPTIND++))
+            done
+            if (( ${#RERUN_TRIGGERS[@]} == 1 )); then usage; fi
+            ;;
         *) echo "Unknown flag"; usage; exit 1;;
     esac
 done
@@ -87,13 +101,13 @@ chmod +x "$CLUSTER_STATUS_SCRIPT"
 # Actual command
 if [ "$DRYRUN" ]; then
     echo "DRYRUN of snakemake $RULE rule with options $SNAKEMAKE_OPT"
-    snakemake "$RULE" --debug-dag -n $SNAKEMAKE_OPT
+    snakemake "$RULE" --debug-dag -n $SNAKEMAKE_OPT "${RERUN_TRIGGERS[@]}"
 elif [ -z "$USE_CLUSTER" ]; then
     echo "Running snakemake rule $RULE locally with options $SNAKEMAKE_OPT"
     snakemake -s pipeline.smk --unlock  # Unlock the folder, just in case
-    snakemake "$RULE" $SNAKEMAKE_OPT
+    snakemake "$RULE" $SNAKEMAKE_OPT "${RERUN_TRIGGERS[@]}"
 else
     echo "Running snakemake rule $RULE on the cluster with options $SNAKEMAKE_OPT"
     snakemake -s pipeline.smk --unlock  # Unlock the folder, just in case
-    snakemake "$RULE" $SNAKEMAKE_OPT --cluster "$SBATCH_OPT --parsable" --cluster-config cluster_config.yaml --jobs $NUM_JOBS_TO_SUBMIT --cluster-status "$CLUSTER_STATUS_SCRIPT"
+    snakemake "$RULE" $SNAKEMAKE_OPT "${RERUN_TRIGGERS[@]}" --cluster "$SBATCH_OPT --parsable" --cluster-config cluster_config.yaml --jobs $NUM_JOBS_TO_SUBMIT --cluster-status "$CLUSTER_STATUS_SCRIPT"
 fi

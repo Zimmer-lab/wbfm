@@ -8,6 +8,7 @@ from traitlets import default
 import zarr
 
 from wbfm.utils.external.utils_pandas import cast_int_or_nan
+from wbfm.utils.external.utils_zarr import resolve_zarr_path, zarr_reader_folder_or_zipstore, get_unzipped_zarr_path
 from wbfm.utils.neuron_matching.utils_matching import calc_bipartite_from_positions
 from wbfm.utils.projects.finished_project_data import ProjectData
 from skimage.measure import regionprops
@@ -29,13 +30,16 @@ def remap_tracklets_to_new_segmentation(project_data: ProjectData,
         seg_cfg = project_data.project_config.get_segmentation_config()
         old_seg_name = seg_cfg.config['output_masks']
         old_meta_name = seg_cfg.config['output_metadata']
-        path_to_new_segmentation = add_name_suffix(old_seg_name, new_segmentation_suffix)
+        # Suffix goes before the .zarr extension, even if the old masks were zipped (masks.zarr.zip -> masks{suffix}.zarr)
+        path_to_new_segmentation = str(add_name_suffix(get_unzipped_zarr_path(old_seg_name), new_segmentation_suffix))
         path_to_new_metadata = add_name_suffix(old_meta_name, new_segmentation_suffix)
+
+    path_to_new_segmentation = str(resolve_zarr_path(path_to_new_segmentation))
 
     new_meta = DetectedNeurons(path_to_new_metadata)
     print(new_meta)
     old_seg = project_data.raw_segmentation
-    new_seg = zarr.open(path_to_new_segmentation)
+    new_seg = zarr_reader_folder_or_zipstore(path_to_new_segmentation)
     red = project_data.red_data
     num_frames = project_data.num_frames
     old_df = project_data.df_all_tracklets

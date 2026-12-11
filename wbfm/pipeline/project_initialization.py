@@ -78,16 +78,18 @@ def _fill_exposure_time_from_raw_data_config(config, raw_data_config_fname, proj
     project_config.update_self_on_disk()
 
 
-def _nwb_physical_units_from_file(nwb_fname):
+def _nwb_acquisition_metadata(nwb_fname):
     """Read the physical units stored in an nwb file (the source of truth for nwb-based projects)"""
     from pynwb import NWBHDF5IO
 
     with NWBHDF5IO(nwb_fname, mode='r', load_namespaces=True) as io:
         nwb_obj = io.read()
-        if 'CalciumImageSeries' not in nwb_obj.acquisition:
-            raise IncompleteConfigFileError(f"NWB file has no acquisition['CalciumImageSeries'], so "
+        from wbfm.utils.nwb.utils_nwb_export import nwb_channel_count
+        channel_count = nwb_channel_count(nwb_obj)
+        series = nwb_obj.acquisition.get('CalciumImageSeries') or nwb_obj.acquisition.get('RawCalciumImageSeries')
+        if series is None:
+            raise IncompleteConfigFileError(f"NWB file has no CalciumImageSeries or RawCalciumImageSeries, so "
                                             f"volumes_per_second cannot be determined ({nwb_fname})")
-        series = nwb_obj.acquisition['CalciumImageSeries']
         rate = series.rate
         units = dict(volumes_per_second=float(rate) if rate is not None else None)
 
@@ -101,6 +103,11 @@ def _nwb_physical_units_from_file(nwb_fname):
     if units['volumes_per_second'] is None:
         raise IncompleteConfigFileError(f"exposure/rate not found for acquisition['CalciumImageSeries'], so "
                                         f"volumes_per_second cannot be determined ({nwb_fname})")
+    return units, channel_count
+
+
+def _nwb_physical_units_from_file(nwb_fname):
+    units, _ = _nwb_acquisition_metadata(nwb_fname)
     return units
 
 
@@ -109,7 +116,9 @@ def _fill_physical_units_from_nwb_file(project_config, nwb_fname, logger=None):
     if logger is None:
         logger = logging.getLogger(__name__)
 
-    new_units = _nwb_physical_units_from_file(nwb_fname)
+    new_units, channel_count = _nwb_acquisition_metadata(nwb_fname)
+    if channel_count is not None:
+        project_config.config.setdefault('dataset_params', {})['single_channel'] = channel_count == 1
     logger.info(f"Using physical units {new_units} from nwb file {nwb_fname}")
 
     physical_units = dict(project_config.config.get('physical_units', {}))
@@ -147,15 +156,25 @@ def build_project_structure_from_config(config: dict, logger: logging.Logger = N
     parent_data_folder = config.get('parent_data_folder', None)
     green_fname, red_fname = \
         config.get('green_bigtiff_fname', None), config.get('red_bigtiff_fname', None)
+    # Single-channel recordings: only one raw channel folder, or explicitly requested (see _resolve_single_channel)
+    single_channel_requested = _single_channel_requested_in_new_config(config)
+    single_channel = False
     # First try for the new format: ndtiff
     is_btf = False
     if parent_data_folder is not None:
         green_fname, red_fname = get_ndtiff_fnames_from_parent_folder(parent_data_folder)
+        green_fname, red_fname, single_channel = _resolve_single_channel(green_fname, red_fname,
+                                                                         single_channel_requested, logger)
         search_failed = _check_if_search_succeeded(config, green_fname, red_fname)
 
         if search_failed:
             green_fname, red_fname = get_both_bigtiff_fnames_from_parent_folder(parent_data_folder)
+            green_fname, red_fname, single_channel = _resolve_single_channel(green_fname, red_fname,
+                                                                             single_channel_requested, logger)
             is_btf = True
+    else:
+        green_fname, red_fname, single_channel = _resolve_single_channel(green_fname, red_fname,
+                                                                         single_channel_requested, logger)
     search_failed = _check_if_search_succeeded(config, green_fname, red_fname)
 
     if search_failed:
@@ -189,6 +208,13 @@ def build_project_structure_from_config(config: dict, logger: logging.Logger = N
 
     # Copy simple raw data files to the project: stage position and raw data config
     project_config = ModularProjectConfig(project_fname)
+    if single_channel:
+        # Set after creation (not via the update dict) so that the other dataset_params keys are kept
+        dataset_params = dict(project_config.config.get('dataset_params', None) or {})
+        dataset_params['single_channel'] = True
+        project_config.config['dataset_params'] = dataset_params
+        project_config.update_self_on_disk()
+        assert project_config.is_single_channel
     beh_folder = project_config.get_behavior_config().absolute_subfolder
     # Note: this needs the project config (to find the raw data config file), so it can't run before creation
     raw_data_config_fname = _validate_new_project_config(config, project_config, logger)
@@ -263,6 +289,49 @@ def build_project_structure_from_nwb_file(config, nwb_file, copy_nwb_file=False)
     _fill_physical_units_from_nwb_file(project_config, target_nwb_filename_abs)
 
     return project_fname
+
+
+def _single_channel_requested_in_new_config(config: dict) -> bool:
+    """
+    Whether the user explicitly requested a single-channel project, e.g. via the command line:
+        python 0a-create_new_project.py with ... dataset_params.single_channel=True
+
+    Note: this only reads the plain dict that is used to create a project; once the project exists, use
+    ModularProjectConfig.is_single_channel instead
+    """
+    dataset_params = config.get('dataset_params', None) or {}
+    return bool(dataset_params.get('single_channel', False))
+
+
+def _resolve_single_channel(green_fname, red_fname, single_channel_requested: bool, logger=None):
+    """
+    Decide if the raw data is a single-channel recording, and if so point both channels to the one raw channel
+
+    Cases:
+        - Both channels found and single channel not requested: unchanged (two-channel project)
+        - Exactly one channel found (either Ch0 or Ch1): single channel, both names point to that channel
+        - Both channels found and single channel requested: single channel using Ch0 (red)
+        - No channel found: unchanged (the search failed)
+
+    See docs/single_channel_design.md
+
+    Returns
+    -------
+    green_fname, red_fname, is_single_channel
+    """
+    if logger is None:
+        logger = logging.getLogger(__name__)
+    if green_fname is None and red_fname is None:
+        return green_fname, red_fname, single_channel_requested
+    if green_fname is not None and red_fname is not None:
+        if not single_channel_requested:
+            return green_fname, red_fname, False
+        logger.info(f"Single channel requested, but both channels were found; using Ch0 only: {red_fname}")
+        return red_fname, red_fname, True
+    # Exactly one channel found
+    the_channel = red_fname if red_fname is not None else green_fname
+    logger.info(f"Found only one raw fluorescence channel; creating a single-channel project using: {the_channel}")
+    return the_channel, the_channel, True
 
 
 def _check_if_search_succeeded(_config, green_fname, red_fname):
@@ -391,6 +460,8 @@ def _unpack_config_for_data_subset(cfg, out_fname, preprocessing_settings, save_
 def crop_zarr_using_config(cfg: ModularProjectConfig):
 
     preprocessing_class = cfg.get_preprocessing_class()
+    # Same keys that get_path_to_preprocessed_data reads (preprocessing config)
+    fields = ['preprocessed_red_fname', 'preprocessed_green_fname']
     to_crop = [preprocessing_class.get_path_to_preprocessed_data(red_not_green=True),
                preprocessing_class.get_path_to_preprocessed_data(red_not_green=False)]
     params = cfg.config.get('deprecated_dataset_params', {})
@@ -401,7 +472,11 @@ def crop_zarr_using_config(cfg: ModularProjectConfig):
     end_volume = start_volume + num_frames
 
     new_fnames = []
-    for fname in to_crop:
+    for i, fname in enumerate(to_crop):
+        if i > 0 and fname == to_crop[0]:
+            # Single-channel projects: both channels are the same file, so only crop once
+            new_fnames.append(new_fnames[0])
+            continue
         this_vid = zarr.open(fname)
         new_vid = this_vid[start_volume:end_volume, ...]
         new_fname = add_name_suffix(fname, f'-num_frames{num_frames}')
@@ -411,8 +486,10 @@ def crop_zarr_using_config(cfg: ModularProjectConfig):
         zarr.save_array(new_fname, new_vid, chunks=this_vid.chunks)
 
     # Also update config file
+    cfg_preprocessing = preprocessing_class.cfg_preprocessing
     for field, name in zip(fields, new_fnames):
-        cfg.config[field] = str(name)
+        cfg_preprocessing.config[field] = str(name)
+    cfg_preprocessing.update_self_on_disk()
     if 'deprecated_dataset_params' not in cfg.config:
         cfg.config['deprecated_dataset_params'] = {}
     cfg.config['deprecated_dataset_params']['start_volume'] = 0
@@ -422,11 +499,17 @@ def crop_zarr_using_config(cfg: ModularProjectConfig):
 
 
 def zip_zarr_using_config(preprocessing_class: PreprocessingSettings):
-    preprocessing_class.cfg_preprocessing.logger.info("Zipping zarr data (both channels)")
-    out_fname_red_7z = zip_raw_data_zarr(preprocessing_class.get_path_to_preprocessed_data(red_not_green=True),
-                                         verbose=1)
-    out_fname_green_7z = zip_raw_data_zarr(preprocessing_class.get_path_to_preprocessed_data(red_not_green=False),
-                                           verbose=1)
+    red_fname = preprocessing_class.get_path_to_preprocessed_data(red_not_green=True)
+    green_fname = preprocessing_class.get_path_to_preprocessed_data(red_not_green=False)
+    if red_fname == green_fname:
+        # Single-channel projects: both channels are the same file, so only zip once
+        preprocessing_class.cfg_preprocessing.logger.info("Zipping zarr data (single channel)")
+        out_fname_red_7z = zip_raw_data_zarr(red_fname, verbose=1)
+        out_fname_green_7z = out_fname_red_7z
+    else:
+        preprocessing_class.cfg_preprocessing.logger.info("Zipping zarr data (both channels)")
+        out_fname_red_7z = zip_raw_data_zarr(red_fname, verbose=1)
+        out_fname_green_7z = zip_raw_data_zarr(green_fname, verbose=1)
 
     cfg = preprocessing_class.cfg_preprocessing
     cfg.config['preprocessed_red_fname'] = str(cfg.unresolve_absolute_path(out_fname_red_7z))
@@ -456,11 +539,16 @@ def subtract_background_using_config(cfg: ModularProjectConfig, do_preprocessing
     raw_fname_green = preprocessing_settings.get_path_to_preprocessed_data(red_not_green=False)
     background_fname_green = preprocessing_settings.cfg_preprocessing.config[f'background_fname_green']
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
-        red_fname_subtracted = ex.submit(background_subtract_single_channel, raw_fname_red, background_fname_red,
-                                         **opt).result()
-        green_fname_subtracted = ex.submit(background_subtract_single_channel, raw_fname_green, background_fname_green,
-                                           **opt).result()
+    if raw_fname_red == raw_fname_green:
+        # Single-channel projects: both channels are the same file, so only subtract once
+        red_fname_subtracted = background_subtract_single_channel(raw_fname_red, background_fname_red, **opt)
+        green_fname_subtracted = red_fname_subtracted
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+            red_fname_subtracted = ex.submit(background_subtract_single_channel, raw_fname_red, background_fname_red,
+                                             **opt).result()
+            green_fname_subtracted = ex.submit(background_subtract_single_channel, raw_fname_green,
+                                               background_fname_green, **opt).result()
     preprocessing_settings.cfg_preprocessing.config['preprocessed_red_fname'] = str(red_fname_subtracted)
     preprocessing_settings.cfg_preprocessing.config['preprocessed_green_fname'] = str(green_fname_subtracted)
 
@@ -484,12 +572,41 @@ def calculate_total_number_of_frames_from_bigtiff(cfg):
         cfg.update_self_on_disk()
 
 
+def _alias_green_to_red_preprocessed_data(preprocessing_settings: PreprocessingSettings, red_output_fname: str):
+    """
+    For single-channel projects: the green preprocessed data (and alpha) are the same as the red ones
+
+    red_output_fname is used if the red filename is not in the config (i.e. red preprocessing was skipped because the
+    output already existed)
+
+    See docs/single_channel_design.md
+    """
+    cfg_preprocessing = preprocessing_settings.cfg_preprocessing
+    red_fname = cfg_preprocessing.config.get('preprocessed_red_fname', None)
+    if red_fname is None:
+        if not Path(red_output_fname).exists():
+            raise FileNotFoundError(f"Single-channel project, but no preprocessed data found: {red_output_fname}")
+        red_fname = red_output_fname
+        cfg_preprocessing.config['preprocessed_red_fname'] = red_fname
+    cfg_preprocessing.config['preprocessed_green_fname'] = red_fname
+    if preprocessing_settings.alpha_red is not None:
+        preprocessing_settings.alpha_green = preprocessing_settings.alpha_red
+        cfg_preprocessing.config['alpha_green'] = preprocessing_settings.alpha_red
+    cfg_preprocessing.update_self_on_disk()
+
+
 def preprocess_fluorescence_data(cfg, to_zip_zarr_using_7z, DEBUG=False):
     # Load the project, to make sure even if raw data is in a weird format it works
     from wbfm.utils.projects.finished_project_data import ProjectData
 
+    if isinstance(cfg, (str, os.PathLike)):
+        cfg = ModularProjectConfig(str(cfg))
+    configured_single_channel = cfg.is_single_channel
     project_data = ProjectData.load_final_project_data(cfg, allow_hybrid_loading=True)
     cfg = project_data.project_config
+    if cfg.is_single_channel != configured_single_channel:
+        # Keep the inferred channel count for subsequent steps that load only the preprocessed files.
+        cfg.update_self_on_disk()
 
     options = {'tiff_not_zarr': False,
                'pad_to_align_with_original': False,
@@ -506,15 +623,20 @@ def preprocess_fluorescence_data(cfg, to_zip_zarr_using_7z, DEBUG=False):
         calculate_total_number_of_frames_from_bigtiff(cfg)
     bbox_fname = preprocessing_cfg.config.get('bounding_boxes_fname', None)
     if bbox_fname is None:
-        generate_legacy_bbox_fname(project_dir)
+        bbox_fname = generate_legacy_bbox_fname(project_dir)
+    single_channel = cfg.is_single_channel
     with safe_cd(project_dir):
         preprocessing_settings = cfg.get_preprocessing_class()
 
-        # Very first: calculate the alignment between the red and green channels (camera misalignment)
-        preprocessing_settings.calculate_warp_mat(cfg)
-        green_name = Path(green_output_fname)
-        fname = green_name.parent / (green_name.stem + "_camera_alignment.pickle")
-        preprocessing_settings.path_to_camera_alignment_matrix = fname
+        if single_channel:
+            # One channel only: no camera alignment, no mirroring, and the one channel is processed (once) as red
+            logger.info("Single-channel project: preprocessing one channel, used as both red and green")
+        else:
+            # Very first: calculate the alignment between the red and green channels (camera misalignment)
+            preprocessing_settings.calculate_warp_mat(cfg)
+            green_name = Path(green_output_fname)
+            fname = green_name.parent / (green_name.stem + "_camera_alignment.pickle")
+            preprocessing_settings.path_to_camera_alignment_matrix = fname
 
         # Second: within-stack alignment using the red channel, which will be saved to disk
         options['out_fname'] = red_output_fname
@@ -524,8 +646,11 @@ def preprocess_fluorescence_data(cfg, to_zip_zarr_using_7z, DEBUG=False):
         fname = red_name.parent / (red_name.stem + "_preprocessed.pickle")
         preprocessing_settings.path_to_previous_warp_matrices = fname
 
-        if Path(options['out_fname']).exists() and fname.exists():
-            logger.info("Preprocessed red already exists; skipping to green")
+        reuse_red = Path(red_output_fname).exists() and fname.exists()
+        if reuse_red:
+            logger.info("Reusing preprocessed red and its saved per-volume alignment")
+            if not single_channel:
+                preprocessing_settings.load_all_warp_matrices()
         else:
             logger.info("Preprocessing red...")
             preprocessing_settings.do_mirroring = False
@@ -533,26 +658,33 @@ def preprocess_fluorescence_data(cfg, to_zip_zarr_using_7z, DEBUG=False):
             write_data_subset_using_config(cfg, preprocessing_settings=preprocessing_settings,
                                            which_channel='red', **options)
 
-        # Third the green channel will read the warp matrices per-volume (step 2) and between cameras (step 1)
-        logger.info("Preprocessing green...")
-        options['out_fname'] = green_output_fname
-        options['save_fname_in_red_not_green'] = False
-        preprocessing_settings.to_use_previous_warp_matrices = True
-        if cfg.config['dataset_params']['red_and_green_mirrored']:
-            preprocessing_settings.do_mirroring = True
-        write_data_subset_using_config(cfg, preprocessing_settings=preprocessing_settings,
-                                       which_channel='green', **options)
+        if single_channel:
+            # Point green to the same file as red; nothing is stored twice
+            _alias_green_to_red_preprocessed_data(preprocessing_settings, red_output_fname)
+        else:
+            # Third the green channel will read the warp matrices per-volume (step 2) and between cameras (step 1)
+            logger.info("Preprocessing green...")
+            options['out_fname'] = green_output_fname
+            options['save_fname_in_red_not_green'] = False
+            preprocessing_settings.to_use_previous_warp_matrices = True
+            if cfg.config['dataset_params']['red_and_green_mirrored']:
+                preprocessing_settings.do_mirroring = True
+            write_data_subset_using_config(cfg, preprocessing_settings=preprocessing_settings,
+                                           which_channel='green', **options)
 
         # Save the warp matrices (camera and per-volume) to disk if needed further
-        preprocessing_settings.save_all_warp_matrices()
+        preprocessing_settings.save_all_warp_matrices(save_per_volume=not reuse_red)
 
         # Also saving bounding boxes for future segmentation (speeds up and dramatically reduces false positives)
         Path(bbox_fname).parent.mkdir(parents=True, exist_ok=True)
         calculate_bounding_boxes_from_cfg_and_save(cfg, bbox_fname, red_not_green=True)
 
         bbox_fname = preprocessing_cfg.unresolve_absolute_path(bbox_fname)
-        preprocessing_cfg.config['bounding_boxes_fname'] = bbox_fname
-        preprocessing_cfg.update_self_on_disk()
+        # Note: update the config object that was used for preprocessing, not preprocessing_cfg, which was loaded
+        # before preprocessing and would overwrite the new filenames and alphas on disk with stale values
+        cfg_preprocessing_used = preprocessing_settings.cfg_preprocessing
+        cfg_preprocessing_used.config['bounding_boxes_fname'] = bbox_fname
+        cfg_preprocessing_used.update_self_on_disk()
     if to_zip_zarr_using_7z:
         # Reload the config file to make sure all filenames are correct
         preprocessing_settings = cfg.get_preprocessing_class()

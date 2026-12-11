@@ -21,6 +21,7 @@ dataset_params:
   # As of January 2022
   red_and_green_mirrored: False
   segment_and_track_on_green_channel: False  # Optional; may improve performance for dim red channels
+  single_channel: False  # True if only one fluorescence channel was recorded; see docs/single_channel_design.md
 
 deprecated_dataset_params:
   # In time
