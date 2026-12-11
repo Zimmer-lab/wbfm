@@ -157,7 +157,11 @@ def convert_harvard_to_nwb(input_path,
         series_shape = (num_frames, ) + frame_shape
         
         # Build metadata objects
-        grid_spacing = (0.45, 0.45, 1.75)
+        # TODO: needs a citation. No source for 0.45 x 0.45 x 1.75 um was found in the repo, its history or the data:
+        # it was (0.3, 0.3, 1.75) "Harvard doesn't actually say what their xy resolution is" (7407bc4d), then
+        # changed to 0.45 without a stated source (856f0cf8). The source h5 only has pixel_scale = [1, 1, 4]
+        # (z / xy = 4; 1.75 / 0.45 = 3.9). The older thresholded_segmentation exports used 0.3 xy.
+        grid_spacing = (0.45, 0.45, 1.75)  # x, y, z in um; unverified, see TODO above
         device = nwbfile.create_device(
             name=device_name,
             description="Microscope of the Samuel lab (Harvard University) used for these recordings, see Susoy et "
