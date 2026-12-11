@@ -299,3 +299,59 @@ def test_flavell_grid_spacing_rejects_inconsistent_headers(tmp_path):
     nrrd.write(str(seg), data, header)
     with pytest.raises(AssertionError, match='differ'):
         read_flavell_grid_spacing(str(base_dir))
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Samuel (Harvard) converter
+# ---------------------------------------------------------------------------------------------------------------
+
+HARVARD_T, HARVARD_N, HARVARD_FRAME = 4, 3, (2, 6, 5, 4)  # frame: channel, x, y, z
+
+
+@pytest.fixture
+def harvard_h5(tmp_path):
+    import h5py
+    rng = np.random.default_rng(0)
+    fname = tmp_path / 'sample.h5'
+    with h5py.File(fname, 'w') as f:
+        f['ci_int'] = rng.random((HARVARD_N, HARVARD_T, 12))
+        f['points'] = rng.integers(0, 4, (HARVARD_T, HARVARD_N, 3)).astype(float)
+        for t in range(HARVARD_T):
+            f[f'{t}/frame'] = rng.integers(1, 500, HARVARD_FRAME).astype(np.uint16)
+    return str(fname)
+
+
+def _convert_harvard(harvard_h5, tmp_path, monkeypatch, **kwargs):
+    import dask.array as da
+    import wbfm.utils.nwb.convert_harvard_data as harvard
+    # The watershed needs a dask cluster; the segmentation values do not matter here
+    monkeypatch.setattr(harvard, 'segment_from_centroids_using_watershed',
+                        lambda points, video, **kw: da.zeros((HARVARD_T,) + HARVARD_FRAME[1:], dtype=np.uint16))
+    fname = str(tmp_path / 'sample.nwb')
+    harvard.convert_harvard_to_nwb(harvard_h5, output_path=fname, **kwargs)
+    return fname
+
+
+def test_harvard_requires_session_start_time(harvard_h5, tmp_path, monkeypatch):
+    with pytest.raises(ValueError, match='session_start_time'):
+        _convert_harvard(harvard_h5, tmp_path, monkeypatch)
+
+
+def test_harvard_grid_spacing_rate_and_metadata(harvard_h5, tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+    from pynwb import NWBHDF5IO
+    start = datetime(2019, 5, 14, 13, 20, tzinfo=timezone.utc)
+    fname = _convert_harvard(harvard_h5, tmp_path, monkeypatch, session_start_time=start)
+    with NWBHDF5IO(fname, 'r', load_namespaces=True) as io:
+        nwb = io.read()
+        series = nwb.acquisition['CalciumImageSeries']
+        np.testing.assert_allclose(series.imaging_volume.grid_spacing[:], [0.45, 0.45, 1.75])  # x, y, z
+        assert series.rate == pytest.approx(10.0)
+        assert nwb.session_start_time == start
+        assert nwb.lab == 'Samuel lab' and nwb.institution == 'Harvard University'
+        assert list(nwb.experimenter) == ['unknown'] and nwb.subject.description == 'unknown'
+        activity = nwb.processing['CalciumActivity']
+        assert activity['CalciumSeriesSegmentation'].rate == pytest.approx(10.0)
+        centroid = activity['NeuronCentroids']['neuron_001']
+        assert centroid.unit == 'voxels' and centroid.rate == pytest.approx(10.0) and centroid.timestamps is None
+        assert {c.name for c in series.imaging_volume.optical_channel_plus} == {'red', 'green'}

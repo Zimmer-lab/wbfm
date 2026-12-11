@@ -778,6 +778,18 @@ def convert_calcium_videos_to_nwb(nwbfile, video_dict: dict, device, CalcImaging
     nwbfile.add_acquisition(calcium_image_series)
 
 
+def unrecorded_optics_channel_metadata(red_description, green_description):
+    """
+    channel_metadata for build_optical_channel_objects, for data whose fluorophores and optics are not recorded.
+
+    Channels are named 'red' and 'green'. The wavelengths are the nominal values of the WBFM export (561 / 488 nm
+    excitation), not measured for the data, as each description says.
+    """
+    note = "fluorophore, excitation and emission are not recorded in the source data; wavelengths are nominal"
+    return [("red", f"{red_description}; {note}", "561.0-617.0-73.0m"),
+            ("green", f"{green_description}; {note}", "488.0-525.0-50.0m")]
+
+
 def build_optical_channel_objects(device, grid_spacing, video_keys: list, channel_metadata=None):
     """
     channel_metadata: optional list of (name, description, 'excitation-emission-bandwidth' string) per video key,

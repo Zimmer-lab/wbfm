@@ -7,10 +7,10 @@ from pynwb.behavior import Position, SpatialSeries
 from ndx_multichannel_volume import MultiChannelVolumeSeries
 from wbfm.utils.nwb.utils_nwb_export import (build_optical_channel_objects, calc_simple_segmentation_mapping_table,
                                              load_per_neuron_position, CustomDataChunkIterator, dask_stack_volumes,
-                                             segment_from_centroids_using_watershed)
+                                             segment_from_centroids_using_watershed,
+                                             unrecorded_optics_channel_metadata)
 from pynwb import TimeSeries
 from datetime import datetime
-from dateutil.tz import tzlocal
 import dask.array as da
 from pathlib import Path
 import argparse
@@ -40,7 +40,16 @@ def convert_harvard_to_nwb(input_path,
                            device_name="Harvard",
                            imaging_rate=10.0,
                            eager_segmentation_mode=False,
+                           session_start_time=None,
                            DEBUG=False):
+    """
+    Convert a Samuel-lab (Harvard University) recording, as in Susoy et al. 2021 (Cell), to NWB.
+
+    session_start_time: the acquisition date and time (datetime). Required: the source file does not record it, and
+        the conversion time would be a made-up value.
+    """
+    if session_start_time is None:
+        raise ValueError("session_start_time is required: the source file does not record when it was acquired")
 
     start_time = time.time()
 
@@ -55,17 +64,18 @@ def convert_harvard_to_nwb(input_path,
         nwbfile = NWBFile(
             session_description=session_description,
             identifier=identifier,
-            session_start_time=datetime.now(tz=tzlocal()),
-            experimenter="Harvard Guy "+str(experiment_name),
-            lab="Some Harvard Lab",
-            institution="Harvard",
+            session_start_time=session_start_time,
+            experimenter="unknown",
+            lab="Samuel lab",
+            institution="Harvard University",
+            related_publications="Susoy et al. 2021, Cell",
         )
 
         # === Add Subject ===
         nwbfile.subject = Subject(
             subject_id="subject "+experiment_name,
             species="Caenorhabditis elegans",
-            description="Tiny worm",
+            description="unknown",
         )
 
         # === Add Fluorescence Data ===
@@ -101,9 +111,10 @@ def convert_harvard_to_nwb(input_path,
             position_module.add_spatial_series(SpatialSeries(
                 name=f"neuron_{(neuron_idx+1):03d}",
                 data=neuron_trace,
-                unit="micrometers",
-                reference_frame="Lab frame",
-                description=f"3D position of neuron {neuron_idx}",
+                unit="voxels",
+                reference_frame="Voxel grid of CalciumImageSeries",
+                description=f"3D position of neuron {neuron_idx}, as voxel indices (x, y, z) of CalciumImageSeries; "
+                            f"multiply by the CalciumImVol grid_spacing for micrometers",
                 rate=imaging_rate,
                 starting_time=0.0,
             ))
@@ -132,8 +143,15 @@ def convert_harvard_to_nwb(input_path,
         
         # Build metadata objects
         grid_spacing = (0.45, 0.45, 1.75)
-        device = nwbfile.create_device(name=device_name)
-        CalcImagingVolume, _ = build_optical_channel_objects(device, grid_spacing, ['red', 'green'])
+        device = nwbfile.create_device(
+            name=device_name,
+            description="Microscope of the Samuel lab (Harvard University) used for these recordings, see Susoy et "
+                        "al. 2021 (Cell); model and optics are not recorded in the source data")
+        channel_metadata = unrecorded_optics_channel_metadata(
+            "Channel 0 of the source frames, used as the red (reference) channel",
+            "Channel 1 of the source frames, used as the green (GCaMP) channel")
+        CalcImagingVolume, _ = build_optical_channel_objects(device, grid_spacing, ['red', 'green'],
+                                                             channel_metadata=channel_metadata)
         # Add directly to the file to prevent hdmf.build.errors.OrphanContainerBuildError
         nwbfile.add_imaging_plane(CalcImagingVolume)
 
@@ -215,6 +233,8 @@ if __name__ == "__main__":
     parser.add_argument('--imaging_rate', type=float, default=10.0, help='Imaging rate (Hz)')
     parser.add_argument('--eager_segmentation_mode', action='store_true', help='Instead of lazy segmentation, compute segmentation eagerly in memory (may be much faster)')
     parser.add_argument('--use_processes', action='store_true', help='Instead of threads for dask, use processes (may be much faster for watershed step)')
+    parser.add_argument('--session_start_time', type=str, required=True,
+                        help='Acquisition date and time, ISO 8601 (e.g. 2019-05-14T13:20:00-04:00); not in the source file')
     parser.add_argument('--debug', action='store_true', help='If set, only convert the first 10 time points')
 
     args = parser.parse_args()
@@ -234,6 +254,7 @@ if __name__ == "__main__":
         device_name=args.device_name,
         imaging_rate=args.imaging_rate,
         eager_segmentation_mode=args.eager_segmentation_mode,
+        session_start_time=datetime.fromisoformat(args.session_start_time),
         DEBUG=args.debug
     )
 

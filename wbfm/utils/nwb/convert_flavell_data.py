@@ -8,7 +8,8 @@ from datetime import datetime
 from hdmf.backends.hdf5.h5_utils import H5DataIO
 import glob
 import argparse
-from wbfm.utils.nwb.utils_nwb_export import CustomDataChunkIterator, build_optical_channel_objects, add_centroid_data_to_df_tracking, df_to_nwb_tracking
+from wbfm.utils.nwb.utils_nwb_export import CustomDataChunkIterator, build_optical_channel_objects, add_centroid_data_to_df_tracking, df_to_nwb_tracking, \
+    unrecorded_optics_channel_metadata
 import dask.array as da
 from tqdm import tqdm
 import json
@@ -239,15 +240,9 @@ def create_nwb_file_only_images(session_description, identifier, session_start_t
 
 
 def flavell_channel_metadata():
-    """
-    Optical channel entries (name, description, 'excitation-emission-bandwidth' string) for the Flavell data.
-
-    The source NRRD files do not record the fluorophores or optics. The wavelengths are the nominal values of the
-    WBFM export (561 / 488 nm excitation), not measured for these recordings.
-    """
-    note = "fluorophore, excitation and emission are not recorded in the source data; wavelengths are nominal"
-    return [("red", f"Red channel (NRRD ch2), reference; {note}", "561.0-617.0-73.0m"),
-            ("green", f"Green channel (NRRD ch1), GCaMP signal; {note}", "488.0-525.0-50.0m")]
+    """Optical channel entries for the Flavell data; the source NRRD files do not record the optics."""
+    return unrecorded_optics_channel_metadata("Red channel (NRRD ch2), reference",
+                                              "Green channel (NRRD ch1), GCaMP signal")
 
 
 def convert_flavell_to_nwb(
