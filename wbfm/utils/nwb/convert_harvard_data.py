@@ -19,7 +19,6 @@ from scipy import ndimage as ndi
 from tqdm.auto import tqdm
 import time
 from datetime import datetime, timedelta, timezone
-from dask.distributed import Client, get_client
 from wbfm.utils.nwb.nwb_names import SEGMENTATION_UNIT
 
 
@@ -268,7 +267,9 @@ if __name__ == "__main__":
     # Parse before starting the cluster: a time without a time zone is rejected
     session_start_time = (parse_session_start_time(args.session_start_time) if args.session_start_time
                           else None)
-    # Start Dask dashboard for visualization
+    # Start Dask dashboard for visualization. Imported here, not at module level: other code imports this module
+    # for its constants (e.g. the NWB data-release script), which must not need a distributed scheduler.
+    from dask.distributed import Client
     client = Client(processes=args.use_processes, n_workers= 4)# if args.eager_segmentation_mode else 16)
     print(f"Dask dashboard available at: {client.dashboard_link}")
     print("If running on a remote computer, you may need to set up SSH port forwarding to access the dashboard in your browser.")
