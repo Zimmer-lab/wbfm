@@ -418,6 +418,7 @@ class PaperDataCache:
     """
 
     ppca_cpu_limit = None
+    rebuild_cache_dir = None
 
     def __init__(self, project_data):
 
@@ -916,6 +917,8 @@ class PaperDataCache:
 
     @property
     def cache_dir(self):
+        if self.rebuild_cache_dir is not None:
+            return self.rebuild_cache_dir
         fname = os.path.join(self.project_data.project_dir, '.cache')
         if not os.path.exists(fname):
             try:
@@ -925,28 +928,25 @@ class PaperDataCache:
                 fname = None
         return fname
 
-    def clear_disk_cache(self, delete_traces=True, delete_invalid_indices=True,
-                         dry_run=False, verbose=1):
-        """
-        Deletes all cached files generated using the cache_to_disk_class decorator
+    @property
+    def raise_on_cache_write_error(self):
+        # A partial cache must not be published by the paper-only rebuild.
+        return self.rebuild_cache_dir is not None
 
-        Both the ratio (r20) and dF/F (f20) variants are deleted, whichever applies now: a project converted between
-        two-channel and single-channel would otherwise keep the other one, from before the conversion.
-
-        Returns
-        -------
-
-        """
+    def disk_cache_filenames(self, include_traces=True, include_invalid_indices=True):
+        """Include both percentile variants so a change of channel mode invalidates the old one."""
         possible_fnames = []
-        if delete_traces:
+        if include_traces:
             possible_fnames.extend(self.list_of_paper_trace_methods(return_filenames=True))
             possible_fnames.extend([self.paper_traces_cache_fname_r20(), self.paper_traces_cache_fname_f20()])
-        possible_fnames = list(dict.fromkeys(possible_fnames))
-        if delete_invalid_indices:
+        if include_invalid_indices:
             possible_fnames.append(self.invalid_indices_cache_fname())
-        for fname in possible_fnames:
-            if fname is None:
-                continue
+        return list(dict.fromkeys(fname for fname in possible_fnames if fname is not None))
+
+    def clear_disk_cache(self, delete_traces=True, delete_invalid_indices=True,
+                         dry_run=False, verbose=1):
+        """Delete the cached measurements and PPCA mask."""
+        for fname in self.disk_cache_filenames(delete_traces, delete_invalid_indices):
             try:
                 if dry_run:
                     os.stat(fname)
