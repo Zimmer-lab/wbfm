@@ -1,0 +1,43 @@
+
+###################
+# Parameters
+###################
+self_path: 1-segmentation/segment_config.yaml
+segmentation_type: reference_propagation # '3d', '2d', or 'reference_propagation' (immobilized recordings: segment a motion-corrected
+                      # reference once and propagate the masks; also writes identity tracks, so steps 2-3 can be skipped)
+
+# reference_propagation options (see segment_video_using_reference); unset options take the final-pipeline defaults.
+# Integration test on a short (62-volume) recording: runs of 20 volumes overlapping by 20 (runs of 40 every 20), so
+# that several runs are linked and crossfaded. Production preset: alternative_project_defaults/immobilized_reference.
+reference_segmentation_params:
+  segment_volumes: 20
+  segment_overlap: 20
+
+# Segmentation and image preprocessing
+segmentation_params:
+  stardist_model_name: students_and_lukas_3d_zarr
+  zero_out_borders: false
+  full_erosion: false
+  sum_red_and_green_channels: false
+
+# Postprocessing (only for 2d segmentation type)
+postprocessing_params:
+  upper_length_threshold: 8 # Designed for a total z height of ~32 planes
+  lower_length_threshold: 3 # Designed for a total z height of ~32 planes
+  to_remove_border: false
+  border_width_to_remove: 0
+  to_remove_dim_slices: true
+  max_number_of_objects: 180 # Immobilized recordings that include the tail should be more like 220
+  also_split_using_centroids: true
+  min_separation: 4 # Designed for a total z height of ~32 planes
+
+###################
+# Output
+###################
+output_folder: 1-segmentation # Only used for initial writing
+output_masks: 1-segmentation/masks.zarr
+output_metadata: 1-segmentation/metadata.pickle
+
+# Printing
+verbose: 1
+DEBUG: false

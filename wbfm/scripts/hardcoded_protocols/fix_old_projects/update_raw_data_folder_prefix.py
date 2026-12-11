@@ -20,22 +20,7 @@ import os
 from pathlib import Path
 
 from wbfm.utils.external.utils_yaml import edit_config, load_config
-
-
-def iter_project_configs(target):
-    target = Path(target)
-    if target.is_file() and target.name == "project_config.yaml":
-        yield target
-        return
-    if target.is_dir() and (target / "project_config.yaml").exists():
-        yield target / "project_config.yaml"
-        return
-    for sub in sorted(target.iterdir()):
-        if not sub.is_dir():
-            continue
-        fname = sub / "project_config.yaml"
-        if fname.exists():
-            yield fname
+from wbfm.utils.projects.utils_project import iter_project_configs
 
 
 def _swap(path, old_prefix, new_prefix):

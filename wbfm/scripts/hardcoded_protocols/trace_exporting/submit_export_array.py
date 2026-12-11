@@ -11,12 +11,13 @@ exactly the remaining work. Run it from a login node with sbatch available:
 """
 import argparse
 import os
+import shlex
 import subprocess
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from export_paper_data_as_nwb import build_tasks, filter_existing_tasks, get_parent_dir, write_taskfile, \
-    DEFAULT_SUFFIXES
+    DEFAULT_SUFFIXES, DEFAULT_EXPERIMENTER
 
 # Full cluster paths, so the job does not depend on the submitting shell's
 # environment (PATH, conda activation, working directory).
@@ -28,7 +29,9 @@ CLUSTER_EXPORT_SCRIPT = os.path.join(CLUSTER_SCRIPT_DIR, 'export_paper_data_as_n
 
 def build_sbatch(n_tasks, job_name, max_concurrent, mem, time, cpus_per_task, export_flags, taskfile):
     array_spec = f'0-{n_tasks - 1}%{max_concurrent}' if n_tasks > 0 else '0-0%1'
-    all_flags = export_flags + ['--taskfile', taskfile, '--only_index', '"$SLURM_ARRAY_TASK_ID"']
+    # Quote the flags (names like 'Rey, Ulises' contain spaces); the array index stays a shell expansion
+    all_flags = [shlex.quote(f) for f in export_flags + ['--taskfile', taskfile]] + \
+        ['--only_index', '"$SLURM_ARRAY_TASK_ID"']
     export_cmd = f'{CLUSTER_PYTHON} -u {CLUSTER_EXPORT_SCRIPT} {" ".join(all_flags)}'
     return f"""#!/bin/bash
 #SBATCH --job-name={job_name}
@@ -54,6 +57,9 @@ def main():
                         help='Whether to delete existing export files before exporting (default skips them)')
     parser.add_argument('--suffixes', nargs='+', default=list(DEFAULT_SUFFIXES),
                         help='Dataset suffixes to export')
+    parser.add_argument('--experimenter', nargs='+', default=[DEFAULT_EXPERIMENTER],
+                        help=f"Who recorded the data, forwarded to every array task, one or more names in "
+                             f"'Last, First' form (default: '{DEFAULT_EXPERIMENTER}')")
     parser.add_argument('--max_concurrent', type=int, default=16,
                         help='Max array tasks running at once')
     parser.add_argument('--job_name', default='nwb-export')
@@ -91,6 +97,8 @@ def main():
         export_flags.append('--delete_existing')
     if args.suffixes != DEFAULT_SUFFIXES:
         export_flags += ['--suffixes'] + list(args.suffixes)
+    # Always explicit, so the array tasks write the same experimenter even if the worker default changes
+    export_flags += ['--experimenter'] + list(args.experimenter)
 
     import uuid
     taskfile_name = f'export_tasks_{uuid.uuid4().hex[:8]}.txt'

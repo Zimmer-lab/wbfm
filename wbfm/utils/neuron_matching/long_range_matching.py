@@ -64,7 +64,9 @@ def _unpack_for_track_tracklet_matching(project_data):
     track_config = project_data.project_config.get_tracking_config()
     tracklets_and_neurons_class = project_data.tracklets_and_neurons_class
     df_global_tracks = project_data.intermediate_global_tracks
-    num_neurons = len(get_names_from_df(df_global_tracks))
+    # No global tracks for projects without step 3a (e.g. reference_propagation segmentation); only usable with
+    # only_use_previous_matches, see match_tracks_and_tracklets_using_config
+    num_neurons = len(get_names_from_df(df_global_tracks)) if df_global_tracks is not None else None
     previous_matches = project_data.global2tracklet
     # d_max = track_config.config['final_3d_postprocessing']['max_dist']
     t_template = track_config.config['final_3d_tracks'].get('template_time_point', 1)
@@ -91,6 +93,8 @@ def _save_graphs_and_combined_tracks(df_new, final_matching_no_conflict, final_m
                                                               make_sequential_filename=True)
     output_fname = track_config.config['global2tracklet_matches_fname']
     global2tracklet = final_matching_no_conflict.get_mapping_0_to_1(unique=False)
+    for name in get_names_from_df(df_new):
+        global2tracklet.setdefault(name, [])
     output_fname = track_config.pickle_data_in_local_project(global2tracklet, output_fname,
                                                              make_sequential_filename=True)
     updates = {}
@@ -317,10 +321,17 @@ def initialize_worm_object(df_tracklets, segmentation_metadata):
     return worm_obj
 
 
-def combine_tracklets_using_matching(df_tracklets, final_matching):
+def combine_tracklets_using_matching(df_tracklets, final_matching, identity_names=None):
     # Finally, make the full dataframe
     neuron2tracklet_dict = final_matching.get_mapping_0_to_1(unique=False)
-    neuron_names = list(neuron2tracklet_dict.keys())
+    for name in identity_names or ():
+        neuron2tracklet_dict.setdefault(name, [])
+    neuron_names = list(neuron2tracklet_dict)
+    if identity_names and df_tracklets.empty:
+        # A legacy cache may contain no tracklet at all, including no column schema.
+        from wbfm.utils.tracklets.training_data_from_tracklets import tracklet_dataframe_column_names
+        columns = pd.MultiIndex.from_product([neuron_names, tracklet_dataframe_column_names()])
+        return pd.DataFrame(np.nan, index=df_tracklets.index, columns=columns)
     df_new = empty_dataframe_like(df_tracklets, neuron_names)
 
     max_t = len(df_tracklets)
@@ -333,6 +344,8 @@ def combine_tracklets_using_matching(df_tracklets, final_matching):
             # Preprocess the tracklet dataframe to have an additional column: the id of the tracklet
 
             nonzero_ind = this_tracklet['z'].notnull()
+            if identity_names is not None and 'raw_segmentation_id' in this_tracklet:
+                nonzero_ind = nonzero_ind | this_tracklet['raw_segmentation_id'].gt(0)
             tracklet_id = int(tracklet_name.split('_')[-1])
 
             df_new[neuron_name] = df_new[neuron_name].combine_first(this_tracklet)

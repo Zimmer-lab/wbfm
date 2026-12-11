@@ -1,10 +1,15 @@
 import logging
 import os
+import shutil
 
 from ruamel.yaml import YAML
+from wbfm.utils.segmentation.util.utils_paths import (
+    owns_segmentation_outputs, owns_trace_outputs, segmentation_output_paths, trace_output_paths)
 from wbfm.utils.external.custom_errors import NoBehaviorDataError, RawDataFormatError
 from wbfm.utils.projects.finished_project_data import ProjectData
 import snakemake
+
+from wbfm.utils.tracklets.utils_identity_tracklets import reference_tracking_outputs
 
 from wbfm.utils.general.utils_hardcoded import load_hardcoded_neural_network_paths
 
@@ -14,7 +19,7 @@ configfile: "snakemake_config.yaml"
 # Determine the project folder (the parent of the folder containing the Snakefile)
 # NOTE: this is an undocumented feature, and may not work for other versions (this is 7.32)
 project_dir = os.path.dirname(snakemake.workflow.workflow.basedir)
-logging.info("Detected project folder: ", project_dir)
+logging.info("Detected project folder: %s", project_dir)
 project_cfg_fname = os.path.join(project_dir,"project_config.yaml")
 
 if not snakemake.__version__.startswith("7.32"):
@@ -76,6 +81,14 @@ def _run_helper(script_name, project_path, **kwargs):
     """Runs a script with a given name that can't be imported directly (e.g. because it starts with a number)"""
     import importlib
     print("Running script: ", script_name)
+    if script_name == "1-segment_video":
+        # Note: done here instead of in the rule, so that the rule's code (which snakemake tracks) is unchanged
+        _remove_raw_masks_folder()
+        if write_reference_tracks:
+            kwargs['reference_outputs'] = local_reference_outputs
+    elif script_name == "4-make_final_traces":
+        # Read the calling rule's allocated threads here so existing extraction code records stay valid.
+        kwargs['cpu_limit'] = int(snakemake.utils.format("{threads}", stepout=2))
     _module = importlib.import_module(f"wbfm.scripts.{script_name}")
     config_updates = dict(project_path=project_path)
     config_updates.update(kwargs)
@@ -89,17 +102,111 @@ def _cleanup_helper(output_path):
     else:
         return output_path
 
+
+# Raw segmentation masks: written as a zarr folder during segmentation, which is zipped once segmentation finishes
+# Older projects may only have the (finished) unzipped folder, which is also accepted as a finished segmentation
+segmentation_cfg = project_config.get_segmentation_config()
+segment_config = segmentation_cfg.config
+raw_masks_folder, raw_masks_zip, metadata_output = segmentation_output_paths(segmentation_cfg)
+
+
+def _raw_segmentation_masks():
+    """Path to the finished raw segmentation masks: the zip, unless only a finished (old-style) folder exists"""
+    if not os.path.exists(raw_masks_zip) and os.path.isdir(raw_masks_folder) and os.path.exists(metadata_output):
+        return raw_masks_folder
+    return raw_masks_zip
+
+
+def _remove_raw_masks_folder():
+    """Snakemake only removes the declared output (the zip) before rerunning, so also remove any leftovers"""
+    if os.path.isdir(raw_masks_folder):
+        logging.warning(f"Removing previous unzipped segmentation at {raw_masks_folder} before re-running segmentation. "
+                        f"Note: if this was a finished segmentation from an older version of wbfm, the next snakemake "
+                        f"run may re-run the steps after segmentation once more, because their input changes from "
+                        f"masks.zarr to masks.zarr.zip; to avoid that, run snakemake with: "
+                        f"--rerun-triggers mtime params software-env code")
+        shutil.rmtree(raw_masks_folder)
+    # Unfinished zip or unzip from a killed job
+    if os.path.exists(raw_masks_zip + ".partial"):
+        os.remove(raw_masks_zip + ".partial")
+    if os.path.isdir(raw_masks_folder + ".partial"):
+        shutil.rmtree(raw_masks_folder + ".partial")
+
 # See this for branching function: https://snakemake.readthedocs.io/en/stable/snakefiles/rules.html#snakefiles-branch-function
 # Note that branch was only added in version 8+ of snakemake, which requires python 3.9 for 8.0 and 3.11 for others :(
 
 # Alternate: function to split the branches
 # Note that this is needed instead of ruleorder because the output files are different
 # https://stackoverflow.com/questions/40510347/can-snakemake-avoid-ambiguity-when-two-different-rule-paths-can-generate-a-given
+reference_params = segment_config.get('reference_segmentation_params') or {}
+reference_project = segment_config.get('segmentation_type') == 'reference_propagation'
+write_reference_tracks = reference_project and reference_params.get('write_identity_tracks', True)
+
+
+reference_manifest = []
+if reference_project:
+    from wbfm.utils.segmentation.util.utils_reference_segmentation import (
+        has_reference_runs, reference_preprocessed_paths, reference_segmentation_dir)
+    required_stores = reference_preprocessed_paths(project_config)
+    preprocessing_ready = all(path and path.exists() for path in required_stores.values())
+    refdir = reference_segmentation_dir(segmentation_cfg)
+    if has_reference_runs(segment_config):
+        reference_manifest = [str(refdir / 'segments.npz')]
+else:
+    preprocessing_ready = project_data.check_preprocessed_data()
+owns_segmentation = owns_segmentation_outputs(project_dir, segmentation_cfg)
+
+traces_cfg = project_config.get_traces_config()
+owns_traces = owns_trace_outputs(project_dir, traces_cfg)
+matches_path, red_path, green_path, reindexed_zip = trace_output_paths(traces_cfg)
+trace_inputs = green_path
+if not owns_traces:
+    # The source project supplies its selected traces and segmentation; the clone has no extraction rule.
+    from wbfm.utils.external.utils_zarr import resolve_zarr_path
+    channels = traces_cfg.config['traces']
+    trace_inputs = [matches_path, traces_cfg.resolve_relative_path(channels.get('red')) or red_path,
+                    traces_cfg.resolve_relative_path(channels.get('green')) or green_path,
+                    str(resolve_zarr_path(reindexed_zip))]
+
+reference_outputs, local_reference_outputs = reference_tracking_outputs(project_config) if write_reference_tracks else ([], [])
+
+
+onstart:
+    # Snakemake 7.32 prepares jobs by deleting their declared outputs, before the run block.
+    if reference_project:
+        scheduled = {job.rule.name for job in workflow.persistence.dag.needrun_jobs()}
+        if 'restore_reference_tracks' in scheduled:
+            from wbfm.utils.segmentation.util.utils_reference_segmentation import check_reference_step1_marker
+            check_reference_step1_marker(refdir)
+        if scheduled.intersection({'segmentation', 'alt_segmentation'}):
+            if not preprocessing_ready and scheduled.intersection({'preprocessing', 'alt_preprocessing'}):
+                logging.warning("Skipping reference run cache check until preprocessing recreates the missing Zarr")
+            elif not preprocessing_ready:
+                missing = {color: str(path) for color, path in required_stores.items() if not path or not path.exists()}
+                raise ValueError(f"Missing required preprocessed Zarr {missing}; no preprocessing job is scheduled. "
+                                 "Restore the store or rerun preprocessing before segmentation.")
+            elif os.path.exists(raw_masks_zip) or os.path.exists(metadata_output) or refdir.exists():
+                from wbfm.utils.segmentation.util.utils_reference_segmentation import check_reference_run_cache
+                check_reference_run_cache(segmentation_cfg, project_config)
+        elif 'extract_full_traces' in scheduled:
+            from wbfm.pipeline.traces import _check_reference_step1
+            _check_reference_step1(project_data)
+
+
 def _choose_tracker():
+    if write_reference_tracks:
+        return project_data.final_tracks_fname or reference_outputs[0]
     if config.get('use_barlow_tracker', False):
         return os.path.join(project_dir, "3-tracking/barlow_tracker/df_barlow_tracks.h5")
     else:
         return os.path.join(project_dir, "3-tracking/postprocessing/combined_3d_tracks.h5")
+
+# Both segmentation rules can produce the automatic tracks in a reference project.
+if owns_segmentation and write_reference_tracks:
+    ruleorder: segmentation > combine_tracking_and_tracklets > postprocess_matches_to_tracklets
+    ruleorder: alt_segmentation > combine_tracking_and_tracklets > postprocess_matches_to_tracklets
+elif local_reference_outputs:
+    ruleorder: restore_reference_tracks > combine_tracking_and_tracklets > postprocess_matches_to_tracklets
 
 # For skipping some steps, use ruleorder
 if project_data.check_segmentation():
@@ -110,17 +217,31 @@ else:
     ruleorder: build_frame_objects > alt_build_frame_objects
     ruleorder: barlow_embedding > alt_barlow_embedding
 
-if project_data.check_preprocessed_data():
+# In reference projects, later steps depend on the segmentation outputs and so on these rules' outputs. Keep the rule that
+# made a finished output: switching rules changes its recorded code or input set, and Snakemake would then rerun it and
+# every later step
+from wbfm.utils.projects.utils_snakemake_records import get_recorded_rule
+bounding_boxes = os.path.join(project_dir, "dat/bounding_boxes.pickle")
+# (Only while the bounding boxes are up to date: after e.g. an edit of the project config, rebuild them without the raw
+# data, as for any project)
+if (reference_project and preprocessing_ready and get_recorded_rule(project_dir, bounding_boxes) == 'preprocessing'
+        and os.path.exists(bounding_boxes) and os.path.getmtime(bounding_boxes) >= os.path.getmtime(project_cfg_fname)):
+    ruleorder: preprocessing > alt_preprocessing
+elif preprocessing_ready:
     print("Detected completed preprocessing; allowing rules that skip preprocessing")
     ruleorder: alt_preprocessing > preprocessing
-    # Further check that metadata exists
-    if project_data.check_segmentation_metadata():
+else:
+    ruleorder: preprocessing > alt_preprocessing
+
+if owns_segmentation:
+    # As above (alt_segmentation has no bounding boxes in its input set)
+    if (reference_project and get_recorded_rule(project_dir, raw_masks_zip) == 'segmentation'
+            and os.path.exists(bounding_boxes)):
+        ruleorder: segmentation > alt_segmentation
+    elif preprocessing_ready and (reference_project or project_data.check_segmentation_metadata()):
         ruleorder: alt_segmentation > segmentation
     else:
         ruleorder: segmentation > alt_segmentation
-else:
-    ruleorder: preprocessing > alt_preprocessing
-    ruleorder: segmentation > alt_segmentation
 
 #
 # Snakemake for overall targets (either with or without behavior)
@@ -130,12 +251,12 @@ else:
 # This is important for immobilized worms, which don't have behavior
 rule traces:
     input:
-        traces=os.path.join(project_dir, "4-traces/green_traces.h5")
+        traces=trace_inputs
 
 # Many projects will also want to run behavior
 rule traces_and_behavior:
     input:
-        traces=os.path.join(project_dir, "4-traces/green_traces.h5"),
+        traces=trace_inputs,
         #trace_summary=os.path.join(output_visualization_directory, "heatmap_with_behavior.mp4"),
         beh_figure=f"{output_behavior_dir}/behavioral_summary_figure.pdf",
         beh_hilbert=f"{output_behavior_dir}/hilbert_inst_amplitude.csv"
@@ -175,27 +296,55 @@ rule alt_preprocessing:
 #
 # Segmentation
 #
-rule segmentation:
-    input:
-        cfg=project_cfg_fname,
-        files=os.path.join(project_dir, "dat/bounding_boxes.pickle")
-    output:
-        metadata=os.path.join(project_dir, "1-segmentation/metadata.pickle"),
-        masks=directory(os.path.join(project_dir, "1-segmentation/masks.zarr"))
-    threads: 56
-    run:
-        _run_helper("1-segment_video", str(input.cfg))
+if owns_segmentation:
+    rule segmentation:
+        input:
+            cfg=project_cfg_fname,
+            files=os.path.join(project_dir, "dat/bounding_boxes.pickle")
+        output:
+            metadata=metadata_output,
+            masks=raw_masks_zip,
+            identity=local_reference_outputs,
+            manifest=reference_manifest
+        threads: 40
+        run:
+            _run_helper("1-segment_video", str(input.cfg), cpu_limit=threads)
 
-# No input version, i.e. remote preprocessing
-rule alt_segmentation:
-    input: cfg=project_cfg_fname
-    output:
-        metadata=os.path.join(project_dir, "1-segmentation/metadata.pickle"),
-        masks=directory(os.path.join(project_dir, "1-segmentation/masks.zarr"))
-    threads: 56
-    run:
-        _run_helper("1-segment_video", str(input.cfg))
-    
+    # No input version, i.e. remote preprocessing
+    rule alt_segmentation:
+        input: cfg=project_cfg_fname
+        output:
+            metadata=metadata_output,
+            masks=raw_masks_zip,
+            identity=local_reference_outputs,
+            manifest=reference_manifest
+        threads: 40
+        run:
+            _run_helper("1-segment_video", str(input.cfg), cpu_limit=threads)
+elif local_reference_outputs:
+    if reference_manifest:
+        track_sources = [str(refdir / 'tracks_stitched.h5')]
+    else:
+        from wbfm.utils.segmentation.util.utils_reference_segmentation import reference_labels_path
+        labels = reference_labels_path(refdir / 'masks_ref_propagated')
+        if not labels.is_file():
+            labels = reference_labels_path(refdir / 'masks_ref')
+        track_sources = [str(labels), str(refdir / 'motion.npz'), str(refdir / 'mask_shifts.npz')]
+
+    rule restore_reference_tracks:
+        input:
+            cfg=project_cfg_fname,
+            masks=_raw_segmentation_masks(),
+            metadata=metadata_output,
+            manifest=reference_manifest,
+            borrowed_identity=[path for path in reference_outputs if path not in local_reference_outputs],
+            tracks=track_sources
+        output:
+            local_reference_outputs
+        run:
+            from wbfm.utils.segmentation.util.utils_reference_segmentation import restore_reference_tracks_using_config
+            restore_reference_tracks_using_config(project_config, output)
+
 
 #
 # Tracklets
@@ -203,8 +352,8 @@ rule alt_segmentation:
 rule build_frame_objects:
     input:
         cfg=project_cfg_fname,
-        masks=os.path.join(project_dir, "1-segmentation/masks.zarr"),
-        metadata=os.path.join(project_dir, "1-segmentation/metadata.pickle")
+        masks=_raw_segmentation_masks(),
+        metadata=metadata_output
     output:
         os.path.join(project_dir, "2-training_data/raw/frame_dat.pickle")
     threads: 56
@@ -238,7 +387,9 @@ rule postprocess_matches_to_tracklets:
 
 # No input version, e.g. from nwb or remote segmentation
 rule alt_build_frame_objects:
-    input: cfg=project_cfg_fname
+    input:
+        cfg=project_cfg_fname,
+        segmentation=[] if owns_segmentation else [_raw_segmentation_masks(), metadata_output]
     output:
         os.path.join(project_dir, "2-training_data/raw/frame_dat.pickle")
     threads: 56
@@ -275,7 +426,7 @@ rule combine_tracking_and_tracklets:
 rule barlow_embedding:
     input:
         cfg=project_cfg_fname,
-        metadata=os.path.join(project_dir, "1-segmentation/metadata.pickle"),
+        metadata=metadata_output,
     output:
         embedding=os.path.join(project_dir, "3-tracking/barlow_tracker/worm_tracker_barlow.pickle"),
     threads: 48
@@ -296,7 +447,9 @@ rule barlow_tracking:
 
 # No input version, e.g. from nwb or remote segmentation
 rule alt_barlow_embedding:
-    input: cfg=project_cfg_fname
+    input:
+        cfg=project_cfg_fname,
+        metadata=[] if owns_segmentation else metadata_output
     output:
         embedding=os.path.join(project_dir, "3-tracking/barlow_tracker/worm_tracker_barlow.pickle"),
     threads: 48
@@ -307,23 +460,26 @@ rule alt_barlow_embedding:
 #
 # Traces
 #
-rule extract_full_traces:
-    input:
-        cfg=project_cfg_fname,
-        tracks_combined=_choose_tracker(),
-    output:
-        os.path.join(project_dir, "4-traces/all_matches.pickle"),
-        os.path.join(project_dir, "4-traces/red_traces.h5"),
-        os.path.join(project_dir, "4-traces/green_traces.h5"),
-        masks=os.path.join(project_dir, "4-traces/reindexed_masks.zarr.zip")
-    threads: 56
-    run:
-        try:
-            shell("ml p7zip")  # Needed on the cluster as of May 2025
-        except:
-            # Then we are running locally, so ignore
-            pass
-        _run_helper("4-make_final_traces", str(input.cfg))
+if owns_traces:
+    rule extract_full_traces:
+        input:
+            cfg=project_cfg_fname,
+            tracks_combined=_choose_tracker(),
+            reference_segmentation=[_raw_segmentation_masks(), metadata_output] if write_reference_tracks or not owns_segmentation else [],
+            manifest=reference_manifest,
+        output:
+            matches_path,
+            red_path,
+            green_path,
+            masks=reindexed_zip
+        threads: 56
+        run:
+            try:
+                shell("ml p7zip")  # Needed on the cluster as of May 2025
+            except:
+                # Then we are running locally, so ignore
+                pass
+            _run_helper("4-make_final_traces", str(input.cfg))
 
 
 # TODO: FINISH
@@ -870,7 +1026,7 @@ rule process_skeleton_curvature:
 rule make_heatmap_with_behavior_video:
     input:
         cfg=project_cfg_fname,
-        traces=os.path.join(project_dir, "4-traces/green_traces.h5"),
+        traces=trace_inputs,
         behavior_btf=behavior_btf if os.path.exists(behavior_btf) else raw_data_subfolder,
     output:
         figure=os.path.join(output_visualization_directory, "heatmap_with_behavior.mp4")

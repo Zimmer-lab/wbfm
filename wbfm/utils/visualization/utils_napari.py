@@ -48,7 +48,7 @@ def napari_labels_from_traces_dataframe(df, neuron_name_dict=None, label_using_c
     -------
 
     """
-    df.replace(0, np.NaN, inplace=True)  # DLC uses all zeros as failed tracks
+    df = df.replace(0, np.NaN)  # DLC zero coordinates are gaps; keep the source traces intact.
 
     if neuron_name_dict is None:
         neuron_name_dict = {}
@@ -135,7 +135,7 @@ class NapariPropertyHeatMapper:
     """
     Builds dictionaries to map segmentation labels to various neuron properties (e.g. average or max brightness)
 
-    NOTE: any custom values should be sorted according to names
+    Custom Series are indexed by neuron name.
     """
 
     red_traces: pd.DataFrame
@@ -242,9 +242,17 @@ class NapariPropertyHeatMapper:
         return property_vector_to_colormap(val_to_plot, self.vec_of_labels, scale_to_minus_1_and_1=False)
 
     def custom_val_to_plot(self, val_to_plot: pd.Series, scale_to_minus_1_and_1):
-        prop_dict = property_vector_to_colormap(val_to_plot, self.vec_of_labels,
-                                                scale_to_minus_1_and_1=scale_to_minus_1_and_1)
-        return prop_dict
+        if not isinstance(val_to_plot, pd.Series) or val_to_plot.index.equals(pd.RangeIndex(len(self.names))):
+            # Unindexed property vectors use the caller's original label order.
+            return property_vector_to_colormap(val_to_plot, self.vec_of_labels,
+                                               scale_to_minus_1_and_1=scale_to_minus_1_and_1)
+        labels = self.df_labels.mean()
+        labels.index = labels.index.get_level_values(0)
+        labels = labels.reindex(val_to_plot.index).dropna()
+        if labels.empty:
+            return {}
+        return property_vector_to_colormap(val_to_plot.loc[labels.index], labels.astype(int),
+                                           scale_to_minus_1_and_1=scale_to_minus_1_and_1)
 
 
 def property_vector_to_colormap(val_to_plot, vec_of_labels, cmap=plt.cm.RdBu,

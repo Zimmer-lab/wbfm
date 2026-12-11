@@ -175,8 +175,12 @@ def consolidate_tracklets_using_config(project_config: ModularProjectConfig,
     else:
         neuron_names = get_names_from_df(project_data.final_tracks)
 
+    # Reference identity tracklets can hold a measured raw label without a position estimate
+    is_reference = (project_config.get_segmentation_config().config.get('segmentation_type')
+                    == 'reference_propagation')
     df_new, new_neuron2tracklets = consolidate_tracklets(df_all_tracklets, global2tracklet, neuron_names,
-                                                         num_time_points, unmatched_tracklet_names, z_threshold, DEBUG)
+                                                         num_time_points, unmatched_tracklet_names, z_threshold, DEBUG,
+                                                         keep_labelled_rows=is_reference)
 
     final_tracklet_names = get_names_from_df(df_new)
     project_data.logger.info(f"Consolidated number of unique tracklets: {len(final_tracklet_names)}")
