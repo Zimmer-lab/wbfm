@@ -274,6 +274,17 @@ def test_legacy_fingerprint_is_checked_and_upgraded(tmp_path):
     write_run_provenance(d, dict(run_provenance(path, 0, 4, {}), video=[path, path],
                                  video_fingerprint=[_video_fingerprint(path, legacy=True)] * 2))
     check_cached_run(d, dict(run_provenance(path, 0, 4, {}), video=[path, path], video_fingerprint=[_video_fingerprint(path)] * 2))
+    assert json.loads((d / 'run_params.json').read_text())['video_fingerprint'] == [_video_fingerprint(path)] * 2
+    # an old single-channel cache for a run that now sums red + green: recomputed, not a crash
+    write_run_provenance(d, dict(run_provenance(path, 0, 4, {}), video_fingerprint=_video_fingerprint(path, legacy=True)))
+    with pytest.raises(ValueError, match='video'):
+        check_cached_run(d, dict(run_provenance(path, 0, 4, {}), video=[path, path], video_fingerprint=[_video_fingerprint(path)] * 2))
+    # other settings: refused, and the legacy fingerprint is left as it was
+    legacy = _video_fingerprint(path, legacy=True)
+    write_run_provenance(d, dict(run_provenance(path, 0, 4, dict(flow_chain='tree')), video_fingerprint=legacy))
+    with pytest.raises(ValueError, match='flow_chain'):
+        check_cached_run(d, run_provenance(path, 0, 4, dict(flow_chain='time')))
+    assert json.loads((d / 'run_params.json').read_text())['video_fingerprint'] == legacy
 
 
 def test_stitch_empty_runs_and_recompute_after_input_replacement(tmp_path, monkeypatch):

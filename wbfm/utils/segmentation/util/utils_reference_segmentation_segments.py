@@ -1090,18 +1090,20 @@ def _video_fingerprint(video_fname: str, legacy: bool = False) -> str:
 
 
 def _fingerprint_matches(saved, video, current) -> bool:
-    """A saved fingerprint (one per video file, or a list for summed channels) matches the current input. Saved
-    fingerprints without the version prefix are compared with the legacy format of the same files."""
+    """A saved fingerprint (one per video file, or a list for summed channels) matches the current input. Each saved
+    entry without the version prefix is compared with the legacy format of the same file. A saved single fingerprint
+    never matches a list of videos (or the reverse): the run is recomputed."""
     if saved == current:
         return True
-    if saved is None:
+    if isinstance(saved, list) != isinstance(video, list) or isinstance(saved, list) != isinstance(current, list):
         return False
-    saved_list, videos = (saved, video) if isinstance(saved, list) else ([saved], [video])
-    if not isinstance(videos, list) or len(saved_list) != len(videos):
+    saved_l, video_l, current_l = (saved, video, current) if isinstance(saved, list) else ([saved], [video], [current])
+    if not (len(saved_l) == len(video_l) == len(current_l)) or not all(isinstance(v, str) for v in video_l):
         return False
     try:
-        return all(isinstance(f, str) and not f.startswith(f'{_FINGERPRINT_VERSION}:') and
-                   f == _video_fingerprint(v, legacy=True) for f, v in zip(saved_list, videos))
+        return all(isinstance(f, str) and (f == cur or (not f.startswith(f'{_FINGERPRINT_VERSION}:') and
+                                                       f == _video_fingerprint(v, legacy=True)))
+                   for f, v, cur in zip(saved_l, video_l, current_l))
     except OSError:
         return False
 
