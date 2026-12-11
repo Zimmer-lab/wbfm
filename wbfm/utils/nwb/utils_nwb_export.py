@@ -1993,15 +1993,19 @@ def _spatial_series_volume_index(series, n):
     """
     Row index of a centroid SpatialSeries, in volumes.
 
-    Series written with a rate (volume i at i / rate seconds) map back to volume indices; series with explicit
-    timestamps (older files and other exporters, which store volume indices there) are returned unchanged.
+    Both forms of the NWB time axis are read:
+    - explicit timestamps (older files and other exporters, which store volume indices there) are returned unchanged;
+    - rate and starting_time (newer files: volume i at i / rate seconds) are mapped back to volume indices.
     """
     stored = getattr(series, 'timestamps', None)
     if stored is not None:
-        return stored[:]
+        stored = np.asarray(stored[:])
+        if len(stored) != n:
+            raise ValueError(f"Centroid series {series.name!r} has {len(stored)} timestamps for {n} rows")
+        return stored
     rate = getattr(series, 'rate', None)
-    if not rate:
-        return np.arange(n)
+    if rate is None or not np.isfinite(rate) or rate <= 0:
+        raise ValueError(f"Centroid series {series.name!r} has neither timestamps nor a positive rate ({rate})")
     first = int(round((getattr(series, 'starting_time', None) or 0.0) * rate))
     return np.arange(first, first + n)
 

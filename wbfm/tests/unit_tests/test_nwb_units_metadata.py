@@ -154,6 +154,34 @@ def test_legacy_centroid_timestamps_are_kept():
     assert list(load_per_neuron_position(position).index) == [0, 1, 2, 3]
 
 
+def test_legacy_centroid_timestamps_read_from_file(tmp_path):
+    # Older files store the volume indices as explicit timestamps; they must read back unchanged
+    from datetime import datetime
+    from pynwb import NWBFile, NWBHDF5IO
+    from pynwb.behavior import Position, SpatialSeries
+    from wbfm.utils.nwb.utils_nwb_export import load_per_neuron_position
+    nwb = NWBFile(session_description='t', identifier='t', session_start_time=datetime(2024, 1, 1).astimezone())
+    position = Position(name='NeuronCentroids')
+    position.add_spatial_series(SpatialSeries(name='n1', data=np.ones((3, 3)), reference_frame='r',
+                                              timestamps=np.array([4.0, 5.0, 6.0])))
+    nwb.create_processing_module(name='CalciumActivity', description='t').add(position)
+    fname = str(tmp_path / 'legacy.nwb')
+    with NWBHDF5IO(fname, 'w') as io:
+        io.write(nwb)
+    with NWBHDF5IO(fname, 'r') as io:
+        df = load_per_neuron_position(io.read().processing['CalciumActivity']['NeuronCentroids'])
+        assert list(df.index) == [4, 5, 6]
+
+
+def test_centroid_series_without_time_axis_raises_value_error():
+    from types import SimpleNamespace
+    from wbfm.utils.nwb.utils_nwb_export import _spatial_series_volume_index
+    with pytest.raises(ValueError, match='neither timestamps nor a positive rate'):
+        _spatial_series_volume_index(SimpleNamespace(name='n1', timestamps=None, rate=None), 3)
+    with pytest.raises(ValueError, match='3 timestamps for 4 rows'):
+        _spatial_series_volume_index(SimpleNamespace(name='n1', timestamps=np.arange(3)), 4)
+
+
 # ---------------------------------------------------------------------------------------------------------------
 # Zimmer export: label spaces of the two segmentations, grid spacing and rate
 # ---------------------------------------------------------------------------------------------------------------
@@ -200,6 +228,22 @@ def test_zimmer_export_writes_raw_segmentation_for_segmentation_ids(zimmer_expor
         np.testing.assert_array_equal(np.asarray(loaded.raw_segmentation), project.raw_segmentation)
         np.testing.assert_array_equal(np.asarray(loaded.segmentation), project.segmentation)
         assert list(loaded.final_tracks.index) == list(range(project.segmentation.shape[0]))
+    finally:
+        loaded._nwb_io.close()
+
+
+@pytest.mark.parametrize('error', [TypeError, ValueError])
+def test_project_load_survives_unreadable_centroids(zimmer_export, monkeypatch, error):
+    import wbfm.utils.nwb.utils_nwb_export as nwb_export
+    from wbfm.utils.projects.finished_project_data import ProjectData
+    _, fname = zimmer_export
+
+    def broken(module):
+        raise error("no time axis")
+    monkeypatch.setattr(nwb_export, 'load_per_neuron_position', broken)
+    loaded = ProjectData.load_final_project_data_from_nwb(fname)
+    try:
+        assert loaded.segmentation is not None and loaded.final_tracks is not None
     finally:
         loaded._nwb_io.close()
 

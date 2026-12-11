@@ -1111,6 +1111,9 @@ class ProjectData:
             obj.intermediate_global_tracks = df_tracking
         except KeyError as e:
             obj.logger.debug(f"Could not load tracks (centroids) from NWB file: {e}")
+        except (TypeError, ValueError) as e:
+            # The centroids exist but their time axis cannot be read (e.g. neither timestamps nor rate)
+            obj.logger.warning(f"Could not read the NWB centroids (NeuronCentroids), keeping the trace positions: {e}")
 
         try:
             activity = nwb_obj.processing['CalciumActivity']
