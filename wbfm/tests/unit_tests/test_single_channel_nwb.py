@@ -71,7 +71,7 @@ class _FakeProjectData:
         rng = np.random.default_rng(seed)
         self.is_single_channel = single_channel
         self.shortened_name = 'synthetic_single' if single_channel else 'synthetic_two'
-        self.raw_data_dir = 'not_a_parseable_name'
+        self.raw_data_dir = '/data/ZIM2165_Gcamp7b_worm1/2022-11-27_15-14_ZIM2165_worm1_GC7b'
         self.project_config = SimpleNamespace(
             is_single_channel=single_channel,
             get_nwb_config=self._no_nwb_config,

@@ -126,8 +126,79 @@ def create_vol_seg_centers(name, description, ImagingVolume, positions,
     return vs
 
 
+_ZIMMER_RECORDING_NAME = re.compile(r'^(\d{4})-(\d{2})-(\d{2})_(\d{2})-(\d{2})_(.+)$')
+
+
+def parse_zimmer_recording_name(name):
+    """
+    Parse a Zimmer-lab raw data name, which starts with the acquisition date and time.
+
+    Examples: '2022-11-27_15-14_ZIM2165_worm1_GC7b_Ch0bigtiff.btf', '2023-11-21_12-39_wt_worm1_again2_Ch0',
+    '2024-09-30_11-31_ZIM2165_immob_o2_worm1'. Any number of underscore-separated parts may follow the time.
+
+    Returns
+    -------
+    (session_start_time, subject_id, strain), or None if the name does not start with 'YYYY-MM-DD_HH-MM_'.
+    subject_id is the recording name without the channel / file suffix (e.g. '2022-11-27_15-14_ZIM2165_worm1_GC7b'),
+    so it differs between recordings. strain is the 'ZIM<number>' part, or None if the name has none.
+    """
+    if name is None:
+        return None
+    match = _ZIMMER_RECORDING_NAME.match(Path(str(name)).name)
+    if match is None:
+        return None
+    year, month, day, hour, minute, rest = match.groups()
+    try:
+        session_start_time = datetime(int(year), int(month), int(day), int(hour), int(minute), 0,
+                                      tzinfo=tz.gettz("Europe/Vienna"))
+    except ValueError:
+        return None
+    # Drop the channel and file suffix, e.g. '_Ch0bigtiff.btf', '_Ch0_bigtiff.btf', '_Ch0-BH'
+    recording = re.sub(r'_Ch\d.*$', '', rest)
+    subject_id = f"{year}-{month}-{day}_{hour}-{minute}_{recording}"
+    strain_match = re.search(r'ZIM\d+', recording)
+    strain = strain_match.group(0) if strain_match else None
+    return session_start_time, subject_id, strain
+
+
+def zimmer_recording_identity(project_data, session_start_time=None, subject_id=None):
+    """
+    Session start time, subject id and strain of a Zimmer-lab project.
+
+    Names are tried in order: the raw data files in the project config (red first) and their parent folders, the raw
+    data folder, then the project name. The first one starting with 'YYYY-MM-DD_HH-MM_' is used (see
+    parse_zimmer_recording_name). Explicit session_start_time / subject_id override the parsed values. Raises
+    ValueError if either remains unknown, instead of writing a made-up value.
+    """
+    candidates = []
+    config = getattr(getattr(project_data, 'project_config', None), 'config', None) or {}
+    for key in ('red_bigtiff_fname', 'red_fname', 'green_bigtiff_fname', 'green_fname'):
+        fname = config.get(key) if hasattr(config, 'get') else None
+        if fname:
+            candidates.extend(reversed(Path(str(fname)).parts))
+    raw_dir = getattr(project_data, 'raw_data_dir', None)
+    if raw_dir:
+        candidates.append(Path(str(raw_dir)).name)
+    candidates.append(getattr(project_data, 'shortened_name', None))
+
+    parsed = next((p for p in map(parse_zimmer_recording_name, candidates) if p is not None), None)
+    strain = None
+    if parsed is not None:
+        parsed_time, parsed_subject, strain = parsed
+        session_start_time = session_start_time if session_start_time is not None else parsed_time
+        subject_id = subject_id if subject_id is not None else parsed_subject
+    if session_start_time is None or subject_id is None:
+        raise ValueError(
+            f"Could not determine the recording start time and subject of project "
+            f"{getattr(project_data, 'shortened_name', None)}: no raw data or project name starts with "
+            f"'YYYY-MM-DD_HH-MM_' (tried {[c for c in candidates if c]}). Pass session_start_time and subject_id "
+            f"explicitly.")
+    return session_start_time, subject_id, strain
+
+
 def nwb_using_project_data(project_data: ProjectData, include_image_data=True, output_folder=None,
-                           enforce_nonoverlapping_behaviors=False, include_high_res_behavior=False, DEBUG=False):
+                           enforce_nonoverlapping_behaviors=False, include_high_res_behavior=False, DEBUG=False,
+                           session_start_time=None, subject_id=None):
     """
     Convert a ProjectData class to an NWB h5 file, optionally including all raw image data.
 
@@ -139,6 +210,8 @@ def nwb_using_project_data(project_data: ProjectData, include_image_data=True, o
     include_high_res_behavior: if True, also export all behavior time series at the full behavior camera frame rate,
         in a separate 'BehaviorHighResolution' processing module (same organization as 'Behavior').
         Note: this is roughly frames_per_volume (~24x) larger than the 'Behavior' module
+    session_start_time, subject_id: optional; by default parsed from the raw data names (see
+        zimmer_recording_identity), which raises if they cannot be parsed
 
     Returns
     -------
@@ -171,21 +244,9 @@ def nwb_using_project_data(project_data: ProjectData, include_image_data=True, o
 
     output_fname = get_nwb_export_fname(project_data, output_folder, include_image_data)
 
-    # Unpack variables from project_data
-    # Everything in the zimmer lab is produced with a time stamp saved in the filename of the raw data folder
-    # Like this: 2022-11-27_15-14_ZIM2165_worm1_GC7b_Ch0-BH
-    # So, we will try to parse it:
-    try:
-        raw_dir = project_data.raw_data_dir
-        year_month_day, hour_minute, strain, subject_id, _ = raw_dir.split('_')
-        year, month, day = year_month_day.split('-')
-        hour, minute = hour_minute.split('-')
-        session_start_time = datetime(int(year), int(month), int(day), int(hour), int(minute), 0, tzinfo=tz.gettz("Europe/Vienna"))
-    except:
-        session_start_time = datetime(2022, 11, 27, 21, 41, 10, tzinfo=tz.gettz("Europe/Vienna"))
-        # Convert the datetime to a string that can be used as a default subject_id
-        subject_id = session_start_time.strftime("%Y%m%d-%H-%M-%S")
-        strain = None
+    # Recording identity: start time, subject and strain, parsed from the raw data names unless given explicitly
+    session_start_time, subject_id, strain = zimmer_recording_identity(
+        project_data, session_start_time=session_start_time, subject_id=subject_id)
 
     # Unpack metadata (no matter what the stage of the project is)
     print("Calculating metadata...")
