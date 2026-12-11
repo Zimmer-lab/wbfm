@@ -186,6 +186,22 @@ def test_centroid_series_without_time_axis_raises_value_error():
 # Zimmer export: label spaces of the two segmentations, grid spacing and rate
 # ---------------------------------------------------------------------------------------------------------------
 
+# Zimmer acquisition settings: camera frames per second (load_from_config's default; projects do not set it),
+# exposure (ms), saved planes (+ 2 flyback planes per volume)
+ZIMMER_CAMERA_FPS, ZIMMER_EXPOSURE_MS, ZIMMER_SAVED_PLANES = 1000, 12, 22
+
+
+def _zimmer_project_config():
+    """The parts of a project config that PhysicalUnitConversion.load_from_config reads."""
+    from types import SimpleNamespace
+    return SimpleNamespace(
+        config={'physical_units': {'exposure_time': ZIMMER_EXPOSURE_MS}},
+        logger=SimpleNamespace(debug=lambda *a, **k: None, warning=lambda *a, **k: None),
+        get_num_slices_robust=lambda: ZIMMER_SAVED_PLANES,
+        get_preprocessing_config=lambda: SimpleNamespace(config={}),
+        get_raw_data_config=lambda: SimpleNamespace(has_valid_self_path=False))
+
+
 @pytest.fixture
 def zimmer_export(tmp_path, monkeypatch):
     import wbfm.utils.nwb.utils_nwb_export as nwb_export
@@ -194,9 +210,8 @@ def zimmer_export(tmp_path, monkeypatch):
     monkeypatch.setattr(nwb_export, 'check_all_needed_data_for_step', lambda *args, **kwargs: True)
 
     project = _FakeProjectData(single_channel=False)
-    units = PhysicalUnitConversion()  # Zimmer defaults: 0.325 um xy, 1.5 um z
-    units.volumes_per_second = 3.47
-    project.physical_unit_conversion = units
+    # Units as a real project derives them from its config (Zimmer defaults: 0.325 um xy, 1.5 um z)
+    project.physical_unit_conversion = PhysicalUnitConversion.load_from_config(_zimmer_project_config())
     # Raw masks use per-volume IDs (here 10 + 2 * neuron index), unlike the tracked labels 1..N
     raw = np.zeros_like(project.segmentation, dtype=np.uint16)
     for i in range(len(NEURONS)):
@@ -298,17 +313,21 @@ def test_project_load_survives_unreadable_centroids(zimmer_export, monkeypatch, 
 
 def test_zimmer_export_grid_spacing_and_rate(zimmer_export):
     from pynwb import NWBHDF5IO
-    _, fname = zimmer_export
+    project, fname = zimmer_export
+    # The rate comes from the project's acquisition settings: camera fps / exposure / camera frames per volume
+    expected_rate = ZIMMER_CAMERA_FPS / ZIMMER_EXPOSURE_MS / (ZIMMER_SAVED_PLANES + 2)
+    assert expected_rate == pytest.approx(3.47, abs=0.01)
+    assert project.physical_unit_conversion.volumes_per_second == pytest.approx(expected_rate)
     with NWBHDF5IO(fname, 'r', load_namespaces=True) as io:
         nwb = io.read()
         series = nwb.acquisition['CalciumImageSeries']
         np.testing.assert_allclose(series.imaging_volume.grid_spacing[:], [0.325, 0.325, 1.5])  # x, y, z
         assert series.imaging_volume.grid_spacing_unit == 'um'
-        assert series.rate == pytest.approx(3.47)
+        assert series.rate == pytest.approx(expected_rate)
         activity = nwb.processing['CalciumActivity']
-        assert activity['CalciumSeriesSegmentation'].rate == pytest.approx(3.47)
+        assert activity['CalciumSeriesSegmentation'].rate == pytest.approx(expected_rate)
         centroid = next(iter(activity['NeuronCentroids'].spatial_series.values()))
-        assert centroid.rate == pytest.approx(3.47) and centroid.timestamps is None
+        assert centroid.rate == pytest.approx(expected_rate) and centroid.timestamps is None
         assert nwb.session_start_time.year == 2022 and nwb.subject.subject_id == '2022-11-27_15-14_ZIM2165_worm1_GC7b'
         # The Zimmer optics, with the laser description written into each channel
         channels = {c.name: c for c in series.imaging_volume.optical_channel_plus}
