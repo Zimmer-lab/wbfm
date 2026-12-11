@@ -838,7 +838,10 @@ class TrackletAndSegmentationAnnotator:
         if tracklet_name in previously_removed:
             self.logger.debug(f"Tracklet was in the to-remove list, but was removed")
             self.manual_global2tracklet_removals[neuron_name].remove(tracklet_name)
-            state_changed = self._add_tracklet_to_global2tracklet_dict(tracklet_name, neuron_name)
+            # Usually a second call (the tracklet was added just above), so it returns False; as in
+            # remove_tracklet_from_neuron, undoing a removal always changes the state
+            self._add_tracklet_to_global2tracklet_dict(tracklet_name, neuron_name)
+            state_changed = True
         self.update_tracklets_updated_flag(state_changed)
         return state_changed
 

@@ -47,8 +47,11 @@ experiments/immobilized_segmentation/ (commit ea3edca3, removed again in the nex
 """
 import os
 import logging
+import shutil
 import time
+from contextlib import contextmanager
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import List, Optional, Tuple
 
 import numpy as np
@@ -59,7 +62,8 @@ from wbfm.utils.external.utils_zarr import (
 )
 from wbfm.utils.general.utils_filenames import atomic_output_path
 from wbfm.utils.segmentation.util.utils_reference_segmentation import (
-    load_reference_labels, reference_labels_path, save_reference_labels, StageTimer,
+    load_reference_labels, reference_labels_path, reference_stardist_kwargs, save_reference_labels, StageTimer,
+    window_centers,
 )
 
 
@@ -209,11 +213,62 @@ DEFAULT_SHARED_CENTRE = 'chain_tight'
 DEFAULT_SHARED_CENTRE_TOL = 0.75
 
 
+class _GapFootprint:
+    """Corresponding template voxels at each placement of a proposed gap link."""
+
+    def __init__(self, size):
+        self.source_size = size
+        self.placements = {}
+
+    def restrict(self, refs, shapes):
+        """Install the common rows, or return the first run where fewer than half remain."""
+        common = None
+        for k, (lab, coords) in sorted(self.placements.items()):
+            inside = np.all((coords >= 0) & (coords < refs[k].shape), axis=1)
+            valid = np.zeros(len(coords), dtype=bool)
+            valid[inside] = refs[k][tuple(coords[inside].T)] == lab
+            common = valid if common is None else common & valid
+            if 2 * common.sum() < self.source_size:
+                return k
+
+        for k, (lab, coords) in self.placements.items():
+            previous = shapes[k][lab]
+            owned = previous[refs[k][tuple(previous.T)] == lab]
+            refs[k][tuple(owned.T)] = 0
+            kept = coords[common]
+            refs[k][tuple(kept.T)] = lab
+            shapes[k][lab] = kept
+            self.placements[k] = (lab, kept)
+        return None
+
+
+def _restrict_gap_footprints(footprints, refs, shapes):
+    rejected = {}
+    for g, footprint in footprints.items():
+        run = footprint.restrict(refs, shapes)
+        if run is not None:
+            rejected[g] = run
+    return rejected
+
+
+def _split_gap_link(global_of, original_of, group, failed_run, logger):
+    """Split at a gap boundary, keeping ordinary links on each side and other compatible gap links."""
+    later = [(k, int(original[lab])) for k, (current, original) in enumerate(zip(global_of, original_of))
+             for lab in np.flatnonzero(current == group) if original[lab] != group]
+    # If a carry in a missing run fails, split before the next detection.
+    right = next((g for k, g in later if k >= failed_run), later[-1][1])
+    start = next(k for k, g in later if g == right)
+    for current in global_of[start:]:
+        current[current == group] = right
+    logger.warning(f"Rejected gap link to run {start + 1} for identity {group}: "
+                   f"less than half the template is common through run {failed_run + 1}")
+
+
 def shared_mask_shapes(refs: List[np.ndarray], labels_of: List[np.ndarray], global_of: List[np.ndarray],
                        switch_shifts: Optional[list] = None, max_dev: Tuple[int, int, int] = (1, 1, 1),
                        contact_gap: bool = False, return_shapes: bool = False, max_gap_loss: float = 0.5,
                        cut_overlaps_all_segments: bool = False, centre: str = DEFAULT_SHARED_CENTRE,
-                       centre_tol: float = DEFAULT_SHARED_CENTRE_TOL):
+                       centre_tol: float = DEFAULT_SHARED_CENTRE_TOL, gap_footprints=None):
     """
     Reference masks of every segment with one shape per global neuron: each segment's StarDist mask of a neuron is
     replaced by the neuron's shared shape (the mask with the median size among the segments the neuron is linked
@@ -275,6 +330,7 @@ def shared_mask_shapes(refs: List[np.ndarray], labels_of: List[np.ndarray], glob
     (worm13), because each segment's layout makes different shapes overlap.
     refs: masks_ref of each segment; labels_of[k]: its labels; global_of[k][label]: global neuron of each label.
     Returns the new masks (one per segment) and the number of neurons placed by continuity / by their own mask.
+    gap_footprints: record the unclipped placements of proposed gap-linked identities for the common-footprint check.
     return_shapes: also return (second) the full placed shape of every label in every segment (dict label -> voxel
     coords, inside the volume), before any conflict rule (used to carry neurons into other runs, carry_unlinked_masks).
     """
@@ -290,11 +346,14 @@ def shared_mask_shapes(refs: List[np.ndarray], labels_of: List[np.ndarray], glob
             cand.setdefault(int(global_of[k][lab]), []).append((p.area, k, int(lab)))
     if centre not in SHARED_CENTRE_MODES:
         raise ValueError(f"Unknown shared shape centre {centre!r}; one of {SHARED_CENTRE_MODES}")
+    gap_footprints = {} if gap_footprints is None else gap_footprints
     shape_of, frac_of = {}, {}
     for g, c in cand.items():
         _, k, lab = sorted(c)[(len(c) - 1) // 2]
         p = props[k][lab]
         shape_of[g] = p.coords - np.round(p.centroid).astype(int)
+        if g in gap_footprints:
+            gap_footprints[g] = _GapFootprint(len(shape_of[g]))
         # the shape's sub-voxel offset: its centroid sits at (placement + frac_of)
         frac_of[g] = np.asarray(p.centroid) - np.round(p.centroid)
     # placement of every label in every segment (centre of its shape)
@@ -345,20 +404,27 @@ def shared_mask_shapes(refs: List[np.ndarray], labels_of: List[np.ndarray], glob
             rows[int(lab)] = np.flatnonzero(keep)
         return idx, rows
 
+    gap_conflicts = {}
     if cut_overlaps_all_segments:
         # cut from each shape the voxels it shares with another shape in any segment's layout: the same shape
         # everywhere
-        over = {g: np.zeros(len(sh), dtype=bool) for g, sh in shape_of.items()}
+        over = {g: np.zeros(len(sh), dtype=bool) for g, sh in shape_of.items() if g not in gap_footprints}
         for k, labs in enumerate(labels_of):
             idx, rows = placed(k)
             claims = np.zeros(refs[k].size, dtype=np.uint16)
             for ii in idx.values():
                 claims[ii] += 1
             for lab, ii in idx.items():
-                over[int(global_of[k][lab])][rows[lab][claims[ii] > 1]] = True
-        for g in shape_of:
-            if over[g].sum() <= max_gap_loss * len(shape_of[g]):
-                shape_of[g] = shape_of[g][~over[g]]
+                g = int(global_of[k][lab])
+                overlap = claims[ii] > 1
+                if g in gap_footprints:
+                    # Count the original claims even if a larger neighbour can afford to give up these voxels.
+                    gap_conflicts[k, lab] = ii[overlap]
+                else:
+                    over[g][rows[lab][overlap]] = True
+        for g, overlap in over.items():
+            if overlap.sum() <= max_gap_loss * len(shape_of[g]):
+                shape_of[g] = shape_of[g][~overlap]
 
     out, full = [], []
     for k, labs in enumerate(labels_of):
@@ -372,9 +438,14 @@ def shared_mask_shapes(refs: List[np.ndarray], labels_of: List[np.ndarray], glob
         new = np.zeros(ref.size, dtype=ref.dtype)
         for lab, ii in idx.items():
             new[ii[claims[ii] == 1]] = lab
+            if (k, lab) in gap_conflicts:
+                new[gap_conflicts[k, lab]] = 0
         for lab, ii in idx.items():
             g = int(global_of[k][lab])
-            if (new[ii] == lab).sum() < 0.5 * len(shape_of[g]):
+            if g in gap_footprints:
+                # A local fallback would change this neuron's measured shape across the gap.
+                gap_footprints[g].placements[k] = (lab, shape_of[g] + centres[k][lab])
+            elif (new[ii] == lab).sum() < 0.5 * len(shape_of[g]):
                 new[ii[new[ii] == lab]] = 0
                 own = np.flatnonzero(flat_ref == lab)
                 free = own[new[own] == 0]
@@ -467,7 +538,9 @@ class RunFlow:
         self.window_flows = fl['window_flows']
         self.step = int(fl['step'])
         self.slabs = [tuple(int(v) for v in s) for s in fl['slabs']]
-        self.wc = fl['window_starts'] + (int(fl['window']) - 1) / 2
+        # Unversioned first passes used the nominal width even for a short last window.
+        n_t = self.end - self.start if mo.get('motion_convention_version', 0) >= 1 else None
+        self.wc = window_centers(fl['window_starts'], int(fl['window']), n_t)
         self.nz = load_reference_labels(seg_dir / 'masks_ref').shape[0]
         self._fields = {}
 
@@ -684,7 +757,7 @@ def stardist_candidates(seg_dir, stardist_model_name: str = 'students_and_lukas_
             model = initialize_stardist_model(stardist_model_name, verbose=0)
         vol = np.load(seg_dir / 'ref_mean.npy')
         labels, det = model.predict_instances(normalize(vol, 1, 99.8, axis=(0, 1, 2)), prob_thresh=prob_thresh,
-                                              show_tile_progress=False)
+                                              show_tile_progress=False, **reference_stardist_kwargs(vol.shape[0], model))
         labels = labels.astype(np.uint16)
         lab = np.unique(labels)
         lab = lab[lab > 0]
@@ -707,7 +780,7 @@ def carry_unlinked_masks(seg_dirs, bounds, ranges, labels_of, global_of, placed,
                          n_volumes: int = 9, n_landmarks: int = 6, landmark_radius: float = 60.0,
                          landmark_max_dz: int = 3, max_landmark_error: float = 1.0, min_free: float = 0.5,
                          gap: bool = True, landmark_correction: bool = False, candidates=None,
-                         rescue_dist: float = 2.5, rescue_max_dz: float = 1.0):
+                         rescue_dist: float = 2.5, rescue_max_dz: float = 1.0, gap_footprints=None):
     """
     Carry every neuron into the runs that did not segment it (up to max_runs runs away from the nearest run that did),
     with the flow, so its trace continues there instead of the identity ending. Most masks that fail to link are neurons
@@ -740,6 +813,7 @@ def carry_unlinked_masks(seg_dirs, bounds, ranges, labels_of, global_of, placed,
     where one lies within rescue_dist px in the plane and rescue_max_dz planes of the carried place and enough of it
     is free, that object (the neuron as the run's own reference shows it) is placed instead of the carried shape
     (a rescue; nearest first, each object once).
+    gap_footprints: record carried and rescued placements for the same common-footprint check as detections.
     placed[k]: label -> voxel coords of the shared shapes as placed in run k (shared_mask_shapes return_shapes);
     refs_shared[k]: the run's shared reference masks (changed in place).
     Returns per run a dict: labels (new, after the run's own), globals, hops, coords (the kept voxels); and stats.
@@ -861,6 +935,11 @@ def carry_unlinked_masks(seg_dirs, bounds, ranges, labels_of, global_of, placed,
                     n_crowded += 1
                     continue
                 c = c[free]
+            if gap_footprints and g in gap_footprints:
+                # A rescue supplies a location and available voxels for the same template.
+                shift = centre(c) - centre(base) if rescued else off
+                gap_footprints[g].placements[k] = (next_label, base + np.round(shift).astype(int))
+                placed[k][next_label] = c
             ref[tuple(c.T)] = next_label
             if gap:
                 for dy in (-1, 0, 1):
@@ -905,6 +984,32 @@ def carried_mask_motion(seg_dir, coords_list, min_mask_quality: float = 0.5, n_q
         nearest = np.argmin(np.linalg.norm(cen[:, None] - rf.centers[rf.active], axis=2), axis=1)
         ok &= rf.z_support[:, rf.active][:, nearest]
     return dict(shifts=shifts, shifts_z=shifts_z.astype(np.float32), ok=ok, quality=quality)
+
+
+@contextmanager
+def _staged_stitched_masks(destination):
+    """Keep the completed directory during relabeling and recover an interrupted directory swap on retry."""
+    destination = Path(destination)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    backup = destination.with_name(f'.{destination.name}.previous')
+    if backup.exists() and not destination.exists():
+        backup.rename(destination)
+    with TemporaryDirectory(dir=destination.parent, prefix='.stitch-') as staging:
+        staged = Path(staging) / destination.name
+        yield str(staged)
+        # A nonempty directory cannot be replaced by a single rename.
+        if backup.exists():
+            shutil.rmtree(backup)
+        if destination.is_dir():
+            destination.rename(backup)
+        try:
+            staged.replace(destination)
+        except BaseException:
+            if backup.exists() and not destination.exists():
+                backup.rename(destination)
+            raise
+        if backup.exists():
+            shutil.rmtree(backup)
 
 
 def _relabel_chunk(args):
@@ -983,13 +1088,64 @@ def run_provenance(video_fname: ZarrVideoSource, start: int, end: int, kwargs: d
                 start=int(start), end=int(end), params=params, code=code_version())
 
 
+def _owner_dir(run_dir):
+    return next((p for p in Path(run_dir).resolve().parents if (p / 'project_config.yaml').is_file()), None)
+
+
+def _map_video_paths(video, transform):
+    return [transform(p) for p in video] if isinstance(video, list) else transform(video)
+
+
 def write_run_provenance(seg_dir, prov: dict):
     import json
     path = Path(seg_dir) / 'run_params.json'
+    owner = _owner_dir(seg_dir)
+    if owner is not None and 'video' in prov:  # records without a video signature are written as given
+        def portable(name):
+            absolute = Path(os.path.abspath(name))
+            return absolute.relative_to(owner).as_posix() if owner in absolute.parents else str(absolute)
+        # Workers open the original paths. Only the on-disk signature needs a portable base.
+        prov = dict(prov, video=_map_video_paths(prov['video'], portable),
+                    video_root=Path(os.path.relpath(owner, seg_dir)).as_posix())
     temporary = path.with_suffix('.tmp')
     with temporary.open('w') as fh:
         json.dump(prov, fh, indent=1, sort_keys=True)
     temporary.replace(path)
+
+
+def recorded_video_paths(seg_dir, prov):
+    """Resolve a saved single path or ordered channel pair from the project that owns the run."""
+    video = prov['video']
+    if 'video_root' in prov:
+        base = (Path(seg_dir) / prov['video_root']).resolve()
+        return _map_video_paths(video, lambda name: str(base / name))
+
+    def relocated(name, fingerprint):
+        path = Path(name)
+        if not path.is_absolute():
+            return name
+        owner = _owner_dir(seg_dir)
+        if owner is not None and owner not in path.parents:
+            from wbfm.utils.external.utils_yaml import load_config
+            config = load_config(owner / 'project_config.yaml')
+            old_config = config.get('project_path')
+            if old_config and Path(old_config).parent in path.parents:
+                candidate = owner / path.relative_to(Path(old_config).parent)
+                if candidate.exists() and (not path.exists() or _video_fingerprint(candidate) == fingerprint):
+                    return str(candidate)
+            # The stored project path may already have been updated after a rename. In that case
+            # accept a matching suffix only if it identifies the same fingerprinted store.
+            if fingerprint and not path.exists():
+                for parent in path.parents:
+                    candidate = owner / path.relative_to(parent)
+                    if candidate.exists() and _video_fingerprint(candidate) == fingerprint:
+                        return str(candidate)
+        return name
+
+    fingerprints = prov.get('video_fingerprint')
+    if isinstance(video, list):
+        return [relocated(p, f) for p, f in zip(video, fingerprints or [None] * len(video))]
+    return relocated(video, fingerprints)
 
 
 class _StaleInput(ValueError):
@@ -1017,6 +1173,8 @@ def check_cached_run(seg_dir, prov: dict):
         raise _StaleInput(f"Invalid cached input video signature for {seg_dir}")
     if old.get('video_fingerprint') != prov['video_fingerprint']:
         raise _StaleInput(f"The input video for {seg_dir} has changed or was not fingerprinted")
+    if old.get('video') is not None:
+        old['video'] = recorded_video_paths(seg_dir, old)
     params = dict(old.get('params') or {})
     for k, same in _PROVENANCE_REMOVED.items():
         if k in params and k not in prov['params'] and (same is None or params[k] == same):
@@ -1028,7 +1186,7 @@ def check_cached_run(seg_dir, prov: dict):
             # Equivalent spellings of a path (e.g. a trailing slash) are the same input; the fingerprint is checked above
             norm = lambda v: ({k: norm(x) for k, x in v.items()} if isinstance(v, dict)
                               else [norm(x) for x in v] if isinstance(v, (list, tuple))
-                              else os.path.normpath(v) if isinstance(v, str) else v)
+                              else os.path.abspath(v) if isinstance(v, str) else v)
             a, b = norm(a), norm(b)
         return a == b
     diff = {k: (old.get(k), prov[k]) for k in ('video', 'start', 'end', 'params') if not _same(k)}
@@ -1115,6 +1273,28 @@ def plan_reference_runs(video_fname, start, end, out_dir, segment_volumes, overl
                 reusable = False
         runs.append((d, prov, reusable))
     return bounds, runs
+
+
+def _run_qc_row(folder, number, bounds, cached, cap):
+    ca, cb, ra, rb = bounds
+    with np.load(folder / 'mask_shifts.npz') as shifts, np.load(folder / 'motion.npz') as motion:
+        after = len(shifts['labels'])
+        # Old caches did not record pre-cap counts. Below the cap the count is unambiguous.
+        before = int(shifts['detections_before_cap']) if 'detections_before_cap' in shifts else (
+            after if cap is None or after < cap else None)
+        return dict(run=number, core_start=ca, core_end=cb, run_start=ra, run_end=rb, cached=cached,
+                    detections_before_cap=before, detections_after_cap=after, cap_hit=cap is not None and after >= cap,
+                    active_tiles=int(motion['active'].sum()) if 'active' in motion else None)
+
+
+def write_single_run_qc(folder, start, end, cap):
+    row = _run_qc_row(folder, 1, (start, end, start, end), False, cap)
+    with np.load(folder / 'mask_shifts.npz') as shifts:
+        ok = shifts['ok']
+        row.update(mean_presence=round(float(ok.mean()), 4) if ok.size else 0., linked_previous=0,
+                   new_identities=row['detections_after_cap'], carried=0)
+    with atomic_output_path(folder / 'qc_runs.csv') as staged:
+        pd.DataFrame([row]).to_csv(staged, index=False)
 
 
 def run_reference_segmentation_in_segments(video_fname: ZarrVideoSource, start: int, end: int, out_dir, n_total: Optional[int] = None,
@@ -1225,16 +1405,8 @@ def run_reference_segmentation_in_segments(video_fname: ZarrVideoSource, start: 
                 (Path(job['folder']) / derived).unlink(missing_ok=True)
         compute_first_passes(jobs, parallel, workers, logger)
 
-    for k, ((ca, cb, ra, rb), (d, _, reusable)) in enumerate(zip(bounds, planned_runs)):
-        with np.load(d / 'mask_shifts.npz') as shifts, np.load(d / 'motion.npz') as motion:
-            after = len(shifts['labels'])
-            # Old caches did not record pre-cap counts. Below the cap the count is unambiguous.
-            cap = kwargs.get('max_objects', 220)
-            before = int(shifts['detections_before_cap']) if 'detections_before_cap' in shifts else (
-                after if cap is None or after < cap else None)
-            qc.append(dict(run=k + 1, core_start=ca, core_end=cb, run_start=ra, run_end=rb, cached=reusable,
-                           detections_before_cap=before, detections_after_cap=after, cap_hit=cap is not None and after >= cap,
-                           active_tiles=int(motion['active'].sum()) if 'active' in motion else None))
+    for k, (bound, (d, _, reusable)) in enumerate(zip(bounds, planned_runs)):
+        qc.append(_run_qc_row(d, k + 1, bound, reusable, kwargs.get('max_objects', 220)))
 
     timer = StageTimer(logger)
     timer.start("linking and shared shapes")
@@ -1284,30 +1456,28 @@ def run_reference_segmentation_in_segments(video_fname: ZarrVideoSource, start: 
         t = int(ranges[k][0])
         t = t if t < bounds[k - 1][3] else t - 1
         switch.append((rounded_shifts_at(seg_dirs[k - 1], t), rounded_shifts_at(seg_dirs[k], t)))
-    new_refs, shapes, (n_chained, n_own) = shared_mask_shapes(
-        refs, labels_of, global_of, switch_shifts=switch, return_shapes=True,
-        contact_gap=bool(kwargs.get('contact_gap', False)), max_dev=tuple(int(v) for v in shared_max_dev),
-        cut_overlaps_all_segments=shared_cut_overlaps, centre=shared_centre, centre_tol=float(shared_centre_tol))
-    logging.info(f"Shared mask shapes (centre {shared_centre!r}"
-                 f"{f', tolerance {shared_centre_tol} planes' if shared_centre == 'chain_tight' else ''}): "
-                 f"{n_chained} masks placed continuously at the switches, {n_own} on their own mask")
-    n_changed = sum(int((a != b).sum()) for a, b in zip(refs, new_refs))
-    logging.info(f"Shared mask shapes: {n_changed} of {sum(r.size for r in refs)} reference voxels changed")
+
+    def place_shared_shapes(gap_footprints=None):
+        new_refs, shapes, (n_chained, n_own) = shared_mask_shapes(
+            refs, labels_of, global_of, switch_shifts=switch, return_shapes=True, gap_footprints=gap_footprints,
+            contact_gap=bool(kwargs.get('contact_gap', False)), max_dev=tuple(int(v) for v in shared_max_dev),
+            cut_overlaps_all_segments=shared_cut_overlaps, centre=shared_centre, centre_tol=float(shared_centre_tol))
+        logging.info(f"Shared mask shapes (centre {shared_centre!r}"
+                     f"{f', tolerance {shared_centre_tol} planes' if shared_centre == 'chain_tight' else ''}): "
+                     f"{n_chained} masks placed continuously at the switches, {n_own} on their own mask")
+        n_changed = sum(int((a != b).sum()) for a, b in zip(refs, new_refs))
+        logging.info(f"Shared mask shapes: {n_changed} of {sum(r.size for r in refs)} reference voxels changed")
+        return new_refs, shapes
+
+    new_refs, shapes = place_shared_shapes()
     extras = [None] * len(seg_dirs)
     if carry_runs and len(seg_dirs) > 1:
         ck = dict(carry_kwargs or {})
-        if ck.pop('gap_links', True):
-            joined = link_across_gaps(seg_dirs, bounds, ranges, labels_of, global_of, shapes,
-                                      max_runs=int(carry_runs))
-            # renumber 1..n (the joined identities leave gaps); gap_links: the new numbers of the joined ones
-            used = sorted({int(global_of[k][lab]) for k in range(len(seg_dirs)) for lab in labels_of[k]})
-            renum = np.zeros(n_global + 1, dtype=np.int64)
-            renum[used] = np.arange(1, len(used) + 1)
-            for k in range(len(seg_dirs)):
-                global_of[k] = renum[global_of[k]]
-            n_global = len(used)
-            carry_info['gap_links'] = np.array(sorted(int(renum[keep]) for keep, _ in joined), dtype=np.int64)
-            logging.info(f"Linked across runs that lack the neuron: {len(joined)} identities joined")
+        link_gaps = ck.pop('gap_links', True)
+        original_of = [g.copy() for g in global_of]
+        joined = []
+        if link_gaps:
+            joined = link_across_gaps(seg_dirs, bounds, ranges, labels_of, global_of, shapes, max_runs=int(carry_runs))
         rescue_prob = ck.pop('rescue_prob', None)
         if rescue_prob:
             model_name = kwargs.get('stardist_model_name', 'students_and_lukas_3d_zarr')
@@ -1318,19 +1488,49 @@ def run_reference_segmentation_in_segments(video_fname: ZarrVideoSource, start: 
             ck['candidates'] = [stardist_candidates(d, stardist_model_name=model_name,
                                                     prob_thresh=float(rescue_prob), model=model)
                                 for d in seg_dirs]
-        carried, stats = carry_unlinked_masks(seg_dirs, bounds, ranges, labels_of, global_of, shapes, new_refs,
-                                              max_runs=int(carry_runs), **ck)
+        # Rebuild after each rejected boundary: splitting an identity can change its median shape and neighbours.
+        while True:
+            merged = {(int(old), int(new)) for orig, curr in zip(original_of, global_of)
+                      for old, new in zip(orig, curr) if old != new}
+            footprints = dict.fromkeys(new for _, new in merged)
+            if joined:
+                del new_refs, shapes
+                new_refs, shapes = place_shared_shapes(footprints)
+            failed = _restrict_gap_footprints(footprints, new_refs, shapes)
+            if not failed:
+                carried, stats = carry_unlinked_masks(seg_dirs, bounds, ranges, labels_of, global_of, shapes, new_refs,
+                                                      max_runs=int(carry_runs), gap_footprints=footprints, **ck)
+                # A carried placement can lose other rows at an edge, at a neighbour, or in a rescue.
+                affected = {g: footprints[g] for c in carried for g in c['globals'] if g in footprints}
+                failed = _restrict_gap_footprints(affected, new_refs, shapes)
+            if not failed:
+                break
+            for g, k in failed.items():
+                _split_gap_link(global_of, original_of, g, k, logger)
+
+        used = sorted({int(g) for curr in global_of for g in curr if g})
+        renum = np.zeros(n_global + 1, dtype=np.int64)
+        renum[used] = np.arange(1, len(used) + 1)
+        global_of = [renum[curr] for curr in global_of]
+        n_global = len(used)
+        if link_gaps:
+            carry_info['gap_links'] = np.array(sorted(renum[g] for _, g in merged), dtype=np.int64)
+            logger.info(f"Linked across runs that lack the neuron: {len(merged)} identities joined")
         for k, c in enumerate(carried):
             if not c['labels']:
                 continue
+            for i, (lab, g) in enumerate(zip(c['labels'], c['globals'])):
+                if g in footprints:
+                    c['coords'][i] = shapes[k][lab]
+            carried_globals = renum[c['globals']]
             extras[k] = dict(labels=np.array(c['labels']), **carried_mask_motion(
                 seg_dirs[k], c['coords'], min_mask_quality=kwargs.get('min_mask_quality', 0.5)))
             labels_of[k] = np.concatenate([labels_of[k], np.array(c['labels'], dtype=labels_of[k].dtype)])
             g = np.zeros(int(max(c['labels'])) + 1, dtype=np.int64)
             g[:len(global_of[k])] = global_of[k]
-            g[np.array(c['labels'])] = c['globals']
+            g[np.array(c['labels'])] = carried_globals
             global_of[k] = g
-            carry_info[f'carried_{k:02d}'] = np.array([c['labels'], c['globals'], c['hops'], c['rescued']],
+            carry_info[f'carried_{k:02d}'] = np.array([c['labels'], carried_globals, c['hops'], c['rescued']],
                                                       dtype=np.int64).T
         logging.info(f"Carried masks: {stats['carried']} placed ({[len(c['labels']) for c in carried]} per run; "
                      f"{stats['rescued']} on a StarDist object below its threshold), "
@@ -1342,13 +1542,19 @@ def run_reference_segmentation_in_segments(video_fname: ZarrVideoSource, start: 
     seen = set()
     for k, d in enumerate(seg_dirs):
         timer.start(f"shared mask propagation run {k + 1}/{len(bounds)}")
+        mask_dir = d / 'masks_shared.zarr'
+        archive = d / 'masks_shared.zarr.zip'
+        with TemporaryDirectory(dir=d, prefix='.propagate-') as staging:
+            staged = str(Path(staging) / mask_dir.name)
+            seg_tracks.append(propagate_shared_masks(
+                d, new_refs[k], int(bounds[k][2]), int(bounds[k][3]), n_total, staged, n_workers=n_workers,
+                max_overlap_fraction=kwargs.get('max_overlap_fraction', 0.5),
+                min_kept_fraction=kwargs.get('min_kept_fraction', 0.5), extra=extras[k]))
+            zip_raw_data_zarr(staged).replace(archive)
+        if mask_dir.is_dir():
+            shutil.rmtree(mask_dir)
+        seg_masks.append(archive)
         save_reference_labels(d / 'masks_ref_shared', new_refs[k])
-        mask_dir = str(d / 'masks_shared.zarr')
-        seg_tracks.append(propagate_shared_masks(
-            d, new_refs[k], int(bounds[k][2]), int(bounds[k][3]), n_total, mask_dir, n_workers=n_workers,
-            max_overlap_fraction=kwargs.get('max_overlap_fraction', 0.5),
-            min_kept_fraction=kwargs.get('min_kept_fraction', 0.5), extra=extras[k]))
-        seg_masks.append(zip_raw_data_zarr(mask_dir))
         timer.finish()
         ra, rb = bounds[k][2:]
         df = seg_tracks[-1].iloc[ra:rb]
@@ -1369,14 +1575,15 @@ def run_reference_segmentation_in_segments(video_fname: ZarrVideoSource, start: 
         masks_out_fname = str(out_dir / 'masks_stitched.zarr')
     shape = zarr_reader_folder_or_zipstore(seg_masks[0]).shape
     global_dtype = np.uint16 if n_global <= np.iinfo(np.uint16).max else np.uint32
-    zarr.open(masks_out_fname, mode='w', shape=(n_total,) + tuple(shape[1:]), chunks=(1,) + tuple(shape[1:]),
-              dtype=global_dtype)
-    args = []
-    for k, (ca, cb) in enumerate(ranges):
-        lut = global_of[k].astype(global_dtype)
-        args += [(seg_masks[k], masks_out_fname, t, min(t + 25, cb), lut) for t in range(ca, cb, 25)]
-    with process_pool(n_workers) as ex:
-        list(ex.map(_relabel_chunk, args))
+    with _staged_stitched_masks(masks_out_fname) as staged:
+        zarr.open(staged, mode='w', shape=(n_total,) + tuple(shape[1:]), chunks=(1,) + tuple(shape[1:]),
+                  dtype=global_dtype)
+        args = []
+        for k, (ca, cb) in enumerate(ranges):
+            lut = global_of[k].astype(global_dtype)
+            args += [(seg_masks[k], staged, t, min(t + 25, cb), lut) for t in range(ca, cb, 25)]
+        with process_pool(n_workers) as ex:
+            list(ex.map(_relabel_chunk, args))
 
     # Keep the pipeline's usual names: neuron_001 remains neuron_001 when another identity reaches 1000.
     index = np.arange(n_total)

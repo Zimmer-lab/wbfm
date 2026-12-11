@@ -43,6 +43,16 @@ def test_bad_options_fail_at_preflight(inputs, key, value):
         ref.segment_video_using_reference(None, seg, project)
 
 
+@pytest.mark.parametrize('patch, xy_shape', [(1, (12, 12)), (8, (1, 1))])
+def test_preflight_rejects_single_sample_matching_patch(inputs, patch, xy_shape):
+    seg, project = inputs
+    project.is_single_channel = True
+    zarr.save(str(project.project_dir / 'red.zarr'), np.ones((5, 1, *xy_shape), np.uint16))
+    seg.config['reference_segmentation_params']['flow_mask_patch'] = patch
+    with pytest.raises(ValueError, match='flow_mask_patch'):
+        ref.preflight_reference_segmentation(seg, project)
+
+
 def test_unknown_key_suggests_actual_spelling_and_lists_known_keys(inputs):
     seg, project = inputs
     seg.config['reference_segmentation_params'] = {'segmnt_overlap': 20}
@@ -599,3 +609,13 @@ def test_unsearchable_paper_cache_refuses_raw_publication(tmp_path):
         assert green.read_bytes() == before
     finally:
         cache.chmod(0o700)
+
+
+def test_empty_barlow_ensemble_rejected_only_when_enabled(inputs):
+    seg, project = inputs
+    params = seg.config['reference_segmentation_params']
+    params.update(segment_link_reid=['superglue'], segment_link_reid_barlow_networks=[])
+    ref.preflight_reference_segmentation(seg, project)
+    params['segment_link_reid'].append('barlow')
+    with pytest.raises(ValueError, match='segment_link_reid_barlow_networks'):
+        ref.preflight_reference_segmentation(seg, project)
