@@ -354,9 +354,12 @@ def nwb_using_project_data(project_data: ProjectData, include_image_data=True, o
         all_videos = {'red': lambda: project_data.red_data, 'green': lambda: project_data.green_data}
         calcium_video_dict = {k: all_videos[k]() for k in video_channels}
         segmentation_video = project_data.segmentation
+        # NeuronSegmentationID holds raw (pre-tracking) mask IDs, so the raw segmentation is written as well
+        raw_segmentation_video = getattr(project_data, 'raw_segmentation', None)
     else:
         calcium_video_dict = {k: None for k in video_channels}
         segmentation_video = None
+        raw_segmentation_video = None
 
     # Unpack behavior video and time seriesdata
     video_class = project_data.worm_posture_class
@@ -393,7 +396,8 @@ def nwb_using_project_data(project_data: ProjectData, include_image_data=True, o
                                                       behavior_video, behavior_time_series_dict, df_tracking,
                                                       output_fname, include_image_data,
                                                       behavior_high_res_time_series_dict=behavior_high_res_time_series_dict,
-                                                      project_neuron_names=project_neuron_names)
+                                                      project_neuron_names=project_neuron_names,
+                                                      raw_segmentation_video=raw_segmentation_video)
     # Update in the project config. The export itself is already saved at this
     # point, so a failure here (e.g. read-only filesystem) is only a warning.
     if cfg_nwb is not None:
@@ -534,7 +538,12 @@ def nwb_from_matlab_tracker(matlab_fname, output_folder=None):
 def nwb_with_traces_from_components(calcium_video_dict, segmentation_video, gce_quant_dict, session_start_time, subject_id, strain,
                                     physical_units_class, behavior_video, behavior_time_series_dict, df_tracking,
                                     output_fname, include_image_data, behavior_high_res_time_series_dict=None,
-                                    project_neuron_names=None):
+                                    project_neuron_names=None, raw_segmentation_video=None):
+    """
+    segmentation_video: tracked segmentation (TZXY), written as CalciumSeriesSegmentation
+    raw_segmentation_video: raw segmentation before tracking (TZXY), written as CalciumSeriesSegmentationUntracked.
+        The NeuronSegmentationID table holds labels of this one (df_tracking's raw_segmentation_id)
+    """
     # Initialize and populate the NWB file
     nwbfile = initialize_nwb_file(session_start_time, strain, subject_id)
 
@@ -564,6 +573,16 @@ def nwb_with_traces_from_components(calcium_video_dict, segmentation_video, gce_
         convert_calcium_videos_to_nwb(nwbfile, calcium_video_dict, device, CalcImagingVolume, rate)
         CalciumSegSeries = convert_segmentation_video_to_nwb(CalcImagingVolume, device, segmentation_video, physical_units_class=physical_units_class)
         nwbfile.processing['CalciumActivity'].add(CalciumSegSeries)
+        if raw_segmentation_video is not None:
+            RawSegSeries = convert_segmentation_video_to_nwb(
+                CalcImagingVolume, device, raw_segmentation_video, physical_units_class=physical_units_class,
+                name="CalciumSeriesSegmentationUntracked",
+                comments="Raw segmentation before tracking: labels are per-volume mask IDs, the IDs used in "
+                         "NeuronSegmentationID")
+            nwbfile.processing['CalciumActivity'].add(RawSegSeries)
+        elif df_tracking is not None:
+            logging.warning("No raw segmentation available: NeuronSegmentationID holds raw mask IDs, which do not "
+                            "index CalciumSeriesSegmentation (the tracked segmentation)")
 
     # Add the behavior video and time series, if they exist
     if behavior_video is not None and include_image_data:
@@ -973,10 +992,14 @@ def convert_traces_and_tracking_to_nwb(nwbfile, segmentation_video, gce_quant_di
     return nwbfile
 
 
-def convert_segmentation_video_to_nwb(CalcImagingVolume, device, segmentation_video, physical_units_class):
+def convert_segmentation_video_to_nwb(CalcImagingVolume, device, segmentation_video, physical_units_class,
+                                     name="CalciumSeriesSegmentation",
+                                     comments="Tracked segmentation: a neuron keeps the same label in every volume"):
     rate = physical_units_class.volumes_per_second
-    # Convert segmentation video from TZXY to TXYZ
-    segmentation_video = np.transpose(segmentation_video, [0, 2, 3, 1])
+    # Convert segmentation video from TZXY to TXYZ; on-disk (e.g. zarr) arrays are read one volume at a time
+    if not isinstance(segmentation_video, (np.ndarray, da.Array)):
+        segmentation_video = da.from_array(segmentation_video, chunks=(1,) + tuple(segmentation_video.shape[1:]))
+    segmentation_video = segmentation_video.transpose([0, 2, 3, 1])
     chunk_shape = list(segmentation_video.shape[1:])  # One time point
     chunk_shape.insert(0, 1)  # Add the time point
     # Build a generator (like the raw data) but for the segmentation data
@@ -989,9 +1012,9 @@ def convert_segmentation_video_to_nwb(CalcImagingVolume, device, segmentation_vi
     )
     wrapped_data = H5DataIO(data=data, compression="gzip", compression_opts=4)
     CalciumSegSeries = MultiChannelVolumeSeries(
-        name="CalciumSeriesSegmentation",
+        name=name,
         description="Series of indexed masks associated with calcium segmentation",
-        comments="Include here whether ROIs are tracked across frames or any other comments",
+        comments=comments,
         data=wrapped_data,  # data here should be series of indexed masks
         # Elements below can be kept the same as the CalciumImageSeries defined above
         device=device,
@@ -1915,7 +1938,9 @@ def df_to_nwb_tracking(df, timestamps=None, reference_frame="unknown", unit="pix
 
     if centroids_are_tracked:
         # Build DynamicTable of neurons with correct raw segmentation IDs for all time points
-        dt = DynamicTable(name="NeuronSegmentationID", description="Segmentation IDs per neuron", id=timestamps)
+        dt = DynamicTable(
+            name="NeuronSegmentationID", id=timestamps,
+            description="Raw segmentation ID (label in CalciumSeriesSegmentationUntracked) of each neuron per volume")
         for nid in tqdm(neuron_ids, desc="Adding neuron IDs to DynamicTable"):
             seg_ids = df.loc[:, (nid, 'raw_segmentation_id')].values
             dt.add_column(name=str(nid), description=f"Raw Seg ID for {nid}", data=seg_ids)

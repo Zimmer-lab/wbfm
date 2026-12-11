@@ -152,3 +152,69 @@ def test_legacy_centroid_timestamps_are_kept():
     position, _ = df_to_nwb_tracking(df)
     np.testing.assert_array_equal(position['n1'].timestamps, np.arange(4))
     assert list(load_per_neuron_position(position).index) == [0, 1, 2, 3]
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Zimmer export: label spaces of the two segmentations, grid spacing and rate
+# ---------------------------------------------------------------------------------------------------------------
+
+@pytest.fixture
+def zimmer_export(tmp_path, monkeypatch):
+    import wbfm.utils.nwb.utils_nwb_export as nwb_export
+    from wbfm.tests.unit_tests.test_single_channel_nwb import _FakeProjectData, NEURONS
+    from wbfm.utils.projects.physical_units import PhysicalUnitConversion
+    monkeypatch.setattr(nwb_export, 'check_all_needed_data_for_step', lambda *args, **kwargs: True)
+
+    project = _FakeProjectData(single_channel=False)
+    units = PhysicalUnitConversion()  # Zimmer defaults: 0.325 um xy, 1.5 um z
+    units.volumes_per_second = 3.47
+    project.physical_unit_conversion = units
+    # Raw masks use per-volume IDs (here 10 + 2 * neuron index), unlike the tracked labels 1..N
+    raw = np.zeros_like(project.segmentation, dtype=np.uint16)
+    for i in range(len(NEURONS)):
+        raw[project.segmentation == i + 1] = 10 + 2 * i
+    project.raw_segmentation = raw
+    for i, name in enumerate(NEURONS):
+        project.final_tracks[(name, 'raw_segmentation_id')] = float(10 + 2 * i)
+    _, fname = nwb_export.nwb_using_project_data(project, include_image_data=True, output_folder=str(tmp_path))
+    return project, fname
+
+
+def test_zimmer_export_writes_raw_segmentation_for_segmentation_ids(zimmer_export):
+    import h5py
+    from wbfm.tests.unit_tests.test_single_channel_nwb import NEURONS
+    from wbfm.utils.projects.finished_project_data import ProjectData
+    project, fname = zimmer_export
+    with h5py.File(fname, 'r') as f:
+        activity = f['processing/CalciumActivity']
+        assert {'CalciumSeriesSegmentation', 'CalciumSeriesSegmentationUntracked'} <= set(activity.keys())
+        assert activity['CalciumSeriesSegmentationUntracked/data'].attrs['unit'] == 'label ID'
+        raw = activity['CalciumSeriesSegmentationUntracked/data'][:]
+        for name in NEURONS:
+            ids = activity[f'NeuronSegmentationID/{name}'][:]
+            # Every stored raw ID exists in the raw segmentation, at each volume
+            assert all((raw[t] == ids[t]).any() for t in range(len(ids)))
+
+    loaded = ProjectData.load_final_project_data_from_nwb(fname)
+    try:
+        np.testing.assert_array_equal(np.asarray(loaded.raw_segmentation), project.raw_segmentation)
+        np.testing.assert_array_equal(np.asarray(loaded.segmentation), project.segmentation)
+        assert list(loaded.final_tracks.index) == list(range(project.segmentation.shape[0]))
+    finally:
+        loaded._nwb_io.close()
+
+
+def test_zimmer_export_grid_spacing_and_rate(zimmer_export):
+    from pynwb import NWBHDF5IO
+    _, fname = zimmer_export
+    with NWBHDF5IO(fname, 'r', load_namespaces=True) as io:
+        nwb = io.read()
+        series = nwb.acquisition['CalciumImageSeries']
+        np.testing.assert_allclose(series.imaging_volume.grid_spacing[:], [0.325, 0.325, 1.5])  # x, y, z
+        assert series.imaging_volume.grid_spacing_unit == 'um'
+        assert series.rate == pytest.approx(3.47)
+        activity = nwb.processing['CalciumActivity']
+        assert activity['CalciumSeriesSegmentation'].rate == pytest.approx(3.47)
+        centroid = next(iter(activity['NeuronCentroids'].spatial_series.values()))
+        assert centroid.rate == pytest.approx(3.47) and centroid.timestamps is None
+        assert nwb.session_start_time.year == 2022 and nwb.subject.subject_id == '2022-11-27_15-14_ZIM2165_worm1_GC7b'
