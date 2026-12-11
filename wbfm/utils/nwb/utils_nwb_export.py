@@ -743,25 +743,28 @@ def initialize_nwb_file(session_start_time, strain, subject_id):
     return nwbfile
 
 
+# Optics of the Zimmer-lab WBFM setup, per channel: (fluorophore, excitation nm, emission center nm, emission width nm)
+ZIMMER_CHANNEL_OPTICS = {
+    'red': ("mScarlet", 561., 617., 73.),
+    'green': ("GFP-GCaMP", 488., 525., 50.),
+}
+
+
 def laser_properties(channel_str='red'):
-    if channel_str == 'red':
-        # RED
-        emission_lambda = 617.
-        emission_delta = 73.
-        excitation_lambda = 561.
-        laser_tuple = ("mScarlet",)
-    elif channel_str == 'green':
-        # GREEN
-        emission_lambda = 525.
-        emission_delta = 50.
-        excitation_lambda = 488.
-        laser_tuple = ("GFP-GCaMP",)
-    else:
+    """
+    Zimmer-setup optics of one channel.
+
+    Returns (emission_lambda, emission_delta, excitation_lambda, laser_description, laser_tuple), where laser_tuple
+    is (fluorophore, description, 'excitation-emission-width' string), the form build_optical_channel_objects
+    takes; its description is laser_description plus the emission filter.
+    """
+    if channel_str not in ZIMMER_CHANNEL_OPTICS:
         raise ValueError(f"Unknown channel string: {channel_str}")
-    laser_description = (f'{laser_tuple[0]} channel, {excitation_lambda} nm excitation, '
+    fluorophore, excitation_lambda, emission_lambda, emission_delta = ZIMMER_CHANNEL_OPTICS[channel_str]
+    laser_description = (f'{fluorophore} channel, {excitation_lambda} nm excitation, '
                          f'{emission_lambda}/{emission_delta} nm emission')
-    laser_tuple = laser_tuple + (
-    f"Chroma ET {emission_lambda}/{emission_delta}", f"{excitation_lambda}-{emission_lambda}-{emission_delta}m")
+    laser_tuple = (fluorophore, f"{laser_description}; emission filter Chroma ET {emission_lambda}/{emission_delta}",
+                   f"{excitation_lambda}-{emission_lambda}-{emission_delta}m")
     return emission_lambda, emission_delta, excitation_lambda, laser_description, laser_tuple
 
 
@@ -819,18 +822,21 @@ def unrecorded_optics_channel_metadata(red_description, green_description):
     """
     channel_metadata for build_optical_channel_objects, for data whose fluorophores and optics are not recorded.
 
-    Channels are named 'red' and 'green'. The wavelengths are the nominal values of the WBFM export (561 / 488 nm
-    excitation), not measured for the data, as each description says.
+    Channels are named 'red' and 'green'. Their wavelengths are unknown: they are written as NaN (no wavelength
+    string), as each description says.
     """
-    note = "fluorophore, excitation and emission are not recorded in the source data; wavelengths are nominal"
-    return [("red", f"{red_description}; {note}", "561.0-617.0-73.0m"),
-            ("green", f"{green_description}; {note}", "488.0-525.0-50.0m")]
+    note = ("fluorophore, excitation and emission are not recorded in the source data; the wavelengths are unknown "
+            "and written as NaN")
+    return [("red", f"{red_description}; {note}", None),
+            ("green", f"{green_description}; {note}", None)]
 
 
 def build_optical_channel_objects(device, grid_spacing, video_keys: list, channel_metadata=None):
     """
     channel_metadata: optional list of (name, description, 'excitation-emission-bandwidth' string) per video key,
         for data not taken on the Zimmer setup. By default the Zimmer optics (laser_properties) are used.
+        A wavelength string of None means the optics are unknown: the wavelengths are written as NaN, and the
+        channel order lists '<name>: wavelengths unknown'.
     """
     if channel_metadata is not None:
         if len(channel_metadata) != len(video_keys):
@@ -847,9 +853,13 @@ def build_optical_channel_objects(device, grid_spacing, video_keys: list, channe
     CalcOptChannels = []
     CalcOptChanRefData = []
     for fluor, des, wave in CalcChannels:
-        excite = float(wave.split('-')[0])
-        emiss_mid = float(wave.split('-')[1])
-        emiss_range = float(wave.split('-')[2][:-1])
+        if wave is None:
+            excite, emiss_mid, emiss_range = np.nan, np.nan, np.nan
+            wave = f"{fluor}: wavelengths unknown"
+        else:
+            excite = float(wave.split('-')[0])
+            emiss_mid = float(wave.split('-')[1])
+            emiss_range = float(wave.split('-')[2][:-1])
         OptChan = OpticalChannelPlus(
             name=fluor,
             description=des,

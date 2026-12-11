@@ -310,6 +310,11 @@ def test_zimmer_export_grid_spacing_and_rate(zimmer_export):
         centroid = next(iter(activity['NeuronCentroids'].spatial_series.values()))
         assert centroid.rate == pytest.approx(3.47) and centroid.timestamps is None
         assert nwb.session_start_time.year == 2022 and nwb.subject.subject_id == '2022-11-27_15-14_ZIM2165_worm1_GC7b'
+        # The Zimmer optics, with the laser description written into each channel
+        channels = {c.name: c for c in series.imaging_volume.optical_channel_plus}
+        assert channels['mScarlet'].excitation_lambda == pytest.approx(561.0)
+        assert channels['mScarlet'].description.startswith('mScarlet channel, 561.0 nm excitation, 617.0/73.0 nm')
+        assert channels['GFP-GCaMP'].description.startswith('GFP-GCaMP channel, 488.0 nm excitation')
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -350,6 +355,18 @@ def flavell_nwb(tmp_path):
     return fname
 
 
+def _assert_unknown_optics(imaging_volume):
+    """Channels without recorded optics: NaN wavelengths, and the description says so."""
+    channels = list(imaging_volume.optical_channel_plus)
+    assert {c.name for c in channels} == {'red', 'green'}
+    for c in channels:
+        assert np.isnan(c.excitation_lambda) and np.isnan(c.emission_lambda)
+        assert np.isnan(c.excitation_range[:]).all() and np.isnan(c.emission_range[:]).all()
+        assert 'wavelengths are unknown' in c.description
+    assert list(imaging_volume.order_optical_channels.channels[:]) == ['red: wavelengths unknown',
+                                                                       'green: wavelengths unknown']
+
+
 def test_flavell_grid_spacing_and_rate(flavell_nwb):
     from pynwb import NWBHDF5IO
     with NWBHDF5IO(flavell_nwb, 'r', load_namespaces=True) as io:
@@ -363,8 +380,7 @@ def test_flavell_grid_spacing_and_rate(flavell_nwb):
         assert centroid.rate == pytest.approx(1.7) and centroid.timestamps is None
         # Lab-neutral device and channel names
         assert 'Zeiss' not in (series.device.description or '')
-        names = {c.name for c in series.imaging_volume.optical_channel_plus}
-        assert names == {'red', 'green'}
+        _assert_unknown_optics(series.imaging_volume)
 
 
 def test_flavell_identity_from_recording_name(flavell_nwb):
@@ -501,7 +517,7 @@ def test_harvard_grid_spacing_rate_and_metadata(harvard_h5, tmp_path, monkeypatc
         assert activity['CalciumSeriesSegmentation'].rate == pytest.approx(10.0)
         centroid = activity['NeuronCentroids']['neuron_001']
         assert centroid.unit == 'voxels' and centroid.rate == pytest.approx(10.0) and centroid.timestamps is None
-        assert {c.name for c in series.imaging_volume.optical_channel_plus} == {'red', 'green'}
+        _assert_unknown_optics(series.imaging_volume)
 
 
 # ---------------------------------------------------------------------------------------------------------------
