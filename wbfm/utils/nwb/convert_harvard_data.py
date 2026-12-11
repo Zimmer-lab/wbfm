@@ -18,12 +18,19 @@ import logging
 from scipy import ndimage as ndi
 from tqdm.auto import tqdm
 import time
+from datetime import datetime, timedelta, timezone
 from dask.distributed import Client, get_client
 from wbfm.utils.nwb.nwb_names import SEGMENTATION_UNIT
 
 
 # Volume rate of the Samuel-lab recordings (Susoy et al. 2021, Cell)
 HARVARD_VOLUMES_PER_SECOND = 10.0
+# Susoy et al. 2021 (Cell 184:5122), STAR Methods: "system pixel size of 0.45 um"; "10 brain volumes per second, each
+# volume consisting of 20 optical sections approximately 1.75 um apart"
+HARVARD_GRID_SPACING_XYZ_UM = (0.45, 0.45, 1.75)
+# The source files do not record when each recording was acquired; the publication date of Susoy et al. 2021
+# (published September 16, 2021) stands in for it, and the session description says so
+SUSOY_2021_PUBLICATION_DATE = datetime(2021, 9, 16, tzinfo=timezone(timedelta(hours=-4)))  # Boston, EDT
 
 
 def iter_frames(h5_file, n_timepoints, frame_shape):
@@ -50,13 +57,16 @@ def convert_harvard_to_nwb(input_path,
     """
     Convert a Samuel-lab (Harvard University) recording, as in Susoy et al. 2021 (Cell), to NWB.
 
-    session_start_time: the acquisition date and time (datetime with a time zone). Required: the source file does not
-        record it, and the conversion time would be a made-up value.
+    session_start_time: the acquisition date and time (datetime with a time zone). The source file does not record it;
+        by default the publication date of Susoy et al. 2021 is used, and the session description says so.
     identifier: by default 'samuel_lab_<experiment name>', the experiment name being the input file name without its
         extension (e.g. 'samuel_lab_185-005'), so each file has its own.
     """
+    start_time_note = ""
     if session_start_time is None:
-        raise ValueError("session_start_time is required: the source file does not record when it was acquired")
+        session_start_time = SUSOY_2021_PUBLICATION_DATE
+        start_time_note = ("; session_start_time is the publication date of Susoy et al. 2021 (2021-09-16), not the "
+                           "acquisition time, which the source file does not record")
     if session_start_time.tzinfo is None or session_start_time.utcoffset() is None:
         raise ValueError(f"session_start_time needs a time zone, got {session_start_time}")
 
@@ -70,6 +80,7 @@ def convert_harvard_to_nwb(input_path,
         identifier = f"samuel_lab_{experiment_name}"
     if session_description is None:
         session_description = f"Samuel lab recording {experiment_name} (Susoy et al. 2021, Cell), converted to NWB"
+    session_description += start_time_note
     if output_path is None:
         output_path = Path(input_path).with_suffix('.nwb')
 
@@ -157,11 +168,7 @@ def convert_harvard_to_nwb(input_path,
         series_shape = (num_frames, ) + frame_shape
         
         # Build metadata objects
-        # TODO: needs a citation. No source for 0.45 x 0.45 x 1.75 um was found in the repo, its history or the data:
-        # it was (0.3, 0.3, 1.75) "Harvard doesn't actually say what their xy resolution is" (7407bc4d), then
-        # changed to 0.45 without a stated source (856f0cf8). The source h5 only has pixel_scale = [1, 1, 4]
-        # (z / xy = 4; 1.75 / 0.45 = 3.9). The older thresholded_segmentation exports used 0.3 xy.
-        grid_spacing = (0.45, 0.45, 1.75)  # x, y, z in um; unverified, see TODO above
+        grid_spacing = HARVARD_GRID_SPACING_XYZ_UM  # x, y, z in um (Susoy et al. 2021, STAR Methods)
         device = nwbfile.create_device(
             name=device_name,
             description="Microscope of the Samuel lab (Harvard University) used for these recordings, see Susoy et "
@@ -254,13 +261,15 @@ if __name__ == "__main__":
     parser.add_argument('--imaging_rate', type=float, default=HARVARD_VOLUMES_PER_SECOND, help='Imaging rate (Hz)')
     parser.add_argument('--eager_segmentation_mode', action='store_true', help='Instead of lazy segmentation, compute segmentation eagerly in memory (may be much faster)')
     parser.add_argument('--use_processes', action='store_true', help='Instead of threads for dask, use processes (may be much faster for watershed step)')
-    parser.add_argument('--session_start_time', type=str, required=True,
-                        help='Acquisition date and time, ISO 8601 (e.g. 2019-05-14T13:20:00-04:00); not in the source file')
+    parser.add_argument('--session_start_time', type=str, default=None,
+                        help='Acquisition date and time, ISO 8601 with a time zone (e.g. 2019-05-14T13:20:00-04:00). '
+                             'Not in the source file; default: the publication date of Susoy et al. 2021')
     parser.add_argument('--debug', action='store_true', help='If set, only convert the first 10 time points')
 
     args = parser.parse_args()
     # Parse before starting the cluster: a time without a time zone is rejected
-    session_start_time = parse_session_start_time(args.session_start_time)
+    session_start_time = (parse_session_start_time(args.session_start_time) if args.session_start_time
+                          else None)
     # Start Dask dashboard for visualization
     client = Client(processes=args.use_processes, n_workers= 4)# if args.eager_segmentation_mode else 16)
     print(f"Dask dashboard available at: {client.dashboard_link}")

@@ -517,9 +517,14 @@ def _convert_harvard(harvard_h5, tmp_path, monkeypatch, **kwargs):
     return fname
 
 
-def test_harvard_requires_session_start_time(harvard_h5, tmp_path, monkeypatch):
-    with pytest.raises(ValueError, match='session_start_time'):
-        _convert_harvard(harvard_h5, tmp_path, monkeypatch)
+def test_harvard_session_start_time(harvard_h5, tmp_path, monkeypatch):
+    # Default: the publication date of Susoy et al. 2021, stated in the session description (never the conversion time)
+    from pynwb import NWBHDF5IO
+    with NWBHDF5IO(_convert_harvard(harvard_h5, tmp_path, monkeypatch), 'r', load_namespaces=True) as io:
+        nwb = io.read()
+        start = nwb.session_start_time
+        assert (start.year, start.month, start.day) == (2021, 9, 16)
+        assert 'publication date' in nwb.session_description
     from datetime import datetime
     with pytest.raises(ValueError, match='time zone'):
         _convert_harvard(harvard_h5, tmp_path, monkeypatch, session_start_time=datetime(2019, 5, 14, 13, 20))
