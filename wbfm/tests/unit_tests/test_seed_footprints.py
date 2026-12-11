@@ -178,8 +178,11 @@ def test_track_seeds_follows_anchors_and_keeps_undetected_seeds(tmp_path, monkey
     monkeypatch.setattr(segs, 'RunFlow', lambda path: path)
     monkeypatch.setattr(segs, 'carry_hop', lambda a, b, coords, vols: np.tile(shift, (len(coords), 1)))
     out = tmp_path / 'out'
+    seen = []
     footprints, qc = sf.track_seeds(tmp_path, lambda k: dict(red=images[k] / 2, green=images[k] / 2), out_dir=out,
-                                    options=FAST, device='cpu')
+                                    options=FAST, device='cpu',
+                                    after_run=lambda k, fp, means: seen.append((k, fp['n_seed'], sorted(means))))
+    assert seen == [(0, 4, ['green', 'red']), (1, 4, ['green', 'red'])]
     assert list(footprints) == [0, 1]
     f0, f1 = footprints[0], footprints[1]
     assert f0['gids'].tolist() == [1, 2, 3, 4] and f0['n_seed'] == 4

@@ -399,12 +399,15 @@ def _reacquire(start, anchored, seed_offsets, centroids, own_index, run_identiti
 def track_seeds(refseg_dir: Union[str, Path], mean_images: Callable[[int], Dict[str, np.ndarray]],
                 out_dir: Optional[Union[str, Path]] = None, runs: Optional[Sequence[int]] = None,
                 options: SeedTrackingOptions = SeedTrackingOptions(), device: str = 'auto',
-                logger: Optional[logging.Logger] = None):
+                logger: Optional[logging.Logger] = None,
+                after_run: Optional[Callable[[int, dict, Dict[str, np.ndarray]], None]] = None):
     """
     Fit the seeds' footprints in every run (module docstring). refseg_dir: the reference segmentation folder
     (segments.npz, segment_XX/). mean_images(k): channel -> mean image of run k (run_mean_images); the fit uses the
     sum of the channels given. out_dir: if given, each run's footprints are saved as footprints_kXX.npz (S float16,
-    box, n_seed, gids, nuis_labels, c, r, th, shape) and the seeds' centres as seed_tracks.npz.
+    box, n_seed, gids, nuis_labels, c, r, th, shape) and the seeds' centres as seed_tracks.npz. after_run(k,
+    footprints, means): called after each run's fit, with that run's mean images (e.g. to solve its traces while the
+    means are in memory; they are not kept).
     Returns (footprints per run {k: dict}, QC rows (list of dicts, one per run)).
     """
     from wbfm.utils.segmentation.util.utils_reference_segmentation_segments import RunFlow
@@ -505,5 +508,7 @@ def track_seeds(refseg_dir: Union[str, Path], mean_images: Callable[[int], Dict[
             np.savez_compressed(out_dir / f'footprints_k{k:02d}.npz', **footprints[k])
             np.savez_compressed(out_dir / 'seed_tracks.npz', gids=seeds, runs=np.array(sorted(tracks)),
                                 **{f'{key}_{kk:02d}': v for kk, t in tracks.items() for key, v in t.items()})
+        if after_run is not None:
+            after_run(k, footprints[k], means)
         prev = fit
     return footprints, qc
