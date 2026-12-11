@@ -94,10 +94,12 @@ def test_spawned_first_passes_and_final_traces_match_serial(tmp_path, monkeypatc
         np.random.seed(123)
         traces.full_step_4_make_traces_from_config(cfg)
         if summed:
+            # Step 4 subtracts each video's camera offset (reference_traces offset auto); add it back
+            offsets = cfg.get_traces_config().config['traces']['subtracted_offsets']
             for color in ('red', 'green'):
                 video = zarr_reader_folder_or_zipstore(sp.project_dir / 'dat' / f'{color}.zarr')[:]
                 raw = pd.read_hdf(sp.project_dir / '4-traces' / f'{color}_traces.h5')
-                mean = raw.xs('intensity_image', axis=1, level=1) / raw.xs('area', axis=1, level=1)
+                mean = raw.xs('intensity_image', axis=1, level=1) / raw.xs('area', axis=1, level=1) + offsets[color]
                 assert video.min() <= np.nanmin(mean) <= np.nanmax(mean) <= video.max()
             refdir = sp.project_dir / '1-segmentation/reference_segmentation'
             for folder in refdir.glob('segment_*'):

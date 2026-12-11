@@ -2562,9 +2562,10 @@ def ax_plot_func_for_grid_plot(t, y, ax, name, project_data, state, min_lines=4,
 
 def assign_id_based_on_closest_onset_in_split_lists(class1_onsets, class0_onsets, rev_onsets) -> dict:
     """
-    Assigns each reversal a class based on which list contains an event closes to that reversal
+    Assigns each reversal a class based on which list contains the closest onset before that reversal: 1 if it is in
+    class1_onsets, 0 if it is in class0_onsets (e.g. short and long forward runs, for pirouette reversals)
 
-    Note if a reversal has no previous forward, it will be removed!
+    Note if a reversal has no previous onset in either list, it will be removed!
 
     Parameters
     ----------
@@ -2574,34 +2575,20 @@ def assign_id_based_on_closest_onset_in_split_lists(class1_onsets, class0_onsets
 
     Returns
     -------
+    dict: reversal onset -> 0 or 1
 
     """
-    raise ValueError("Not working! See test")
+    class1_onsets, class0_onsets = np.asarray(class1_onsets), np.asarray(class0_onsets)
     dict_of_rev_with_id = {}
     for rev in rev_onsets:
-        # For both forward lists, get the previous indices
-        these_class0 = class0_onsets.copy() - rev
-        these_class0 = these_class0[these_class0 < 0]
-
-        these_class1 = class1_onsets.copy() - rev
-        these_class1 = these_class1[these_class1 < 0]
-
-        # Then the smaller absolute one (closer in time) one gives the class
-        only_prev_short = len(these_class0) == 0 and len(these_class1) > 0
-        only_prev_long = len(these_class1) == 0 and len(these_class0) > 0
-        # Do not immediately calculate, because the list may be empty
-        short_is_closer = lambda: np.min(np.abs(these_class0)) < np.min(np.abs(these_class1))
-        if only_prev_short:
-            dict_of_rev_with_id[rev] = 0
-        elif only_prev_long:
-            dict_of_rev_with_id[rev] = 1
-        elif short_is_closer():
-            # Need to check the above two conditions before trying to evaluate this
-            dict_of_rev_with_id[rev] = 0
-        else:
-            dict_of_rev_with_id[rev] = 1
-
-        # Optimization: Finally, remove the used one from the fwd onset list
+        # Time since the last onset of each class before the reversal (inf if there is none)
+        since1 = rev - class1_onsets[class1_onsets < rev]
+        since0 = rev - class0_onsets[class0_onsets < rev]
+        if len(since1) == 0 and len(since0) == 0:
+            continue
+        closest1 = since1.min() if len(since1) else np.inf
+        closest0 = since0.min() if len(since0) else np.inf
+        dict_of_rev_with_id[rev] = int(closest1 < closest0)
 
     return dict_of_rev_with_id
 
