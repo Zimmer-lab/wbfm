@@ -1,10 +1,11 @@
 import os
+import re
 import nrrd
 import numpy as np
 from pynwb import NWBFile, NWBHDF5IO
-from pynwb.ophys import OpticalChannel
 from ndx_multichannel_volume import MultiChannelVolumeSeries
 from datetime import datetime
+from dateutil import tz
 from hdmf.backends.hdf5.h5_utils import H5DataIO
 import glob
 import argparse
@@ -18,6 +19,8 @@ import pandas as pd
 
 # Volume rate of the Flavell recordings (Atanas et al. 2023, Cell)
 FLAVELL_VOLUMES_PER_SECOND = 1.7
+# The Flavell lab is at MIT (Cambridge, MA); used to place the recording date (no time of day is recorded)
+FLAVELL_TIME_ZONE = 'America/New_York'
 
 
 def iter_volumes(base_dir, n_start, n_timepoints, channel=None, segmentation=False):
@@ -212,7 +215,7 @@ def dask_stack_volumes(volume_iter, frame_shape):
     return da.stack(volume_iter, axis=0)
 
 
-def create_nwb_file_only_images(session_description, identifier, session_start_time, device_name, imaging_rate):
+def create_nwb_file_only_images(session_description, identifier, session_start_time, device_name):
     nwbfile = NWBFile(
         session_description=session_description,
         identifier=identifier,
@@ -224,19 +227,40 @@ def create_nwb_file_only_images(session_description, identifier, session_start_t
         name=device_name,
         description="Microscope of the Flavell lab (MIT) used for these recordings, see Atanas et al. 2023 (Cell); "
                     "model and optics are not recorded in the source data")
-    opt_ch_green = OpticalChannel('GFP', 'green channel', 488.0)
-    opt_ch_red = OpticalChannel('RFP', 'red channel', 561.0)
-    imaging_plane = nwbfile.create_imaging_plane(
-        name='ImagingPlane',
-        optical_channel=[opt_ch_green, opt_ch_red],
-        description='Dummy imaging plane',
-        device=device,
-        excitation_lambda=488.0,
-        imaging_rate=imaging_rate,
-        indicator='GFP/RFP',
-        location='unknown'
-    )
-    return nwbfile, imaging_plane, device
+    return nwbfile, device
+
+
+def flavell_recording_name(base_dir):
+    """
+    Name of the recording, e.g. '2022-03-31-01', from the tracking file '<name>_inv_map.json'.
+
+    The NRRD volumes are named '<name>_tXXXX_chN.nrrd'; if they carry a different name, raises.
+    """
+    tracking_file = os.path.basename(get_flavell_tracking_file(base_dir))
+    name = tracking_file[:-len('_inv_map.json')] if tracking_file.endswith('_inv_map.json') else ''
+    if not name:
+        raise ValueError(f"Cannot read the recording name from the tracking file {tracking_file}; "
+                         f"expected '<name>_inv_map.json'")
+    nrrd_names = {re.sub(r'_t\d{4}_ch\d+\.nrrd$', '', os.path.basename(f))
+                  for f in glob.glob(f'{base_dir}/NRRD_cropped/*_ch[12].nrrd')}
+    if nrrd_names and nrrd_names != {name}:
+        raise ValueError(f"Recording name {name!r} (from {tracking_file}) differs from the NRRD file names {nrrd_names}")
+    return name
+
+
+def flavell_session_start_time(recording_name):
+    """
+    Date of a Flavell recording named 'YYYY-MM-DD-NN' (NN: recording number of that day), or None.
+
+    The time of day is not recorded, so this is midnight in the lab's local time zone (Cambridge, MA).
+    """
+    match = re.fullmatch(r'(\d{4})-(\d{2})-(\d{2})-\d{2}', recording_name or '')
+    if match is None:
+        return None
+    try:
+        return datetime(*(int(g) for g in match.groups()), tzinfo=tz.gettz(FLAVELL_TIME_ZONE))
+    except ValueError:
+        return None
 
 
 def flavell_channel_metadata():
@@ -248,16 +272,35 @@ def flavell_channel_metadata():
 def convert_flavell_to_nwb(
     base_dir,
     output_path,
-    session_description='Dummy Flavell data conversion',
-    identifier='flavell_dummy',
+    session_description=None,
+    identifier=None,
+    session_start_time=None,
     device_name='Microscope',
     imaging_rate=FLAVELL_VOLUMES_PER_SECOND,
     DEBUG=False
 ):
-    session_start_time = datetime.now()
-    nwbfile, imaging_plane, device = create_nwb_file_only_images(
-        session_description, identifier, session_start_time, device_name, imaging_rate
-    )
+    """
+    identifier: by default the recording name (see flavell_recording_name), e.g. '2022-03-31-01'.
+    session_start_time: by default the date in the recording name 'YYYY-MM-DD-NN', at midnight lab time, because the
+        time of day is not recorded (the session description says so). Required if the name has no date.
+    """
+    recording_name = flavell_recording_name(base_dir)
+    if identifier is None:
+        identifier = recording_name
+    time_note = ""
+    if session_start_time is None:
+        session_start_time = flavell_session_start_time(recording_name)
+        if session_start_time is None:
+            raise ValueError(f"Recording name {recording_name!r} has no date 'YYYY-MM-DD-NN'; "
+                             f"pass session_start_time (--session_start_time)")
+        time_note = (f" session_start_time is the recording date from its name ({recording_name}); the time of day "
+                     f"is unknown and set to 00:00 {FLAVELL_TIME_ZONE}.")
+    if session_start_time.tzinfo is None:
+        raise ValueError(f"session_start_time needs a time zone, got {session_start_time}")
+    if session_description is None:
+        session_description = f"Flavell lab recording {recording_name} (Atanas et al. 2023, Cell), converted to NWB."
+    session_description += time_note
+    nwbfile, device = create_nwb_file_only_images(session_description, identifier, session_start_time, device_name)
 
     # Count valid frames for each channel
     if DEBUG:
@@ -389,8 +432,14 @@ if __name__ == "__main__":
     parser.add_argument('--base_dir', type=str, required=True, help='Base directory containing input data, including: NRRD_cropped and img_roi_watershed folders and' \
         '.json files with tracking data')
     parser.add_argument('--output_path', type=str, required=False, help='Output NWB file path')
-    parser.add_argument('--session_description', type=str, default='Flavell Lab Data', help='Session description')
-    parser.add_argument('--identifier', type=str, default='flavell_001', help='NWB file identifier')
+    parser.add_argument('--session_description', type=str, default=None,
+                        help='Session description; default names the recording and the paper')
+    parser.add_argument('--identifier', type=str, default=None,
+                        help='NWB file identifier; default is the recording name, e.g. 2022-03-31-01')
+    parser.add_argument('--session_start_time', type=str, default=None,
+                        help='ISO 8601 date and time with a time zone, e.g. 2022-03-31T14:05:00-04:00. Default: the '
+                             'date in the recording name (YYYY-MM-DD-NN), time of day unknown; required if the '
+                             'name has no date')
     parser.add_argument('--device_name', type=str, default='FlavellMicroscope', help='Device name')
     parser.add_argument('--imaging_rate', type=float, default=FLAVELL_VOLUMES_PER_SECOND,
                         help='Volume rate (Hz); default 1.7 (Atanas et al. 2023)')
@@ -410,6 +459,7 @@ if __name__ == "__main__":
         output_path=args.output_path,
         session_description=args.session_description,
         identifier=args.identifier,
+        session_start_time=None if args.session_start_time is None else datetime.fromisoformat(args.session_start_time),
         device_name=args.device_name,
         imaging_rate=args.imaging_rate,
         DEBUG=args.debug

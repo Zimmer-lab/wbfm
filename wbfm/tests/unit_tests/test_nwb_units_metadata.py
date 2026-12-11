@@ -271,7 +271,7 @@ def test_zimmer_export_grid_spacing_and_rate(zimmer_export):
 FLAVELL_SHAPE = (6, 5, 4)  # x, y, z as stored in the NRRD files
 
 
-def _write_flavell_dir(base_dir, spacing=0.54, missing_green=(2,)):
+def _write_flavell_dir(base_dir, spacing=0.54, missing_green=(2,), name='2022-03-31-01'):
     import json
     import nrrd
     rng = np.random.default_rng(0)
@@ -283,13 +283,13 @@ def _write_flavell_dir(base_dir, spacing=0.54, missing_green=(2,)):
             if ch == 1 and t in missing_green:
                 continue
             data = rng.integers(1, 500, FLAVELL_SHAPE).astype(np.uint16)
-            nrrd.write(str(base_dir / 'NRRD_cropped' / f'2022-03-31-01_t{t:04d}_ch{ch}.nrrd'), data, header)
+            nrrd.write(str(base_dir / 'NRRD_cropped' / f'{name}_t{t:04d}_ch{ch}.nrrd'), data, header)
         seg = np.zeros(FLAVELL_SHAPE, dtype=np.uint16)
         seg[1:3, 1:3, 1:3] = 7
         seg[4:6, 3:5, 2:4] = 9
         nrrd.write(str(base_dir / 'img_roi_watershed' / f'{t}.nrrd'), seg, header)
     tracking = {'101': {str(t): [7] for t in (1, 2, 3)}, '102': {str(t): [9] for t in (1, 2, 3)}}
-    (base_dir / '2022-03-31-01_inv_map.json').write_text(json.dumps(tracking))
+    (base_dir / f'{name}_inv_map.json').write_text(json.dumps(tracking))
 
 
 @pytest.fixture
@@ -317,6 +317,57 @@ def test_flavell_grid_spacing_and_rate(flavell_nwb):
         assert 'Zeiss' not in (series.device.description or '')
         names = {c.name for c in series.imaging_volume.optical_channel_plus}
         assert names == {'red', 'green'}
+
+
+def test_flavell_identity_from_recording_name(flavell_nwb):
+    from pynwb import NWBHDF5IO
+    with NWBHDF5IO(flavell_nwb, 'r', load_namespaces=True) as io:
+        nwb = io.read()
+        assert nwb.identifier == '2022-03-31-01'
+        start = nwb.session_start_time
+        assert (start.year, start.month, start.day, start.hour, start.minute) == (2022, 3, 31, 0, 0)
+        assert start.utcoffset() is not None
+        assert '2022-03-31-01' in nwb.session_description
+        assert 'time of day is unknown' in nwb.session_description
+        # No invented placeholder imaging plane: the only one is the volume built from the NRRD headers
+        assert set(nwb.imaging_planes) == {'CalciumImVol'}
+
+
+def test_flavell_requires_start_time_without_dated_name(tmp_path):
+    from datetime import datetime, timezone
+    from pynwb import NWBHDF5IO
+    from wbfm.utils.nwb.convert_flavell_data import convert_flavell_to_nwb
+    base_dir = tmp_path / 'flavell'
+    _write_flavell_dir(base_dir, name='worm_a')
+    fname = str(tmp_path / 'flavell.nwb')
+    with pytest.raises(ValueError, match='session_start_time'):
+        convert_flavell_to_nwb(str(base_dir), fname)
+    with pytest.raises(ValueError, match='time zone'):
+        convert_flavell_to_nwb(str(base_dir), fname, session_start_time=datetime(2022, 3, 31, 14))
+    start = datetime(2022, 3, 31, 14, 5, tzinfo=timezone.utc)
+    convert_flavell_to_nwb(str(base_dir), fname, session_start_time=start)
+    with NWBHDF5IO(fname, 'r', load_namespaces=True) as io:
+        nwb = io.read()
+        assert nwb.identifier == 'worm_a' and nwb.session_start_time == start
+        assert 'unknown' not in nwb.session_description
+
+
+@pytest.mark.parametrize('name,expected', [('2022-03-16-03', (2022, 3, 16)), ('2022-13-16-03', None),
+                                           ('2022-03-16', None), ('worm_a', None)])
+def test_flavell_session_start_time(name, expected):
+    from wbfm.utils.nwb.convert_flavell_data import flavell_session_start_time
+    start = flavell_session_start_time(name)
+    assert (start if start is None else (start.year, start.month, start.day)) == expected
+
+
+def test_flavell_recording_name_must_match_nrrd_names(tmp_path):
+    from wbfm.utils.nwb.convert_flavell_data import flavell_recording_name
+    base_dir = tmp_path / 'flavell'
+    _write_flavell_dir(base_dir)
+    assert flavell_recording_name(str(base_dir)) == '2022-03-31-01'
+    (base_dir / '2022-03-31-01_inv_map.json').rename(base_dir / '2022-03-30-02_inv_map.json')
+    with pytest.raises(ValueError, match='differs from the NRRD file names'):
+        flavell_recording_name(str(base_dir))
 
 
 def test_flavell_missing_volumes_keep_dtype_and_are_recorded(flavell_nwb):
