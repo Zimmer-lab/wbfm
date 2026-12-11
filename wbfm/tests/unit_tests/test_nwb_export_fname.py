@@ -11,6 +11,8 @@ from wbfm.utils.nwb.utils_nwb_export import get_nwb_export_fname, get_nwb_export
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', '..', 'scripts',
                                 'hardcoded_protocols', 'trace_exporting'))
 from export_paper_data_as_nwb import filter_existing_tasks, read_taskfile_entry, write_taskfile
+import export_paper_data_as_nwb
+import submit_export_array
 
 
 def _dummy_project(shortened_name):
@@ -123,3 +125,23 @@ def test_export_fname_matches_skip_check_for_date_suffix_names(tmp_path):
     Path(export_fname).touch()
     suffixed = get_sequential_filename(export_fname, verbose=0)
     assert os.path.basename(suffixed) == 'ZIM2319_GFP_worm5-2022-12-10_no_image_data-1.nwb'
+
+def test_export_one_task_passes_experimenter(tmp_path, monkeypatch):
+    calls = {}
+    monkeypatch.setattr(export_paper_data_as_nwb.ProjectData, 'load_final_project_data',
+                        staticmethod(lambda *a, **k: 'project'))
+    monkeypatch.setattr(export_paper_data_as_nwb, 'nwb_using_project_data',
+                        lambda project, **kwargs: calls.update(kwargs))
+    task = ('gfp', 'worm0-2022-12-10', '/fake/0.yaml', str(tmp_path), False, True, False, ['Rey, Ulises'])
+    assert export_paper_data_as_nwb.export_one_task(task)[1] == 'exported'
+    assert calls['experimenter'] == ['Rey, Ulises']
+
+
+def test_array_sbatch_forwards_quoted_experimenter():
+    import shlex
+    text = submit_export_array.build_sbatch(2, 'job', 1, '1G', '1:00:00', 1,
+                                            ['--experimenter', 'Rey, Ulises'], '/fake/tasks.txt')
+    cmd = text.strip().splitlines()[-1]
+    args = shlex.split(cmd)
+    assert args[args.index('--experimenter') + 1] == 'Rey, Ulises'
+    assert args[-2:] == ['--only_index', '$SLURM_ARRAY_TASK_ID']
