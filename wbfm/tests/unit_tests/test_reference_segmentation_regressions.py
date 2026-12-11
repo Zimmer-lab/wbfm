@@ -283,25 +283,95 @@ def test_unsupported_axial_window_does_not_blur_reference(tmp_path, monkeypatch)
                                      n_workers=1, min_tile_quality=0., **gate)
 
 
-@pytest.mark.parametrize('nz', [1, 2])
-def test_shallow_fields_keep_observable_xy_motion(tmp_path, monkeypatch, nz):
+@pytest.mark.parametrize('nz, model_params, exclude_axial_edge', [
+    (1, {}, False), (2, {}, False), (3, {}, False), (4, {}, False), (5, {}, True),
+    (6, {'grid': (2, 2, 2)}, False),       # four padded score planes on a subsampled z grid
+    (2, {'unet_n_depth': 3}, False),       # eight padded scores, but only the first two are real
+    (3, {'unet_n_depth': 3}, True),        # same padding, now the normal margin leaves plane 2
+])
+def test_shallow_fields_keep_observable_xy_motion(tmp_path, monkeypatch, nz, model_params, exclude_axial_edge):
+    import zarr
+    from stardist.models import Config3D, StarDist3D
+    from wbfm.utils.segmentation.util import utils_pipeline
+    from wbfm.utils.segmentation.util.utils_reference_segmentation_segments import stardist_candidates
+
+    config = Config3D(**{'grid': (1, 2, 2), **model_params})
+    grid_z = config.grid[0]
+    z = ((nz - 1) // grid_z) * grid_z
+
+    def network_scores(batch, **kwargs):
+        prob = np.zeros_like(batch[:, ::grid_z, ::2, ::2])
+        prob[0, z // grid_z, 9, 10, 0] = .99
+        prob[0, z // grid_z, 1, 16, 0] = .99  # lateral border
+        if exclude_axial_edge:
+            prob[0, 0, 16, 12, 0] = .99
+        return prob, np.full(prob.shape[:-1] + (config.n_rays,), 2., np.float32)
+
+    monkeypatch.setattr(StarDist3D, '_build', lambda self: SimpleNamespace(predict=network_scores))
+    model = StarDist3D(config, basedir=None)
+    monkeypatch.setattr(R, 'process_pool', lambda *args, **kw: ThreadPoolExecutor(1))
+    monkeypatch.setattr(utils_pipeline, 'initialize_stardist_model', lambda *args, **kwargs: model)
+    vol = np.zeros((nz, 64, 64), np.float32)
+    for y, x in [(18, 20), (25, 30), (22, 38), (31, 24)]:
+        vol[z, y, x] = 4000
+    vol = ndimage.gaussian_filter(vol, (.5, 1, 1))
+    movie = np.stack([vol] * 20)
+    movie[10:] = np.roll(movie[10:], 4, axis=-1)
+    video, out = str(tmp_path / 'video.zarr'), tmp_path / 'run'
+    zarr.save(video, movie)
+    R.run_reference_segmentation(video, 0, len(movie), out, motion_model='flow', flow_slabs=0, n_workers=1)
+    labels = R.load_reference_labels(out / 'masks_ref')
+    assert labels[z, 18, 20] == 1
+    np.testing.assert_allclose(stardist_candidates(out, model=model)['prob'], [.99])
+    with np.load(out / 'mask_shifts.npz') as shifts:
+        assert shifts['ok'].shape == (len(movie), 1) and shifts['ok'][[0, -1]].all()
+        if nz <= 3:
+            np.testing.assert_array_equal(shifts['shifts_z'], 0)
+    propagated = zarr.open(str(out / 'propagated_masks.zarr'), mode='r')
+    np.testing.assert_array_equal(propagated[-1], np.roll(labels, 4, axis=-1))
+
+
+def test_stardist_forwards_progress_override():
+    from wbfm.utils.segmentation.util.utils_model import segment_with_stardist_3d
+
+    volume = np.zeros((6, 16, 16), np.float32)
+    def predict(img, *, show_tile_progress):
+        assert show_tile_progress is True
+        return np.ones(img.shape, np.uint16), {}
+    labels = segment_with_stardist_3d(volume, SimpleNamespace(predict_instances=predict), show_tile_progress=True)
+    np.testing.assert_array_equal(labels, 1)
+
+
+@pytest.mark.parametrize('model, z_interp', [('flow', 'nearest'), ('flow', 'linear'), ('tiles', 'linear')])
+def test_depth_gate_samples_the_registered_plane(tmp_path, monkeypatch, model, z_interp):
     import zarr
     from wbfm.utils.segmentation.util import utils_model, utils_pipeline
-    monkeypatch.setattr(R, 'process_pool', lambda *args, **kw: ThreadPoolExecutor(1))
-    monkeypatch.setattr(utils_pipeline, 'initialize_stardist_model', lambda *args, **kwargs: None)
-    vol = np.zeros((nz, 64, 64), np.float32)
-    for y, x in [(18, 19), (25, 30), (22, 38), (31, 24)]:
-        vol[0, y, x] = 4000
-    vol = ndimage.gaussian_filter(vol, (.5, 1, 1))
-    masks = np.zeros(vol.shape, np.uint16)
-    masks[0, 17:20, 18:21] = 1
-    monkeypatch.setattr(utils_model, 'segment_with_stardist_3d', lambda *args: masks.copy())
+    from wbfm.utils.traces.cnmf_demixing import registered_run_volumes
+
+    vol = np.zeros((6, 64, 64), np.float32)
+    for y, x in [(18, 19), (25, 30), (38, 38), (44, 46)]:
+        vol[1, y, x] = 500
+    vol[2, 25, 34] = 5000   # a brighter neighbour one plane above the mask
+    vol = ndimage.gaussian_filter(vol, (0, 1.3, 1.3))
+    mask = np.zeros(vol.shape, np.uint16)
+    mask[1, 24:27, 29:32] = 1
+    movie = np.stack([vol] * 5)
     video, out = str(tmp_path / 'video.zarr'), tmp_path / 'run'
-    zarr.save(video, np.stack([vol] * 5))
-    R.run_reference_segmentation(video, 0, 5, out, motion_model='flow', flow_slabs=0, n_workers=1)
-    shifts = np.load(out / 'mask_shifts.npz')
-    assert shifts['ok'].all() and shifts['ok'].shape == (5, 1)
-    assert (shifts['shifts_z'] == 0).all()
+    zarr.save(video, movie)
+    wz = np.array([[.5]], np.float32)
+    monkeypatch.setattr(R, 'track_tiles_z', lambda *args, **kw: (wz, np.ones_like(wz), np.zeros(0), np.zeros(0)))
+    monkeypatch.setattr(R, 'process_pool', lambda *args, **kw: ThreadPoolExecutor(1))
+    monkeypatch.setattr(utils_pipeline, 'initialize_stardist_model', lambda *args, **kw: None)
+    monkeypatch.setattr(utils_model, 'segment_with_stardist_3d', lambda *args: mask.copy())
+    R.run_reference_segmentation(video, 0, 5, out, motion_model=model, flow_slabs=0, flow_z_interp=z_interp,
+                                 mask_depth_min_corr=.5, n_workers=1)
+    with np.load(out / 'mask_shifts.npz') as shifts:
+        np.testing.assert_allclose(shifts['shifts_z'], .5)
+        np.testing.assert_allclose(shifts['depth_quality'], 1, atol=1e-5)
+        assert shifts['ok'].all()
+    if model == 'flow':
+        registered = next(registered_run_volumes(out, movie))
+        np.testing.assert_allclose(registered[:, 25, 30], np.load(out / 'ref_mean.npy')[:, 25, 30], atol=1e-5)
 
 
 @pytest.mark.parametrize('adaptive_step', [None, 2.0])

@@ -43,6 +43,16 @@ def test_bad_options_fail_at_preflight(inputs, key, value):
         ref.segment_video_using_reference(None, seg, project)
 
 
+@pytest.mark.parametrize('patch, xy_shape', [(1, (12, 12)), (8, (1, 1))])
+def test_preflight_rejects_single_sample_matching_patch(inputs, patch, xy_shape):
+    seg, project = inputs
+    project.is_single_channel = True
+    zarr.save(str(project.project_dir / 'red.zarr'), np.ones((5, 1, *xy_shape), np.uint16))
+    seg.config['reference_segmentation_params']['flow_mask_patch'] = patch
+    with pytest.raises(ValueError, match='flow_mask_patch'):
+        ref.preflight_reference_segmentation(seg, project)
+
+
 def test_unknown_key_suggests_actual_spelling_and_lists_known_keys(inputs):
     seg, project = inputs
     seg.config['reference_segmentation_params'] = {'segmnt_overlap': 20}

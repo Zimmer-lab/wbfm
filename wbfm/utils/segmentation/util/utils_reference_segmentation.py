@@ -56,6 +56,7 @@ import logging
 import time
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import contextmanager
+from functools import lru_cache
 from tempfile import TemporaryDirectory
 from dataclasses import dataclass
 from pathlib import Path
@@ -162,10 +163,11 @@ def extract_shifted(vol: np.ndarray, tile, shift_zyx) -> Tuple[np.ndarray, np.nd
     return out, valid
 
 
-def _ncc(a, b, valid):
-    a, b = a[valid], b[valid]
-    if a.size < 100:
-        return np.nan
+def _ncc(a, b, valid=None):
+    if valid is not None:
+        a, b = a[valid], b[valid]
+        if a.size < min(100, valid.size):  # small tiles need their entire area in bounds
+            return np.nan
     a = a - a.mean()
     b = b - b.mean()
     den = np.sqrt((a * a).sum() * (b * b).sum())
@@ -448,18 +450,35 @@ def track_tiles(mips: np.ndarray, grid: TileGrid, active: np.ndarray, window: in
     return shifts, quality, starts
 
 
+def window_centers(starts, window: int, n_t: Optional[int]) -> np.ndarray:
+    """Midpoints of the included volumes. A run can end partway through its last window."""
+    starts = np.asarray(starts)
+    ends = starts + window
+    if n_t is not None:
+        ends = np.minimum(ends, n_t)
+    return (starts + ends - 1) / 2
+
+
+def frame_neighbourhood(t, n_t, size=5):
+    """Keep a full neighbourhood at either end of the run if enough frames exist."""
+    lo, hi = max(0, t - size // 2), min(n_t, t + size // 2 + 1)
+    if hi - lo < size:
+        lo, hi = (0, min(n_t, size)) if lo == 0 else (max(0, n_t - size), n_t)
+    return range(lo, hi)
+
+
 def refine_per_volume(mips: np.ndarray, grid: TileGrid, active: np.ndarray, window_shifts: np.ndarray,
                       window_starts: np.ndarray, window: int = 5, max_residual: float = 12.0, upsample: int = 2):
     """
     Per-volume shifts: start from the window shifts interpolated in time, then estimate a residual on the single
     volume against that window's mean (fast motion / twitches). Quality is the NCC against the window mean, so a
-    twitch shows up as low quality or a large residual.
+    twitch shows up as low quality or a large residual. A one-frame window is checked against registered neighbours.
 
     Returns shifts (n_t, n_tiles, 2), quality (n_t, n_tiles), residual (n_t, n_tiles, 2).
     """
     tiles = grid.tiles
     n_t = mips.shape[0]
-    centers_t = window_starts + (window - 1) / 2
+    centers_t = window_centers(window_starts, window, n_t)
     shifts = np.full((n_t, len(tiles), 2), np.nan, dtype=np.float32)
     quality = np.full((n_t, len(tiles)), np.nan, dtype=np.float32)
     resid = np.full((n_t, len(tiles), 2), np.nan, dtype=np.float32)
@@ -468,7 +487,12 @@ def refine_per_volume(mips: np.ndarray, grid: TileGrid, active: np.ndarray, wind
         return shifts, quality, resid
     interp = np.stack([np.stack([np.interp(np.arange(n_t), centers_t, window_shifts[:, j, c]) for c in range(2)], -1)
                        for j in act], 1)
+    singletons = []
     for k, a in enumerate(window_starts):
+        if min(window, n_t - a) == 1 and n_t > 1:
+            shifts[a, act] = interp[a]
+            singletons.append(a)
+            continue
         wm = dog2d(mips[a:a + window].astype(np.float32).mean(0))
         for t in range(a, min(a + window, n_t)):
             d = dog2d(mips[t])
@@ -483,6 +507,23 @@ def refine_per_volume(mips: np.ndarray, grid: TileGrid, active: np.ndarray, wind
                 shifts[t, j] = p + r
                 resid[t, j] = r
                 quality[t, j] = _ncc(ref, ext, valid)
+
+    @lru_cache(maxsize=5)
+    def filtered(t):
+        return dog2d(mips[t])
+
+    # A singleton already has a measured displacement. Check it against other registered
+    # frames once their shifts are known, using the residual only to flag twitches.
+    for t in singletons:
+        neighbours = [s for s in frame_neighbourhood(t, n_t) if s != t]
+        for j in act:
+            patches, masks = zip(*[_extract2d(filtered(s), tiles[j], shifts[s, j]) for s in neighbours])
+            count = np.sum(masks, axis=0)
+            ref = np.sum(patches, axis=0) / np.maximum(count, 1)
+            ext, valid = _extract2d(filtered(t), tiles[j], shifts[t, j])
+            r = _residual_shift(ref, ext, upsample)
+            resid[t, j] = r if np.max(np.abs(r)) <= max_residual else 0
+            quality[t, j] = _ncc(ref, ext, valid & (count > 0))
     return shifts, quality, resid
 
 
@@ -533,11 +574,12 @@ def profile_z_correlations(template: np.ndarray, profiles: np.ndarray, max_shift
     integers = np.rint(cand)
     cand = np.where(np.isclose(cand, integers, rtol=0, atol=1e-12), integers, cand)
     corr = np.full(profiles.shape[:-1] + (len(cand),), np.nan)
-    tmpl = np.broadcast_to(template, profiles.shape)
+    tmpl = np.broadcast_to(np.asarray(template, dtype=np.float64), profiles.shape)
     for k, s in enumerate(cand):
         src = zs + s
         g = (src >= 0) & (src <= nz - 1)
-        if g.sum() < min_overlap * nz:
+        # Two nonconstant pairs always give an absolute Pearson correlation of one.
+        if g.sum() < max(3, min_overlap * nz):
             continue
         i0 = np.clip(np.floor(src[g]).astype(int), 0, nz - 2)
         f = src[g] - i0
@@ -548,7 +590,14 @@ def profile_z_correlations(template: np.ndarray, profiles: np.ndarray, max_shift
         with np.errstate(invalid='ignore', divide='ignore'):
             corr[..., k] = (a * p).sum(-1) / np.sqrt((a * a).sum(-1) * (p * p).sum(-1))
     corr[~np.isfinite(corr)] = np.nan
-    return cand, corr
+    return cand, np.clip(corr, -1, 1)
+
+
+def _first_best_score(scores, axis):
+    """First maximum within floating-point roundoff, with candidates ordered by displacement."""
+    best = np.max(scores, axis=axis, keepdims=True)
+    tolerance = 8 * np.finfo(np.float64).eps * np.maximum(1., np.abs(best))
+    return np.argmax(scores >= best - tolerance, axis=axis)
 
 
 def profile_z_shift(template: np.ndarray, profiles: np.ndarray, max_shift: float = 4.0, step: float = 0.1,
@@ -560,11 +609,11 @@ def profile_z_shift(template: np.ndarray, profiles: np.ndarray, max_shift: float
     template: (..., nz) broadcastable against profiles (..., nz). Returns (shift, correlation), both profiles.shape[:-1].
     """
     cand, corr = profile_z_correlations(template, profiles, max_shift=max_shift, step=step, min_overlap=min_overlap)
-    has = ~np.all(np.isnan(corr), axis=-1)
-    k = np.argmax(np.where(np.isnan(corr), -np.inf, corr), axis=-1)
-    best_s = np.where(has, cand[k], np.nan)
-    best_c = np.where(has, np.take_along_axis(np.nan_to_num(corr, nan=-np.inf), k[..., None], -1)[..., 0], np.nan)
-    return best_s, best_c
+    order = np.argsort(np.abs(cand), kind='stable')  # prefer the smallest displacement on ties
+    scores = np.where(np.isnan(corr), -np.inf, corr)
+    k = order[_first_best_score(scores[..., order], axis=-1)]
+    best_c = np.take_along_axis(corr, k[..., None], -1)[..., 0]
+    return np.where(np.isnan(best_c), np.nan, cand[k]), best_c
 
 
 def continuous_shift_path(corr: np.ndarray, cand: np.ndarray, jump_penalty: float) -> np.ndarray:
@@ -582,17 +631,20 @@ def continuous_shift_path(corr: np.ndarray, cand: np.ndarray, jump_penalty: floa
     information (0 for all candidates). Returns the shift per window (n_w,).
     """
     n_w, n_c = corr.shape
-    score = np.where(np.isnan(corr), -1.0, corr)
+    # Put small displacements first so argmax prefers them when paths tie.
+    order = np.argsort(np.abs(cand), kind='stable')
+    cand, corr = cand[order], corr[:, order]
+    score = np.where(np.isnan(corr), -np.inf, corr)
     score[np.all(np.isnan(corr), axis=1)] = 0.0
     trans = jump_penalty * np.abs(cand[:, None] - cand[None, :])        # (from, to)
     acc = score[0].copy()
     back = np.zeros((n_w, n_c), dtype=np.int32)
     for k in range(1, n_w):
         tot = acc[:, None] - trans
-        back[k] = np.argmax(tot, axis=0)
+        back[k] = _first_best_score(tot, axis=0)
         acc = tot[back[k], np.arange(n_c)] + score[k]
     path = np.zeros(n_w, dtype=np.int32)
-    path[-1] = int(np.argmax(acc))
+    path[-1] = _first_best_score(acc, axis=0)
     for k in range(n_w - 1, 0, -1):
         path[k - 1] = back[k, path[k]]
     return cand[path]
@@ -665,7 +717,7 @@ def z_shifts_per_volume(z_window_shifts: np.ndarray, z_window_quality: np.ndarra
     quality is at least this and whose shift is inside the search range (|dz| < max_shift) are interpolated.
     With return_support, also return a boolean array (n_t, n_tiles): whether the nearest measured window of each
     active tile passes that test (all True with min_quality None)."""
-    wc = (window_starts + np.minimum(window_starts + window, n_t) - 1) / 2
+    wc = window_centers(window_starts, window, n_t)
     tt = np.arange(n_t)
     if min_quality is None:
         passes = np.isfinite(z_window_shifts)
@@ -786,6 +838,8 @@ def _mask_boxes(centroids_yx, shape_yx, patch, offsets=None):
 def _match(img_d, template, box, guess, R):
     """Best match of template within +-R px of box moved by guess (integer); returns (offset from guess, NCC)."""
     import cv2
+    if np.ptp(template) == 0:  # OpenCV reports a perfect match everywhere for a flat template
+        return None, np.nan
     y0, y1, x0, x1 = box
     region, _ = _extract2d(img_d, (y0 - R, y1 + R, x0 - R, x1 + R), guess)
     res = cv2.matchTemplate(region.astype(np.float32), template.astype(np.float32), cv2.TM_CCOEFF_NORMED)
@@ -1114,6 +1168,23 @@ def save_reference_labels(path: Path, labels: np.ndarray) -> None:
         partial.unlink(missing_ok=True)
 
 
+def reference_stardist_kwargs(nz: int, model=None) -> dict:
+    """Relax the axial border only if it would exclude every in-volume score."""
+    axes = 'ZYX'
+    if hasattr(model, '_axes_div_by'):
+        axes = model.config.axes.replace('C', '')
+        grid_z = model.config.grid[axes.index('Z')]
+        div_z, = model._axes_div_by('Z')
+        # StarDist pads at the far end, applies the border on the score grid, then crops points.
+        padded_scores = (nz + (-nz % div_z)) // grid_z
+        if padded_scores > 4 and 2 * grid_z < nz:
+            return {}
+    elif nz >= 3:  # predictors without model geometry retain the input-depth rule
+        return {}
+    border = tuple((0, 0) if axis == 'Z' else (2, 2) for axis in axes)
+    return {'predict_kwargs': {'b': border}}
+
+
 def run_reference_segmentation(video_fname: ZarrVideoSource, start: int, end: int, out_dir, n_total: Optional[int] = None,
                                stardist_model_name: str = 'students_and_lukas_3d_zarr', max_objects: int = 220,
                                window: int = 5, tile_size: int = 128, tile_stride: int = 64,
@@ -1281,7 +1352,8 @@ def run_reference_segmentation(video_fname: ZarrVideoSource, start: int, end: in
              start=start, end=end, z_window_shifts=zws, z_window_quality=zwq, z_shifts=z_full,
              z_window_starts=z_starts, z_window=z_window if track_z else window,
              z_window_profiles=zprof, z_template=ztmpl, z_jump_penalty=z_jump_penalty, global_offsets=offsets,
-             motion_model=motion_model, anchor=anchor, flow_z_interp=flow_z_interp, flow_z_edge=flow_z_edge,
+             motion_model=motion_model, motion_convention_version=1, anchor=anchor,
+             flow_z_interp=flow_z_interp, flow_z_edge=flow_z_edge,
              z_support=z_support, min_tile_quality=min_tile_quality,
              z_support_min_quality=np.nan if z_support_min_quality is None else float(z_support_min_quality))
     if wflows is not None:
@@ -1331,7 +1403,7 @@ def run_reference_segmentation(video_fname: ZarrVideoSource, start: int, end: in
     detections_before_cap = 0
     if has_reference:
         model = initialize_stardist_model(stardist_model_name, verbose=0)
-        masks = segment_with_stardist_3d(ref_mean, model).astype(np.uint16)
+        masks = segment_with_stardist_3d(ref_mean, model, **reference_stardist_kwargs(nz, model)).astype(np.uint16)
         detections_before_cap = np.count_nonzero(np.bincount(masks.ravel())[1:])
         masks = perform_post_processing_3d(masks, ref_mean, to_remove_dim_slices=True, max_number_of_objects=max_objects)
     else:
@@ -1353,7 +1425,7 @@ def run_reference_segmentation(video_fname: ZarrVideoSource, start: int, end: in
         del wflows, sflows
     else:
         mws, mwq = mask_shifts_per_window(mips_c, starts, window, ref_mean.max(0), cents, ws, grid.centers, active)
-    wc = starts + (window - 1) / 2
+    wc = window_centers(starts, window, n_t)
     tt = np.arange(n_t)
     shifts = np.empty((n_t, len(labels), 2), dtype=float)
     for m in range(len(labels)):
@@ -1377,7 +1449,9 @@ def run_reference_segmentation(video_fname: ZarrVideoSource, start: int, end: in
                      f"of the active tile-volumes unsupported")
     depth_quality = np.full(ok.shape, np.nan, np.float32)
     if mask_depth_min_corr is not None and nz > 1:
-        depth_quality = mask_depth_quality(video_fname, start, ref_mean, cents_zyx, shifts, shifts_z, ok)
+        # Tile registration and nearest-plane flow both apply an integer axial displacement.
+        depth_z = np.rint(shifts_z) if motion_model == 'tiles' or flow_z_interp == 'nearest' else shifts_z
+        depth_quality = mask_depth_quality(video_fname, start, ref_mean, cents_zyx, shifts, depth_z, ok)
         depth_ok = depth_quality >= float(mask_depth_min_corr)
         logging.info(f"Depth gate (patch correlation >= {mask_depth_min_corr}): {(ok & ~depth_ok).mean():.4f} of "
                      f"mask-volumes left out")
@@ -1759,6 +1833,9 @@ def preflight_reference_segmentation(segment_cfg, project_cfg, debug=False):
     video = zarr_reader_folder_or_zipstore(source)
     if len(video.shape) != 4 or min(video.shape) <= 0:
         raise ValueError(f"{channel} video must have nonempty (t, z, y, x) dimensions, got {video.shape}")
+    patch = params.get('flow_mask_patch', 32)
+    if params.get('motion_model') != 'tiles' and min(patch, video.shape[2]) * min(patch, video.shape[3]) < 2:
+        raise ValueError("flow_mask_patch must cover at least two pixels in the input image for correlation")
     if not project_cfg.is_single_channel and not isinstance(source, SummedZarrVideos):
         other = zarr_reader_folder_or_zipstore(paths['red' if channel == 'green' else 'green'])
         if other.shape != video.shape:
