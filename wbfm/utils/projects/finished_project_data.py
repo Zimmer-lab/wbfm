@@ -141,18 +141,25 @@ _NWB_READER_OPTIONS = ('load_traces', 'lazy_segmentation', 'full_pynwb_read')
 
 
 def _nwb_segmentation_to_tzxy(dat, lazy: bool) -> da.Array:
-    """NWB segmentation (TXYZ, possibly with trailing singleton axes) to a dask array in TZXY, one chunk per volume.
+    """NWB segmentation (TXYZ, or TXYZC with one channel) to a dask array in TZXY, one chunk per volume.
 
-    lazy=False reproduces the old behaviour: da.squeeze on the raw h5py dataset reads all of it into memory.
-    lazy=True wraps the dataset in dask first, so volumes are read on access.
+    Only the channel axis is dropped, so recordings with one volume (T = 1) or one plane (Z = 1) keep their shape.
+
+    lazy=False reads the whole dataset into memory (the old behaviour).
+    lazy=True wraps the dataset in dask, so volumes are read on access.
     """
-    if lazy:
-        dat = da.squeeze(da.from_array(dat, chunks=(1,) + tuple(dat.shape[1:])))
-    else:
-        dat = da.squeeze(dat)
-    chunks = (1, ) + dat.shape[1:]
-    return da.from_array(dat, chunks=chunks).transpose((0, 3, 1, 2)) if not isinstance(dat, da.Array) \
-        else dat.rechunk(chunks).transpose((0, 3, 1, 2))
+    shape = tuple(dat.shape)
+    if len(shape) == 5:
+        if shape[-1] != 1:
+            raise ValueError(f"Expected a single-channel segmentation (TXYZ or TXYZ1), found shape {shape}")
+    elif len(shape) != 4:
+        raise ValueError(f"Expected a segmentation with 4 (TXYZ) or 5 (TXYZ1) dimensions, found shape {shape}")
+    if not lazy:
+        dat = np.asarray(dat[()])
+    dat = da.from_array(dat, chunks=(1,) + shape[1:])
+    if dat.ndim == 5:
+        dat = dat[..., 0]
+    return dat.transpose((0, 3, 1, 2))
 
 
 @dataclass
