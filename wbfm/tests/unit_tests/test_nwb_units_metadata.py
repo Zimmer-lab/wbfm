@@ -232,6 +232,25 @@ def test_zimmer_export_writes_raw_segmentation_for_segmentation_ids(zimmer_expor
         loaded._nwb_io.close()
 
 
+def test_untracked_segmentation_always_loads_lazily(zimmer_export, monkeypatch):
+    import wbfm.utils.projects.finished_project_data as fpd
+    from wbfm.utils.projects.finished_project_data import ProjectData
+    _, fname = zimmer_export
+    calls = []
+    original = fpd._nwb_segmentation_to_tzxy
+
+    def spy(dat, lazy):
+        calls.append((dat.name.split('/')[-2], lazy))
+        return original(dat, lazy)
+    monkeypatch.setattr(fpd, '_nwb_segmentation_to_tzxy', spy)
+    loaded = ProjectData.load_final_project_data_from_nwb(fname, lazy_segmentation=False)
+    try:
+        assert ('CalciumSeriesSegmentation', False) in calls
+        assert ('CalciumSeriesSegmentationUntracked', True) in calls
+    finally:
+        loaded._nwb_io.close()
+
+
 @pytest.mark.parametrize('error', [TypeError, ValueError])
 def test_project_load_survives_unreadable_centroids(zimmer_export, monkeypatch, error):
     import wbfm.utils.nwb.utils_nwb_export as nwb_export

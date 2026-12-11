@@ -1022,11 +1022,13 @@ class ProjectData:
 
         Parameters
         ----------
-        lazy_segmentation: if True, the (tracked and untracked) segmentation stays a lazy dask array backed by the
+        lazy_segmentation: if True, the tracked segmentation stays a lazy dask array backed by the
             h5py dataset, read one volume at a time. If False (default), the whole segmentation is read into memory
             on load (tens of GB for long recordings). If None, read the environment variable
             WBFM_NWB_LAZY_SEGMENTATION ('1'/'true' to enable).
             Lazy image data has crashed napari before (2f409136), so this stays opt-in.
+            The untracked segmentation (raw_segmentation, CalciumSeriesSegmentationUntracked) is always lazy, so
+            that a default load does not hold two full segmentations in memory.
         full_pynwb_read: True (default) uses the standard PyNWB reader and constructs the complete NWBFile.
             False enables the experimental WBFM reader, which patches the type map, substitutes an h5py file,
             and omits unreferenced per-time-point centroid tables from the raw NWBFile.
@@ -1145,8 +1147,10 @@ class ProjectData:
 
         try:
             activity = nwb_obj.processing['CalciumActivity']
-            # Transpose data from TXYZ to TZXY
-            obj.raw_segmentation = _nwb_segmentation_to_tzxy(activity['CalciumSeriesSegmentationUntracked'].data, lazy_segmentation)
+            # Transpose data from TXYZ to TZXY. Always lazy: it is as large as the tracked segmentation, and reading
+            # both eagerly would double the memory of a default load (~2 x 20 GB for a 1667-volume Zimmer file)
+            obj.raw_segmentation = _nwb_segmentation_to_tzxy(activity['CalciumSeriesSegmentationUntracked'].data,
+                                                             lazy=True)
         except (KeyError, AttributeError) as e:
             # Set to be equal to the segmentation, if it exists
             if obj.segmentation is not None:
