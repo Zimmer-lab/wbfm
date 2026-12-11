@@ -10,7 +10,7 @@ from hdmf.backends.hdf5.h5_utils import H5DataIO
 import glob
 import argparse
 from wbfm.utils.nwb.utils_nwb_export import CustomDataChunkIterator, build_optical_channel_objects, add_centroid_data_to_df_tracking, df_to_nwb_tracking, \
-    unrecorded_optics_channel_metadata
+    unrecorded_optics_channel_metadata, parse_session_start_time
 import dask.array as da
 from tqdm import tqdm
 import json
@@ -459,7 +459,7 @@ if __name__ == "__main__":
         output_path=args.output_path,
         session_description=args.session_description,
         identifier=args.identifier,
-        session_start_time=None if args.session_start_time is None else datetime.fromisoformat(args.session_start_time),
+        session_start_time=None if args.session_start_time is None else parse_session_start_time(args.session_start_time),
         device_name=args.device_name,
         imaging_rate=args.imaging_rate,
         DEBUG=args.debug

@@ -8,9 +8,8 @@ from ndx_multichannel_volume import MultiChannelVolumeSeries
 from wbfm.utils.nwb.utils_nwb_export import (build_optical_channel_objects, calc_simple_segmentation_mapping_table,
                                              load_per_neuron_position, CustomDataChunkIterator, dask_stack_volumes,
                                              segment_from_centroids_using_watershed,
-                                             unrecorded_optics_channel_metadata)
+                                             unrecorded_optics_channel_metadata, parse_session_start_time)
 from pynwb import TimeSeries
-from datetime import datetime
 import dask.array as da
 from pathlib import Path
 import argparse
@@ -20,6 +19,11 @@ from scipy import ndimage as ndi
 from tqdm.auto import tqdm
 import time
 from dask.distributed import Client, get_client
+
+
+# Volume rate of the Samuel-lab recordings (Susoy et al. 2021, Cell)
+HARVARD_VOLUMES_PER_SECOND = 10.0
+
 
 def iter_frames(h5_file, n_timepoints, frame_shape):
     for i in range(n_timepoints):
@@ -35,26 +39,36 @@ def load_frame(h5_path, i):
 
 def convert_harvard_to_nwb(input_path, 
                            output_path=None,
-                           session_description="Harvard",
-                           identifier="Harvard",
+                           session_description=None,
+                           identifier=None,
                            device_name="Harvard",
-                           imaging_rate=10.0,
+                           imaging_rate=HARVARD_VOLUMES_PER_SECOND,
                            eager_segmentation_mode=False,
                            session_start_time=None,
                            DEBUG=False):
     """
     Convert a Samuel-lab (Harvard University) recording, as in Susoy et al. 2021 (Cell), to NWB.
 
-    session_start_time: the acquisition date and time (datetime). Required: the source file does not record it, and
-        the conversion time would be a made-up value.
+    session_start_time: the acquisition date and time (datetime with a time zone). Required: the source file does not
+        record it, and the conversion time would be a made-up value.
+    identifier: by default 'samuel_lab_<experiment name>', the experiment name being the input file name without its
+        extension (e.g. 'samuel_lab_185-005'), so each file has its own.
     """
     if session_start_time is None:
         raise ValueError("session_start_time is required: the source file does not record when it was acquired")
+    if session_start_time.tzinfo is None or session_start_time.utcoffset() is None:
+        raise ValueError(f"session_start_time needs a time zone, got {session_start_time}")
 
     start_time = time.time()
 
     # === USER PARAMETERS ===
-    experiment_name = input_path.split("/")[-1].split(".")[0]
+    experiment_name = Path(input_path).name.split(".")[0]
+    if not experiment_name:
+        raise ValueError(f"Cannot read an experiment name from {input_path}")
+    if identifier is None:
+        identifier = f"samuel_lab_{experiment_name}"
+    if session_description is None:
+        session_description = f"Samuel lab recording {experiment_name} (Susoy et al. 2021, Cell), converted to NWB"
     if output_path is None:
         output_path = Path(input_path).with_suffix('.nwb')
 
@@ -227,10 +241,12 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Convert Harvard data to NWB format.")
     parser.add_argument('--input_path', type=str, required=True, help='Full dataset as an .h5 file')
     parser.add_argument('--output_path', type=str, required=False, help='Output NWB file path')
-    parser.add_argument('--session_description', type=str, default='Harvard Lab Data', help='Session description')
-    parser.add_argument('--identifier', type=str, default='samuel_001', help='NWB file identifier')
+    parser.add_argument('--session_description', type=str, default=None,
+                        help='Session description; default names the recording and the paper')
+    parser.add_argument('--identifier', type=str, default=None,
+                        help='NWB file identifier; default samuel_lab_<input file name without extension>')
     parser.add_argument('--device_name', type=str, default='HarvardMicroscope', help='Device name')
-    parser.add_argument('--imaging_rate', type=float, default=10.0, help='Imaging rate (Hz)')
+    parser.add_argument('--imaging_rate', type=float, default=HARVARD_VOLUMES_PER_SECOND, help='Imaging rate (Hz)')
     parser.add_argument('--eager_segmentation_mode', action='store_true', help='Instead of lazy segmentation, compute segmentation eagerly in memory (may be much faster)')
     parser.add_argument('--use_processes', action='store_true', help='Instead of threads for dask, use processes (may be much faster for watershed step)')
     parser.add_argument('--session_start_time', type=str, required=True,
@@ -238,6 +254,8 @@ if __name__ == "__main__":
     parser.add_argument('--debug', action='store_true', help='If set, only convert the first 10 time points')
 
     args = parser.parse_args()
+    # Parse before starting the cluster: a time without a time zone is rejected
+    session_start_time = parse_session_start_time(args.session_start_time)
     # Start Dask dashboard for visualization
     client = Client(processes=args.use_processes, n_workers= 4)# if args.eager_segmentation_mode else 16)
     print(f"Dask dashboard available at: {client.dashboard_link}")
@@ -254,7 +272,7 @@ if __name__ == "__main__":
         device_name=args.device_name,
         imaging_rate=args.imaging_rate,
         eager_segmentation_mode=args.eager_segmentation_mode,
-        session_start_time=datetime.fromisoformat(args.session_start_time),
+        session_start_time=session_start_time,
         DEBUG=args.debug
     )
 

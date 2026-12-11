@@ -478,6 +478,9 @@ def _convert_harvard(harvard_h5, tmp_path, monkeypatch, **kwargs):
 def test_harvard_requires_session_start_time(harvard_h5, tmp_path, monkeypatch):
     with pytest.raises(ValueError, match='session_start_time'):
         _convert_harvard(harvard_h5, tmp_path, monkeypatch)
+    from datetime import datetime
+    with pytest.raises(ValueError, match='time zone'):
+        _convert_harvard(harvard_h5, tmp_path, monkeypatch, session_start_time=datetime(2019, 5, 14, 13, 20))
 
 
 def test_harvard_grid_spacing_rate_and_metadata(harvard_h5, tmp_path, monkeypatch):
@@ -493,6 +496,7 @@ def test_harvard_grid_spacing_rate_and_metadata(harvard_h5, tmp_path, monkeypatc
         assert nwb.session_start_time == start
         assert nwb.lab == 'Samuel lab' and nwb.institution == 'Harvard University'
         assert list(nwb.experimenter) == ['unknown'] and nwb.subject.description == 'unknown'
+        assert nwb.identifier == 'samuel_lab_sample' and 'sample' in nwb.session_description
         activity = nwb.processing['CalciumActivity']
         assert activity['CalciumSeriesSegmentation'].rate == pytest.approx(10.0)
         centroid = activity['NeuronCentroids']['neuron_001']
