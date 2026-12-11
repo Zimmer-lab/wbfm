@@ -111,16 +111,13 @@ def _init_worker(design, run_dir, videos, means):
 
 
 def _is_source(video) -> bool:
-    """A video given by name (a path, or step 1's summed red + green source), opened in each worker."""
-    from wbfm.utils.external.utils_zarr import SummedZarrVideos
-    return isinstance(video, (str, Path, SummedZarrVideos))
+    from wbfm.utils.traces.seed_footprints import is_video_source
+    return is_video_source(video)
 
 
 def _open(video):
-    if _is_source(video):
-        from wbfm.utils.external.utils_zarr import zarr_reader_folder_or_zipstore
-        return zarr_reader_folder_or_zipstore(str(video))
-    return video
+    from wbfm.utils.traces.seed_footprints import open_video
+    return open_video(video)
 
 
 def _solve_chunk(bounds):
