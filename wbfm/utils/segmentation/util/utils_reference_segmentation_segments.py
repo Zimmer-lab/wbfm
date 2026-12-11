@@ -1235,9 +1235,11 @@ def check_cached_run(seg_dir, prov: dict):
         logging.info(f"Reusing {seg_dir} (same settings; code {old.get('code')}, now {prov['code']})")
     if legacy_fingerprint:
         # Same input, checked with the legacy format: save the current format so a later remount keeps the cache
+        # (with the current video paths: a saved project-relative path would be resolved against the working directory)
         with f.open() as stream:
             saved = json.load(stream)
-        write_run_provenance(seg_dir, dict(saved, video_fingerprint=prov['video_fingerprint']))
+        saved.pop('video_root', None)
+        write_run_provenance(seg_dir, dict(saved, video=prov['video'], video_fingerprint=prov['video_fingerprint']))
         logging.info(f"Updated the input video fingerprint of {seg_dir} to format {_FINGERPRINT_VERSION}")
 
 

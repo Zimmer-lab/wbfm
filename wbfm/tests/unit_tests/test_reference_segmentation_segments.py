@@ -287,6 +287,34 @@ def test_legacy_fingerprint_is_checked_and_upgraded(tmp_path):
     assert json.loads((d / 'run_params.json').read_text())['video_fingerprint'] == legacy
 
 
+def test_legacy_fingerprint_upgrade_keeps_project_relative_video(tmp_path, monkeypatch):
+    """Inside a project the cache stores the video relative to the project (video_root); upgrading a legacy
+    fingerprint must keep that path pointing at the same video, whatever the working directory."""
+    import json
+    import zarr
+    from wbfm.utils.segmentation.util.utils_reference_segmentation_segments import (
+        run_provenance, write_run_provenance, check_cached_run, recorded_video_paths, _video_fingerprint)
+    project = tmp_path / 'project'
+    (project / 'data').mkdir(parents=True)
+    (project / 'project_config.yaml').write_text('project_path: ' + str(project / 'project_config.yaml') + '\n')
+    path = str(project / 'data' / 'movie.zarr')
+    movie = zarr.open(path, mode='w', shape=(4, 1, 2, 2), chunks=(1, 1, 2, 2), dtype='uint16')
+    movie[:] = 1
+    d = project / '1-segmentation' / 'reference' / 'segment_00'
+    d.mkdir(parents=True)
+    write_run_provenance(d, dict(run_provenance(path, 0, 4, {}), video_fingerprint=_video_fingerprint(path, legacy=True)))
+    saved = json.loads((d / 'run_params.json').read_text())
+    assert saved['video'] == 'data/movie.zarr'
+    elsewhere = tmp_path / 'elsewhere'
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    check_cached_run(d, run_provenance(path, 0, 4, {}))
+    saved = json.loads((d / 'run_params.json').read_text())
+    assert saved['video_fingerprint'] == _video_fingerprint(path)
+    assert recorded_video_paths(d, saved) == path
+    check_cached_run(d, run_provenance(path, 0, 4, {}))
+
+
 def test_stitch_empty_runs_and_recompute_after_input_replacement(tmp_path, monkeypatch):
     import pandas as pd
     import zarr
