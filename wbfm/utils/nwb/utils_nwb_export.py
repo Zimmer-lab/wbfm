@@ -778,16 +778,23 @@ def convert_calcium_videos_to_nwb(nwbfile, video_dict: dict, device, CalcImaging
     nwbfile.add_acquisition(calcium_image_series)
 
 
-def build_optical_channel_objects(device, grid_spacing, video_keys: list):
-    if len(video_keys) == 1:
+def build_optical_channel_objects(device, grid_spacing, video_keys: list, channel_metadata=None):
+    """
+    channel_metadata: optional list of (name, description, 'excitation-emission-bandwidth' string) per video key,
+        for data not taken on the Zimmer setup. By default the Zimmer optics (laser_properties) are used.
+    """
+    if channel_metadata is not None:
+        if len(channel_metadata) != len(video_keys):
+            raise ValueError(f"Expected one channel_metadata entry per video key {video_keys}, got {channel_metadata}")
+    elif len(video_keys) == 1:
         logging.warning("Single-channel NWB export assumes GFP-GCaMP optics (488 nm excitation). "
                         "Verify the fluorophore and wavelengths against the acquisition metadata.")
     # The loop below takes the list of channels and converts it into a list of OpticalChannelPlus objects which hold the metadata
     # for the optical channels used in the experiment
-    CalcChannels = []
-    for key in video_keys:
-        laser_tuple = laser_properties(key)[-1]
-        CalcChannels.append(laser_tuple)
+    if channel_metadata is not None:
+        CalcChannels = list(channel_metadata)
+    else:
+        CalcChannels = [laser_properties(key)[-1] for key in video_keys]
     CalcOptChannels = []
     CalcOptChanRefData = []
     for fluor, des, wave in CalcChannels:

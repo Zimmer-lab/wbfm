@@ -8,16 +8,23 @@ from datetime import datetime
 from hdmf.backends.hdf5.h5_utils import H5DataIO
 import glob
 import argparse
-from wbfm.utils.nwb.utils_nwb_export import CustomDataChunkIterator, build_optical_channel_objects, _zimmer_microscope_device, add_centroid_data_to_df_tracking, df_to_nwb_tracking
+from wbfm.utils.nwb.utils_nwb_export import CustomDataChunkIterator, build_optical_channel_objects, add_centroid_data_to_df_tracking, df_to_nwb_tracking
 import dask.array as da
 from tqdm import tqdm
 import json
 import pandas as pd
 
 
+# Volume rate of the Flavell recordings (Atanas et al. 2023, Cell)
+FLAVELL_VOLUMES_PER_SECOND = 1.7
+
+
 def iter_volumes(base_dir, n_start, n_timepoints, channel=None, segmentation=False):
-    """Yield 3D volumes for a given channel. If a file is missing, yield an array of zeros with the correct shape."""
-    zero_shape = None
+    """
+    Yield 3D volumes for a given channel. If a file is missing, yield zeros with the shape and dtype of the source
+    files (see missing_flavell_frames to list those volumes).
+    """
+    zero_shape, zero_dtype = None, None
     for t in tqdm(range(n_start, n_timepoints), leave=False, desc=f"Iterating through volumes from video: channel={channel}, segmentation={segmentation}"):
         pattern = get_flavell_timepoint_pattern(base_dir, t, channel, segmentation)
         matches = glob.glob(pattern)
@@ -26,22 +33,54 @@ def iter_volumes(base_dir, n_start, n_timepoints, channel=None, segmentation=Fal
             if os.path.exists(path):
                 data, _ = nrrd.read(path)
                 if zero_shape is None:
-                    zero_shape = data.shape
+                    zero_shape, zero_dtype = data.shape, data.dtype
                 yield data
                 continue
         # If file is missing, yield zeros
         if zero_shape is not None:
-            yield np.zeros(zero_shape, dtype=np.float32)
+            yield np.zeros(zero_shape, dtype=zero_dtype)
         else:
             # Try to infer shape from the first available file in the directory
             fallback_pattern = get_flavell_channel_pattern(base_dir, channel, segmentation)
             fallback_matches = glob.glob(fallback_pattern)
             if fallback_matches:
                 fallback_data, _ = nrrd.read(fallback_matches[0])
-                zero_shape = fallback_data.shape
-                yield np.zeros(zero_shape, dtype=np.float32)
+                zero_shape, zero_dtype = fallback_data.shape, fallback_data.dtype
+                yield np.zeros(zero_shape, dtype=zero_dtype)
             else:
                 raise RuntimeError(f"Cannot determine shape for channel {channel} at time {t}. No files found.")
+
+
+def missing_flavell_frames(base_dir, n_start, n_timepoints, channel=None, segmentation=False):
+    """Volumes (as indices into the written series, i.e. t - n_start) that have no source file."""
+    return [t - n_start for t in range(n_start, n_timepoints)
+            if not glob.glob(get_flavell_timepoint_pattern(base_dir, t, channel, segmentation))]
+
+
+def read_flavell_grid_spacing(base_dir):
+    """
+    Voxel size in um, in data axis order (x, y, z), from the NRRD 'space directions' headers.
+
+    Checks the first file of each channel and of the segmentation: each must be axis-aligned (diagonal) and all must
+    agree, otherwise raises.
+    """
+    spacings = {}
+    for name, (channel, segmentation) in {'ch1': (1, False), 'ch2': (2, False), 'segmentation': (None, True)}.items():
+        matches = sorted(glob.glob(get_flavell_channel_pattern(base_dir, channel, segmentation)))
+        if not matches:
+            continue
+        header = nrrd.read_header(matches[0])
+        directions = np.asarray(header.get('space directions'), dtype=float)
+        assert directions.shape == (3, 3), f"Expected 3x3 'space directions' in {matches[0]}, found {directions}"
+        assert np.allclose(directions, np.diag(np.diag(directions))), \
+            f"Expected axis-aligned voxels in {matches[0]}, found 'space directions' {directions}"
+        spacing = np.abs(np.diag(directions))
+        assert np.all(spacing > 0), f"Expected positive voxel sizes in {matches[0]}, found {spacing}"
+        spacings[name] = spacing
+    assert spacings, f"No NRRD files found in {base_dir} to read the voxel size from"
+    first = next(iter(spacings.values()))
+    assert all(np.allclose(v, first) for v in spacings.values()), f"NRRD voxel sizes differ: {spacings}"
+    return tuple(float(v) for v in first)
 
 
 def get_flavell_channel_pattern(base_dir, channel=0, segmentation=False):
@@ -180,7 +219,10 @@ def create_nwb_file_only_images(session_description, identifier, session_start_t
         lab='Flavell lab',
         institution='MIT'
     )
-    device = nwbfile.create_device(name=device_name)
+    device = nwbfile.create_device(
+        name=device_name,
+        description="Microscope of the Flavell lab (MIT) used for these recordings, see Atanas et al. 2023 (Cell); "
+                    "model and optics are not recorded in the source data")
     opt_ch_green = OpticalChannel('GFP', 'green channel', 488.0)
     opt_ch_red = OpticalChannel('RFP', 'red channel', 561.0)
     imaging_plane = nwbfile.create_imaging_plane(
@@ -193,7 +235,19 @@ def create_nwb_file_only_images(session_description, identifier, session_start_t
         indicator='GFP/RFP',
         location='unknown'
     )
-    return nwbfile, imaging_plane
+    return nwbfile, imaging_plane, device
+
+
+def flavell_channel_metadata():
+    """
+    Optical channel entries (name, description, 'excitation-emission-bandwidth' string) for the Flavell data.
+
+    The source NRRD files do not record the fluorophores or optics. The wavelengths are the nominal values of the
+    WBFM export (561 / 488 nm excitation), not measured for these recordings.
+    """
+    note = "fluorophore, excitation and emission are not recorded in the source data; wavelengths are nominal"
+    return [("red", f"Red channel (NRRD ch2), reference; {note}", "561.0-617.0-73.0m"),
+            ("green", f"Green channel (NRRD ch1), GCaMP signal; {note}", "488.0-525.0-50.0m")]
 
 
 def convert_flavell_to_nwb(
@@ -202,11 +256,11 @@ def convert_flavell_to_nwb(
     session_description='Dummy Flavell data conversion',
     identifier='flavell_dummy',
     device_name='Microscope',
-    imaging_rate=1.0,
+    imaging_rate=FLAVELL_VOLUMES_PER_SECOND,
     DEBUG=False
 ):
     session_start_time = datetime.now()
-    nwbfile, imaging_plane = create_nwb_file_only_images(
+    nwbfile, imaging_plane, device = create_nwb_file_only_images(
         session_description, identifier, session_start_time, device_name, imaging_rate
     )
 
@@ -231,6 +285,17 @@ def convert_flavell_to_nwb(
     except StopIteration:
         raise RuntimeError("No green channel volumes found. Check your input data and n_frames value.")
     frame_shape = first_green.shape
+
+    # Volumes without a source file are written as zeros; record which
+    missing = {'red': missing_flavell_frames(base_dir, start_frame, end_frame, 2),
+               'green': missing_flavell_frames(base_dir, start_frame, end_frame, 1),
+               'segmentation': missing_flavell_frames(base_dir, start_frame, end_frame, segmentation=True)}
+    for key, frames in missing.items():
+        if frames:
+            print(f"{len(frames)} {key} volumes have no source file and are written as zeros: {frames}")
+
+    def _missing_note(keys):
+        return " ".join(f"Volumes (0-based) with no {k} source file, written as zeros: {missing[k]}." for k in keys)
 
     # Build dask arrays for each channel
     green_dask = dask_stack_volumes(iter_volumes(base_dir, start_frame, end_frame, 1), frame_shape)
@@ -260,16 +325,17 @@ def convert_flavell_to_nwb(
     )
 
     # Build metadata objects
-    grid_spacing = (0.3, 0.3, 0.3)  # Flavell data is isotropic
-    device = _zimmer_microscope_device(nwbfile)
-    CalcImagingVolume, _ = build_optical_channel_objects(device, grid_spacing, ['red', 'green'])
+    grid_spacing = read_flavell_grid_spacing(base_dir)  # x, y, z in um (0.54 isotropic for the published data)
+    CalcImagingVolume, _ = build_optical_channel_objects(device, grid_spacing, ['red', 'green'],
+                                                         channel_metadata=flavell_channel_metadata())
     # Add directly to the file to prevent hdmf.build.errors.OrphanContainerBuildError
     nwbfile.add_imaging_plane(CalcImagingVolume)
 
     nwbfile.add_acquisition(MultiChannelVolumeSeries(
         name="CalciumImageSeries",
         description="Series of calcium imaging data",
-        comments="Calcium imaging data from Flavell lab",
+        comments="Calcium imaging data from Flavell lab; channel 0 = red (NRRD ch2), 1 = green (NRRD ch1). "
+                 + _missing_note(['red', 'green']),
         data=green_red_data,  # data here should be series of indexed masks
         # Elements below can be kept the same as the CalciumImageSeries defined above
         device=device,
@@ -289,7 +355,7 @@ def convert_flavell_to_nwb(
     calcium_imaging_module.add(MultiChannelVolumeSeries(
         name="CalciumSeriesSegmentationUntracked",
         description="Series of indexed masks associated with calcium segmentation",
-        comments="Segmentation masks for calcium imaging data from Flavell lab",
+        comments="Segmentation masks for calcium imaging data from Flavell lab. " + _missing_note(['segmentation']),
         data=seg_data,  # data here should be series of indexed masks
         # Elements below can be kept the same as the CalciumImageSeries defined above
         device=device,
@@ -331,7 +397,8 @@ if __name__ == "__main__":
     parser.add_argument('--session_description', type=str, default='Flavell Lab Data', help='Session description')
     parser.add_argument('--identifier', type=str, default='flavell_001', help='NWB file identifier')
     parser.add_argument('--device_name', type=str, default='FlavellMicroscope', help='Device name')
-    parser.add_argument('--imaging_rate', type=float, default=1.0, help='Imaging rate (Hz)')
+    parser.add_argument('--imaging_rate', type=float, default=FLAVELL_VOLUMES_PER_SECOND,
+                        help='Volume rate (Hz); default 1.7 (Atanas et al. 2023)')
     parser.add_argument('--debug', action='store_true', help='If set, only convert the first 10 time points')
 
     args = parser.parse_args()

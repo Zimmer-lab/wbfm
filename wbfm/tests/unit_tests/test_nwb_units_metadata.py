@@ -218,3 +218,84 @@ def test_zimmer_export_grid_spacing_and_rate(zimmer_export):
         centroid = next(iter(activity['NeuronCentroids'].spatial_series.values()))
         assert centroid.rate == pytest.approx(3.47) and centroid.timestamps is None
         assert nwb.session_start_time.year == 2022 and nwb.subject.subject_id == '2022-11-27_15-14_ZIM2165_worm1_GC7b'
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Flavell converter
+# ---------------------------------------------------------------------------------------------------------------
+
+FLAVELL_SHAPE = (6, 5, 4)  # x, y, z as stored in the NRRD files
+
+
+def _write_flavell_dir(base_dir, spacing=0.54, missing_green=(2,)):
+    import json
+    import nrrd
+    rng = np.random.default_rng(0)
+    (base_dir / 'NRRD_cropped').mkdir(parents=True)
+    (base_dir / 'img_roi_watershed').mkdir()
+    header = {'space': 'left-posterior-superior', 'space directions': np.diag([spacing] * 3)}
+    for t in (1, 2, 3):
+        for ch in (1, 2):
+            if ch == 1 and t in missing_green:
+                continue
+            data = rng.integers(1, 500, FLAVELL_SHAPE).astype(np.uint16)
+            nrrd.write(str(base_dir / 'NRRD_cropped' / f'2022-03-31-01_t{t:04d}_ch{ch}.nrrd'), data, header)
+        seg = np.zeros(FLAVELL_SHAPE, dtype=np.uint16)
+        seg[1:3, 1:3, 1:3] = 7
+        seg[4:6, 3:5, 2:4] = 9
+        nrrd.write(str(base_dir / 'img_roi_watershed' / f'{t}.nrrd'), seg, header)
+    tracking = {'101': {str(t): [7] for t in (1, 2, 3)}, '102': {str(t): [9] for t in (1, 2, 3)}}
+    (base_dir / '2022-03-31-01_inv_map.json').write_text(json.dumps(tracking))
+
+
+@pytest.fixture
+def flavell_nwb(tmp_path):
+    from wbfm.utils.nwb.convert_flavell_data import convert_flavell_to_nwb
+    base_dir = tmp_path / 'flavell'
+    _write_flavell_dir(base_dir)
+    fname = str(tmp_path / 'flavell.nwb')
+    convert_flavell_to_nwb(str(base_dir), fname)
+    return fname
+
+
+def test_flavell_grid_spacing_and_rate(flavell_nwb):
+    from pynwb import NWBHDF5IO
+    with NWBHDF5IO(flavell_nwb, 'r', load_namespaces=True) as io:
+        nwb = io.read()
+        series = nwb.acquisition['CalciumImageSeries']
+        np.testing.assert_allclose(series.imaging_volume.grid_spacing[:], [0.54, 0.54, 0.54])  # from the NRRD header
+        assert series.rate == pytest.approx(1.7)
+        activity = nwb.processing['CalciumActivity']
+        assert activity['CalciumSeriesSegmentationUntracked'].rate == pytest.approx(1.7)
+        centroid = next(iter(activity['NeuronCentroids'].spatial_series.values()))
+        assert centroid.rate == pytest.approx(1.7) and centroid.timestamps is None
+        # Lab-neutral device and channel names
+        assert 'Zeiss' not in (series.device.description or '')
+        names = {c.name for c in series.imaging_volume.optical_channel_plus}
+        assert names == {'red', 'green'}
+
+
+def test_flavell_missing_volumes_keep_dtype_and_are_recorded(flavell_nwb):
+    import h5py
+    with h5py.File(flavell_nwb, 'r') as f:
+        series = f['acquisition/CalciumImageSeries']
+        data = series['data']
+        assert data.dtype == np.uint16
+        assert data.shape == (3,) + FLAVELL_SHAPE + (2,)
+        assert not data[1, ..., 1].any() and data[0, ..., 1].any()  # green of t=2 (volume 1) is missing
+        assert 'no green source file, written as zeros: [1]' in series.attrs['comments']
+        assert 'no red source file, written as zeros: []' in series.attrs['comments']
+
+
+def test_flavell_grid_spacing_rejects_inconsistent_headers(tmp_path):
+    import nrrd
+    from wbfm.utils.nwb.convert_flavell_data import read_flavell_grid_spacing
+    base_dir = tmp_path / 'flavell'
+    _write_flavell_dir(base_dir)
+    assert read_flavell_grid_spacing(str(base_dir)) == pytest.approx((0.54, 0.54, 0.54))
+    seg = base_dir / 'img_roi_watershed' / '1.nrrd'
+    data, header = nrrd.read(str(seg))
+    header['space directions'] = np.diag([0.3] * 3)
+    nrrd.write(str(seg), data, header)
+    with pytest.raises(AssertionError, match='differ'):
+        read_flavell_grid_spacing(str(base_dir))
