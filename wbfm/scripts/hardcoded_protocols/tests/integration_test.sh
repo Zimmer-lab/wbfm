@@ -22,7 +22,7 @@ do
     esac
 done
 
-# Clean and run the integration test, i.e. shortened datasets
+# Clean and run the integration test, i.e. shortened datasets. How to run it and check the results: docs/integration_test.md
 PARENT_DATA_DIR="/lisc/data/scratch/neurobiology/zimmer/wbfm/test_data"
 if [ -z "$USE_CLUSTER" ]; then
   echo "Running integration test without cluster"

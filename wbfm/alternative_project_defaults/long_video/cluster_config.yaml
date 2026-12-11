@@ -111,3 +111,8 @@ coil_unet:
 binarize:
     time: 1-06:00:00
     cpus_per_task: 2
+
+# Step 4; the GPU is for the seed traces (traces config seed_traces), whose footprint fits are much slower on the CPU
+extract_full_traces:
+    gres: gpu:1
+    constraint: "l40s|a30|t4|l4"
