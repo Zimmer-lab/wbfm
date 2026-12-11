@@ -1047,8 +1047,20 @@ _PROVENANCE_IGNORED = {'n_workers'}
 _PROVENANCE_REMOVED = {'epoch_volumes': 'None', 'epoch_step': None}
 
 
-def _video_fingerprint(video_fname: str) -> str:
-    """Fingerprint a Zarr store using file identities and change times, without reading image data."""
+_FINGERPRINT_VERSION = 'v2'
+
+
+def _video_fingerprint(video_fname: str, legacy: bool = False) -> str:
+    """
+    Fingerprint a Zarr store from its files' relative paths, sizes and modification times, without reading image
+    data. Prefixed with the format version ('v2:').
+
+    Device and inode numbers and change times are not used: they change when a network share is remounted or a
+    project is restored from a copy (rsync -a / cp -p keep mtimes), which made every cached run look stale and step 1
+    recompute all first passes (2026-12-10, /lisc remount). legacy=True gives the earlier format (relative path,
+    st_dev, st_ino, size, mtime, ctime; no prefix), so caches written with it can still be checked on the mount
+    where they were made.
+    """
     import hashlib
     import os
     path = Path(video_fname)
@@ -1056,8 +1068,11 @@ def _video_fingerprint(video_fname: str) -> str:
 
     def add(file_path):
         stat = file_path.stat()
-        identity = (str(file_path.relative_to(path)), stat.st_dev, stat.st_ino, stat.st_size,
-                    stat.st_mtime_ns, stat.st_ctime_ns)
+        rel = str(file_path.relative_to(path))
+        if legacy:
+            identity = (rel, stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+        else:
+            identity = (rel, stat.st_size, stat.st_mtime_ns)
         digest.update(repr(identity).encode('utf-8'))
 
     if path.is_dir():
@@ -1071,7 +1086,26 @@ def _video_fingerprint(video_fname: str) -> str:
                 add(Path(directory) / name)
     else:
         add(path)   # ZipStore
-    return digest.hexdigest()
+    return digest.hexdigest() if legacy else f'{_FINGERPRINT_VERSION}:{digest.hexdigest()}'
+
+
+def _fingerprint_matches(saved, video, current) -> bool:
+    """A saved fingerprint (one per video file, or a list for summed channels) matches the current input. Each saved
+    entry without the version prefix is compared with the legacy format of the same file. A saved single fingerprint
+    never matches a list of videos (or the reverse): the run is recomputed."""
+    if saved == current:
+        return True
+    if isinstance(saved, list) != isinstance(video, list) or isinstance(saved, list) != isinstance(current, list):
+        return False
+    saved_l, video_l, current_l = (saved, video, current) if isinstance(saved, list) else ([saved], [video], [current])
+    if not (len(saved_l) == len(video_l) == len(current_l)) or not all(isinstance(v, str) for v in video_l):
+        return False
+    try:
+        return all(isinstance(f, str) and (f == cur or (not f.startswith(f'{_FINGERPRINT_VERSION}:') and
+                                                       f == _video_fingerprint(v, legacy=True)))
+                   for f, v, cur in zip(saved_l, video_l, current_l))
+    except OSError:
+        return False
 
 
 def run_provenance(video_fname: ZarrVideoSource, start: int, end: int, kwargs: dict) -> dict:
@@ -1171,8 +1205,9 @@ def check_cached_run(seg_dir, prov: dict):
         raise _StaleInput(f"Unreadable cached input video signature for {seg_dir}") from exc
     if not isinstance(old, dict):
         raise _StaleInput(f"Invalid cached input video signature for {seg_dir}")
-    if old.get('video_fingerprint') != prov['video_fingerprint']:
+    if not _fingerprint_matches(old.get('video_fingerprint'), prov['video'], prov['video_fingerprint']):
         raise _StaleInput(f"The input video for {seg_dir} has changed or was not fingerprinted")
+    legacy_fingerprint = old.get('video_fingerprint') != prov['video_fingerprint']
     if old.get('video') is not None:
         old['video'] = recorded_video_paths(seg_dir, old)
     params = dict(old.get('params') or {})
@@ -1198,6 +1233,14 @@ def check_cached_run(seg_dir, prov: dict):
         raise ValueError(f"The cached run {seg_dir} was made with other settings {diff}; delete it to recompute")
     if old.get('code') != prov['code']:
         logging.info(f"Reusing {seg_dir} (same settings; code {old.get('code')}, now {prov['code']})")
+    if legacy_fingerprint:
+        # Same input, checked with the legacy format: save the current format so a later remount keeps the cache
+        # (with the current video paths: a saved project-relative path would be resolved against the working directory)
+        with f.open() as stream:
+            saved = json.load(stream)
+        saved.pop('video_root', None)
+        write_run_provenance(seg_dir, dict(saved, video=prov['video'], video_fingerprint=prov['video_fingerprint']))
+        logging.info(f"Updated the input video fingerprint of {seg_dir} to format {_FINGERPRINT_VERSION}")
 
 
 def _validate_first_pass(folder, start, end, carry, link_reid, rescue_prob):
