@@ -232,6 +232,35 @@ def test_zimmer_export_writes_raw_segmentation_for_segmentation_ids(zimmer_expor
         loaded._nwb_io.close()
 
 
+def test_tracked_alias_is_not_written_as_untracked(tmp_path, monkeypatch):
+    import h5py
+    import wbfm.utils.nwb.utils_nwb_export as nwb_export
+    from wbfm.tests.unit_tests.test_single_channel_nwb import _FakeProjectData
+    from wbfm.utils.projects.finished_project_data import ProjectData
+    monkeypatch.setattr(nwb_export, 'check_all_needed_data_for_step', lambda *args, **kwargs: True)
+
+    # 1. raw_segmentation is the same object as segmentation (the NWB reader's stand-in)
+    project = _FakeProjectData(single_channel=False)
+    project.raw_segmentation = project.segmentation
+    _, fname = nwb_export.nwb_using_project_data(project, include_image_data=True, output_folder=str(tmp_path))
+    with h5py.File(fname, 'r') as f:
+        assert 'CalciumSeriesSegmentation' in f['processing/CalciumActivity']
+        assert 'CalciumSeriesSegmentationUntracked' not in f['processing/CalciumActivity']
+
+    # 2. Read back: the stand-in is flagged, so a re-export does not write it either, even as a different object
+    loaded = ProjectData.load_final_project_data_from_nwb(fname)
+    try:
+        assert loaded.raw_segmentation_is_tracked
+        assert nwb_export.untracked_segmentation_or_none(loaded) is None
+    finally:
+        loaded._nwb_io.close()
+    project.raw_segmentation = np.array(project.segmentation)
+    project.raw_segmentation_is_tracked = True
+    assert nwb_export.untracked_segmentation_or_none(project) is None
+    project.raw_segmentation_is_tracked = False
+    assert nwb_export.untracked_segmentation_or_none(project) is project.raw_segmentation
+
+
 def test_untracked_segmentation_always_loads_lazily(zimmer_export, monkeypatch):
     import wbfm.utils.projects.finished_project_data as fpd
     from wbfm.utils.projects.finished_project_data import ProjectData

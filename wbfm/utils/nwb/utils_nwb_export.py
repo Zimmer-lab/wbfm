@@ -355,7 +355,7 @@ def nwb_using_project_data(project_data: ProjectData, include_image_data=True, o
         calcium_video_dict = {k: all_videos[k]() for k in video_channels}
         segmentation_video = project_data.segmentation
         # NeuronSegmentationID holds raw (pre-tracking) mask IDs, so the raw segmentation is written as well
-        raw_segmentation_video = getattr(project_data, 'raw_segmentation', None)
+        raw_segmentation_video = untracked_segmentation_or_none(project_data)
     else:
         calcium_video_dict = {k: None for k in video_channels}
         segmentation_video = None
@@ -409,6 +409,24 @@ def nwb_using_project_data(project_data: ProjectData, include_image_data=True, o
                             f"the project nwb config ({e}). Continuing.")
 
     return nwb_file, fname
+
+
+def untracked_segmentation_or_none(project_data):
+    """
+    The project's raw (pre-tracking) segmentation, or None if it is only the tracked segmentation under another name.
+
+    That happens when the project was read from an NWB file without an untracked segmentation (the reader then sets
+    raw_segmentation = segmentation), directly or through hybrid loading. Writing it would label tracked masks as
+    untracked.
+    """
+    raw = getattr(project_data, 'raw_segmentation', None)
+    if raw is None:
+        return None
+    if raw is getattr(project_data, 'segmentation', None) or getattr(project_data, 'raw_segmentation_is_tracked', False):
+        logging.warning("The project's raw_segmentation is the tracked segmentation (no untracked segmentation was "
+                        "loaded); not writing it as CalciumSeriesSegmentationUntracked")
+        return None
+    return raw
 
 
 def _calc_behavior_time_series_dict(video_class, fluorescence_fps: bool, enforce_nonoverlapping_behaviors=False):
@@ -573,6 +591,9 @@ def nwb_with_traces_from_components(calcium_video_dict, segmentation_video, gce_
         convert_calcium_videos_to_nwb(nwbfile, calcium_video_dict, device, CalcImagingVolume, rate)
         CalciumSegSeries = convert_segmentation_video_to_nwb(CalcImagingVolume, device, segmentation_video, physical_units_class=physical_units_class)
         nwbfile.processing['CalciumActivity'].add(CalciumSegSeries)
+        if raw_segmentation_video is not None and raw_segmentation_video is segmentation_video:
+            logging.warning("raw_segmentation_video is the tracked segmentation; not writing it as untracked")
+            raw_segmentation_video = None
         if raw_segmentation_video is not None:
             RawSegSeries = convert_segmentation_video_to_nwb(
                 CalcImagingVolume, device, raw_segmentation_video, physical_units_class=physical_units_class,

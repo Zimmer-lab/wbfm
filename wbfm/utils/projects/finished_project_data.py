@@ -201,6 +201,8 @@ class ProjectData:
     raw_segmentation: zarr.Array = None  # Full-sized segmentation (before tracking)
     segmentation: zarr.Array = None  # Full-sized segmentation (after tracking -> colors are aligned)
     segmentation_metadata: DetectedNeurons = None  # Easy conversion between segmentation ID and position
+    # True if raw_segmentation is only a stand-in for the tracked segmentation (an NWB file without an untracked one)
+    raw_segmentation_is_tracked: bool = False
 
     # OLD
     df_training_tracklets: pd.DataFrame = None
@@ -959,6 +961,8 @@ class ProjectData:
                         nwb_value = getattr(project_data_nwb, field, None)
                         if nwb_value is not None:
                             setattr(project_data, field, nwb_value)
+                            if field == 'raw_segmentation':
+                                project_data.raw_segmentation_is_tracked = project_data_nwb.raw_segmentation_is_tracked
                             if update_handles:
                                 _update_project_with_nwb_file_handles()
                             project_data.logger.info(
@@ -1155,6 +1159,7 @@ class ProjectData:
             # Set to be equal to the segmentation, if it exists
             if obj.segmentation is not None:
                 obj.raw_segmentation = obj.segmentation
+                obj.raw_segmentation_is_tracked = True
                 obj.logger.info(f"Could not load raw segmentation from NWB file ({e}); using tracked segmentation instead")
             else:
                 obj.logger.info(f"Could not load raw segmentation from NWB file: {e}")
