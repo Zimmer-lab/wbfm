@@ -111,8 +111,6 @@ When a local segment config points to another project’s masks and metadata, th
 
 In a fresh extraction, a neuron needs at least one voxel in the displayed, reindexed mask for that volume. A neuron absent throughout may have no HDF columns. Removing its last voxel suppresses even a measurement supplied by a run. While the neuron remains displayed, editing its voxels leaves a run-supplied sum alone. Merged masks, hand-drawn labels outside the runs and labels missing from every contributing run use the displayed voxels as a fallback. Editing those voxels changes the fallback sum.
 
-In a fresh extraction, a neuron needs at least one voxel in the displayed, reindexed mask for that volume. A neuron absent throughout may have no HDF columns. Removing its last voxel suppresses even a measurement supplied by a run. While the neuron remains displayed, editing its voxels leaves a run-supplied sum alone. Merged masks, hand-drawn labels outside the runs and labels missing from every contributing run use the displayed voxels as a fallback. Editing those voxels changes the fallback sum.
-
 For one neuron and channel, let `mask` be its displayed boolean mask, `image` the channel volume, and `run_sum` the accepted, offset-corrected run measurement (or `None` for a fallback). For a fresh extraction, the stored intensity is
 
 ```python
