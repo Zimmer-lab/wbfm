@@ -49,7 +49,8 @@ from wbfm.utils.external.utils_pandas import dataframe_to_numpy_zxy_single_frame
     ffill_using_raw_data
 from wbfm.utils.neuron_matching.class_frame_pair import FramePair
 from wbfm.utils.projects.physical_units import PhysicalUnitConversion
-from wbfm.utils.projects.utils_project_status import available_trace_table, get_project_status
+from wbfm.utils.projects.utils_project_status import (available_trace_table, get_project_status, trace_neuron_names,
+                                                     trace_tables_share_neuron_ids)
 from wbfm.utils.traces.residuals import calculate_residual_subtract_pca, calculate_residual_subtract_nmf
 from wbfm.utils.general.high_performance_pandas import get_names_from_df
 from wbfm.utils.tracklets.utils_tracklets import fix_global2tracklet_full_dict, check_for_unmatched_tracklets
@@ -243,6 +244,7 @@ class ProjectData:
 
     # Caching
     data_cacher: PaperDataCache = None
+    _standalone_ppca_mask = None
 
     def __post_init__(self):
         """
@@ -1486,7 +1488,12 @@ class ProjectData:
         if neuron_names is None:
             user_passed_neuron_names = False
             # An NWB response table may hold a subset of the project's neurons
-            neuron_names = tuple(get_names_from_df(traces)) if nwb_response else tuple(self.neuron_names)
+            nwb_channels = any(t is not None and 'has_project_neuron_ids' in t.attrs
+                               for t in (self.red_traces, self.green_traces))
+            if nwb_response or nwb_channels:
+                neuron_names = tuple(trace_neuron_names(self, opt['channel_mode'], opt['calculation_mode']))
+            else:
+                neuron_names = tuple(self.neuron_names)
         else:
             user_passed_neuron_names = True
         if remove_invalid_neurons:
@@ -1494,6 +1501,8 @@ class ProjectData:
             neuron_names = tuple([n for n in neuron_names if n not in invalid_names])
 
         # TODO: this doesn't work if the only neuron name passed is a manually id'ed name
+        if not neuron_names:
+            raise NoNeuronsError(f"No corresponding neurons for {opt['channel_mode']}")
         df = self.calc_raw_traces(neuron_names, **opt).copy()
 
         # Shorten dataframe to only use expected number of time points
@@ -1537,18 +1546,11 @@ class ProjectData:
 
         if nan_using_ppca_manifold:
             try:
-                to_remove_all_names = self.calc_indices_to_remove_using_ppca()
-                # Subset the full removal matrix to only the neurons in this dataframe
-                # to_remove_all_names is a matrix, so we can't directly index using pandas syntax
-                if to_remove_all_names is not None and len(to_remove_all_names) > 0:
-                    # We can cache a failure as None or empty matrix, so we need to check for that
-                    names = get_names_from_df(df)
-                    original_names = self.neuron_names
-                    # Get the mapping between the names that have survived so far and the original names
-                    name_ind = [original_names.index(n) for n in names]
+                flags = self.ppca_flags_for_channel(opt['channel_mode'], opt['calculation_mode'])
+                if not flags.empty:
+                    # Cache rows are volumes even for traces with a custom index.
                     # num_frames may retain only the first rows of the raw trace table.
-                    to_remove = to_remove_all_names[:len(df), name_ind]
-                    df[to_remove] = np.nan
+                    df[flags.reindex(columns=df.columns, fill_value=False).to_numpy()[:len(df)]] = np.nan
             except ValueError as e:
                 self.logger.warning(f"PPCA failed with error: {e}, skipping manifold-based outlier removal")
 
@@ -1576,15 +1578,16 @@ class ProjectData:
 
         # Optional: substract a dominant mode to get a residual
         if residual_mode is not None and residual_mode != 'none':
+            n_components = min(2, *df.shape)
             if residual_mode == 'pca':
-                df, _ = calculate_residual_subtract_pca(df, n_components=2)
+                df, _ = calculate_residual_subtract_pca(df, n_components=n_components)
             elif residual_mode == 'pca_global':
-                _, df = calculate_residual_subtract_pca(df, n_components=2)
+                _, df = calculate_residual_subtract_pca(df, n_components=n_components)
             elif residual_mode == 'nmf':
                 df, _ = calculate_residual_subtract_nmf(df, n_components=2)
             elif 'pca_global' in residual_mode:
                 # Then assume there is a number after pca, separate by an underscore
-                n_components = int(residual_mode.split('_')[-1])
+                n_components = min(int(residual_mode.split('_')[-1]), *df.shape)
                 _, df = calculate_residual_subtract_pca(df, n_components=n_components)
             else:
                 raise NotImplementedError(f"Unrecognized residual mode: {residual_mode}")
@@ -1631,8 +1634,24 @@ class ProjectData:
 
         return df
 
+    def ppca_flags_for_channel(self, channel_mode, calculation_mode='integration'):
+        traces = available_trace_table(self, channel_mode, calculation_mode)
+        if trace_tables_share_neuron_ids(traces, available_trace_table(self)):
+            mask = self.calc_indices_to_remove_using_ppca()
+            if mask is not None and mask.size:
+                return pd.DataFrame(mask, columns=self.neuron_names)
+        return pd.DataFrame()
+
     def calc_indices_to_remove_using_ppca(self):
-        return self.data_cacher.calc_indices_to_remove_using_ppca()
+        if self.data_cacher is not None:
+            return self.data_cacher.calc_indices_to_remove_using_ppca()
+        # A standalone NWB has no project cache directory. Reuse its fit across redraws.
+        if self._standalone_ppca_mask is None:
+            mask = PaperDataCache(self).compute_ppca_mask()
+            if not mask.size:
+                return mask
+            self._standalone_ppca_mask = mask
+        return self._standalone_ppca_mask
 
     def calc_paper_traces(self, channel_mode=None, residual_mode=None, **kwargs):
         """channel_mode=None means self.default_channel_mode; see PaperDataCache.paper_trace_dispatcher"""
@@ -3514,7 +3533,7 @@ def split_project_data_in_time(project_data: "ProjectData",
                     setattr(new_pd.worm_posture_class, attr_name, new_attr_val)
 
         new_pd.num_frames = stop - start
-        for cache_name in ("_trace_plotter", "data_cacher", "_nwb_io", "_nwb_obj"):
+        for cache_name in ("_trace_plotter", "data_cacher", "_standalone_ppca_mask", "_nwb_io", "_nwb_obj"):
             if hasattr(new_pd, cache_name):
                 setattr(new_pd, cache_name, None)
 

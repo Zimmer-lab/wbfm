@@ -34,7 +34,7 @@ import itertools
 from wbfm.utils.nwb.utils_nwb_read import iter_plane_segmentation_tables
 from wbfm.utils.projects.finished_project_data import ProjectData
 from wbfm.utils.external.utils_neuron_names import int2name_neuron
-from wbfm.utils.projects.utils_project_status import check_all_needed_data_for_step
+from wbfm.utils.projects.utils_project_status import check_all_needed_data_for_step, trace_tables_share_neuron_ids
 from wbfm.utils.general.utils_filenames import get_sequential_filename
 
 
@@ -1216,7 +1216,8 @@ def _response_dataframe(series, coords, read_io):
     columns = names if identified else [int2name_neuron(int(i) + 1) for i in indices]
     df = pd.DataFrame(values, columns=columns)
     rate, timestamps = nwb_response_timebase(series)
-    df.attrs.update(has_project_neuron_ids=identified, nwb_response_rate=rate,
+    df.attrs.update(has_project_neuron_ids=identified, nwb_roi_table_id=getattr(table, 'object_id', None),
+                    nwb_response_rate=rate,
                     nwb_starting_time=getattr(series, 'starting_time', None))
     if timestamps is not None:
         df.attrs['nwb_timestamps'] = tuple(timestamps)
@@ -1302,7 +1303,7 @@ def _read_nwb_positions(coords, read_io):
     positions = positions.loc[~positions.index.duplicated(keep=False)]
     positions['label'] = [name2int_neuron_and_tracklet(n) for n in positions.index.get_level_values(1)]
     positions = positions.unstack().swaplevel(axis=1).sort_index(axis=1, level=0, sort_remaining=False)
-    positions.attrs['has_project_neuron_ids'] = any(identified)
+    positions.attrs.update(has_project_neuron_ids=any(identified), nwb_roi_table_id=getattr(first, 'object_id', None))
     return positions
 
 
@@ -1338,7 +1339,7 @@ def convert_nwb_to_trace_dataframe(nwbfile):
         fluorescence = responses.get(channel)
         if fluorescence is None:
             continue
-        if positions is not None:
+        if trace_tables_share_neuron_ids(positions, fluorescence):
             metadata = positions.loc[:, positions.columns.get_level_values(0).isin(fluorescence.columns)]
         else:
             labels = [name2int_neuron_and_tracklet(name) for name in fluorescence.columns]
