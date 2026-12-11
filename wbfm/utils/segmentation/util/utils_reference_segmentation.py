@@ -1729,8 +1729,7 @@ def reference_preprocessed_paths(project_cfg):
     return {color: Path(name) if name else None for color, name in names.items()}
 
 
-def reference_video_inputs(segment_cfg, project_cfg):
-    """Select the reference signal while retaining the individual paths for channel-specific consumers."""
+def _reference_channel(segment_cfg, project_cfg):
     segment = segment_cfg.config.get('segmentation_params', {})
     dataset = project_cfg.config.get('dataset_params', {})
     flags = [('sum_red_and_green_channels', segment), ('segment_and_track_on_green_channel', dataset),
@@ -1744,10 +1743,17 @@ def reference_video_inputs(segment_cfg, project_cfg):
     if summed and green:
         raise ValueError("Choose one reference channel mode: sum_red_and_green_channels conflicts with "
                          "segment_and_track_on_green_channel / segment_on_green. Turn one off.")
-    paths = _reference_preprocessed_filenames(project_cfg)
     if summed:
-        return 'red + green', SummedZarrVideos(paths['red'], paths['green']), paths
-    channel = 'green' if green else 'red'
+        return 'red + green'
+    return 'green' if green else 'red'
+
+
+def reference_video_inputs(segment_cfg, project_cfg):
+    """Select the reference signal while retaining the individual paths for channel-specific consumers."""
+    channel = _reference_channel(segment_cfg, project_cfg)
+    paths = _reference_preprocessed_filenames(project_cfg)
+    if channel == 'red + green':
+        return channel, SummedZarrVideos(paths['red'], paths['green']), paths
     return channel, paths[channel], paths
 
 
@@ -1820,6 +1826,9 @@ def preflight_reference_segmentation(segment_cfg, project_cfg, debug=False):
             raise ValueError(f"{key} must be a list of strings")
     if set(params.get('segment_link_reid') or []) - {'barlow', 'superglue'}:
         raise ValueError("segment_link_reid methods must be barlow or superglue")
+    networks = params.get('segment_link_reid_barlow_networks')
+    if 'barlow' in (params.get('segment_link_reid') or []) and networks is not None and not networks:
+        raise ValueError("segment_link_reid_barlow_networks must contain at least one network when Barlow is enabled")
     if params.get('motion_model') == 'tiles' and (params.get('anchor', 'middle') != 'start'
                                                   or params.get('segment_carry_runs', 0)):
         raise ValueError("motion_model tiles requires anchor: start and segment_carry_runs: 0")
@@ -2051,10 +2060,15 @@ def segment_video_using_reference(preprocessing_cfg, segment_cfg, project_cfg, c
     project_cfg.logger.info(f"Reference segmentation of {video_fname} (volumes 0-{num_frames - 1}); "
                             f"intermediate results in {out_dir}")
     run_kw = _reference_run_kwargs(params, stardist_model_name, intensity_unit)
+    segment_volumes = params.get('segment_volumes', DEFAULT_SEGMENT_VOLUMES)
+    if not segment_volumes:
+        from wbfm.utils.segmentation.util.utils_reference_segmentation_segments import (
+            run_provenance, write_run_provenance, write_single_run_qc,
+        )
+        provenance = run_provenance(video_fname, 0, num_frames, run_kw)
     run_kw['tracks_out_fname'] = tracks_fname
     run_kw['logger'] = project_cfg.logger
     manifest_name = 'segments.pending.npz'
-    segment_volumes = params.get('segment_volumes', DEFAULT_SEGMENT_VOLUMES)
     cpus = usable_cpus()
     if cpu_limit is not None:
         cpus = min(cpu_limit, cpus)
@@ -2069,6 +2083,12 @@ def segment_video_using_reference(preprocessing_cfg, segment_cfg, project_cfg, c
                 DEFAULT_SHARED_CENTRE, DEFAULT_SHARED_CENTRE_TOL, run_reference_segmentation_in_segments,
             )
             run_kw['n_workers'] = params.get('n_workers')
+            channel = _reference_channel(segment_cfg, project_cfg)
+            if channel == 'red + green':
+                # Only integer sums have a historical camera gain. Float sums have their own intensity range.
+                alpha = preprocessing_cfg.config.get('alpha_red') if intensity_unit is None else None
+            else:
+                alpha = preprocessing_cfg.config.get(f'alpha_{channel}')
             run_reference_segmentation_in_segments(video_fname, 0, num_frames, out_dir, n_total=num_frames,
                                                    manifest_name=manifest_name, incomplete_marker=incomplete,
                                                    segment_volumes=int(segment_volumes),
@@ -2088,8 +2108,7 @@ def segment_video_using_reference(preprocessing_cfg, segment_cfg, project_cfg, c
                                                    carry_kwargs=dict(max_landmark_error=float(params.get(
                                                        'segment_carry_max_landmark_error', 1.0)),
                                                        rescue_prob=params.get('segment_carry_rescue_prob', None)),
-                                                   reid_kwargs=dict(alpha=float(preprocessing_cfg.config.get(
-                                                       'alpha_red', None) or 0.0236),
+                                                   reid_kwargs=dict(alpha=alpha,
                                                        networks=params.get('segment_link_reid_barlow_networks', None)),
                                                    **run_kw)
         else:
@@ -2125,6 +2144,9 @@ def segment_video_using_reference(preprocessing_cfg, segment_cfg, project_cfg, c
     if segment_volumes:
         # Publish only after masks, metadata and the requested automatic tracks/tracklets are all on disk.
         (out_dir / manifest_name).replace(out_dir / 'segments.npz')
+    else:
+        write_single_run_qc(out_dir, 0, num_frames, run_kw['max_objects'])
+        write_run_provenance(out_dir, provenance)
     incomplete.unlink(missing_ok=True)
     try:
         from wbfm.utils.segmentation.util.reference_segmentation_diagnostics import save_maxproj_diagnostic

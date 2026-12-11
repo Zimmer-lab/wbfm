@@ -1088,13 +1088,64 @@ def run_provenance(video_fname: ZarrVideoSource, start: int, end: int, kwargs: d
                 start=int(start), end=int(end), params=params, code=code_version())
 
 
+def _owner_dir(run_dir):
+    return next((p for p in Path(run_dir).resolve().parents if (p / 'project_config.yaml').is_file()), None)
+
+
+def _map_video_paths(video, transform):
+    return [transform(p) for p in video] if isinstance(video, list) else transform(video)
+
+
 def write_run_provenance(seg_dir, prov: dict):
     import json
     path = Path(seg_dir) / 'run_params.json'
+    owner = _owner_dir(seg_dir)
+    if owner is not None and 'video' in prov:  # records without a video signature are written as given
+        def portable(name):
+            absolute = Path(os.path.abspath(name))
+            return absolute.relative_to(owner).as_posix() if owner in absolute.parents else str(absolute)
+        # Workers open the original paths. Only the on-disk signature needs a portable base.
+        prov = dict(prov, video=_map_video_paths(prov['video'], portable),
+                    video_root=Path(os.path.relpath(owner, seg_dir)).as_posix())
     temporary = path.with_suffix('.tmp')
     with temporary.open('w') as fh:
         json.dump(prov, fh, indent=1, sort_keys=True)
     temporary.replace(path)
+
+
+def recorded_video_paths(seg_dir, prov):
+    """Resolve a saved single path or ordered channel pair from the project that owns the run."""
+    video = prov['video']
+    if 'video_root' in prov:
+        base = (Path(seg_dir) / prov['video_root']).resolve()
+        return _map_video_paths(video, lambda name: str(base / name))
+
+    def relocated(name, fingerprint):
+        path = Path(name)
+        if not path.is_absolute():
+            return name
+        owner = _owner_dir(seg_dir)
+        if owner is not None and owner not in path.parents:
+            from wbfm.utils.external.utils_yaml import load_config
+            config = load_config(owner / 'project_config.yaml')
+            old_config = config.get('project_path')
+            if old_config and Path(old_config).parent in path.parents:
+                candidate = owner / path.relative_to(Path(old_config).parent)
+                if candidate.exists() and (not path.exists() or _video_fingerprint(candidate) == fingerprint):
+                    return str(candidate)
+            # The stored project path may already have been updated after a rename. In that case
+            # accept a matching suffix only if it identifies the same fingerprinted store.
+            if fingerprint and not path.exists():
+                for parent in path.parents:
+                    candidate = owner / path.relative_to(parent)
+                    if candidate.exists() and _video_fingerprint(candidate) == fingerprint:
+                        return str(candidate)
+        return name
+
+    fingerprints = prov.get('video_fingerprint')
+    if isinstance(video, list):
+        return [relocated(p, f) for p, f in zip(video, fingerprints or [None] * len(video))]
+    return relocated(video, fingerprints)
 
 
 class _StaleInput(ValueError):
@@ -1122,6 +1173,8 @@ def check_cached_run(seg_dir, prov: dict):
         raise _StaleInput(f"Invalid cached input video signature for {seg_dir}")
     if old.get('video_fingerprint') != prov['video_fingerprint']:
         raise _StaleInput(f"The input video for {seg_dir} has changed or was not fingerprinted")
+    if old.get('video') is not None:
+        old['video'] = recorded_video_paths(seg_dir, old)
     params = dict(old.get('params') or {})
     for k, same in _PROVENANCE_REMOVED.items():
         if k in params and k not in prov['params'] and (same is None or params[k] == same):
@@ -1133,7 +1186,7 @@ def check_cached_run(seg_dir, prov: dict):
             # Equivalent spellings of a path (e.g. a trailing slash) are the same input; the fingerprint is checked above
             norm = lambda v: ({k: norm(x) for k, x in v.items()} if isinstance(v, dict)
                               else [norm(x) for x in v] if isinstance(v, (list, tuple))
-                              else os.path.normpath(v) if isinstance(v, str) else v)
+                              else os.path.abspath(v) if isinstance(v, str) else v)
             a, b = norm(a), norm(b)
         return a == b
     diff = {k: (old.get(k), prov[k]) for k in ('video', 'start', 'end', 'params') if not _same(k)}
@@ -1220,6 +1273,28 @@ def plan_reference_runs(video_fname, start, end, out_dir, segment_volumes, overl
                 reusable = False
         runs.append((d, prov, reusable))
     return bounds, runs
+
+
+def _run_qc_row(folder, number, bounds, cached, cap):
+    ca, cb, ra, rb = bounds
+    with np.load(folder / 'mask_shifts.npz') as shifts, np.load(folder / 'motion.npz') as motion:
+        after = len(shifts['labels'])
+        # Old caches did not record pre-cap counts. Below the cap the count is unambiguous.
+        before = int(shifts['detections_before_cap']) if 'detections_before_cap' in shifts else (
+            after if cap is None or after < cap else None)
+        return dict(run=number, core_start=ca, core_end=cb, run_start=ra, run_end=rb, cached=cached,
+                    detections_before_cap=before, detections_after_cap=after, cap_hit=cap is not None and after >= cap,
+                    active_tiles=int(motion['active'].sum()) if 'active' in motion else None)
+
+
+def write_single_run_qc(folder, start, end, cap):
+    row = _run_qc_row(folder, 1, (start, end, start, end), False, cap)
+    with np.load(folder / 'mask_shifts.npz') as shifts:
+        ok = shifts['ok']
+        row.update(mean_presence=round(float(ok.mean()), 4) if ok.size else 0., linked_previous=0,
+                   new_identities=row['detections_after_cap'], carried=0)
+    with atomic_output_path(folder / 'qc_runs.csv') as staged:
+        pd.DataFrame([row]).to_csv(staged, index=False)
 
 
 def run_reference_segmentation_in_segments(video_fname: ZarrVideoSource, start: int, end: int, out_dir, n_total: Optional[int] = None,
@@ -1330,16 +1405,8 @@ def run_reference_segmentation_in_segments(video_fname: ZarrVideoSource, start: 
                 (Path(job['folder']) / derived).unlink(missing_ok=True)
         compute_first_passes(jobs, parallel, workers, logger)
 
-    for k, ((ca, cb, ra, rb), (d, _, reusable)) in enumerate(zip(bounds, planned_runs)):
-        with np.load(d / 'mask_shifts.npz') as shifts, np.load(d / 'motion.npz') as motion:
-            after = len(shifts['labels'])
-            # Old caches did not record pre-cap counts. Below the cap the count is unambiguous.
-            cap = kwargs.get('max_objects', 220)
-            before = int(shifts['detections_before_cap']) if 'detections_before_cap' in shifts else (
-                after if cap is None or after < cap else None)
-            qc.append(dict(run=k + 1, core_start=ca, core_end=cb, run_start=ra, run_end=rb, cached=reusable,
-                           detections_before_cap=before, detections_after_cap=after, cap_hit=cap is not None and after >= cap,
-                           active_tiles=int(motion['active'].sum()) if 'active' in motion else None))
+    for k, (bound, (d, _, reusable)) in enumerate(zip(bounds, planned_runs)):
+        qc.append(_run_qc_row(d, k + 1, bound, reusable, kwargs.get('max_objects', 220)))
 
     timer = StageTimer(logger)
     timer.start("linking and shared shapes")
