@@ -1546,18 +1546,11 @@ class ProjectData:
 
         if nan_using_ppca_manifold:
             try:
-                to_remove_all_names = self.calc_indices_to_remove_using_ppca()
-                # Subset the full removal matrix to only the neurons in this dataframe
-                # to_remove_all_names is a matrix, so we can't directly index using pandas syntax
-                if to_remove_all_names is not None and len(to_remove_all_names) > 0:
-                    # We can cache a failure as None or empty matrix, so we need to check for that
-                    names = get_names_from_df(df)
-                    original_names = self.neuron_names
-                    # Get the mapping between the names that have survived so far and the original names
-                    name_ind = [original_names.index(n) for n in names]
+                flags = self.ppca_flags_for_channel(opt['channel_mode'], opt['calculation_mode'])
+                if not flags.empty:
+                    # Cache rows are volumes even for traces with a custom index.
                     # num_frames may retain only the first rows of the raw trace table.
-                    to_remove = to_remove_all_names[:len(df), name_ind]
-                    df[to_remove] = np.nan
+                    df[flags.reindex(columns=df.columns, fill_value=False).to_numpy()[:len(df)]] = np.nan
             except ValueError as e:
                 self.logger.warning(f"PPCA failed with error: {e}, skipping manifold-based outlier removal")
 

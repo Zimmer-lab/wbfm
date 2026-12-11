@@ -121,6 +121,8 @@ def match_segmentation_and_tracks_using_config(project_data: ProjectData,
                                                       project_data, DEBUG=DEBUG)
 
     relative_fname = traces_cfg.config['all_matches']
+    if DEBUG:
+        relative_fname = str(Path(relative_fname).with_suffix('.debug.pickle'))
     temporary = project_cfg.pickle_data_in_local_project(all_matches, relative_fname + '.partial.pickle')
     Path(temporary).replace(project_cfg.resolve_relative_path(relative_fname))
 
@@ -572,8 +574,10 @@ def finish_step_4_paper_traces(project_cfg, **project_kwargs):
 
 
 def full_step_4_make_traces_from_config(project_cfg, allow_only_global_tracker=False, match_using_indices=True,
-                                        DEBUG=False, make_paper_traces=True, cpu_limit=None, after_curation=False,
+                                        DEBUG=False, make_paper_traces=True, cpu_limit=None, debug_tracks=None,
+                                        after_curation=False,
                                         **project_kwargs):
+    """Publish traces and return the tracks filename used for matching, or write a two-volume debug preview."""
     project_kwargs['verbose'] = project_kwargs.get('verbose', 0)
     with _locked_trace_outputs(project_cfg) as traces_cfg:
         # Fresh extraction uses the current videos, even if an earlier extraction left a marker.
@@ -581,7 +585,10 @@ def full_step_4_make_traces_from_config(project_cfg, allow_only_global_tracker=F
         project_kwargs['initialization_kwargs']['_is_single_channel'] = resolve_trace_channel_mode(
             project_cfg, for_extraction=True)
         project_data = ProjectData.load_final_project_data(project_cfg, **project_kwargs)
+        if DEBUG and debug_tracks is not None:
+            project_data.final_tracks = debug_tracks
         _validate_tracking_for_matching(project_data, allow_only_global_tracker, match_using_indices)
+        selected_tracks = project_data.final_tracks_fname
         published_gaps = _published_gap_samples(project_data) if after_curation else None
         _check_reference_step1(project_data, published_gaps)
         if project_data.raw_segmentation is None or project_data.red_data is None:
@@ -591,6 +598,10 @@ def full_step_4_make_traces_from_config(project_cfg, allow_only_global_tracker=F
         # Set environment variables to (try to) deal with rare blosc decompression errors
         os.environ["BLOSC_NOLOCK"] = "1"
         os.environ["BLOSC_NTHREADS"] = "1"
+        if DEBUG:
+            match_segmentation_and_tracks_using_config(project_data, allow_only_global_tracker, match_using_indices,
+                                                       DEBUG=True)
+            return
         # Staged HDFs of a killed attempt; reclaim the space before the masks are rebuilt (green_traces.previous.h5
         # is kept for recovery)
         shutil.rmtree(Path(traces_cfg.resolve_relative_path('4-traces')) / '.staging_raw_traces', ignore_errors=True)
@@ -647,7 +658,7 @@ def full_step_4_make_traces_from_config(project_cfg, allow_only_global_tracker=F
         if not make_paper_traces:
             # A session open during extraction may have cached paper traces of the previous raw traces
             project_data.data_cacher.clear_disk_cache(verbose=0)
-            return
+            return selected_tracks
 
         try:
             _write_paper_traces(project_cfg, cpu_limit=cpu_limit, **project_kwargs)
@@ -664,3 +675,4 @@ def full_step_4_make_traces_from_config(project_cfg, allow_only_global_tracker=F
                 project_data.logger.info("No neurons were measured; skipping trace plots")
         except Exception as e:
             project_data.logger.error(f"Encountered error while making visualizations; this step may have failed and need to be rerun, but leaving intermediate products for debugging ({e})")
+    return selected_tracks

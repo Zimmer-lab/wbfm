@@ -896,11 +896,92 @@ def test_migration_script_checks_locks_of_the_project_that_owns_the_masks(tmp_pa
     assert mask_dir.exists()
 
 
+def test_refresh_accepts_borrowed_unzipped_masks(tmp_path, monkeypatch):
+    from wbfm.utils.projects.utils_project import refresh_snakemake_folder
+    _use_package_project_defaults(monkeypatch)
+    owner = _make_project(tmp_path / 'owner', 'folder')
+    masks = owner / '1-segmentation/masks.zarr'
+    metadata = masks.parent / 'metadata.pickle'
+    borrower = _make_project(tmp_path / 'borrower', 'none')
+    segment = _make_segment_cfg(borrower, str(masks))
+    segment.config.update(segmentation_type='reference_propagation', output_metadata=str(metadata))
+    segment.update_self_on_disk()
+    project_cfg = borrower / 'project_config.yaml'
+    project_cfg.write_text('subfolder_configs:\n  segmentation: 1-segmentation/segment_config.yaml\n')
+    status = _load_zip_script().zip_raw_segmentation_of_project(project_cfg, dryrun=True)
+    assert 'outside of the project' in status
+    refresh_snakemake_folder(borrower, verbose=0)
+    assert (borrower / 'snakemake/pipeline.smk').is_file()
+    assert masks.is_dir() and metadata.is_file() and not Path(str(masks) + '.zip').exists()
+
+    # The alternative Snakefiles still declare these fixed local paths as outputs.
+    local_masks = borrower / '1-segmentation/masks.zarr'
+    local_masks.mkdir()
+    (local_masks.parent / 'metadata.pickle').touch()
+    with pytest.raises(RuntimeError, match=str(local_masks)):
+        refresh_snakemake_folder(borrower, alternative_pipeline='barlow_tracklets', verbose=0)
+
+
+@pytest.mark.parametrize('pipeline', ['barlow_tracklets', 'non_equidistant_kymograph'])
+@pytest.mark.parametrize('borrowed', [False, True])
+def test_refresh_protects_unselected_fixed_segmentation(tmp_path, monkeypatch, pipeline, borrowed):
+    from wbfm.utils.projects.utils_project import refresh_snakemake_folder
+    _use_package_project_defaults(monkeypatch)
+    project = tmp_path / 'project'
+    segment, fixed, expected, _ = _make_old_project_with_snakemake_records(project)
+    selected_dir = (tmp_path / 'owner') if borrowed else fixed.parent
+    selected_dir.mkdir(exist_ok=True)
+    selected = selected_dir / 'masks-1.zarr'
+    _make_masks_folder(selected)
+    selected_zip = zip_raw_data_zarr(selected)
+    metadata = selected_dir / 'metadata-1.pickle'
+    metadata.write_bytes(b'other metadata')
+    segment.config.update(output_masks=str(selected_zip), output_metadata=str(metadata))
+    segment.update_self_on_disk()
+
+    with pytest.raises(RuntimeError) as error:
+        refresh_snakemake_folder(project, alternative_pipeline=pipeline, verbose=0)
+    assert str(fixed) in str(error.value)
+    assert not (project / 'snakemake/pipeline.smk').exists()
+    inputs = [selected_zip, metadata, Path(segment.absolute_self_path)]
+    original = {p: (p.stat().st_mtime_ns, p.read_bytes()) for p in inputs}
+    # Run the migration command from the refusal, including its choice of store.
+    import shlex
+    import sys
+    from importlib import import_module
+    command = shlex.split(str(error.value).split('python -m ', 1)[1])
+    monkeypatch.setattr(sys, 'argv', command)
+    import_module(command[0]).main()
+    np.testing.assert_array_equal(zarr_reader_folder_or_zipstore(str(fixed) + '.zip')[:], expected)
+    assert not fixed.exists() and (fixed.parent / 'metadata.pickle').is_file()
+    refresh_snakemake_folder(project, alternative_pipeline=pipeline, verbose=0)
+    assert original == {p: (p.stat().st_mtime_ns, p.read_bytes()) for p in inputs}
+
+
+@pytest.mark.parametrize('profile', ['long_video', 'short_video'])
+def test_refresh_inherits_segmentation_allocation(tmp_path, monkeypatch, profile):
+    from wbfm.utils.projects.utils_project import refresh_snakemake_folder
+    _use_package_project_defaults(monkeypatch)
+    project = _make_project(tmp_path / profile, 'none')
+    cluster = project / 'snakemake/cluster_config.yaml'
+    cluster.parent.mkdir()
+    source = Path(__file__).parents[2] / 'alternative_project_defaults' / profile / cluster.name
+    config = _load_yaml(source)
+    config.pop('alt_segmentation')
+    config['segmentation']['partition'] = 'site-high-memory'
+    with cluster.open('w') as f:
+        YAML().dump(config, f)
+    refresh_snakemake_folder(project, verbose=0)
+    assert _load_yaml(cluster)['alt_segmentation'] == config['segmentation']
+
+
 def _use_package_project_defaults(monkeypatch):
     import wbfm.utils.general.utils_filenames as utils_filenames
     package_dir = Path(__file__).parents[2]
     monkeypatch.setattr(utils_filenames, 'get_location_of_new_project_defaults',
                         lambda: str(package_dir / 'new_project_defaults'))
+    monkeypatch.setattr(utils_filenames, 'get_location_of_alternative_project_defaults',
+                        lambda: str(package_dir / 'alternative_project_defaults'))
 
 
 def test_refresh_snakemake_folder_refuses_zip_without_snakemake_records(tmp_path, monkeypatch):
@@ -991,7 +1072,10 @@ def test_custom_reference_snakefile_needs_conversion(tmp_path):
     smk = tmp_path / 'snakemake'
     smk.mkdir()
     (smk / 'pipeline.smk').write_text('        masks=directory(mask_output),\n')
-    assert str(tmp_path / segment.config['output_masks']) in get_unfinished_zip_conversion(str(tmp_path))
+    # Alternative rules also call step 1 with the project's configured output paths.
+    for pipeline in (None, 'barlow_tracklets'):
+        reason = get_unfinished_zip_conversion(str(tmp_path), pipeline)
+        assert reason and str(tmp_path / segment.config['output_masks']) in reason
     with pytest.raises(OutdatedSnakefileError):
         raise_if_project_snakefile_is_outdated(str(tmp_path))
 

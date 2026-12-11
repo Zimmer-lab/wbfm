@@ -4,7 +4,7 @@ import shutil
 
 from ruamel.yaml import YAML
 from wbfm.utils.segmentation.util.utils_paths import (
-    owns_trace_outputs, project_owns_path, segmentation_output_paths, trace_output_paths)
+    owns_segmentation_outputs, owns_trace_outputs, segmentation_output_paths, trace_output_paths)
 from wbfm.utils.external.custom_errors import NoBehaviorDataError, RawDataFormatError
 from wbfm.utils.projects.finished_project_data import ProjectData
 import snakemake
@@ -19,7 +19,7 @@ configfile: "snakemake_config.yaml"
 # Determine the project folder (the parent of the folder containing the Snakefile)
 # NOTE: this is an undocumented feature, and may not work for other versions (this is 7.32)
 project_dir = os.path.dirname(snakemake.workflow.workflow.basedir)
-logging.info("Detected project folder: ", project_dir)
+logging.info("Detected project folder: %s", project_dir)
 project_cfg_fname = os.path.join(project_dir,"project_config.yaml")
 
 if not snakemake.__version__.startswith("7.32"):
@@ -143,8 +143,6 @@ reference_project = segment_config.get('segmentation_type') == 'reference_propag
 write_reference_tracks = reference_project and reference_params.get('write_identity_tracks', True)
 
 
-# Step 1 writes masks and metadata together, and updates the run cache and manifest in place.
-segmentation_paths = [raw_masks_folder, raw_masks_zip, metadata_output, segmentation_cfg.absolute_self_path]
 reference_manifest = []
 if reference_project:
     from wbfm.utils.segmentation.util.utils_reference_segmentation import (
@@ -152,12 +150,11 @@ if reference_project:
     required_stores = reference_preprocessed_paths(project_config)
     preprocessing_ready = all(path and path.exists() for path in required_stores.values())
     refdir = reference_segmentation_dir(segmentation_cfg)
-    segmentation_paths.append(refdir)
     if has_reference_runs(segment_config):
         reference_manifest = [str(refdir / 'segments.npz')]
 else:
     preprocessing_ready = project_data.check_preprocessed_data()
-owns_segmentation = all(project_owns_path(project_dir, path) for path in segmentation_paths + reference_manifest)
+owns_segmentation = owns_segmentation_outputs(project_dir, segmentation_cfg)
 
 traces_cfg = project_config.get_traces_config()
 owns_traces = owns_trace_outputs(project_dir, traces_cfg)

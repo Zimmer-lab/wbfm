@@ -66,7 +66,7 @@ A complete 8 × 8 motion tile or mask-matching patch can pass its quality gate w
 
 ## Launch and monitor
 
-From the project-local workflow, dry-run first, then choose one launch command. The default identity tracks let the `traces` target skip steps 2 and 3 and behavior. An older project's Snakefile may need refreshing. Preserve its site-specific cluster settings. [Updating an existing project](updating_existing_projects.md)
+From the project-local workflow, dry-run first, then choose one launch command. The default identity tracks let the `traces` target skip steps 2 and 3 and behavior. An older project's Snakefile may need refreshing. The default workflow accepts finished, unzipped masks borrowed from another project. If the owner has since zipped them and the borrower’s input records still name the directory, refresh stops and gives a migration command. Run it on the borrower, then retry the refresh. For alternative workflows with fixed local mask outputs, follow the command for the store named in the message. [Updating an existing project](updating_existing_projects.md)
 
 ```bash
 cd "$project/snakemake"
@@ -76,7 +76,7 @@ bash RUNME.sh -c -s traces    # local
 bash RUNME.sh -s traces       # SLURM
 ```
 
-Auto scheduling budgets up to four workers per simultaneous run. It uses CPU affinity, the workflow's thread allocation, `SLURM_CPUS_PER_TASK` and an explicitly configured `n_workers` as CPU ceilings. It fits the largest uncached run into 85% of available memory, accounting for host, cgroup and SLURM memory limits. The estimate includes the model, worker volumes and adaptive slab flow fields. The segmentation rules request 40 threads and the standard SLURM profile allocates 40 CPUs and 256 GiB. An explicit run count overrides the automatic memory limit. Check the estimated GiB and chosen concurrency in the project log.
+Auto scheduling budgets up to four workers per simultaneous run. It uses CPU affinity, the workflow's thread allocation, `SLURM_CPUS_PER_TASK` and an explicitly configured `n_workers` as CPU ceilings. It fits the largest uncached run into 85% of available memory, accounting for host, cgroup and SLURM memory limits. The estimate includes the model, worker volumes and adaptive slab flow fields. Both segmentation rules request 40 threads. The standard, long-video and short-video SLURM profiles allocate 40 CPUs and 256 GiB for 36 hours, 60 hours and 1 hour, respectively. When refreshing an older profile, a missing `alt_segmentation` entry inherits the project’s `segmentation` settings. An explicit run count overrides the automatic memory limit. Check the estimated GiB and chosen concurrency in the project log.
 
 On the short test recording (22 × 650 × 900 voxels, six slabs), three simultaneous first passes used 5.1–5.4 GiB each at peak, sampled as the summed resident size of a run process and its workers. The estimate was 9.7 GiB for the longest 40-volume run. At 300 volumes, one float16 flow field takes 3.92 GiB (300 × 6 slabs × 2 components × 650 × 900 × 2 bytes). The four-worker estimate is 23.3 GiB per run including temporaries, model and worker volumes.
 
@@ -108,6 +108,8 @@ When a local segment config points to another project’s masks and metadata, th
 ### Why does a voxel sum over the GUI mask differ from my trace?
 
 **By default, step 4 samples the fixed 3-D footprint saved for each neuron in each run.** Step 1 builds these footprints from a shared template. Accepted gap links retain the same subset of template voxels across runs. Other links can lose edge or overlap voxels locally. Optical flow places each footprint at its subpixel lateral position in every volume (z defaults to the rounded plane). Step 4 crossfades the two measurements in an overlap where both pass the gate. The GUI raw and colored masks show one stitched run per volume, with the same placements rounded to within about half a pixel per axis. Rounded masks jump a pixel as the neuron drifts. Changes of placement and mask footprint at run switches can put steps into traces.
+
+In a fresh extraction, a neuron needs at least one voxel in the displayed, reindexed mask for that volume. A neuron absent throughout may have no HDF columns. Removing its last voxel suppresses even a measurement supplied by a run. While the neuron remains displayed, editing its voxels leaves a run-supplied sum alone. Merged masks, hand-drawn labels outside the runs and labels missing from every contributing run use the displayed voxels as a fallback. Editing those voxels changes the fallback sum.
 
 In a fresh extraction, a neuron needs at least one voxel in the displayed, reindexed mask for that volume. A neuron absent throughout may have no HDF columns. Removing its last voxel suppresses even a measurement supplied by a run. While the neuron remains displayed, editing its voxels leaves a run-supplied sum alone. Merged masks, hand-drawn labels outside the runs and labels missing from every contributing run use the displayed voxels as a fallback. Editing those voxels changes the fallback sum.
 
@@ -168,7 +170,7 @@ For NWB recordings, the red and green trace views list the ROIs measured in each
 ```bash
 cd "$repo"
 python wbfm/gui/trace_explorer.py -p "$cfg" --load_tracklets --force_tracklets_to_be_sparse
-# After saving tracklet corrections, rebuild final tracks and rerun step 4
+# After saving tracklet corrections, rebuild final tracks and extract traces directly
 python wbfm/scripts/postprocessing/3b+update_after_manual_annotation.py with project_path="$cfg"
 # After changing only trace settings, with the intended final tracks already selected
 python wbfm/scripts/4-make_final_traces.py with project_path="$cfg"
@@ -176,7 +178,14 @@ python wbfm/scripts/4-make_final_traces.py with project_path="$cfg"
 
 Older raw HDFs can contain measurements from a secondary run during a gap in the displayed mask. The curation command preserves these samples for their surviving owners. If the published sums used the old default without offset subtraction, curation keeps those units unless you explicitly set `reference_traces.offset`. Running step 4 directly applies the displayed-mask rule and the selected trace settings throughout.
 
-Copying a newer `pipeline.smk` into a finished project changes Snakemake’s code fingerprints. On the first run after copying, pass `--rerun-triggers mtime params software-env` or expect finished rules to rerun.
+After successful extraction, 3b checks that the project’s extraction rule declares the selected tracks and the four published trace files. It then uses Snakemake touch mode to record the run. If the workflow is locked or its rule is incompatible, 3b keeps the curated traces and warns that the next workflow run may repeat step 4. Check with `bash RUNME.sh -n -s traces` from the project’s `snakemake/` folder. With `DEBUG=True`, 3b saves the first two volumes’ matches beside the configured matches file (normally `4-traces/all_matches.debug.pickle`) and keeps the published tracks and traces.
+
+After refreshing a finished project, use this dry-run to ignore changes to rule code and input filenames when deciding which jobs to rerun. Use the same option on the actual run if those changes are expected. Skipped jobs keep their original Snakemake records.
+
+```bash
+cd "$project/snakemake"
+bash RUNME.sh -n -s traces --rerun-triggers mtime params software-env
+```
 
 After a timeout, confirm the previous job has stopped. If a finished mask store already exists, rerun step 1 directly. To recover from a backup, restore the mask store, metadata, `reference_segmentation/` directory and automatic tracking products from the same completed run. Snakemake 7.32 removes declared outputs before a scheduled rule starts. The direct script keeps existing per-run and stitched mask stores readable while it writes and verifies replacement ZIPs. If a retry finds both the stitched directory and ZIP, it keeps the selected masks through verification and removes the old directory after publishing the ZIP. It reuses first-pass runs with matching signatures. For a cache-settings mismatch, archive the affected run directory named in the error before retrying.
 

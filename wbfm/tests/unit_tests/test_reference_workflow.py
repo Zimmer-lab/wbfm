@@ -65,6 +65,182 @@ def test_extraction_rule_passes_allocated_threads_to_ppca(workflow_project, monk
     assert len(sizes) >= 2 and set(sizes) == {1}, sizes
 
 
+@pytest.fixture
+def finished_curation_project(tmp_path, monkeypatch):
+    from snakemake import snakemake
+    from snakemake.persistence import Persistence
+    from wbfm.pipeline import traces
+    from wbfm.tests.unit_tests.test_reference_segmentation_tracklets import NUM_FRAMES, _run_step_1
+
+    sp = make_synthetic_project(tmp_path, single_channel=True, num_frames=NUM_FRAMES)
+    cfg = _run_step_1(sp, monkeypatch)
+    monkeypatch.chdir(sp.project_dir / 'snakemake')
+    monkeypatch.setenv('WBFM_CONFIG_PATH', str(Path(__file__).parents[2] / 'utils/projects/wbfm_config.yaml'))
+    monkeypatch.setenv('SLURM_CPUS_PER_TASK', '2')
+    monkeypatch.setattr(traces, 'make_default_summary_plots_using_config', lambda _: None)
+    green = str(sp.project_dir / '4-traces/green_traces.h5')
+    automatic = cfg.get_tracking_config().resolve_relative_path_from_config('final_3d_tracks_df')
+    assert snakemake('pipeline.smk', targets=['traces'], cores=1, force_use_threads=True)
+    assert automatic in Persistence().input(green)
+
+    # The guide launches 3b outside the workflow directory.
+    monkeypatch.chdir(sp.project_dir.parent)
+    return cfg
+
+
+def _curate(cfg, **updates):
+    from importlib import import_module
+    curation = import_module('wbfm.scripts.postprocessing.3b+update_after_manual_annotation')
+    curation.ex.run(config_updates={'project_path': str(cfg.absolute_self_path), **updates})
+
+
+def _trace_products(cfg):
+    from wbfm.utils.segmentation.util.utils_paths import trace_output_paths
+    return [Path(p) for p in trace_output_paths(cfg.get_traces_config())]
+
+
+def _swap_manual_matches(cfg):
+    import pandas as pd
+    tracking = cfg.get_tracking_config()
+    matches = pd.read_pickle(tracking.resolve_relative_path_from_config('global2tracklet_matches_fname'))
+    matches['neuron_003'], matches['neuron_004'] = matches['neuron_004'], matches['neuron_003']
+    tracking.pickle_data_in_local_project(matches, tracking.config['manual_correction_global2tracklet_fname'])
+
+
+def test_curation_records_selected_tracks(finished_curation_project, monkeypatch):
+    from snakemake import snakemake
+    from snakemake.persistence import Persistence
+    cfg = finished_curation_project
+    automatic = cfg.get_tracking_config().resolve_relative_path_from_config('final_3d_tracks_df')
+    _curate(cfg)
+    selected = cfg.get_tracking_config().resolve_relative_path_from_config('final_3d_tracks_df')
+    assert selected != automatic and Path(selected).is_file()
+    monkeypatch.chdir(Path(cfg.project_dir) / 'snakemake')
+    messages = []
+    assert snakemake('pipeline.smk', targets=['traces'], cores=1, dryrun=True, log_handler=[messages.append])
+    assert not [m['name'] for m in messages if m['level'] == 'job_info']
+    assert all(selected in Persistence().input(str(p)) for p in _trace_products(cfg))
+
+
+def test_curation_missing_green_keeps_published_traces(finished_curation_project):
+    cfg = finished_curation_project
+    original = {p: p.read_bytes() for p in _trace_products(cfg)}
+    cfg.config['dataset_params']['single_channel'] = False
+    cfg.update_self_on_disk()
+    prep = cfg.get_preprocessing_config()
+    prep.config['preprocessed_green_fname'] = 'dat/missing-green.zarr'
+    prep.update_self_on_disk()
+
+    with pytest.raises((FileNotFoundError, RuntimeError)) as error:
+        _curate(cfg)
+    assert all(p.is_file() and p.read_bytes() == contents for p, contents in original.items())
+    assert 'green video is missing' in str(error.value)
+
+
+@pytest.mark.parametrize('problem', ['lock', 'barlow_tracklets', 'outdated'])
+def test_curation_warns_if_workflow_cannot_record(finished_curation_project, monkeypatch, caplog, problem):
+    import logging
+    import pandas as pd
+    from snakemake.persistence import Persistence
+    cfg = finished_curation_project
+    project = Path(cfg.project_dir)
+    workflow = project / 'snakemake'
+    products = _trace_products(cfg)
+    _swap_manual_matches(cfg)
+    expected = pd.read_hdf(products[2])[('neuron_004', 'intensity_image')]
+    monkeypatch.chdir(workflow)
+    records = {p: Persistence().metadata(str(p)) for p in products}
+    if problem == 'lock':
+        lock = workflow / '.snakemake/locks/0.output.lock'
+        lock.write_text(str(products[2]) + '\n')
+    elif problem == 'barlow_tracklets':
+        shipped = Path(__file__).parents[2] / 'alternative_project_defaults/barlow_tracklets/pipeline.smk'
+        shutil.copyfile(shipped, workflow / 'pipeline.smk')
+        # The alternative template loads the site module if its run block is executed.
+        ml = project / 'ml'
+        ml.write_text('#!/bin/sh\nexit 0\n')
+        ml.chmod(0o755)
+        import os
+        monkeypatch.setenv('PATH', str(project) + os.pathsep + os.environ['PATH'])
+    else:
+        (workflow / 'pipeline.smk').write_text('rule traces:\n    input: "green_traces.h5"\n')
+    monkeypatch.chdir(project.parent)
+    logger = logging.getLogger('step_after_manual_annotation')
+    logger.addHandler(caplog.handler)
+    try:
+        _curate(cfg)
+    finally:
+        logger.removeHandler(caplog.handler)
+    assert all(p.is_file() for p in products)
+    pd.testing.assert_series_equal(pd.read_hdf(products[2])[('neuron_003', 'intensity_image')], expected,
+                                   check_names=False)
+    selected = cfg.get_tracking_config().resolve_relative_path_from_config('final_3d_tracks_df')
+    assert Path(selected).is_file() and selected not in records[products[2]]['input']
+    assert any(r.levelno >= logging.WARNING and 'repeat step 4' in r.getMessage() for r in caplog.records)
+    monkeypatch.chdir(workflow)
+    assert {p: Persistence().metadata(str(p)) for p in products} == records
+
+
+def test_debug_curation_keeps_published_traces(finished_curation_project, monkeypatch):
+    import pickle
+    from snakemake import snakemake
+    cfg = finished_curation_project
+    marker = Path(cfg.project_dir) / '4-traces/raw_traces_complete.npz'
+    original = {p: p.stat().st_mtime_ns for p in [*_trace_products(cfg), marker]}
+    _swap_manual_matches(cfg)
+    _curate(cfg, DEBUG=True)
+    assert {p: p.stat().st_mtime_ns for p in original} == original
+    with (marker.parent / 'all_matches.debug.pickle').open('rb') as f:
+        preview = pickle.load(f)
+    assert list(preview) == [0, 1]
+    for matches in preview.values():
+        assignment = dict(matches[:, :2])
+        assert assignment[3] == 4 and assignment[4] == 3
+    monkeypatch.chdir(Path(cfg.project_dir) / 'snakemake')
+    messages = []
+    assert snakemake('pipeline.smk', targets=['traces'], cores=1, dryrun=True, log_handler=[messages.append])
+    assert not [m for m in messages if m['level'] == 'job_info']
+
+
+def test_workflow_logs_detected_project_folder(workflow_project, caplog):
+    import logging
+    from snakemake import snakemake
+    with caplog.at_level(logging.INFO):
+        assert snakemake('pipeline.smk', targets=['traces'], dryrun=True, cores=1,
+                         allowed_rules=['traces', 'extract_full_traces'])
+    assert f'Detected project folder: {workflow_project.project_dir}' in caplog.messages
+
+
+@pytest.mark.parametrize('profile', ['long_video', 'short_video'])
+def test_alt_segmentation_allocation_matches_segmentation(profile):
+    folder = Path(__file__).parents[2] / 'alternative_project_defaults' / profile
+    config = YAML().load(folder / 'cluster_config.yaml')
+    expected = {**config['__default__'], **config['segmentation']}
+    actual = {**config['__default__'], **config.get('alt_segmentation', {})}
+    for resource in ('time', 'cpus_per_task', 'mem'):
+        assert actual[resource] == expected[resource]
+
+
+@pytest.mark.parametrize('mode', [['-n'], ['-c'], []], ids=['dry-run', 'local', 'cluster'])
+def test_runme_forwards_rerun_triggers(tmp_path, monkeypatch, mode):
+    import os
+    import subprocess
+    launcher = Path(__file__).parents[2] / 'new_project_defaults/snakemake/RUNME.sh'
+    stub = tmp_path / 'snakemake'
+    stub.write_text('#!/bin/bash\nprintf "%s\\n" "$@" > arguments\n')
+    stub.chmod(0o755)
+    # Keep the launcher's temporary SLURM status script in the test directory.
+    mktemp = tmp_path / 'mktemp'
+    mktemp.write_text('#!/bin/sh\necho "$PWD/slurm_status"\n')
+    mktemp.chmod(0o755)
+    monkeypatch.setenv('PATH', str(tmp_path) + os.pathsep + os.environ['PATH'])
+    triggers = ['--rerun-triggers', 'mtime', 'params', 'software-env']
+    subprocess.run(['bash', str(launcher), *mode, '-s', 'traces', *triggers], cwd=tmp_path, check=True)
+    args = (tmp_path / 'arguments').read_text().splitlines()
+    start = args.index('--rerun-triggers')
+    assert args[0] == 'traces' and args[start:start + len(triggers)] == triggers
+
+
 @pytest.mark.parametrize('identity_tracks,single_reference', [(True, False), (False, False), (True, True)])
 @pytest.mark.parametrize('custom_masks', [True, False])
 def test_reference_traces_dag(tmp_path, monkeypatch, identity_tracks, single_reference, custom_masks):
@@ -120,6 +296,61 @@ def test_reference_traces_dag(tmp_path, monkeypatch, identity_tracks, single_ref
     assert 'alt_preprocessing' not in jobs and 'preprocessing' not in jobs
     legacy = {'match_frame_pairs', 'postprocess_matches_to_tracklets', 'combine_tracking_and_tracklets', 'tracking'}
     assert legacy.intersection(jobs) == (set() if identity_tracks else legacy)
+
+
+@pytest.mark.parametrize('borrow_config', [False, True], ids=['borrowed-filenames', 'borrowed-config'])
+def test_refresh_migrates_borrower_input_records(finished_curation_project, monkeypatch, tmp_path, borrow_config):
+    from snakemake import snakemake
+    from snakemake.persistence import Persistence
+    from wbfm.scripts.hardcoded_protocols.fix_old_projects.zip_raw_segmentation import zip_raw_segmentation_of_project
+    from wbfm.utils.projects.utils_project import refresh_snakemake_folder
+    from wbfm.tests.unit_tests.test_segmentation_zarr_zip import _use_package_project_defaults
+    _use_package_project_defaults(monkeypatch)
+    cfg = finished_curation_project
+    owner = make_synthetic_project(tmp_path, project_name='owner', num_frames=30)
+    owner_cfg = ModularProjectConfig(str(owner.project_config_fname)).get_segmentation_config()
+    owner_cfg.config.update(segmentation_type='reference_propagation',
+                            reference_segmentation_params={'segment_volumes': None})
+    owner_cfg.update_self_on_disk()
+    masks = owner_cfg.resolve_relative_path_from_config('output_masks')
+    if borrow_config:
+        cfg.config['subfolder_configs']['segmentation'] = str(owner_cfg.absolute_self_path)
+        cfg.update_self_on_disk()
+    else:
+        seg = cfg.get_segmentation_config()
+        seg.config.update(output_masks=masks,
+                          output_metadata=owner_cfg.resolve_relative_path_from_config('output_metadata'))
+        seg.update_self_on_disk()
+    # A curated table belongs to the borrower and has no upstream tracking rule.
+    track = cfg.get_tracking_config()
+    automatic = Path(track.resolve_relative_path_from_config('final_3d_tracks_df'))
+    selected = automatic.with_name('combined_3d_tracks-1.h5')
+    shutil.copyfile(automatic, selected)
+    track.config['final_3d_tracks_df'] = str(selected)
+    track.update_self_on_disk()
+    monkeypatch.chdir(Path(cfg.project_dir) / 'snakemake')
+    rule = 'extract_full_traces'
+    assert snakemake('pipeline.smk', targets=[rule], allowed_rules=[rule], forcetargets=True, touch=True, cores=1)
+    products = _trace_products(cfg)
+    assert all(masks in Persistence().input(str(p)) for p in products)
+
+    assert zip_raw_segmentation_of_project(owner.project_config_fname).startswith('zipped')
+    archive = Path(masks + '.zip')
+    import os
+    metadata = Path(owner_cfg.resolve_relative_path_from_config('output_metadata'))
+    # The owner's migration would backdate the ZIP to this timestamp if run again for stale records.
+    os.utime(metadata, (1e9, 1e9))
+    protected = [archive, Path(owner_cfg.absolute_self_path), metadata]
+    before = {p: (p.stat().st_mtime_ns, p.read_bytes()) for p in protected}
+    with pytest.raises(RuntimeError, match='records.*zip_raw_segmentation --target'):
+        refresh_snakemake_folder(cfg.project_dir, verbose=0)
+    zip_raw_segmentation_of_project(cfg.absolute_self_path)
+    refresh_snakemake_folder(cfg.project_dir, verbose=0)
+    assert {p: (p.stat().st_mtime_ns, p.read_bytes()) for p in protected} == before
+    assert all(str(archive) in Persistence().input(str(p)) for p in products)
+    messages = []
+    assert snakemake('pipeline.smk', targets=['traces'], dryrun=True, cores=1, log_handler=[messages.append])
+    assert not [m for m in messages if m['level'] == 'job_info']
 
 
 @pytest.mark.parametrize('storage,shared_training', [('zip', False), ('directory', False), ('missing', False),
