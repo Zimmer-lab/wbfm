@@ -1086,7 +1086,6 @@ def convert_segmentation_video_to_nwb(CalcImagingVolume, device, segmentation_vi
         # Elements below can be kept the same as the CalciumImageSeries defined above
         device=device,
         unit=SEGMENTATION_UNIT,
-        scan_line_rate=2995.,
         dimension=segmentation_video.shape,  # This should be the shape of the video in TXYZ
         resolution=1.,
         # smallest meaningful difference (in specified unit) between values in data: i.e. level of precision

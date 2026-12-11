@@ -326,6 +326,7 @@ def test_zimmer_export_grid_spacing_and_rate(zimmer_export):
         assert series.rate == pytest.approx(expected_rate)
         activity = nwb.processing['CalciumActivity']
         assert activity['CalciumSeriesSegmentation'].rate == pytest.approx(expected_rate)
+        assert series.scan_line_rate is None and activity['CalciumSeriesSegmentation'].scan_line_rate is None
         centroid = next(iter(activity['NeuronCentroids'].spatial_series.values()))
         assert centroid.rate == pytest.approx(expected_rate) and centroid.timestamps is None
         assert nwb.session_start_time.year == 2022 and nwb.subject.subject_id == '2022-11-27_15-14_ZIM2165_worm1_GC7b'
@@ -396,6 +397,9 @@ def test_flavell_grid_spacing_and_rate(flavell_nwb):
         activity = nwb.processing['CalciumActivity']
         assert activity['CalciumSeriesSegmentationUntracked'].rate == pytest.approx(1.7)
         assert activity['CalciumSeriesSegmentationUntracked'].unit == 'label ID'
+        # No scan line rate: the source data do not give one
+        assert series.scan_line_rate is None
+        assert activity['CalciumSeriesSegmentationUntracked'].scan_line_rate is None
         centroid = next(iter(activity['NeuronCentroids'].spatial_series.values()))
         assert centroid.rate == pytest.approx(1.7) and centroid.timestamps is None
         # Lab-neutral device and channel names
@@ -547,6 +551,8 @@ def test_harvard_grid_spacing_rate_and_metadata(harvard_h5, tmp_path, monkeypatc
         activity = nwb.processing['CalciumActivity']
         assert activity['CalciumSeriesSegmentation'].rate == pytest.approx(10.0)
         assert activity['CalciumSeriesSegmentation'].unit == 'label ID'
+        # No scan line rate: the source data do not give one
+        assert series.scan_line_rate is None and activity['CalciumSeriesSegmentation'].scan_line_rate is None
         centroid = activity['NeuronCentroids']['neuron_001']
         assert centroid.unit == 'voxels' and centroid.rate == pytest.approx(10.0) and centroid.timestamps is None
         _assert_unknown_optics(series.imaging_volume)

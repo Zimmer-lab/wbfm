@@ -383,7 +383,6 @@ def convert_flavell_to_nwb(
         # Elements below can be kept the same as the CalciumImageSeries defined above
         device=device,
         unit="Voxel gray counts",
-        scan_line_rate=2995.,
         dimension=frame_shape,  # Gives a warning; what should this be?
         resolution=1.,
         # smallest meaningful difference (in specified unit) between values in data: i.e. level of precision
@@ -403,7 +402,6 @@ def convert_flavell_to_nwb(
         # Elements below can be kept the same as the CalciumImageSeries defined above
         device=device,
         unit=SEGMENTATION_UNIT,
-        scan_line_rate=2995.,
         dimension=frame_shape,  # Gives a warning; what should this be?
         resolution=1.,
         # smallest meaningful difference (in specified unit) between values in data: i.e. level of precision
