@@ -127,9 +127,9 @@ class _FakeProjectData:
 def full_export(monkeypatch):
     monkeypatch.setattr(nwb_export, 'check_all_needed_data_for_step', lambda *args, **kwargs: True)
 
-    def _export(project, output_folder, include_image_data=True):
+    def _export(project, output_folder, include_image_data=True, **kwargs):
         _, fname = nwb_using_project_data(project, include_image_data=include_image_data,
-                                          output_folder=str(output_folder))
+                                          output_folder=str(output_folder), **kwargs)
         return fname
     return _export
 
@@ -501,7 +501,10 @@ def test_paper_retry_channel_mode_with_nwb_video(tmp_path, full_export, monkeypa
         from wbfm.scripts.hardcoded_protocols.trace_exporting.create_paper_traces import load_project_and_create_traces
         rebuilt = load_project_and_create_traces(str(sp.project_config_fname), keep_old_traces=False)
         pd.testing.assert_frame_equal(rebuilt['result']['paper_traces'], paper)
-        exported = full_export(reopened, tmp_path, include_image_data=False)
+        # A synthetic project has no dated raw data or project name, so its identity is passed explicitly
+        from datetime import datetime, timezone
+        exported = full_export(reopened, tmp_path, include_image_data=False, subject_id='synthetic_single',
+                               session_start_time=datetime(2022, 11, 27, 15, 14, tzinfo=timezone.utc))
         with h5py.File(exported, 'r') as f:
             dff = f['processing/CalciumActivity/SignalDFoF/SignalCalciumImResponseSeries/data']
             np.testing.assert_allclose(dff[:], paper)
