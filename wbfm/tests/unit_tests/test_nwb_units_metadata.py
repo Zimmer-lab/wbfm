@@ -94,3 +94,13 @@ def test_zimmer_identity_raises_without_parseable_name():
     # Explicit values are used as given
     start = datetime(2022, 11, 23, 16, 0)
     assert zimmer_recording_identity(project, session_start_time=start, subject_id='worm11')[:2] == (start, 'worm11')
+
+
+@pytest.mark.parametrize('channel,fluor,excitation', [('red', 'mScarlet', 561.0), ('green', 'GFP-GCaMP', 488.0)])
+def test_laser_description_names_its_own_channel(channel, fluor, excitation):
+    from wbfm.utils.nwb.utils_nwb_export import laser_properties
+    description = laser_properties(channel)[3]
+    assert description.startswith(f'{fluor} channel, {excitation} nm excitation')
+    assert 'f5' not in description and 'f4' not in description
+    if channel == 'red':
+        assert 'GCaMP' not in description

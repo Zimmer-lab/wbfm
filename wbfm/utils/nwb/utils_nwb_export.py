@@ -702,7 +702,8 @@ def laser_properties(channel_str='red'):
         laser_tuple = ("GFP-GCaMP",)
     else:
         raise ValueError(f"Unknown channel string: {channel_str}")
-    laser_description = f'GFP/GCaMP channel, f{excitation_lambda} excitation, {emission_lambda}/{emission_delta}m emission'
+    laser_description = (f'{laser_tuple[0]} channel, {excitation_lambda} nm excitation, '
+                         f'{emission_lambda}/{emission_delta} nm emission')
     laser_tuple = laser_tuple + (
     f"Chroma ET {emission_lambda}/{emission_delta}", f"{excitation_lambda}-{emission_lambda}-{emission_delta}m")
     return emission_lambda, emission_delta, excitation_lambda, laser_description, laser_tuple
@@ -994,7 +995,7 @@ def convert_segmentation_video_to_nwb(CalcImagingVolume, device, segmentation_vi
         data=wrapped_data,  # data here should be series of indexed masks
         # Elements below can be kept the same as the CalciumImageSeries defined above
         device=device,
-        unit="Voxel gray counts",
+        unit="label ID",
         scan_line_rate=2995.,
         dimension=segmentation_video.shape,  # This should be the shape of the video in TXYZ
         resolution=1.,
