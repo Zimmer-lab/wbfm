@@ -13,10 +13,9 @@ See :func:`single_type_map_copy`.
 The second cause is the file layout: the writer (``convert_traces_and_tracking_to_nwb``) stores one
 ``PlaneSegmentation`` per volume ('Seg_tpoint_<t>' in the ImageSegmentation 'CalciumSeriesSegmentationCoords').
 hdmf builds and constructs each of these small tables (5 builders + 5 containers, each through docval) at ~20 ms
-per time point, i.e. ~35 s for 1667 volumes, even after the fix above. The only thing wbfm reads from them is the
-centroid table ``voxel_mask``. :class:`NWBHDF5IOSkipPerTimepointTables` therefore lets pynwb read everything
-except these per-time-point tables, and :func:`read_plane_segmentation_voxel_masks` reads their ``voxel_mask``
-datasets directly (one h5py dataset read each, which is also what pynwb does under the hood).
+per time point, i.e. ~35 s for 1667 volumes, even after the fix above. :class:`NWBHDF5IOSkipPerTimepointTables`
+therefore lets pynwb read everything except these per-time-point tables, and :func:`iter_plane_segmentation_tables`
+exposes their ROI and mask columns directly.
 
 Third, on files with image data (25 GB): hdmf asks h5py for the ``.name`` of the cached spec group, which it opens by
 dereferencing an object reference. Such objects have no known path, so HDF5 searches the whole file for one: ~55 s
@@ -217,34 +216,25 @@ class NWBHDF5IOSkipPerTimepointTables(NWBHDF5IO):
         return f_builder
 
 
-def read_plane_segmentation_voxel_masks(image_segmentation, read_io: Optional[NWBHDF5IO] = None) -> dict:
-    """
-    voxel_mask tables (name -> numpy structured array, one row per voxel) of all PlaneSegmentations in an
-    ImageSegmentation, including the ones NWBHDF5IOSkipPerTimepointTables left out of the pynwb object.
+def iter_plane_segmentation_tables(image_segmentation, read_io=None):
+    """Yield the stored columns, including ragged indices and ROI IDs, for both readers."""
+    tables = image_segmentation.plane_segmentations
+    skipped = getattr(read_io, 'skipped_per_timepoint_tables', {}) or {}
+    if skipped and image_segmentation.name == PER_TIMEPOINT_SEGMENTATION_PATH.split('/')[-1]:
+        group = read_io._file[PER_TIMEPOINT_SEGMENTATION_PATH]
+        for name in group:
+            yield name, group[name]
+    else:
+        for name, table in tables.items():
+            columns = {col.name: col.data for col in table.columns}
+            columns['id'] = table.id.data
+            yield name, columns
 
-    Order: HDF5 group order (that is also pynwb's order) when tables were skipped, otherwise pynwb's order.
-    """
-    from_pynwb = {name: ps.voxel_mask.data[:] for name, ps in image_segmentation.plane_segmentations.items()}
-    skipped = getattr(read_io, 'skipped_per_timepoint_tables', None) or {}
-    if not skipped or image_segmentation.name != PER_TIMEPOINT_SEGMENTATION_PATH.split('/')[-1]:
-        return from_pynwb
-    h5_file = read_io._file
-    group = h5_file[PER_TIMEPOINT_SEGMENTATION_PATH]
-    out = {}
-    for key in group:
-        if key in from_pynwb:
-            out[key] = from_pynwb[key]
-        elif key in skipped:
-            try:
-                voxel_mask = h5_file[f"{skipped[key]}/voxel_mask"]
-            except KeyError as e:
-                raise KeyError(f"{skipped[key]} has no voxel_mask; read with full_pynwb_read=True") from e
-            out[key] = voxel_mask[:]
-    missing = set(from_pynwb) - set(out)
-    if missing:
-        raise ValueError(f"PlaneSegmentations {sorted(missing)} are in the pynwb object but not in "
-                         f"{PER_TIMEPOINT_SEGMENTATION_PATH}")
-    return out
+
+def read_plane_segmentation_voxel_masks(image_segmentation, read_io: Optional[NWBHDF5IO] = None) -> dict:
+    """Return the flat voxel arrays of tables that provide 3-D masks."""
+    return {name: columns['voxel_mask'][:] for name, columns in iter_plane_segmentation_tables(
+        image_segmentation, read_io) if 'voxel_mask' in columns}
 
 
 def read_experimental_nwb(path):

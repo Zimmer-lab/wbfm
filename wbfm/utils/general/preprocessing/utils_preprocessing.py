@@ -999,7 +999,7 @@ def preprocess_all_frames(video_dat_4d: da, p: PreprocessingSettings, which_chan
     frame_list = list(range(num_total_frames))
 
     # Note: this saves alpha to disk
-    p.calculate_alpha_from_data(video_dat_4d, which_channel=which_channel, num_volumes_to_load=10)
+    p.calculate_alpha_from_data(video_dat_4d, which_channel=which_channel, num_volumes_to_load=min(10, num_total_frames))
     start_volume = 0
 
     with tqdm(total=num_total_frames) as pbar:
