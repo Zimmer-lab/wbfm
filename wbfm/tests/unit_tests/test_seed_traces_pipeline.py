@@ -73,12 +73,12 @@ def _stub_stages(monkeypatch, n_runs, gids, single_channel):
     return calls, signal
 
 
-def _segments(tmp_path, n_runs):
+def _segments(tmp_path, n_runs, **extra):
     ref = tmp_path / 'refseg'
     ref.mkdir()
     ranges = [[0, 225]] + [[150 * k + 75, 150 * k + 225] for k in range(1, n_runs - 1)] + \
              [[150 * (n_runs - 1) + 75, 150 * (n_runs + 1)]]
-    np.savez(ref / 'segments.npz', ranges=np.array(ranges))
+    np.savez(ref / 'segments.npz', ranges=np.array(ranges), **extra)
     return ref
 
 
@@ -117,6 +117,13 @@ def test_calc_seed_traces_single_channel(tmp_path, monkeypatch):
     red, green = pd.read_hdf(written['red']), pd.read_hdf(written['green'])
     pd.testing.assert_frame_equal(red, green)
     assert np.allclose(red.values, signal[:450], rtol=1e-5)
+
+
+def test_calc_seed_traces_names_with_step1_width(tmp_path, monkeypatch):
+    _stub_stages(monkeypatch, 2, [5, 1200], single_channel=True)
+    ref = _segments(tmp_path, 2, n_global=1200, neuron_name_width=4)
+    written = pst.calc_seed_traces(ref, dict(red='r.zarr'), tmp_path / '4-traces', n_volumes=450, single_channel=True)
+    assert pd.read_hdf(written['red']).columns.tolist() == ['neuron_0005', 'neuron_1200']
 
 
 def test_calc_seed_traces_using_config_needs_runs(monkeypatch):

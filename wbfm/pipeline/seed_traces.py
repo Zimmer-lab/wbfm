@@ -62,10 +62,10 @@ def calc_seed_traces(refseg_dir, videos: Dict[str, object], out_folder, n_volume
                      options: Optional[dict] = None, logger: Optional[logging.Logger] = None) -> Dict[str, Path]:
     """
     Seed traces of one recording. refseg_dir: the reference segmentation folder (segments.npz, segment_XX/);
-    videos: red (and green unless single_channel) -> preprocessed video; out_folder: the traces folder (4-traces).
-    options: as seed_trace_options. Returns channel -> the HDF written.
+    videos: red (and green unless single_channel) -> preprocessed video; out_folder: the traces folder (4-traces);
+    n_volumes: the rows of the traces (step 1's n_total, as the mask traces). options: as seed_trace_options.
+    Returns channel -> the HDF written.
     """
-    from wbfm.utils.external.utils_neuron_names import int2name_neuron
     from wbfm.utils.traces.seed_footprints import SeedTrackingOptions, run_mean_images, track_seeds
     from wbfm.utils.traces.seed_traces import run_seed_amplitudes, stitch_runs
     log = logger or logging.getLogger(__name__)
@@ -79,6 +79,9 @@ def calc_seed_traces(refseg_dir, videos: Dict[str, object], out_folder, n_volume
     videos = {c: videos[c] for c in channels}
     with np.load(refseg_dir / 'segments.npz') as s:
         ranges = [tuple(int(v) for v in r[:2]) for r in s['ranges']]
+        # step 1's name width (neuron_XXX), as the mask traces
+        width = int(s['neuron_name_width']) if 'neuron_name_width' in s.files else \
+            max(3, len(str(int(s['n_global'])))) if 'n_global' in s.files else 3
 
     def mean_images(k):
         log.info(f"Seed traces: mean images of run {k}")
@@ -101,7 +104,7 @@ def calc_seed_traces(refseg_dir, videos: Dict[str, object], out_folder, n_volume
     pd.DataFrame(qc).to_csv(work / 'qc_seed_tracking.csv', index=False)
     runs = sorted(per_run)
     gids = per_run[runs[0]]['gids']
-    names = [int2name_neuron(int(g)) for g in gids]
+    names = [f"neuron_{int(g):0{width}d}" for g in gids]
     written, stitching = {}, []
     for channel in channels:
         traces, factors = stitch_runs([per_run[k]['t'] for k in runs], [per_run[k][f'level_{channel}'] for k in runs],
@@ -122,9 +125,13 @@ def calc_seed_traces(refseg_dir, videos: Dict[str, object], out_folder, n_volume
 
 def calc_seed_traces_using_config(project_cfg, device: Optional[str] = None,
                                   n_workers: Optional[int] = None) -> Dict[str, Path]:
-    """calc_seed_traces for a project (whether or not seed_traces.enabled is set); device / n_workers override the
-    traces config."""
-    from wbfm.utils.external.utils_zarr import zarr_reader_folder_or_zipstore
+    """
+    calc_seed_traces for a project (whether or not seed_traces.enabled is set); device / n_workers override the
+    traces config. The traces folder must belong to the project (not borrowed); one writer at a time
+    (.seed-traces.lock in the project folder).
+    """
+    from filelock import FileLock
+    from wbfm.pipeline.traces import _require_owned_traces
     from wbfm.utils.projects.finished_project_data import resolve_trace_channel_mode
     from wbfm.utils.segmentation.util.utils_reference_segmentation import (
         check_reference_step1_marker, has_reference_runs, reference_segmentation_dir)
@@ -138,6 +145,7 @@ def calc_seed_traces_using_config(project_cfg, device: Optional[str] = None,
     if not has_reference_runs(segment_cfg.config):
         raise ValueError("Seed traces need a reference segmentation in runs (segmentation_type "
                          "reference_propagation with segment_volumes)")
+    _require_owned_traces(project_cfg, traces_cfg)
     refseg_dir = reference_segmentation_dir(segment_cfg)
     check_reference_step1_marker(refseg_dir)
     single_channel = resolve_trace_channel_mode(project_cfg, for_extraction=True)
@@ -148,6 +156,8 @@ def calc_seed_traces_using_config(project_cfg, device: Optional[str] = None,
     for channel, fname in videos.items():
         if fname is None or not Path(fname).exists():
             raise FileNotFoundError(f"Seed traces need the preprocessed {channel} video: {fname}")
-    n_volumes = int(zarr_reader_folder_or_zipstore(str(videos['red'])).shape[0])
-    return calc_seed_traces(refseg_dir, videos, traces_cfg.absolute_subfolder, n_volumes, single_channel, opts,
-                            project_cfg.logger)
+    with np.load(Path(refseg_dir) / 'segments.npz') as s:
+        n_volumes = int(s['n_total'])
+    with FileLock(str(Path(project_cfg.project_dir) / '.seed-traces.lock')):
+        return calc_seed_traces(refseg_dir, videos, traces_cfg.absolute_subfolder, n_volumes, single_channel, opts,
+                                project_cfg.logger)

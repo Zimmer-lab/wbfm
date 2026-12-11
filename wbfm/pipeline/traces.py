@@ -678,12 +678,12 @@ def full_step_4_make_traces_from_config(project_cfg, allow_only_global_tracker=F
         except Exception as e:
             project_data.logger.error(f"Encountered error while making visualizations; this step may have failed and need to be rerun, but leaving intermediate products for debugging ({e})")
 
-        if seed_traces:
-            # Opt-in (traces config seed_traces.enabled); they depend only on step 1 and the videos, so the quick
-            # re-extractions without paper traces (after curation) do not redo them
+        if seed_traces and not after_curation:
+            # Opt-in (traces config seed_traces.enabled). They depend only on step 1 and the videos, so the
+            # re-extraction after curation (3b+update_after_manual_annotation.py) does not redo them
             try:
                 from wbfm.pipeline.seed_traces import calc_seed_traces_using_config
-                calc_seed_traces_using_config(project_cfg)
+                calc_seed_traces_using_config(project_cfg, n_workers=cpu_limit)
             except Exception as e:
-                project_cfg.logger.exception(f"seed traces FAILED (raw and paper traces are fine): {e}")
+                project_cfg.logger.exception(f"seed traces FAILED (the raw traces are fine): {e}")
     return selected_tracks
