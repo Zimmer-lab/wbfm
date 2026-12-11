@@ -38,6 +38,14 @@ traces:
 # reference_traces: {placement: rounded, voxels: per_volume, crossfade: false}
 reference_traces: {}
 
+# Seed traces (opt-in; reference segmentation in runs only): traces of the neurons detected in the first run, with a value
+# in every volume and touching neighbours demixed (wbfm/pipeline/seed_traces.py; docs/immobilized_reference_segmentation.md).
+# Written at the end of step 4 to 4-traces/red_seed_traces.h5 and green_seed_traces.h5, next to the mask traces, which are
+# unchanged. For a finished project: scripts/postprocessing/4+calc_seed_traces.py. Options (defaults): enabled (false),
+# device (auto: the GPU if torch sees one; cpu is much slower), n_workers (8), min_overlap (20 shared volumes to scale a
+# run at stitching), tracking ({}: seed_footprints.SeedTrackingOptions, given keys override the defaults)
+seed_traces: {}
+
 #########################
 # Parameters (visualization)
 #########################

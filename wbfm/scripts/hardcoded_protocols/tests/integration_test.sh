@@ -38,7 +38,8 @@ fi
 
 # Define relevant subfolders
 # immobilized_reference: the immobilized test data with reference segmentation (segmentation_type reference_propagation)
-SUBFOLDERS=("freely_moving" "immobilized" "immobilized_reference" "barlow" "nwb")
+# immobilized_reference_seed: the same, with seed traces in step 4 (traces config seed_traces)
+SUBFOLDERS=("freely_moving" "immobilized" "immobilized_reference" "immobilized_reference_seed" "barlow" "nwb")
 
 # For each subfolder, remove any project folders
 for f in "${SUBFOLDERS[@]}"; do
@@ -67,7 +68,7 @@ for f in "${SUBFOLDERS[@]}"; do
     else
         # If there are multiple data folders, create a project for each
         DATA_DIR=$PARENT_DATA_DIR/$f
-        if [ "$f" == "immobilized_reference" ]; then
+        if [ "$f" == "immobilized_reference" ] || [ "$f" == "immobilized_reference_seed" ]; then
             DATA_DIR=$PARENT_DATA_DIR/"immobilized"
         fi
         bash $COMMAND -t "$DATA_DIR" -p "$PROJECT_PATH" -b False
@@ -106,6 +107,25 @@ REFERENCE_SEGMENT_CONFIG=$CODE_DIR/"scripts/hardcoded_protocols/tests/immobilize
 bash $SLURM_UPDATE_COMMAND -t "$PROJECT_PATH" -c "$NEW_CONFIG"
 bash $SLURM_UPDATE_COMMAND -t "$PROJECT_PATH" -c "$REFERENCE_SEGMENT_CONFIG"
 bash $COMMAND -t "$PROJECT_PATH" -s traces $RUNME_ARGS
+
+# The same with seed traces (wbfm/pipeline/seed_traces.py): step 4 also writes 4-traces/red_seed_traces.h5 and
+# green_seed_traces.h5. The project's own traces config is switched on (not replaced, so it keeps the current defaults).
+# 150 fit iterations instead of 800: the step-4 jobs may have no GPU (~1 s per iteration on the CPU); this checks that
+# the path runs, not the fit quality.
+PROJECT_PATH=$PARENT_PROJECT_DIR/"immobilized_reference_seed"
+bash $SLURM_UPDATE_COMMAND -t "$PROJECT_PATH" -c "$NEW_CONFIG"
+bash $SLURM_UPDATE_COMMAND -t "$PROJECT_PATH" -c "$REFERENCE_SEGMENT_CONFIG"
+SEED_TRACES_CONFIGS=$(find "$PROJECT_PATH" -path '*/4-traces/traces_config.yaml')
+if [ -z "$SEED_TRACES_CONFIGS" ] || ! grep -q '^seed_traces: {}$' $SEED_TRACES_CONFIGS; then
+    echo "Error: no 'seed_traces: {}' line to switch on in $PROJECT_PATH/*/4-traces/traces_config.yaml"
+    exit 1
+fi
+sed -i 's/^seed_traces: {}$/seed_traces: {enabled: true, tracking: {iterations: 150}}/' $SEED_TRACES_CONFIGS
+bash $COMMAND -t "$PROJECT_PATH" -s traces $RUNME_ARGS
+# Step 4 only logs a seed-trace failure (the mask and paper traces are kept), so a finished job does not mean they ran
+echo "After the jobs finish, check the seed traces (both must hold):"
+echo "  ls $PROJECT_PATH/*/4-traces/red_seed_traces.h5 $PROJECT_PATH/*/4-traces/green_seed_traces.h5"
+echo "  ! grep -rl 'seed traces FAILED' $PROJECT_PATH/*/log"
 
 # Barlow, which needs the original and an additional config change (behavior can't be run without cluster)
 NEW_BARLOW_CONFIG=$CODE_DIR/"alternative_project_defaults/barlow/snakemake_config.yaml"
