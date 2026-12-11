@@ -589,6 +589,8 @@ def full_step_4_make_traces_from_config(project_cfg, allow_only_global_tracker=F
             project_data.final_tracks = debug_tracks
         _validate_tracking_for_matching(project_data, allow_only_global_tracker, match_using_indices)
         selected_tracks = project_data.final_tracks_fname
+        from wbfm.pipeline.seed_traces import seed_trace_options
+        seed_traces = seed_trace_options(traces_cfg)['enabled']     # a wrong option fails before the extraction
         published_gaps = _published_gap_samples(project_data) if after_curation else None
         _check_reference_step1(project_data, published_gaps)
         if project_data.raw_segmentation is None or project_data.red_data is None:
@@ -675,4 +677,13 @@ def full_step_4_make_traces_from_config(project_cfg, allow_only_global_tracker=F
                 project_data.logger.info("No neurons were measured; skipping trace plots")
         except Exception as e:
             project_data.logger.error(f"Encountered error while making visualizations; this step may have failed and need to be rerun, but leaving intermediate products for debugging ({e})")
+
+        if seed_traces:
+            # Opt-in (traces config seed_traces.enabled); they depend only on step 1 and the videos, so the quick
+            # re-extractions without paper traces (after curation) do not redo them
+            try:
+                from wbfm.pipeline.seed_traces import calc_seed_traces_using_config
+                calc_seed_traces_using_config(project_cfg)
+            except Exception as e:
+                project_cfg.logger.exception(f"seed traces FAILED (raw and paper traces are fine): {e}")
     return selected_tracks

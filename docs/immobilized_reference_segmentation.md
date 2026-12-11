@@ -157,6 +157,20 @@ Two runs measure the same neuron at slightly different levels, since their share
 
 It is off by default. On muscle beads (cap 400) and 561 worm1, the differences were small (median 1.4%, 90th percentile 8%) and the traces barely changed (single channels of cap 400: slow drift −8%; ratios and worm1: unchanged). The few neuron × boundaries with large factors had much less correlated runs, which can mean the two runs followed different cells. Matching would hide that jump, so check neurons with large factors in the trace explorer.
 
+### Seed traces (opt-in)
+
+Mask traces sum each neuron's mask in each volume. They have two weaknesses: a neuron that was not segmented or linked in a volume has no value there, and light from a touching neighbour spills into its mask. Seed traces are a second set of traces that avoids both, written next to the mask traces (which are unchanged).
+
+- **Seeds.** Each neuron detected in run 0 (its own detections, not carried masks) is a seed, followed through the whole recording with its step-1 identity fixed from the start.
+- **Footprints.** In every run, each seed gets a fitted 3D shape: an ellipsoid blurred by the microscope's blur, with a position, three radii and an orientation in the plane. All footprints of a run are fitted jointly on the run's mean image (every volume of the run warped into its reference frame and averaged, red + green), which is much less noisy than a single volume. Detections that are not seeds get nuisance footprints, so seeds do not drift onto them.
+- **Tracking.** From run to run, each seed is moved with step 1's motion. If the seed is detected with its own identity in the new run, it is anchored to that detection; otherwise it keeps the predicted position (and may move only 1 px / 0.5 planes), or is re-acquired by an unclaimed detection within 3 px. A seed is never dropped.
+- **The trace.** Each volume is warped into its run's reference frame and explained as every footprint × its own brightness plus a tilted background per plane. All brightnesses are solved together and cannot be negative, so light where neighbours overlap is shared between them instead of counted twice, and every seed has a value in every volume.
+- **Stitching.** Consecutive runs share half their volumes. Each run is scaled per seed to match the previous one on those shared volumes, so the traces do not jump at run switches.
+
+Turn them on with `seed_traces: {enabled: true}` in `4-traces/traces_config.yaml`; step 4 then computes them after the paper traces. They depend only on step 1 and the preprocessed videos, so curation does not change them and the re-extraction after curation does not redo them. For a finished project, run `wbfm/scripts/postprocessing/4+calc_seed_traces.py with project_path=...` instead. The footprint fits use torch on the GPU when one is visible (`device: auto`); on the CPU they are much slower. A failure is logged and leaves the mask and paper traces in place.
+
+Outputs, in `4-traces/`: `red_seed_traces.h5` and `green_seed_traces.h5` (volumes × `neuron_XXX`, named by step-1 identity as the mask traces; single-channel projects get two identical files), and in `seed_traces/` each run's footprints and unstitched amplitudes, the seeds' positions per run (`seed_tracks.npz`), `qc_seed_tracking.csv` (anchored and re-acquired seeds, nuisance footprints, the unexplained fraction of the mean image, seed pairs that merged) and `qc_seed_stitching.csv` (the scale applied to each seed and run). A seed trace is not tied to the curated tracks: a neuron renamed or split in curation keeps its run-0 seed here.
+
 ## Curation, reruns and recovery
 
 Open the trace explorer from the checkout. Select the raw mask at the suspect switch, inspect the tracklets on both sides, split or reassign the affected tracklet, save the manual matches and reopen to verify.
