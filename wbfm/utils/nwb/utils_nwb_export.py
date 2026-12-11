@@ -161,6 +161,21 @@ def parse_zimmer_recording_name(name):
     return session_start_time, subject_id, strain
 
 
+def parse_session_start_time(text):
+    """
+    Parse an ISO 8601 date and time for an NWB session_start_time (e.g. '2019-05-14T13:20:00+02:00').
+
+    Raises ValueError if it has no time zone: a naive time would silently be read as the converting machine's.
+    """
+    try:
+        value = datetime.fromisoformat(str(text))
+    except ValueError as e:
+        raise ValueError(f"session_start_time must be an ISO 8601 date and time, got {text!r}") from e
+    if value.tzinfo is None or value.utcoffset() is None:
+        raise ValueError(f"session_start_time needs a time zone, e.g. '2019-05-14T13:20:00+02:00'; got {text!r}")
+    return value
+
+
 def zimmer_recording_identity(project_data, session_start_time=None, subject_id=None):
     """
     Session start time, subject id and strain of a Zimmer-lab project.
@@ -192,7 +207,8 @@ def zimmer_recording_identity(project_data, session_start_time=None, subject_id=
             f"Could not determine the recording start time and subject of project "
             f"{getattr(project_data, 'shortened_name', None)}: no raw data or project name starts with "
             f"'YYYY-MM-DD_HH-MM_' (tried {[c for c in candidates if c]}). Pass session_start_time and subject_id "
-            f"explicitly.")
+            f"explicitly (for scripts/postprocessing/4+export_as_nwb.py: "
+            f"with session_start_time=<ISO 8601 with time zone> subject_id=<name>).")
     return session_start_time, subject_id, strain
 
 

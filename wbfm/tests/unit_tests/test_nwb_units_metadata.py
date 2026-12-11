@@ -498,3 +498,38 @@ def test_harvard_grid_spacing_rate_and_metadata(harvard_h5, tmp_path, monkeypatc
         centroid = activity['NeuronCentroids']['neuron_001']
         assert centroid.unit == 'voxels' and centroid.rate == pytest.approx(10.0) and centroid.timestamps is None
         assert {c.name for c in series.imaging_volume.optical_channel_plus} == {'red', 'green'}
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Session start times given by the user, and the generic export script
+# ---------------------------------------------------------------------------------------------------------------
+
+def test_parse_session_start_time_requires_time_zone():
+    from wbfm.utils.nwb.utils_nwb_export import parse_session_start_time
+    value = parse_session_start_time('2022-11-27T15:14:00+01:00')
+    assert value.utcoffset().total_seconds() == 3600
+    with pytest.raises(ValueError, match='time zone'):
+        parse_session_start_time('2022-11-27T15:14:00')
+    with pytest.raises(ValueError, match='ISO 8601'):
+        parse_session_start_time('27.11.2022')
+
+
+def test_export_script_passes_identity(monkeypatch):
+    import importlib.util
+    from pathlib import Path
+    import wbfm
+    script = Path(wbfm.__file__).parent / 'scripts' / 'postprocessing' / '4+export_as_nwb.py'
+    spec = importlib.util.spec_from_file_location('export_as_nwb_script', script)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    calls = {}
+    monkeypatch.setattr(module.ProjectData, 'load_final_project_data', staticmethod(lambda *a, **k: 'project'))
+    monkeypatch.setattr(module, 'nwb_using_project_data', lambda project, **kwargs: calls.update(kwargs))
+    module.ex.run(config_updates=dict(project_path='p', session_start_time='2022-11-23T16:00:00+01:00',
+                                      subject_id='worm11'))
+    assert calls['subject_id'] == 'worm11'
+    assert (calls['session_start_time'].hour, calls['session_start_time'].utcoffset().total_seconds()) == (16, 3600)
+    # Defaults: parsed from the recording names
+    module.ex.run(config_updates=dict(project_path='p'))
+    assert calls['session_start_time'] is None and calls['subject_id'] is None
