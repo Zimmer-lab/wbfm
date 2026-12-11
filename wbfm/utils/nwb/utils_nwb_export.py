@@ -579,7 +579,7 @@ def nwb_with_traces_from_components(calcium_video_dict, segmentation_video, gce_
     
     # Add centroids (output of the tracking), if it exists
     if df_tracking is not None:
-        position, dt = df_to_nwb_tracking(df_tracking)
+        position, dt = df_to_nwb_tracking(df_tracking, rate=rate)
         
         if position is not None:
             nwbfile.processing['CalciumActivity'].add(position)
@@ -1875,12 +1875,17 @@ class CustomDataChunkIterator(GenericDataChunkIterator):
         return self.array.dtype
 
 
-def df_to_nwb_tracking(df, timestamps=None, reference_frame="unknown", unit="pixels", centroids_are_tracked=True):
+def df_to_nwb_tracking(df, timestamps=None, reference_frame="unknown", unit="pixels", centroids_are_tracked=True,
+                       rate=None, description=None):
     """
     Converts a MultiIndex DataFrame to NWB SpatialSeries + object-ID table.
 
     df: pandas DataFrame indexed by, e.g., time and object_id, with cols x,y,z (optional: also raw_segmentation_id)
-    timestamps: array of timestamps aligned to df.index (first level should be time)
+    timestamps: (legacy) array of timestamps aligned to df.index (first level should be time); written as-is
+    rate: volumes per second. If given (and timestamps is not), df must be indexed by volume and the centroids are
+        written with rate and starting_time = first volume / rate, i.e. volume i is at i / rate seconds. Missing
+        volumes between the first and last are filled with NaN, so every row is one volume.
+        Without rate or timestamps, volume indices are written as timestamps (labelled seconds; old behaviour).
 
     """
     if not isinstance(df.columns, pd.MultiIndex):
@@ -1890,8 +1895,23 @@ def df_to_nwb_tracking(df, timestamps=None, reference_frame="unknown", unit="pix
     coord_names = ['x', 'y', 'z']  # or whatever coordinates you have
     if not all(c in df.columns.get_level_values(1) for c in coord_names):
         coord_names = None
-    if timestamps is None:
+    series_timing = None
+    if timestamps is None and rate is not None:
+        volumes = np.asarray(df.index, dtype=float)
+        if len(volumes) == 0 or not np.all(np.isfinite(volumes)) or not np.all(volumes == np.round(volumes)):
+            raise ValueError(f"Writing centroids with a rate needs a volume-index (integer) df.index, "
+                             f"found {df.index[:5]}")
+        first, last = int(volumes.min()), int(volumes.max())
+        if len(volumes) != last - first + 1 or not df.index.is_monotonic_increasing:
+            logging.warning(f"Centroid dataframe index is not contiguous / sorted (volumes {first}..{last}, "
+                            f"{len(volumes)} rows); filling the missing volumes with NaN")
+            df = df.reindex(pd.Index(np.arange(first, last + 1), dtype=df.index.dtype))
+        timestamps = np.arange(first, last + 1)
+        series_timing = dict(rate=float(rate), starting_time=first / float(rate))
+    elif timestamps is None:
         timestamps = np.arange(len(df.index))
+    if series_timing is None:
+        series_timing = dict(timestamps=timestamps)
 
     if centroids_are_tracked:
         # Build DynamicTable of neurons with correct raw segmentation IDs for all time points
@@ -1915,13 +1935,31 @@ def df_to_nwb_tracking(df, timestamps=None, reference_frame="unknown", unit="pix
                 data=data,
                 unit=unit,
                 reference_frame=reference_frame,
-                timestamps=timestamps
+                description=description if description is not None else "no description",
+                **series_timing
             )
             position.add_spatial_series(ss)
     else:
         position = None
 
     return position, dt
+
+
+def _spatial_series_volume_index(series, n):
+    """
+    Row index of a centroid SpatialSeries, in volumes.
+
+    Series written with a rate (volume i at i / rate seconds) map back to volume indices; series with explicit
+    timestamps (older files and other exporters, which store volume indices there) are returned unchanged.
+    """
+    stored = getattr(series, 'timestamps', None)
+    if stored is not None:
+        return stored[:]
+    rate = getattr(series, 'rate', None)
+    if not rate:
+        return np.arange(n)
+    first = int(round((getattr(series, 'starting_time', None) or 0.0) * rate))
+    return np.arange(first, first + n)
 
 
 def load_per_neuron_position(nwbfile_module):
@@ -1935,7 +1973,7 @@ def load_per_neuron_position(nwbfile_module):
         for i, coord in enumerate(coords):
             data_dict[(neuron, coord)] = data[:, i]
         if timestamps is None:
-            timestamps = series.timestamps[:]
+            timestamps = _spatial_series_volume_index(series, data.shape[0])
 
     df = pd.DataFrame(data_dict, index=timestamps)
 

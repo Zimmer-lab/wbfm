@@ -309,7 +309,7 @@ def convert_flavell_to_nwb(
     
     df_tracking = add_centroid_data_to_df_tracking(seg_dask, df_tracking)
     
-    position, dt = df_to_nwb_tracking(df_tracking)
+    position, dt = df_to_nwb_tracking(df_tracking, rate=imaging_rate)
     if position is not None:
         calcium_imaging_module.add(position)
     else:

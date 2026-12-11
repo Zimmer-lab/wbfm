@@ -104,3 +104,51 @@ def test_laser_description_names_its_own_channel(channel, fluor, excitation):
     assert 'f5' not in description and 'f4' not in description
     if channel == 'red':
         assert 'GCaMP' not in description
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Centroid timing: written as volume / rate seconds, read back as volume indices
+# ---------------------------------------------------------------------------------------------------------------
+
+def test_centroids_written_with_rate_and_read_as_volumes(tmp_path):
+    import pandas as pd
+    from datetime import datetime
+    from pynwb import NWBFile, NWBHDF5IO
+    from wbfm.utils.nwb.utils_nwb_export import df_to_nwb_tracking, load_per_neuron_position
+
+    volumes = [2, 3, 5]  # gap at 4: filled with NaN
+    cols = {('n1', c): np.arange(3, dtype=float) + k for k, c in enumerate('xyz')}
+    cols[('n1', 'raw_segmentation_id')] = np.array([1.0, 2.0, 3.0])
+    df = pd.DataFrame(cols, index=volumes)
+    df.columns = pd.MultiIndex.from_tuples(df.columns)
+    position, dt = df_to_nwb_tracking(df, rate=2.0)
+
+    nwb = NWBFile(session_description='t', identifier='t', session_start_time=datetime(2024, 1, 1))
+    module = nwb.create_processing_module(name='CalciumActivity', description='t')
+    module.add(position)
+    module.add(dt)
+    fname = str(tmp_path / 'centroids.nwb')
+    with NWBHDF5IO(fname, 'w') as io:
+        io.write(nwb)
+
+    with NWBHDF5IO(fname, 'r') as io:
+        activity = io.read().processing['CalciumActivity']
+        series = activity['NeuronCentroids']['n1']
+        assert series.timestamps is None
+        assert series.rate == 2.0 and series.starting_time == pytest.approx(1.0)  # volume 2 at 2 / 2.0 s
+        df_read = load_per_neuron_position(activity['NeuronCentroids'])
+        assert list(df_read.index) == [2, 3, 4, 5]
+        assert np.isnan(df_read.loc[4, ('n1', 'x')])
+        np.testing.assert_array_equal(df_read.loc[[2, 3, 5], ('n1', 'x')], [0, 1, 2])
+        assert list(activity['NeuronSegmentationID'].id[:]) == [2, 3, 4, 5]
+
+
+def test_legacy_centroid_timestamps_are_kept():
+    import pandas as pd
+    from wbfm.utils.nwb.utils_nwb_export import df_to_nwb_tracking, load_per_neuron_position
+    df = pd.DataFrame({('n1', c): np.arange(4, dtype=float) for c in 'xyz'})
+    df[('n1', 'raw_segmentation_id')] = 1.0
+    df.columns = pd.MultiIndex.from_tuples(df.columns)
+    position, _ = df_to_nwb_tracking(df)
+    np.testing.assert_array_equal(position['n1'].timestamps, np.arange(4))
+    assert list(load_per_neuron_position(position).index) == [0, 1, 2, 3]

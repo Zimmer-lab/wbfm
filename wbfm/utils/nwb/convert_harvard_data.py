@@ -104,7 +104,8 @@ def convert_harvard_to_nwb(input_path,
                 unit="micrometers",
                 reference_frame="Lab frame",
                 description=f"3D position of neuron {neuron_idx}",
-                timestamps=np.arange(neuron_trace.shape[0])
+                rate=imaging_rate,
+                starting_time=0.0,
             ))
 
         calcium_imaging_module.add(position_module)
