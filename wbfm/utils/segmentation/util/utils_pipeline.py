@@ -297,6 +297,11 @@ def zip_mask_folder_and_update_config(segment_cfg: ConfigFileWithProjectContext,
                                  f"snakemake, the outputs of this failed job (including the metadata) are deleted, "
                                  f"and re-running will redo segmentation from scratch. Error: {e}")
         raise
+    return _select_zipped_masks_and_remove_folder(segment_cfg, mask_dir, mask_zip, before_deleting_folder)
+
+
+def _select_zipped_masks_and_remove_folder(segment_cfg, mask_dir, mask_zip, before_deleting_folder=None):
+    """Keep the directory until the config on disk selects the verified ZIP."""
     try:
         update_output_masks_in_config(segment_cfg, mask_zip)
     except Exception:

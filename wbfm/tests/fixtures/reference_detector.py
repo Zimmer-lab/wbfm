@@ -14,7 +14,7 @@ def _patch_detector(patch, keep_postprocessing):
     from wbfm.utils.segmentation.util import utils_model, utils_pipeline
     patch.setattr(utils_pipeline, 'initialize_stardist_model', lambda *args, **kwargs: None)
     patch.setattr(utils_model, 'segment_with_stardist_3d',
-                  lambda vol, model: ndimage.label(vol > np.percentile(vol, 99.3))[0])
+                  lambda vol, model, **kwargs: ndimage.label(vol > np.percentile(vol, 99.3))[0])
     if not keep_postprocessing:
         patch.setattr(utils_pipeline, 'perform_post_processing_3d', lambda masks, *args, **kwargs: masks)
 
