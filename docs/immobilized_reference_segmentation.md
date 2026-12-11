@@ -1,6 +1,41 @@
 # Reference segmentation for immobilized recordings
 
-Use this mode when individual neurons drift but remain recognizable in one fluorescence channel over tens to hundreds of volumes. Step 1 registers overlapping runs, segments each motion-corrected reference with 3-D StarDist, links the detections and writes identity tracks. Step 4 extracts traces directly. Use the ordinary tracking workflow for freely moving animals. With weak signal, large deformation or cells visible in different channels, inspect a short recording before processing a batch.
+Use this mode for immobilized recordings, where neurons drift but stay recognizable over tens to hundreds of volumes. Step 1 segments overlapping runs of the recording and links the neurons across them; step 4 extracts traces. For freely moving animals, use the ordinary tracking workflow.
+
+## Quick start
+
+For a two-channel recording with a stable red label. Everything after this section is reference, for when something goes wrong or your recording differs.
+
+1. Create the project:
+
+   ```bash
+   python wbfm/scripts/0a-create_new_project.py with project_dir=/path/to/projects \
+     experimenter=worm13 parent_data_folder=/path/to/acquisition
+   ```
+
+2. Use the reference segmentation, with the project path the script printed:
+
+   ```bash
+   project=/path/to/created/project
+   cp wbfm/alternative_project_defaults/immobilized_reference/segment_config.yaml "$project/1-segmentation/"
+   ```
+
+3. Turn on seed traces: in `$project/4-traces/traces_config.yaml`, change `seed_traces: {}` to `seed_traces: {enabled: true}`.
+
+4. Run:
+
+   ```bash
+   cd "$project/snakemake"
+   bash RUNME.sh
+   ```
+
+The traces are in `$project/4-traces/red_seed_traces.h5` and `green_seed_traces.h5`.
+
+### Which traces to use
+
+**For immobilized recordings, use the seed traces** (`red_seed_traces.h5` / `green_seed_traces.h5`). Step 4 also writes the mask traces (`red_traces.h5` / `green_traces.h5`, and the processed `paper_traces*.h5` made from them). Mask traces sum each neuron's mask, so they have no value in volumes where the neuron was not segmented or linked, and light from a touching neighbour spills in. Seed traces have a value for every neuron in every volume and share overlapping light between neighbours; see [Seed traces](#seed-traces-recommended) for how.
+
+Seed traces are raw red and green brightness per volume (columns `neuron_XXX`, by step-1 identity). The paper traces, the GUI and NWB export still use the mask traces, and curation does not change the seed traces. Compute the ratio (green / red) and any normalization yourself.
 
 ## Create the project and choose the channel
 
@@ -157,7 +192,7 @@ Two runs measure the same neuron at slightly different levels, since their share
 
 It is off by default. On muscle beads (cap 400) and 561 worm1, the differences were small (median 1.4%, 90th percentile 8%) and the traces barely changed (single channels of cap 400: slow drift −8%; ratios and worm1: unchanged). The few neuron × boundaries with large factors had much less correlated runs, which can mean the two runs followed different cells. Matching would hide that jump, so check neurons with large factors in the trace explorer.
 
-### Seed traces (opt-in)
+### Seed traces (recommended)
 
 Mask traces sum each neuron's mask in each volume. They have two weaknesses: a neuron that was not segmented or linked in a volume has no value there, and light from a touching neighbour spills into its mask. Seed traces are a second set of traces that avoids both, written next to the mask traces (which are unchanged).
 
@@ -167,7 +202,7 @@ Mask traces sum each neuron's mask in each volume. They have two weaknesses: a n
 - **The trace.** Each volume is warped into its run's reference frame and explained as every footprint × its own brightness plus a tilted background per plane. All brightnesses are solved together and cannot be negative, so light where neighbours overlap is shared between them instead of counted twice, and every seed has a value in every volume.
 - **Stitching.** Consecutive runs share half their volumes. Each run is scaled per seed to match the previous one on those shared volumes, so the traces do not jump at run switches.
 
-Turn them on with `seed_traces: {enabled: true}` in `4-traces/traces_config.yaml`; step 4 then computes them after the paper traces, within the same job, which takes correspondingly longer (allow for it in the step-4 time limit). They depend only on step 1 and the preprocessed videos, so curation does not change them and the re-extraction after curation (`3b+update_after_manual_annotation.py`) does not redo them. For a finished project, run `wbfm/scripts/postprocessing/4+calc_seed_traces.py with project_path=...` instead. The footprint fits use torch on the GPU when one is visible (`device: auto`); on the CPU they are much slower. A failure is logged and leaves the mask and paper traces in place.
+They are off by default. Turn them on with `seed_traces: {enabled: true}` in `4-traces/traces_config.yaml` (as in the [Quick start](#quick-start)); step 4 then computes them after the paper traces, within the same job, which takes correspondingly longer (allow for it in the step-4 time limit). They depend only on step 1 and the preprocessed videos, so curation does not change them and the re-extraction after curation (`3b+update_after_manual_annotation.py`) does not redo them. For a finished project, run `wbfm/scripts/postprocessing/4+calc_seed_traces.py with project_path=...` instead. The footprint fits use torch on the GPU when one is visible (`device: auto`). On the CPU they are much slower: about 1 s per fit iteration with 150 footprints, and each run is fitted for 800 iterations. On a GPU (TITAN V), the muscle-beads recording (2250 volumes, 15 runs, 335 seeds) took 1 h 47 min. A failure is logged and leaves the mask and paper traces in place.
 
 Outputs, in `4-traces/`: `red_seed_traces.h5` and `green_seed_traces.h5` (volumes × `neuron_XXX`, named by step-1 identity as the mask traces; single-channel projects get two identical files), and in `seed_traces/` each run's footprints and unstitched amplitudes, the seeds' positions per run (`seed_tracks.npz`), `qc_seed_tracking.csv` (anchored and re-acquired seeds, nuisance footprints, the unexplained fraction of the mean image, seed pairs that merged) and `qc_seed_stitching.csv` (the scale applied to each seed and run). A seed trace is not tied to the curated tracks: a neuron renamed or split in curation keeps its run-0 seed here.
 
