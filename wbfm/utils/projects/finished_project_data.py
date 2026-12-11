@@ -59,6 +59,7 @@ from wbfm.utils.tracklets.tracklet_class import DetectedTrackletsAndNeurons
 from wbfm.utils.projects.plotting_classes import TracePlotter, TrackletAndSegmentationAnnotator
 from wbfm.utils.segmentation.util.utils_metadata import DetectedNeurons
 from wbfm.utils.projects.project_config_classes import ModularProjectConfig, SubfolderConfigFile
+from wbfm.utils.nwb.nwb_names import UNTRACKED_SEGMENTATION_NAME
 from wbfm.utils.general.utils_filenames import add_name_suffix, read_if_exists, pickle_load_binary, \
     load_file_according_to_precedence, pandas_read_any_filetype, get_sequential_filename, atomic_output_path
 from wbfm.utils.projects.utils_project import safe_cd
@@ -141,18 +142,25 @@ _NWB_READER_OPTIONS = ('load_traces', 'lazy_segmentation', 'full_pynwb_read')
 
 
 def _nwb_segmentation_to_tzxy(dat, lazy: bool) -> da.Array:
-    """NWB segmentation (TXYZ, possibly with trailing singleton axes) to a dask array in TZXY, one chunk per volume.
+    """NWB segmentation (TXYZ, or TXYZC with one channel) to a dask array in TZXY, one chunk per volume.
 
-    lazy=False reproduces the old behaviour: da.squeeze on the raw h5py dataset reads all of it into memory.
-    lazy=True wraps the dataset in dask first, so volumes are read on access.
+    Only the channel axis is dropped, so recordings with one volume (T = 1) or one plane (Z = 1) keep their shape.
+
+    lazy=False reads the whole dataset into memory (the old behaviour).
+    lazy=True wraps the dataset in dask, so volumes are read on access.
     """
-    if lazy:
-        dat = da.squeeze(da.from_array(dat, chunks=(1,) + tuple(dat.shape[1:])))
-    else:
-        dat = da.squeeze(dat)
-    chunks = (1, ) + dat.shape[1:]
-    return da.from_array(dat, chunks=chunks).transpose((0, 3, 1, 2)) if not isinstance(dat, da.Array) \
-        else dat.rechunk(chunks).transpose((0, 3, 1, 2))
+    shape = tuple(dat.shape)
+    if len(shape) == 5:
+        if shape[-1] != 1:
+            raise ValueError(f"Expected a single-channel segmentation (TXYZ or TXYZ1), found shape {shape}")
+    elif len(shape) != 4:
+        raise ValueError(f"Expected a segmentation with 4 (TXYZ) or 5 (TXYZ1) dimensions, found shape {shape}")
+    if not lazy:
+        dat = np.asarray(dat[()])
+    dat = da.from_array(dat, chunks=(1,) + shape[1:])
+    if dat.ndim == 5:
+        dat = dat[..., 0]
+    return dat.transpose((0, 3, 1, 2))
 
 
 @dataclass
@@ -194,6 +202,8 @@ class ProjectData:
     raw_segmentation: zarr.Array = None  # Full-sized segmentation (before tracking)
     segmentation: zarr.Array = None  # Full-sized segmentation (after tracking -> colors are aligned)
     segmentation_metadata: DetectedNeurons = None  # Easy conversion between segmentation ID and position
+    # True if raw_segmentation is only a stand-in for the tracked segmentation (an NWB file without an untracked one)
+    raw_segmentation_is_tracked: bool = False
 
     # OLD
     df_training_tracklets: pd.DataFrame = None
@@ -952,6 +962,8 @@ class ProjectData:
                         nwb_value = getattr(project_data_nwb, field, None)
                         if nwb_value is not None:
                             setattr(project_data, field, nwb_value)
+                            if field == 'raw_segmentation':
+                                project_data.raw_segmentation_is_tracked = project_data_nwb.raw_segmentation_is_tracked
                             if update_handles:
                                 _update_project_with_nwb_file_handles()
                             project_data.logger.info(
@@ -1015,11 +1027,13 @@ class ProjectData:
 
         Parameters
         ----------
-        lazy_segmentation: if True, the (tracked and untracked) segmentation stays a lazy dask array backed by the
+        lazy_segmentation: if True, the tracked segmentation stays a lazy dask array backed by the
             h5py dataset, read one volume at a time. If False (default), the whole segmentation is read into memory
             on load (tens of GB for long recordings). If None, read the environment variable
             WBFM_NWB_LAZY_SEGMENTATION ('1'/'true' to enable).
             Lazy image data has crashed napari before (2f409136), so this stays opt-in.
+            The untracked segmentation (raw_segmentation, CalciumSeriesSegmentationUntracked) is always lazy, so
+            that a default load does not hold two full segmentations in memory.
         full_pynwb_read: True (default) uses the standard PyNWB reader and constructs the complete NWBFile.
             False enables the experimental WBFM reader, which patches the type map, substitutes an h5py file,
             and omits unreferenced per-time-point centroid tables from the raw NWBFile.
@@ -1104,6 +1118,9 @@ class ProjectData:
             obj.intermediate_global_tracks = df_tracking
         except KeyError as e:
             obj.logger.debug(f"Could not load tracks (centroids) from NWB file: {e}")
+        except (TypeError, ValueError) as e:
+            # The centroids exist but their time axis cannot be read (e.g. neither timestamps nor rate)
+            obj.logger.warning(f"Could not read the NWB centroids (NeuronCentroids), keeping the trace positions: {e}")
 
         try:
             activity = nwb_obj.processing['CalciumActivity']
@@ -1135,12 +1152,15 @@ class ProjectData:
 
         try:
             activity = nwb_obj.processing['CalciumActivity']
-            # Transpose data from TXYZ to TZXY
-            obj.raw_segmentation = _nwb_segmentation_to_tzxy(activity['CalciumSeriesSegmentationUntracked'].data, lazy_segmentation)
+            # Transpose data from TXYZ to TZXY. Always lazy: it is as large as the tracked segmentation, and reading
+            # both eagerly would double the memory of a default load (~2 x 20 GB for a 1667-volume Zimmer file)
+            obj.raw_segmentation = _nwb_segmentation_to_tzxy(activity[UNTRACKED_SEGMENTATION_NAME].data,
+                                                             lazy=True)
         except (KeyError, AttributeError) as e:
             # Set to be equal to the segmentation, if it exists
             if obj.segmentation is not None:
                 obj.raw_segmentation = obj.segmentation
+                obj.raw_segmentation_is_tracked = True
                 obj.logger.info(f"Could not load raw segmentation from NWB file ({e}); using tracked segmentation instead")
             else:
                 obj.logger.info(f"Could not load raw segmentation from NWB file: {e}")

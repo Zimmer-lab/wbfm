@@ -36,6 +36,7 @@ from wbfm.utils.projects.finished_project_data import ProjectData
 from wbfm.utils.external.utils_neuron_names import int2name_neuron
 from wbfm.utils.projects.utils_project_status import check_all_needed_data_for_step, trace_tables_share_neuron_ids
 from wbfm.utils.general.utils_filenames import get_sequential_filename
+from wbfm.utils.nwb.nwb_names import UNTRACKED_SEGMENTATION_NAME, SEGMENTATION_UNIT
 
 
 # Paper-trace mode exported as the dF/F (SignalDFoF) traces.
@@ -126,8 +127,95 @@ def create_vol_seg_centers(name, description, ImagingVolume, positions,
     return vs
 
 
+_ZIMMER_RECORDING_NAME = re.compile(r'^(\d{4})-(\d{2})-(\d{2})_(\d{2})-(\d{2})_(.+)$')
+
+
+def parse_zimmer_recording_name(name):
+    """
+    Parse a Zimmer-lab raw data name, which starts with the acquisition date and time.
+
+    Examples: '2022-11-27_15-14_ZIM2165_worm1_GC7b_Ch0bigtiff.btf', '2023-11-21_12-39_wt_worm1_again2_Ch0',
+    '2024-09-30_11-31_ZIM2165_immob_o2_worm1'. Any number of underscore-separated parts may follow the time.
+
+    Returns
+    -------
+    (session_start_time, subject_id, strain), or None if the name does not start with 'YYYY-MM-DD_HH-MM_'.
+    subject_id is the recording name without the channel / file suffix (e.g. '2022-11-27_15-14_ZIM2165_worm1_GC7b'),
+    so it differs between recordings. strain is the 'ZIM<number>' part, or None if the name has none.
+    """
+    if name is None:
+        return None
+    match = _ZIMMER_RECORDING_NAME.match(Path(str(name)).name)
+    if match is None:
+        return None
+    year, month, day, hour, minute, rest = match.groups()
+    try:
+        session_start_time = datetime(int(year), int(month), int(day), int(hour), int(minute), 0,
+                                      tzinfo=tz.gettz("Europe/Vienna"))
+    except ValueError:
+        return None
+    # Drop the channel and file suffix, e.g. '_Ch0bigtiff.btf', '_Ch0_bigtiff.btf', '_Ch0-BH'
+    recording = re.sub(r'_Ch\d.*$', '', rest)
+    subject_id = f"{year}-{month}-{day}_{hour}-{minute}_{recording}"
+    strain_match = re.search(r'ZIM\d+', recording)
+    strain = strain_match.group(0) if strain_match else None
+    return session_start_time, subject_id, strain
+
+
+def parse_session_start_time(text):
+    """
+    Parse an ISO 8601 date and time for an NWB session_start_time (e.g. '2019-05-14T13:20:00+02:00').
+
+    Raises ValueError if it has no time zone: a naive time would silently be read as the converting machine's.
+    """
+    try:
+        value = datetime.fromisoformat(str(text))
+    except ValueError as e:
+        raise ValueError(f"session_start_time must be an ISO 8601 date and time, got {text!r}") from e
+    if value.tzinfo is None or value.utcoffset() is None:
+        raise ValueError(f"session_start_time needs a time zone, e.g. '2019-05-14T13:20:00+02:00'; got {text!r}")
+    return value
+
+
+def zimmer_recording_identity(project_data, session_start_time=None, subject_id=None):
+    """
+    Session start time, subject id and strain of a Zimmer-lab project.
+
+    Names are tried in order: the raw data files in the project config (red first) and their parent folders, the raw
+    data folder, then the project name. The first one starting with 'YYYY-MM-DD_HH-MM_' is used (see
+    parse_zimmer_recording_name). Explicit session_start_time / subject_id override the parsed values. Raises
+    ValueError if either remains unknown, instead of writing a made-up value.
+    """
+    candidates = []
+    config = getattr(getattr(project_data, 'project_config', None), 'config', None) or {}
+    for key in ('red_bigtiff_fname', 'red_fname', 'green_bigtiff_fname', 'green_fname'):
+        fname = config.get(key) if hasattr(config, 'get') else None
+        if fname:
+            candidates.extend(reversed(Path(str(fname)).parts))
+    raw_dir = getattr(project_data, 'raw_data_dir', None)
+    if raw_dir:
+        candidates.append(Path(str(raw_dir)).name)
+    candidates.append(getattr(project_data, 'shortened_name', None))
+
+    parsed = next((p for p in map(parse_zimmer_recording_name, candidates) if p is not None), None)
+    strain = None
+    if parsed is not None:
+        parsed_time, parsed_subject, strain = parsed
+        session_start_time = session_start_time if session_start_time is not None else parsed_time
+        subject_id = subject_id if subject_id is not None else parsed_subject
+    if session_start_time is None or subject_id is None:
+        raise ValueError(
+            f"Could not determine the recording start time and subject of project "
+            f"{getattr(project_data, 'shortened_name', None)}: no raw data or project name starts with "
+            f"'YYYY-MM-DD_HH-MM_' (tried {[c for c in candidates if c]}). Pass session_start_time and subject_id "
+            f"explicitly (for scripts/postprocessing/4+export_as_nwb.py: "
+            f"with session_start_time=<ISO 8601 with time zone> subject_id=<name>).")
+    return session_start_time, subject_id, strain
+
+
 def nwb_using_project_data(project_data: ProjectData, include_image_data=True, output_folder=None,
-                           enforce_nonoverlapping_behaviors=False, include_high_res_behavior=False, DEBUG=False):
+                           enforce_nonoverlapping_behaviors=False, include_high_res_behavior=False, DEBUG=False,
+                           session_start_time=None, subject_id=None):
     """
     Convert a ProjectData class to an NWB h5 file, optionally including all raw image data.
 
@@ -139,6 +227,8 @@ def nwb_using_project_data(project_data: ProjectData, include_image_data=True, o
     include_high_res_behavior: if True, also export all behavior time series at the full behavior camera frame rate,
         in a separate 'BehaviorHighResolution' processing module (same organization as 'Behavior').
         Note: this is roughly frames_per_volume (~24x) larger than the 'Behavior' module
+    session_start_time, subject_id: optional; by default parsed from the raw data names (see
+        zimmer_recording_identity), which raises if they cannot be parsed
 
     Returns
     -------
@@ -171,21 +261,9 @@ def nwb_using_project_data(project_data: ProjectData, include_image_data=True, o
 
     output_fname = get_nwb_export_fname(project_data, output_folder, include_image_data)
 
-    # Unpack variables from project_data
-    # Everything in the zimmer lab is produced with a time stamp saved in the filename of the raw data folder
-    # Like this: 2022-11-27_15-14_ZIM2165_worm1_GC7b_Ch0-BH
-    # So, we will try to parse it:
-    try:
-        raw_dir = project_data.raw_data_dir
-        year_month_day, hour_minute, strain, subject_id, _ = raw_dir.split('_')
-        year, month, day = year_month_day.split('-')
-        hour, minute = hour_minute.split('-')
-        session_start_time = datetime(int(year), int(month), int(day), int(hour), int(minute), 0, tzinfo=tz.gettz("Europe/Vienna"))
-    except:
-        session_start_time = datetime(2022, 11, 27, 21, 41, 10, tzinfo=tz.gettz("Europe/Vienna"))
-        # Convert the datetime to a string that can be used as a default subject_id
-        subject_id = session_start_time.strftime("%Y%m%d-%H-%M-%S")
-        strain = None
+    # Recording identity: start time, subject and strain, parsed from the raw data names unless given explicitly
+    session_start_time, subject_id, strain = zimmer_recording_identity(
+        project_data, session_start_time=session_start_time, subject_id=subject_id)
 
     # Unpack metadata (no matter what the stage of the project is)
     print("Calculating metadata...")
@@ -293,9 +371,12 @@ def nwb_using_project_data(project_data: ProjectData, include_image_data=True, o
         all_videos = {'red': lambda: project_data.red_data, 'green': lambda: project_data.green_data}
         calcium_video_dict = {k: all_videos[k]() for k in video_channels}
         segmentation_video = project_data.segmentation
+        # NeuronSegmentationID holds raw (pre-tracking) mask IDs, so the raw segmentation is written as well
+        raw_segmentation_video = untracked_segmentation_or_none(project_data)
     else:
         calcium_video_dict = {k: None for k in video_channels}
         segmentation_video = None
+        raw_segmentation_video = None
 
     # Unpack behavior video and time seriesdata
     video_class = project_data.worm_posture_class
@@ -332,7 +413,8 @@ def nwb_using_project_data(project_data: ProjectData, include_image_data=True, o
                                                       behavior_video, behavior_time_series_dict, df_tracking,
                                                       output_fname, include_image_data,
                                                       behavior_high_res_time_series_dict=behavior_high_res_time_series_dict,
-                                                      project_neuron_names=project_neuron_names)
+                                                      project_neuron_names=project_neuron_names,
+                                                      raw_segmentation_video=raw_segmentation_video)
     # Update in the project config. The export itself is already saved at this
     # point, so a failure here (e.g. read-only filesystem) is only a warning.
     if cfg_nwb is not None:
@@ -344,6 +426,24 @@ def nwb_using_project_data(project_data: ProjectData, include_image_data=True, o
                             f"the project nwb config ({e}). Continuing.")
 
     return nwb_file, fname
+
+
+def untracked_segmentation_or_none(project_data):
+    """
+    The project's raw (pre-tracking) segmentation, or None if it is only the tracked segmentation under another name.
+
+    That happens when the project was read from an NWB file without an untracked segmentation (the reader then sets
+    raw_segmentation = segmentation), directly or through hybrid loading. Writing it would label tracked masks as
+    untracked.
+    """
+    raw = getattr(project_data, 'raw_segmentation', None)
+    if raw is None:
+        return None
+    if raw is getattr(project_data, 'segmentation', None) or getattr(project_data, 'raw_segmentation_is_tracked', False):
+        logging.warning("The project's raw_segmentation is the tracked segmentation (no untracked segmentation was "
+                        "loaded); not writing it as CalciumSeriesSegmentationUntracked")
+        return None
+    return raw
 
 
 def _calc_behavior_time_series_dict(video_class, fluorescence_fps: bool, enforce_nonoverlapping_behaviors=False):
@@ -473,7 +573,12 @@ def nwb_from_matlab_tracker(matlab_fname, output_folder=None):
 def nwb_with_traces_from_components(calcium_video_dict, segmentation_video, gce_quant_dict, session_start_time, subject_id, strain,
                                     physical_units_class, behavior_video, behavior_time_series_dict, df_tracking,
                                     output_fname, include_image_data, behavior_high_res_time_series_dict=None,
-                                    project_neuron_names=None):
+                                    project_neuron_names=None, raw_segmentation_video=None):
+    """
+    segmentation_video: tracked segmentation (TZXY), written as CalciumSeriesSegmentation
+    raw_segmentation_video: raw segmentation before tracking (TZXY), written as CalciumSeriesSegmentationUntracked.
+        The NeuronSegmentationID table holds labels of this one (df_tracking's raw_segmentation_id)
+    """
     # Initialize and populate the NWB file
     nwbfile = initialize_nwb_file(session_start_time, strain, subject_id)
 
@@ -503,6 +608,19 @@ def nwb_with_traces_from_components(calcium_video_dict, segmentation_video, gce_
         convert_calcium_videos_to_nwb(nwbfile, calcium_video_dict, device, CalcImagingVolume, rate)
         CalciumSegSeries = convert_segmentation_video_to_nwb(CalcImagingVolume, device, segmentation_video, physical_units_class=physical_units_class)
         nwbfile.processing['CalciumActivity'].add(CalciumSegSeries)
+        if raw_segmentation_video is not None and raw_segmentation_video is segmentation_video:
+            logging.warning("raw_segmentation_video is the tracked segmentation; not writing it as untracked")
+            raw_segmentation_video = None
+        if raw_segmentation_video is not None:
+            RawSegSeries = convert_segmentation_video_to_nwb(
+                CalcImagingVolume, device, raw_segmentation_video, physical_units_class=physical_units_class,
+                name=UNTRACKED_SEGMENTATION_NAME,
+                comments="Raw segmentation before tracking: labels are per-volume mask IDs, the IDs used in "
+                         "NeuronSegmentationID")
+            nwbfile.processing['CalciumActivity'].add(RawSegSeries)
+        elif df_tracking is not None:
+            logging.warning("No raw segmentation available: NeuronSegmentationID holds raw mask IDs, which do not "
+                            "index CalciumSeriesSegmentation (the tracked segmentation)")
 
     # Add the behavior video and time series, if they exist
     if behavior_video is not None and include_image_data:
@@ -518,7 +636,7 @@ def nwb_with_traces_from_components(calcium_video_dict, segmentation_video, gce_
     
     # Add centroids (output of the tracking), if it exists
     if df_tracking is not None:
-        position, dt = df_to_nwb_tracking(df_tracking)
+        position, dt = df_to_nwb_tracking(df_tracking, rate=rate)
         
         if position is not None:
             nwbfile.processing['CalciumActivity'].add(position)
@@ -626,24 +744,28 @@ def initialize_nwb_file(session_start_time, strain, subject_id):
     return nwbfile
 
 
+# Optics of the Zimmer-lab WBFM setup, per channel: (fluorophore, excitation nm, emission center nm, emission width nm)
+ZIMMER_CHANNEL_OPTICS = {
+    'red': ("mScarlet", 561., 617., 73.),
+    'green': ("GFP-GCaMP", 488., 525., 50.),
+}
+
+
 def laser_properties(channel_str='red'):
-    if channel_str == 'red':
-        # RED
-        emission_lambda = 617.
-        emission_delta = 73.
-        excitation_lambda = 561.
-        laser_tuple = ("mScarlet",)
-    elif channel_str == 'green':
-        # GREEN
-        emission_lambda = 525.
-        emission_delta = 50.
-        excitation_lambda = 488.
-        laser_tuple = ("GFP-GCaMP",)
-    else:
+    """
+    Zimmer-setup optics of one channel.
+
+    Returns (emission_lambda, emission_delta, excitation_lambda, laser_description, laser_tuple), where laser_tuple
+    is (fluorophore, description, 'excitation-emission-width' string), the form build_optical_channel_objects
+    takes; its description is laser_description plus the emission filter.
+    """
+    if channel_str not in ZIMMER_CHANNEL_OPTICS:
         raise ValueError(f"Unknown channel string: {channel_str}")
-    laser_description = f'GFP/GCaMP channel, f{excitation_lambda} excitation, {emission_lambda}/{emission_delta}m emission'
-    laser_tuple = laser_tuple + (
-    f"Chroma ET {emission_lambda}/{emission_delta}", f"{excitation_lambda}-{emission_lambda}-{emission_delta}m")
+    fluorophore, excitation_lambda, emission_lambda, emission_delta = ZIMMER_CHANNEL_OPTICS[channel_str]
+    laser_description = (f'{fluorophore} channel, {excitation_lambda} nm excitation, '
+                         f'{emission_lambda}/{emission_delta} nm emission')
+    laser_tuple = (fluorophore, f"{laser_description}; emission filter Chroma ET {emission_lambda}/{emission_delta}",
+                   f"{excitation_lambda}-{emission_lambda}-{emission_delta}m")
     return emission_lambda, emission_delta, excitation_lambda, laser_description, laser_tuple
 
 
@@ -697,22 +819,48 @@ def convert_calcium_videos_to_nwb(nwbfile, video_dict: dict, device, CalcImaging
     nwbfile.add_acquisition(calcium_image_series)
 
 
-def build_optical_channel_objects(device, grid_spacing, video_keys: list):
-    if len(video_keys) == 1:
+def unrecorded_optics_channel_metadata(red_description, green_description):
+    """
+    channel_metadata for build_optical_channel_objects, for data whose fluorophores and optics are not recorded.
+
+    Channels are named 'red' and 'green'. Their wavelengths are unknown: they are written as NaN (no wavelength
+    string), as each description says.
+    """
+    note = ("fluorophore, excitation and emission are not recorded in the source data; the wavelengths are unknown "
+            "and written as NaN")
+    return [("red", f"{red_description}; {note}", None),
+            ("green", f"{green_description}; {note}", None)]
+
+
+def build_optical_channel_objects(device, grid_spacing, video_keys: list, channel_metadata=None):
+    """
+    channel_metadata: optional list of (name, description, 'excitation-emission-bandwidth' string) per video key,
+        for data not taken on the Zimmer setup. By default the Zimmer optics (laser_properties) are used.
+        A wavelength string of None means the optics are unknown: the wavelengths are written as NaN, and the
+        channel order lists '<name>: wavelengths unknown'.
+    """
+    if channel_metadata is not None:
+        if len(channel_metadata) != len(video_keys):
+            raise ValueError(f"Expected one channel_metadata entry per video key {video_keys}, got {channel_metadata}")
+    elif len(video_keys) == 1:
         logging.warning("Single-channel NWB export assumes GFP-GCaMP optics (488 nm excitation). "
                         "Verify the fluorophore and wavelengths against the acquisition metadata.")
     # The loop below takes the list of channels and converts it into a list of OpticalChannelPlus objects which hold the metadata
     # for the optical channels used in the experiment
-    CalcChannels = []
-    for key in video_keys:
-        laser_tuple = laser_properties(key)[-1]
-        CalcChannels.append(laser_tuple)
+    if channel_metadata is not None:
+        CalcChannels = list(channel_metadata)
+    else:
+        CalcChannels = [laser_properties(key)[-1] for key in video_keys]
     CalcOptChannels = []
     CalcOptChanRefData = []
     for fluor, des, wave in CalcChannels:
-        excite = float(wave.split('-')[0])
-        emiss_mid = float(wave.split('-')[1])
-        emiss_range = float(wave.split('-')[2][:-1])
+        if wave is None:
+            excite, emiss_mid, emiss_range = np.nan, np.nan, np.nan
+            wave = f"{fluor}: wavelengths unknown"
+        else:
+            excite = float(wave.split('-')[0])
+            emiss_mid = float(wave.split('-')[1])
+            emiss_range = float(wave.split('-')[2][:-1])
         OptChan = OpticalChannelPlus(
             name=fluor,
             description=des,
@@ -911,10 +1059,14 @@ def convert_traces_and_tracking_to_nwb(nwbfile, segmentation_video, gce_quant_di
     return nwbfile
 
 
-def convert_segmentation_video_to_nwb(CalcImagingVolume, device, segmentation_video, physical_units_class):
+def convert_segmentation_video_to_nwb(CalcImagingVolume, device, segmentation_video, physical_units_class,
+                                     name="CalciumSeriesSegmentation",
+                                     comments="Tracked segmentation: a neuron keeps the same label in every volume"):
     rate = physical_units_class.volumes_per_second
-    # Convert segmentation video from TZXY to TXYZ
-    segmentation_video = np.transpose(segmentation_video, [0, 2, 3, 1])
+    # Convert segmentation video from TZXY to TXYZ; on-disk (e.g. zarr) arrays are read one volume at a time
+    if not isinstance(segmentation_video, (np.ndarray, da.Array)):
+        segmentation_video = da.from_array(segmentation_video, chunks=(1,) + tuple(segmentation_video.shape[1:]))
+    segmentation_video = segmentation_video.transpose([0, 2, 3, 1])
     chunk_shape = list(segmentation_video.shape[1:])  # One time point
     chunk_shape.insert(0, 1)  # Add the time point
     # Build a generator (like the raw data) but for the segmentation data
@@ -927,14 +1079,13 @@ def convert_segmentation_video_to_nwb(CalcImagingVolume, device, segmentation_vi
     )
     wrapped_data = H5DataIO(data=data, compression="gzip", compression_opts=4)
     CalciumSegSeries = MultiChannelVolumeSeries(
-        name="CalciumSeriesSegmentation",
+        name=name,
         description="Series of indexed masks associated with calcium segmentation",
-        comments="Include here whether ROIs are tracked across frames or any other comments",
+        comments=comments,
         data=wrapped_data,  # data here should be series of indexed masks
         # Elements below can be kept the same as the CalciumImageSeries defined above
         device=device,
-        unit="Voxel gray counts",
-        scan_line_rate=2995.,
+        unit=SEGMENTATION_UNIT,
         dimension=segmentation_video.shape,  # This should be the shape of the video in TXYZ
         resolution=1.,
         # smallest meaningful difference (in specified unit) between values in data: i.e. level of precision
@@ -1813,12 +1964,17 @@ class CustomDataChunkIterator(GenericDataChunkIterator):
         return self.array.dtype
 
 
-def df_to_nwb_tracking(df, timestamps=None, reference_frame="unknown", unit="pixels", centroids_are_tracked=True):
+def df_to_nwb_tracking(df, timestamps=None, reference_frame="unknown", unit="pixels", centroids_are_tracked=True,
+                       rate=None, description=None):
     """
     Converts a MultiIndex DataFrame to NWB SpatialSeries + object-ID table.
 
     df: pandas DataFrame indexed by, e.g., time and object_id, with cols x,y,z (optional: also raw_segmentation_id)
-    timestamps: array of timestamps aligned to df.index (first level should be time)
+    timestamps: (legacy) array of timestamps aligned to df.index (first level should be time); written as-is
+    rate: volumes per second. If given (and timestamps is not), df must be indexed by volume and the centroids are
+        written with rate and starting_time = first volume / rate, i.e. volume i is at i / rate seconds. Missing
+        volumes between the first and last are filled with NaN, so every row is one volume.
+        Without rate or timestamps, volume indices are written as timestamps (labelled seconds; old behaviour).
 
     """
     if not isinstance(df.columns, pd.MultiIndex):
@@ -1828,12 +1984,29 @@ def df_to_nwb_tracking(df, timestamps=None, reference_frame="unknown", unit="pix
     coord_names = ['x', 'y', 'z']  # or whatever coordinates you have
     if not all(c in df.columns.get_level_values(1) for c in coord_names):
         coord_names = None
-    if timestamps is None:
+    series_timing = None
+    if timestamps is None and rate is not None:
+        volumes = np.asarray(df.index, dtype=float)
+        if len(volumes) == 0 or not np.all(np.isfinite(volumes)) or not np.all(volumes == np.round(volumes)):
+            raise ValueError(f"Writing centroids with a rate needs a volume-index (integer) df.index, "
+                             f"found {df.index[:5]}")
+        first, last = int(volumes.min()), int(volumes.max())
+        if len(volumes) != last - first + 1 or not df.index.is_monotonic_increasing:
+            logging.warning(f"Centroid dataframe index is not contiguous / sorted (volumes {first}..{last}, "
+                            f"{len(volumes)} rows); filling the missing volumes with NaN")
+            df = df.reindex(pd.Index(np.arange(first, last + 1), dtype=df.index.dtype))
+        timestamps = np.arange(first, last + 1)
+        series_timing = dict(rate=float(rate), starting_time=first / float(rate))
+    elif timestamps is None:
         timestamps = np.arange(len(df.index))
+    if series_timing is None:
+        series_timing = dict(timestamps=timestamps)
 
     if centroids_are_tracked:
         # Build DynamicTable of neurons with correct raw segmentation IDs for all time points
-        dt = DynamicTable(name="NeuronSegmentationID", description="Segmentation IDs per neuron", id=timestamps)
+        dt = DynamicTable(
+            name="NeuronSegmentationID", id=timestamps,
+            description="Raw segmentation ID (label in CalciumSeriesSegmentationUntracked) of each neuron per volume")
         for nid in tqdm(neuron_ids, desc="Adding neuron IDs to DynamicTable"):
             seg_ids = df.loc[:, (nid, 'raw_segmentation_id')].values
             dt.add_column(name=str(nid), description=f"Raw Seg ID for {nid}", data=seg_ids)
@@ -1853,13 +2026,35 @@ def df_to_nwb_tracking(df, timestamps=None, reference_frame="unknown", unit="pix
                 data=data,
                 unit=unit,
                 reference_frame=reference_frame,
-                timestamps=timestamps
+                description=description if description is not None else "no description",
+                **series_timing
             )
             position.add_spatial_series(ss)
     else:
         position = None
 
     return position, dt
+
+
+def _spatial_series_volume_index(series, n):
+    """
+    Row index of a centroid SpatialSeries, in volumes.
+
+    Both forms of the NWB time axis are read:
+    - explicit timestamps (older files and other exporters, which store volume indices there) are returned unchanged;
+    - rate and starting_time (newer files: volume i at i / rate seconds) are mapped back to volume indices.
+    """
+    stored = getattr(series, 'timestamps', None)
+    if stored is not None:
+        stored = np.asarray(stored[:])
+        if len(stored) != n:
+            raise ValueError(f"Centroid series {series.name!r} has {len(stored)} timestamps for {n} rows")
+        return stored
+    rate = getattr(series, 'rate', None)
+    if rate is None or not np.isfinite(rate) or rate <= 0:
+        raise ValueError(f"Centroid series {series.name!r} has neither timestamps nor a positive rate ({rate})")
+    first = int(round((getattr(series, 'starting_time', None) or 0.0) * rate))
+    return np.arange(first, first + n)
 
 
 def load_per_neuron_position(nwbfile_module):
@@ -1873,7 +2068,7 @@ def load_per_neuron_position(nwbfile_module):
         for i, coord in enumerate(coords):
             data_dict[(neuron, coord)] = data[:, i]
         if timestamps is None:
-            timestamps = series.timestamps[:]
+            timestamps = _spatial_series_volume_index(series, data.shape[0])
 
     df = pd.DataFrame(data_dict, index=timestamps)
 

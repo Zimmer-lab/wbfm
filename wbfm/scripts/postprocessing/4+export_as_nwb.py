@@ -23,9 +23,12 @@ cgitb.enable(format='text')
 SETTINGS.CONFIG.READ_ONLY_CONFIG = False
 # Initialize sacred experiment
 ex = Experiment(save_git_info=False)
-ex.add_config(project_path=None, output_folder=None, include_image_data=True, DEBUG=False)
+# session_start_time (ISO 8601 with a time zone, e.g. '2022-11-27T15:14:00+01:00') and subject_id are needed only
+# when the recording names do not start with 'YYYY-MM-DD_HH-MM_' (see zimmer_recording_identity)
+ex.add_config(project_path=None, output_folder=None, include_image_data=True, session_start_time=None,
+              subject_id=None, DEBUG=False)
 
-from wbfm.utils.nwb.utils_nwb_export import nwb_using_project_data
+from wbfm.utils.nwb.utils_nwb_export import nwb_using_project_data, parse_session_start_time
 
 
 @ex.config
@@ -37,5 +40,10 @@ def cfg(project_path, DEBUG):
 def main(_config, _run):
     sacred.commands.print_config(_run)
 
+    session_start_time = _config['session_start_time']
+    if session_start_time is not None:
+        session_start_time = parse_session_start_time(session_start_time)
+
     project = ProjectData.load_final_project_data(_config['project_path'], allow_hybrid_loading=True)
-    nwb_using_project_data(project, include_image_data=_config['include_image_data'], output_folder=_config['output_folder'])
+    nwb_using_project_data(project, include_image_data=_config['include_image_data'], output_folder=_config['output_folder'],
+                           session_start_time=session_start_time, subject_id=_config['subject_id'])
