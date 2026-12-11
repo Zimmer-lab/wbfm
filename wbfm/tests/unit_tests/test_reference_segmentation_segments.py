@@ -256,7 +256,7 @@ def test_legacy_fingerprint_is_checked_and_upgraded(tmp_path):
     import json
     import zarr
     from wbfm.utils.segmentation.util.utils_reference_segmentation_segments import (
-        run_provenance, write_run_provenance, check_cached_run, _video_fingerprint)
+        run_provenance, write_run_provenance, check_cached_run, _video_fingerprint, _StaleInput)
     path = str(tmp_path / 'movie.zarr')
     movie = zarr.open(path, mode='w', shape=(4, 1, 2, 2), chunks=(1, 1, 2, 2), dtype='uint16')
     movie[:] = 1
@@ -268,7 +268,7 @@ def test_legacy_fingerprint_is_checked_and_upgraded(tmp_path):
     check_cached_run(d, run_provenance(path, 0, 4, {}))
     # a legacy fingerprint of another input is still refused
     write_run_provenance(d, dict(run_provenance(path, 0, 4, {}), video_fingerprint='0' * 64))
-    with pytest.raises(ValueError, match='video'):
+    with pytest.raises(_StaleInput):
         check_cached_run(d, run_provenance(path, 0, 4, {}))
     # summed channels: one fingerprint per file
     write_run_provenance(d, dict(run_provenance(path, 0, 4, {}), video=[path, path],
@@ -277,7 +277,7 @@ def test_legacy_fingerprint_is_checked_and_upgraded(tmp_path):
     assert json.loads((d / 'run_params.json').read_text())['video_fingerprint'] == [_video_fingerprint(path)] * 2
     # an old single-channel cache for a run that now sums red + green: recomputed, not a crash
     write_run_provenance(d, dict(run_provenance(path, 0, 4, {}), video_fingerprint=_video_fingerprint(path, legacy=True)))
-    with pytest.raises(ValueError, match='video'):
+    with pytest.raises(_StaleInput):     # stale -> recomputed (a plain ValueError would abort step 1)
         check_cached_run(d, dict(run_provenance(path, 0, 4, {}), video=[path, path], video_fingerprint=[_video_fingerprint(path)] * 2))
     # other settings: refused, and the legacy fingerprint is left as it was
     legacy = _video_fingerprint(path, legacy=True)
