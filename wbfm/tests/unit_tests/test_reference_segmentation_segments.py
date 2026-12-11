@@ -1,5 +1,7 @@
 """Segment-wise reference segmentation: segments, linking by mask overlap, stitched label video / tracks / tracklets."""
 import numpy as np
+import time
+import os
 import pytest
 
 from wbfm.utils.segmentation.util.utils_reference_segmentation import load_reference_labels
@@ -223,9 +225,55 @@ def test_cache_detects_changed_video_chunks_at_the_same_path(tmp_path):
 
     write_run_provenance(tmp_path, provenance())
     check_cached_run(tmp_path, provenance())
+    time.sleep(0.05)    # file times have the kernel's coarse clock resolution; a real rewrite is never this fast
     movie[2] = 2
     with pytest.raises(ValueError, match='video'):
         check_cached_run(tmp_path, provenance())
+
+
+def test_fingerprint_ignores_mount_identity(tmp_path):
+    """A copy that keeps file times (rsync -a, cp -p) or a remounted share (new device / inode numbers) has the same
+    fingerprint; a changed size or mtime does not (2026-12-10: a /lisc remount made every cached run stale)."""
+    import shutil
+    import zarr
+    from wbfm.utils.segmentation.util.utils_reference_segmentation_segments import _video_fingerprint
+    path = tmp_path / 'movie.zarr'
+    movie = zarr.open(str(path), mode='w', shape=(4, 1, 2, 2), chunks=(1, 1, 2, 2), dtype='uint16')
+    movie[:] = 1
+    copy = tmp_path / 'copy.zarr'
+    shutil.copytree(path, copy, copy_function=shutil.copy2)
+    assert _video_fingerprint(str(copy)).startswith('v2:')
+    assert _video_fingerprint(str(copy)) == _video_fingerprint(str(path))
+    assert _video_fingerprint(str(copy), legacy=True) != _video_fingerprint(str(path), legacy=True)   # inode differs
+    chunk = next(f for f in sorted(copy.rglob('*')) if f.is_file() and not f.name.startswith('.'))
+    st = chunk.stat()
+    os.utime(chunk, ns=(st.st_atime_ns, st.st_mtime_ns + 10 ** 9))
+    assert _video_fingerprint(str(copy)) != _video_fingerprint(str(path))
+
+
+def test_legacy_fingerprint_is_checked_and_upgraded(tmp_path):
+    """Caches written with the earlier fingerprint format are reused on the same mount and upgraded to v2."""
+    import json
+    import zarr
+    from wbfm.utils.segmentation.util.utils_reference_segmentation_segments import (
+        run_provenance, write_run_provenance, check_cached_run, _video_fingerprint)
+    path = str(tmp_path / 'movie.zarr')
+    movie = zarr.open(path, mode='w', shape=(4, 1, 2, 2), chunks=(1, 1, 2, 2), dtype='uint16')
+    movie[:] = 1
+    d = tmp_path / 'segment_00'
+    d.mkdir()
+    write_run_provenance(d, dict(run_provenance(path, 0, 4, {}), video_fingerprint=_video_fingerprint(path, legacy=True)))
+    check_cached_run(d, run_provenance(path, 0, 4, {}))
+    assert json.loads((d / 'run_params.json').read_text())['video_fingerprint'] == _video_fingerprint(path)
+    check_cached_run(d, run_provenance(path, 0, 4, {}))
+    # a legacy fingerprint of another input is still refused
+    write_run_provenance(d, dict(run_provenance(path, 0, 4, {}), video_fingerprint='0' * 64))
+    with pytest.raises(ValueError, match='video'):
+        check_cached_run(d, run_provenance(path, 0, 4, {}))
+    # summed channels: one fingerprint per file
+    write_run_provenance(d, dict(run_provenance(path, 0, 4, {}), video=[path, path],
+                                 video_fingerprint=[_video_fingerprint(path, legacy=True)] * 2))
+    check_cached_run(d, dict(run_provenance(path, 0, 4, {}), video=[path, path], video_fingerprint=[_video_fingerprint(path)] * 2))
 
 
 def test_stitch_empty_runs_and_recompute_after_input_replacement(tmp_path, monkeypatch):
