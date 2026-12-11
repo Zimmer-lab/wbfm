@@ -215,7 +215,7 @@ def zimmer_recording_identity(project_data, session_start_time=None, subject_id=
 
 def nwb_using_project_data(project_data: ProjectData, include_image_data=True, output_folder=None,
                            enforce_nonoverlapping_behaviors=False, include_high_res_behavior=False, DEBUG=False,
-                           session_start_time=None, subject_id=None):
+                           session_start_time=None, subject_id=None, experimenter=None):
     """
     Convert a ProjectData class to an NWB h5 file, optionally including all raw image data.
 
@@ -229,6 +229,8 @@ def nwb_using_project_data(project_data: ProjectData, include_image_data=True, o
         Note: this is roughly frames_per_volume (~24x) larger than the 'Behavior' module
     session_start_time, subject_id: optional; by default parsed from the raw data names (see
         zimmer_recording_identity), which raises if they cannot be parsed
+    experimenter: optional; who recorded the data, as a string or list of strings in 'Last, First' form.
+        Written to NWBFile.experimenter; if None (default), no experimenter is written
 
     Returns
     -------
@@ -277,7 +279,7 @@ def nwb_using_project_data(project_data: ProjectData, include_image_data=True, o
     if not flag:
         logging.info("Project data is incomplete, will save only the raw data")
         nwbfile, fname = nwb_only_raw_data(project_data, session_start_time, subject_id, strain,
-                                           physical_units_class, output_folder)
+                                           physical_units_class, output_folder, experimenter=experimenter)
         return nwbfile, fname
 
     # Full export recalculates paper traces from disk caches; out-of-date caches would
@@ -414,7 +416,8 @@ def nwb_using_project_data(project_data: ProjectData, include_image_data=True, o
                                                       output_fname, include_image_data,
                                                       behavior_high_res_time_series_dict=behavior_high_res_time_series_dict,
                                                       project_neuron_names=project_neuron_names,
-                                                      raw_segmentation_video=raw_segmentation_video)
+                                                      raw_segmentation_video=raw_segmentation_video,
+                                                      experimenter=experimenter)
     # Update in the project config. The export itself is already saved at this
     # point, so a failure here (e.g. read-only filesystem) is only a warning.
     if cfg_nwb is not None:
@@ -573,14 +576,15 @@ def nwb_from_matlab_tracker(matlab_fname, output_folder=None):
 def nwb_with_traces_from_components(calcium_video_dict, segmentation_video, gce_quant_dict, session_start_time, subject_id, strain,
                                     physical_units_class, behavior_video, behavior_time_series_dict, df_tracking,
                                     output_fname, include_image_data, behavior_high_res_time_series_dict=None,
-                                    project_neuron_names=None, raw_segmentation_video=None):
+                                    project_neuron_names=None, raw_segmentation_video=None, experimenter=None):
     """
     segmentation_video: tracked segmentation (TZXY), written as CalciumSeriesSegmentation
     raw_segmentation_video: raw segmentation before tracking (TZXY), written as CalciumSeriesSegmentationUntracked.
         The NeuronSegmentationID table holds labels of this one (df_tracking's raw_segmentation_id)
+    experimenter: optional; see initialize_nwb_file
     """
     # Initialize and populate the NWB file
-    nwbfile = initialize_nwb_file(session_start_time, strain, subject_id)
+    nwbfile = initialize_nwb_file(session_start_time, strain, subject_id, experimenter=experimenter)
 
     # Get the overall metadata of the imaging device
     device = _zimmer_microscope_device(nwbfile)
@@ -659,7 +663,7 @@ def nwb_with_traces_from_components(calcium_video_dict, segmentation_video, gce_
 
 
 def nwb_only_raw_data(project_data, session_start_time, subject_id, strain, physical_units_class,
-                      output_folder=None):
+                      output_folder=None, experimenter=None):
     """
     Convert a ProjectData class to an NWB h5 file, but only include the raw data.
 
@@ -681,7 +685,7 @@ def nwb_only_raw_data(project_data, session_start_time, subject_id, strain, phys
                           'green': p.open_raw_data_as_4d_dask(red_not_green=False)}
 
     # NWB file
-    nwbfile = initialize_nwb_file(session_start_time, strain, subject_id)
+    nwbfile = initialize_nwb_file(session_start_time, strain, subject_id, experimenter=experimenter)
 
     device = _zimmer_microscope_device(nwbfile)
     rate = physical_units_class.volumes_per_second
@@ -709,8 +713,16 @@ def nwb_only_raw_data(project_data, session_start_time, subject_id, strain, phys
     return nwbfile, fname
 
 
-def initialize_nwb_file(session_start_time, strain, subject_id):
+def initialize_nwb_file(session_start_time, strain, subject_id, experimenter=None):
+    """
+    experimenter: optional; who recorded the data, as a string or list of strings in 'Last, First' form
+        (e.g. 'Rey, Ulises'). If None (default), NWBFile.experimenter is not written
+    """
     print("Initializing nwb file...")
+    if isinstance(experimenter, str):
+        experimenter = [experimenter]
+    elif experimenter is not None:
+        experimenter = list(experimenter)
     nwbfile = NWBFile(
         session_description='Add a description for the experiment/session. Can be just long form text',
         # Can use any identity marker that is specific to an individual trial. We use date-time to specify trials
@@ -719,7 +731,8 @@ def initialize_nwb_file(session_start_time, strain, subject_id):
         session_start_time=session_start_time,
         lab='Zimmer lab',
         institution='University of Vienna',
-        related_publications=''
+        related_publications='',
+        experimenter=experimenter
     )
     nwbfile.subject = CElegansSubject(
         # This is the same as the NWBFile identifier for us, but does not have to be. It should just identify the subject for this trial uniquely.
@@ -1507,7 +1520,7 @@ def convert_nwb_to_trace_dataframe(nwbfile):
     return responses
 
 
-def nwb_from_pedro_format(folder_name: str, output_folder=None):
+def nwb_from_pedro_format(folder_name: str, output_folder=None, experimenter=None):
     """
     Pedro's manually organized format, which contains:
     1. ome.tif for the neuropal stacks
@@ -1538,7 +1551,7 @@ def nwb_from_pedro_format(folder_name: str, output_folder=None):
     neuropal_stacks = neuropal_stacks.transpose((3, 2, 0, 1))
 
     # Pack everything as a NWB file
-    nwbfile = initialize_nwb_file(session_start_time, strain_id, subject_id)
+    nwbfile = initialize_nwb_file(session_start_time, strain_id, subject_id, experimenter=experimenter)
 
     # Same as the one used for the freely moving experiments
     device = _zimmer_microscope_device(nwbfile)

@@ -386,6 +386,35 @@ def test_raw_only_export(tmp_path, monkeypatch, single_channel):
         _close(loaded)
 
 
+@pytest.mark.parametrize('complete', [True, False], ids=['with_traces', 'raw_only'])
+@pytest.mark.parametrize('experimenter, expected', [
+    (None, None),
+    ('Rey, Ulises', ['Rey, Ulises']),
+    (['Rey, Ulises', 'Doe, Jane'], ['Rey, Ulises', 'Doe, Jane']),
+], ids=['none', 'str', 'list'])
+def test_export_experimenter(tmp_path, monkeypatch, complete, experimenter, expected):
+    # Both file-creating paths of nwb_using_project_data (full export and raw-data-only) write the experimenter,
+    # and only when one is given
+    monkeypatch.setattr(nwb_export, 'check_all_needed_data_for_step', lambda *args, **kwargs: complete)
+    project = _FakeProjectData(single_channel=False)
+    kwargs = {} if experimenter is None else dict(experimenter=experimenter)
+    _, fname = nwb_using_project_data(project, include_image_data=False, output_folder=str(tmp_path), **kwargs)
+
+    with h5py.File(fname, 'r') as f:
+        # The raw-only path writes no traces
+        assert ('RawCalciumImageSeries' in f['acquisition']) != complete
+        if expected is None:
+            assert 'experimenter' not in f['general']
+        else:
+            assert [v.decode() if isinstance(v, bytes) else v for v in f['general/experimenter'][:]] == expected
+
+    from pynwb import NWBHDF5IO
+    with NWBHDF5IO(fname, 'r') as io:
+        nwbfile = io.read()
+        assert (None if nwbfile.experimenter is None else list(nwbfile.experimenter)) == expected
+        assert nwbfile.lab == 'Zimmer lab'
+
+
 @pytest.mark.parametrize('shape', [(T, X, Y, Z, 1), (T, X, Y, Z), (1, X, Y, 1, 1), (T, X, Y, Z, 2)])
 def test_nwb_calcium_data_to_red_green(shape):
     rng = np.random.default_rng(1)

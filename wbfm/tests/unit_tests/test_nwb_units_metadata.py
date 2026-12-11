@@ -585,9 +585,11 @@ def test_export_script_passes_identity(monkeypatch):
     monkeypatch.setattr(module.ProjectData, 'load_final_project_data', staticmethod(lambda *a, **k: 'project'))
     monkeypatch.setattr(module, 'nwb_using_project_data', lambda project, **kwargs: calls.update(kwargs))
     module.ex.run(config_updates=dict(project_path='p', session_start_time='2022-11-23T16:00:00+01:00',
-                                      subject_id='worm11'))
+                                      subject_id='worm11', experimenter='Rey, Ulises'))
     assert calls['subject_id'] == 'worm11'
     assert (calls['session_start_time'].hour, calls['session_start_time'].utcoffset().total_seconds()) == (16, 3600)
-    # Defaults: parsed from the recording names
+    assert calls['experimenter'] == 'Rey, Ulises'
+    # Defaults: parsed from the recording names; no experimenter
     module.ex.run(config_updates=dict(project_path='p'))
     assert calls['session_start_time'] is None and calls['subject_id'] is None
+    assert calls['experimenter'] is None

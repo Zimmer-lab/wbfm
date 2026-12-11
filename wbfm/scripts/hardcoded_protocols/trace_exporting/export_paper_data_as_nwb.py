@@ -40,6 +40,8 @@ from wbfm.utils.projects.finished_project_data import ProjectData
 # submit_export_array.py (which imports this instead of hardcoding its own).
 DEFAULT_SUFFIXES = ['gfp', 'immob', '', 'immob_mutant_o2', 'immob_o2', 'immob_o2_hiscl', 'mutant',
                     'avb_hiscl', 'avb_hiscl_control']
+# The paper datasets exported here were recorded by Ulises Rey; written to NWBFile.experimenter ('Last, First')
+DEFAULT_EXPERIMENTER = 'Rey, Ulises'
 
 
 def get_parent_dir(include_image_data: bool) -> str:
@@ -120,7 +122,8 @@ def export_one_task(task):
     Export a single project.
 
     `task` is a tuple of plain strings/bools only:
-        (suffix, name, config_path, this_folder, include_image_data, skip_if_exists, include_high_res_behavior)
+        (suffix, name, config_path, this_folder, include_image_data, skip_if_exists, include_high_res_behavior,
+         experimenter)
     so it is picklable under any multiprocessing start method. The full
     project is loaded here, from its config path.
 
@@ -128,7 +131,7 @@ def export_one_task(task):
     Thread-safety note: only safe in separate processes (or serially); see
     the module docstring for why threads corrupt outputs.
     """
-    _, name, config_path, this_folder, include_image_data, skip_if_exists, include_high_res_behavior = task
+    _, name, config_path, this_folder, include_image_data, skip_if_exists, include_high_res_behavior, experimenter = task
     # Skip check first, from the name alone: no project loading needed, and the
     # filename cannot drift from the writer's (same helper builds both).
     output_fname = get_nwb_export_fname_from_parts(name, this_folder, include_image_data)
@@ -143,7 +146,7 @@ def export_one_task(task):
     try:
         print(f'Exporting {name} to {this_folder}', flush=True)
         nwb_using_project_data(project, include_image_data=include_image_data, output_folder=this_folder,
-                               include_high_res_behavior=include_high_res_behavior)
+                               include_high_res_behavior=include_high_res_behavior, experimenter=experimenter)
     except Exception as e:
         return name, 'error', f'Error exporting {name}: {e}'
     return name, 'exported', None
@@ -191,6 +194,9 @@ Examples:
                              '(BehaviorHighResolution module; much larger files)')
     parser.add_argument('--delete_existing', action='store_true',
                         help='Whether to delete existing export files before exporting (default skips them)')
+    parser.add_argument('--experimenter', nargs='+', default=[DEFAULT_EXPERIMENTER],
+                        help=f"Who recorded the data, written to NWBFile.experimenter, one or more names in "
+                             f"'Last, First' form (default: '{DEFAULT_EXPERIMENTER}')")
     parser.add_argument('--debug', action='store_true', help='Debug mode: export a single project, then stop')
     parser.add_argument('--suffixes', nargs='+', default=list(DEFAULT_SUFFIXES),
                         help='Dataset suffixes to export')
@@ -218,6 +224,7 @@ Examples:
     DEBUG = args.debug
     include_image_data = args.include_image_data
     include_high_res_behavior = args.include_high_res_behavior
+    experimenter = list(args.experimenter)
     skip_if_exists = not args.delete_existing
 
     if args.taskfile is not None and args.only_index is not None:
@@ -232,7 +239,8 @@ Examples:
         this_folder = os.path.join(get_parent_dir(include_image_data), f'exported_data_{suffix}')
         Path(this_folder).mkdir(exist_ok=True)
         _, status, message = export_one_task(
-            (suffix, name, config_path, this_folder, include_image_data, skip_if_exists, include_high_res_behavior))
+            (suffix, name, config_path, this_folder, include_image_data, skip_if_exists, include_high_res_behavior,
+             experimenter))
         if message is not None:
             print(message, flush=True)
         raise SystemExit(0 if status in ('exported', 'skipped') else 1)
@@ -246,7 +254,8 @@ Examples:
     else:
         print(f'{len(tasks)} project(s) to export', flush=True)
 
-    full_tasks = [(suffix, name, config_path, folder, include_image_data, skip_if_exists, include_high_res_behavior)
+    full_tasks = [(suffix, name, config_path, folder, include_image_data, skip_if_exists, include_high_res_behavior,
+                   experimenter)
                   for suffix, name, config_path, folder in tasks]
 
     if DEBUG or args.only_index is not None:
