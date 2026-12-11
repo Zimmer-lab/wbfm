@@ -71,7 +71,7 @@ class TracePlotter:
 
     def __post_init__(self):
         if self.tspan is None:
-            traces = available_trace_table(self)
+            traces = available_trace_table(self, self.channel_mode, self.calculation_mode)
             self.tspan = list(range(len(traces))) if traces is not None else []
 
     def calculate_traces(self, neuron_name: str) -> pd.Series:
@@ -362,7 +362,7 @@ class TracePlotter:
 
         if names is None:
             if df is None:
-                df = available_trace_table(self)
+                df = available_trace_table(self, self.channel_mode, self.calculation_mode)
                 if df is not None and min_percent_nonzero is not None:
                     df = df.dropna(axis=1, thresh=min_percent_nonzero * len(df))
             names = get_names_from_df(df) if df is not None else []
