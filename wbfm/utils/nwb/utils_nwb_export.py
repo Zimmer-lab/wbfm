@@ -36,6 +36,7 @@ from wbfm.utils.projects.finished_project_data import ProjectData
 from wbfm.utils.external.utils_neuron_names import int2name_neuron
 from wbfm.utils.projects.utils_project_status import check_all_needed_data_for_step, trace_tables_share_neuron_ids
 from wbfm.utils.general.utils_filenames import get_sequential_filename
+from wbfm.utils.nwb.nwb_names import UNTRACKED_SEGMENTATION_NAME, SEGMENTATION_UNIT
 
 
 # Paper-trace mode exported as the dF/F (SignalDFoF) traces.
@@ -613,7 +614,7 @@ def nwb_with_traces_from_components(calcium_video_dict, segmentation_video, gce_
         if raw_segmentation_video is not None:
             RawSegSeries = convert_segmentation_video_to_nwb(
                 CalcImagingVolume, device, raw_segmentation_video, physical_units_class=physical_units_class,
-                name="CalciumSeriesSegmentationUntracked",
+                name=UNTRACKED_SEGMENTATION_NAME,
                 comments="Raw segmentation before tracking: labels are per-volume mask IDs, the IDs used in "
                          "NeuronSegmentationID")
             nwbfile.processing['CalciumActivity'].add(RawSegSeries)
@@ -1084,7 +1085,7 @@ def convert_segmentation_video_to_nwb(CalcImagingVolume, device, segmentation_vi
         data=wrapped_data,  # data here should be series of indexed masks
         # Elements below can be kept the same as the CalciumImageSeries defined above
         device=device,
-        unit="label ID",
+        unit=SEGMENTATION_UNIT,
         scan_line_rate=2995.,
         dimension=segmentation_video.shape,  # This should be the shape of the video in TXYZ
         resolution=1.,

@@ -376,6 +376,7 @@ def test_flavell_grid_spacing_and_rate(flavell_nwb):
         assert series.rate == pytest.approx(1.7)
         activity = nwb.processing['CalciumActivity']
         assert activity['CalciumSeriesSegmentationUntracked'].rate == pytest.approx(1.7)
+        assert activity['CalciumSeriesSegmentationUntracked'].unit == 'label ID'
         centroid = next(iter(activity['NeuronCentroids'].spatial_series.values()))
         assert centroid.rate == pytest.approx(1.7) and centroid.timestamps is None
         # Lab-neutral device and channel names
@@ -456,8 +457,14 @@ def test_flavell_grid_spacing_rejects_inconsistent_headers(tmp_path):
     data, header = nrrd.read(str(seg))
     header['space directions'] = np.diag([0.3] * 3)
     nrrd.write(str(seg), data, header)
-    with pytest.raises(AssertionError, match='differ'):
+    with pytest.raises(ValueError, match='differ'):
         read_flavell_grid_spacing(str(base_dir))
+    header['space directions'] = np.array([[0.3, 0.1, 0], [0, 0.3, 0], [0, 0, 0.3]])
+    nrrd.write(str(seg), data, header)
+    with pytest.raises(ValueError, match='axis-aligned'):
+        read_flavell_grid_spacing(str(base_dir))
+    with pytest.raises(FileNotFoundError, match='No NRRD files'):
+        read_flavell_grid_spacing(str(tmp_path / 'empty'))
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -515,6 +522,7 @@ def test_harvard_grid_spacing_rate_and_metadata(harvard_h5, tmp_path, monkeypatc
         assert nwb.identifier == 'samuel_lab_sample' and 'sample' in nwb.session_description
         activity = nwb.processing['CalciumActivity']
         assert activity['CalciumSeriesSegmentation'].rate == pytest.approx(10.0)
+        assert activity['CalciumSeriesSegmentation'].unit == 'label ID'
         centroid = activity['NeuronCentroids']['neuron_001']
         assert centroid.unit == 'voxels' and centroid.rate == pytest.approx(10.0) and centroid.timestamps is None
         _assert_unknown_optics(series.imaging_volume)

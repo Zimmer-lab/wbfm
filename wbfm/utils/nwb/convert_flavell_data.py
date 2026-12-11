@@ -15,6 +15,7 @@ import dask.array as da
 from tqdm import tqdm
 import json
 import pandas as pd
+from wbfm.utils.nwb.nwb_names import UNTRACKED_SEGMENTATION_NAME, SEGMENTATION_UNIT
 
 
 # Volume rate of the Flavell recordings (Atanas et al. 2023, Cell)
@@ -66,7 +67,7 @@ def read_flavell_grid_spacing(base_dir):
     Voxel size in um, in data axis order (x, y, z), from the NRRD 'space directions' headers.
 
     Checks the first file of each channel and of the segmentation: each must be axis-aligned (diagonal) and all must
-    agree, otherwise raises.
+    agree, otherwise raises ValueError (FileNotFoundError if there are no NRRD files).
     """
     spacings = {}
     for name, (channel, segmentation) in {'ch1': (1, False), 'ch2': (2, False), 'segmentation': (None, True)}.items():
@@ -75,15 +76,19 @@ def read_flavell_grid_spacing(base_dir):
             continue
         header = nrrd.read_header(matches[0])
         directions = np.asarray(header.get('space directions'), dtype=float)
-        assert directions.shape == (3, 3), f"Expected 3x3 'space directions' in {matches[0]}, found {directions}"
-        assert np.allclose(directions, np.diag(np.diag(directions))), \
-            f"Expected axis-aligned voxels in {matches[0]}, found 'space directions' {directions}"
+        if directions.shape != (3, 3):
+            raise ValueError(f"Expected 3x3 'space directions' in {matches[0]}, found {directions}")
+        if not np.allclose(directions, np.diag(np.diag(directions))):
+            raise ValueError(f"Expected axis-aligned voxels in {matches[0]}, found 'space directions' {directions}")
         spacing = np.abs(np.diag(directions))
-        assert np.all(spacing > 0), f"Expected positive voxel sizes in {matches[0]}, found {spacing}"
+        if not np.all(spacing > 0):
+            raise ValueError(f"Expected positive voxel sizes in {matches[0]}, found {spacing}")
         spacings[name] = spacing
-    assert spacings, f"No NRRD files found in {base_dir} to read the voxel size from"
+    if not spacings:
+        raise FileNotFoundError(f"No NRRD files found in {base_dir} to read the voxel size from")
     first = next(iter(spacings.values()))
-    assert all(np.allclose(v, first) for v in spacings.values()), f"NRRD voxel sizes differ: {spacings}"
+    if not all(np.allclose(v, first) for v in spacings.values()):
+        raise ValueError(f"NRRD voxel sizes differ: {spacings}")
     return tuple(float(v) for v in first)
 
 
@@ -391,13 +396,13 @@ def convert_flavell_to_nwb(
         description='Calcium time series metadata, segmentation, and fluorescence data'
     )
     calcium_imaging_module.add(MultiChannelVolumeSeries(
-        name="CalciumSeriesSegmentationUntracked",
+        name=UNTRACKED_SEGMENTATION_NAME,
         description="Series of indexed masks associated with calcium segmentation",
         comments="Segmentation masks for calcium imaging data from Flavell lab. " + _missing_note(['segmentation']),
         data=seg_data,  # data here should be series of indexed masks
         # Elements below can be kept the same as the CalciumImageSeries defined above
         device=device,
-        unit="label ID",
+        unit=SEGMENTATION_UNIT,
         scan_line_rate=2995.,
         dimension=frame_shape,  # Gives a warning; what should this be?
         resolution=1.,

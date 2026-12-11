@@ -59,6 +59,7 @@ from wbfm.utils.tracklets.tracklet_class import DetectedTrackletsAndNeurons
 from wbfm.utils.projects.plotting_classes import TracePlotter, TrackletAndSegmentationAnnotator
 from wbfm.utils.segmentation.util.utils_metadata import DetectedNeurons
 from wbfm.utils.projects.project_config_classes import ModularProjectConfig, SubfolderConfigFile
+from wbfm.utils.nwb.nwb_names import UNTRACKED_SEGMENTATION_NAME
 from wbfm.utils.general.utils_filenames import add_name_suffix, read_if_exists, pickle_load_binary, \
     load_file_according_to_precedence, pandas_read_any_filetype, get_sequential_filename, atomic_output_path
 from wbfm.utils.projects.utils_project import safe_cd
@@ -1153,7 +1154,7 @@ class ProjectData:
             activity = nwb_obj.processing['CalciumActivity']
             # Transpose data from TXYZ to TZXY. Always lazy: it is as large as the tracked segmentation, and reading
             # both eagerly would double the memory of a default load (~2 x 20 GB for a 1667-volume Zimmer file)
-            obj.raw_segmentation = _nwb_segmentation_to_tzxy(activity['CalciumSeriesSegmentationUntracked'].data,
+            obj.raw_segmentation = _nwb_segmentation_to_tzxy(activity[UNTRACKED_SEGMENTATION_NAME].data,
                                                              lazy=True)
         except (KeyError, AttributeError) as e:
             # Set to be equal to the segmentation, if it exists

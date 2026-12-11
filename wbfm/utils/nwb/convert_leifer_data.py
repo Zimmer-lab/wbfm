@@ -18,6 +18,7 @@ from wbfm.utils.nwb.utils_nwb_export import (build_optical_channel_objects,
 from pynwb import TimeSeries
 from wbfm.utils.general.utils_filenames import add_name_suffix
 from pathlib import Path
+from wbfm.utils.nwb.nwb_names import SEGMENTATION_UNIT
 
 
 def add_segmentation_to_nwb(input_path, 
@@ -107,7 +108,7 @@ def add_segmentation_to_nwb(input_path,
             data=seg_data,  # data here should be series of indexed masks
             # Elements below can be kept the same as the CalciumImageSeries defined above
             device=device,
-            unit="label ID",
+            unit=SEGMENTATION_UNIT,
             scan_line_rate=2995.,
             dimension=frame_shape,  # Gives a warning; what should this be?
             resolution=1.,

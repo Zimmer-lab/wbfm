@@ -19,6 +19,7 @@ from scipy import ndimage as ndi
 from tqdm.auto import tqdm
 import time
 from dask.distributed import Client, get_client
+from wbfm.utils.nwb.nwb_names import SEGMENTATION_UNIT
 
 
 # Volume rate of the Samuel-lab recordings (Susoy et al. 2021, Cell)
@@ -219,7 +220,7 @@ def convert_harvard_to_nwb(input_path,
             data=seg_data,  # data here should be series of indexed masks
             # Elements below can be kept the same as the CalciumImageSeries defined above
             device=device,
-            unit="label ID",
+            unit=SEGMENTATION_UNIT,
             scan_line_rate=2995.,
             dimension=frame_shape,  # Gives a warning; what should this be?
             resolution=1.,
