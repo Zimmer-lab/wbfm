@@ -232,3 +232,19 @@ def test_options_from_dict():
     assert sf.SeedTrackingOptions.from_dict(None) == sf.SeedTrackingOptions()
     with pytest.raises(ValueError, match='Unknown seed tracking options'):
         sf.SeedTrackingOptions.from_dict(dict(iters=10))
+    for bad in (dict(iterations='abc'), dict(iterations=2.5), dict(anchor=1), dict(limit=[1, 2, 3]),
+                dict(kernel=dict(sigma=1.0)), dict(learning_rate='fast')):
+        with pytest.raises(ValueError, match='Invalid seed tracking options'):
+            sf.SeedTrackingOptions.from_dict(bad)
+
+
+def test_summed_video_sources_are_opened_as_such(monkeypatch):
+    from wbfm.utils.external import utils_zarr
+    summed = utils_zarr.SummedZarrVideos('/x/red.zarr', '/x/green.zarr')
+    opened = []
+    monkeypatch.setattr(utils_zarr, 'zarr_reader_folder_or_zipstore', lambda v: opened.append(v) or 'video')
+    assert sf.is_video_source(summed) and sf.is_video_source('/x/red.zarr') and not sf.is_video_source(np.zeros(1))
+    assert sf.open_video(summed) == 'video' and opened == [summed]        # the source itself, not its repr
+    assert sf.open_video('/x/red.zarr') == 'video' and opened[-1] == '/x/red.zarr'
+    array = np.zeros(3)
+    assert sf.open_video(array) is array

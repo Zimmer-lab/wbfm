@@ -106,11 +106,32 @@ class SeedTrackingOptions:
         unknown = set(given) - names
         if unknown:
             raise ValueError(f"Unknown seed tracking options: {sorted(unknown)} (known: {sorted(names)})")
-        if 'kernel' in given and isinstance(given['kernel'], dict):
-            given['kernel'] = BlurKernel(**given['kernel'])
-        for key in ('limit_run0', 'limit', 'limit_unanchored', 'radius_max'):
-            if key in given:
-                given[key] = tuple(float(v) for v in given[key])
+        try:
+            if 'kernel' in given:
+                kernel = dict(given['kernel'] or {})
+                known = {f.name for f in fields(BlurKernel)}
+                if set(kernel) - known:
+                    raise ValueError(f"unknown kernel keys {sorted(set(kernel) - known)} (known: {sorted(known)})")
+                given['kernel'] = BlurKernel(**{k: (int if k.startswith('half_size') else float)(v)
+                                                for k, v in kernel.items()})
+            for key in ('limit_run0', 'limit', 'limit_unanchored', 'radius_max'):
+                if key in given:
+                    given[key] = tuple(float(v) for v in given[key])
+                    if len(given[key]) != (3 if key == 'radius_max' else 2):
+                        raise ValueError(f"{key} needs {3 if key == 'radius_max' else 2} numbers")
+            defaults = cls()
+            for key, value in given.items():
+                if isinstance(getattr(defaults, key), bool):
+                    if not isinstance(value, bool):
+                        raise ValueError(f"{key} must be a boolean")
+                elif isinstance(getattr(defaults, key), int):
+                    if isinstance(value, bool) or int(value) != value:
+                        raise ValueError(f"{key} must be an integer")
+                    given[key] = int(value)
+                elif isinstance(getattr(defaults, key), float):
+                    given[key] = float(value)
+        except (TypeError, ValueError) as e:
+            raise ValueError(f"Invalid seed tracking options {given}: {e}") from e
         return cls(**given)
 
 
@@ -253,12 +274,24 @@ def fit_footprints(image: np.ndarray, centres: np.ndarray, radii: np.ndarray, th
                     S=S.cpu().numpy(), box=box, bg=bg.cpu().numpy())
 
 
+def is_video_source(video) -> bool:
+    """A video given by name (a path, or step 1's summed red + green source), opened where it is read."""
+    from wbfm.utils.external.utils_zarr import SummedZarrVideos
+    return isinstance(video, (str, Path, SummedZarrVideos))
+
+
+def open_video(video):
+    """An array-like (T, Z, Y, X) for a video source (is_video_source); other array-likes as they are."""
+    if is_video_source(video):
+        from wbfm.utils.external.utils_zarr import SummedZarrVideos, zarr_reader_folder_or_zipstore
+        return zarr_reader_folder_or_zipstore(video if isinstance(video, SummedZarrVideos) else str(video))
+    return video
+
+
 def _mean_chunk(args):
     run_dir, video, start, end = args
     from wbfm.utils.traces.cnmf_demixing import registered_run_volumes
-    if isinstance(video, (str, Path)):
-        from wbfm.utils.external.utils_zarr import zarr_reader_folder_or_zipstore
-        video = zarr_reader_folder_or_zipstore(str(video))
+    video = open_video(video)
     total, count = None, None
     for vol in registered_run_volumes(run_dir, video, start=start, end=end):
         if total is None:
@@ -273,8 +306,8 @@ def run_mean_images(run_dir: Union[str, Path], videos: Dict[str, object], n_work
                     chunk: int = 6) -> Dict[str, np.ndarray]:
     """
     The mean image of each channel over every volume of one reference-segmentation run, warped into the run's
-    reference frame with its saved motion (registered_run_volumes). videos: channel -> preprocessed video (a path,
-    opened in each worker, or an array-like (T, Z, Y, X); array-likes are read serially). Voxels sampled outside the
+    reference frame with its saved motion (registered_run_volumes). videos: channel -> preprocessed video (a path or
+    a summed source, opened in each worker, or an array-like (T, Z, Y, X), read serially). Voxels sampled outside the
     volume in a volume are left out of that voxel's mean (NaN if never inside). Returns channel -> (Z, Y, X) float32.
     """
     from wbfm.utils.segmentation.util.utils_reference_segmentation import process_pool
@@ -285,14 +318,23 @@ def run_mean_images(run_dir: Union[str, Path], videos: Dict[str, object], n_work
     out = {}
     for channel, video in videos.items():
         args = [(str(run_dir), video, a, b) for a, b in bounds]
-        if n_workers > 1 and isinstance(video, (str, Path)):
+        total = count = None
+
+        def add(part):     # summed as the chunks arrive: one sum and count in memory, not one per chunk
+            nonlocal total, count
+            if part[0] is not None:
+                total = part[0] if total is None else total + part[0]
+                count = part[1] if count is None else count + part[1]
+
+        if n_workers > 1 and is_video_source(video):
             with process_pool(n_workers, cv2_n_threads=1) as ex:
-                parts = list(ex.map(_mean_chunk, args))
+                for part in ex.map(_mean_chunk, args):
+                    add(part)
         else:
-            parts = [_mean_chunk(a) for a in args]
-        parts = [p for p in parts if p[0] is not None]
-        total = sum(p[0] for p in parts)
-        count = sum(p[1] for p in parts)
+            for a in args:
+                add(_mean_chunk(a))
+        if total is None:
+            raise ValueError(f"No volumes in run {run_dir}")
         with np.errstate(invalid='ignore', divide='ignore'):
             out[channel] = (total / count).astype(np.float32)
     return out
@@ -440,6 +482,7 @@ def track_seeds(refseg_dir: Union[str, Path], mean_images: Callable[[int], Dict[
     for k in runs:
         means = mean_images(k)
         image = sum(np.asarray(m, dtype=np.float32) for m in means.values())
+        # voxels never sampled inside the volume (at its borders): the image's median (the scripts had 0 there)
         image = np.where(np.isnan(image), np.nanmedian(image), image).astype(np.float32)
         labels_k, ids_k, centroids_k, gids_k, carried_k = _run_masks(refseg_dir, segments, k)
         anchored = np.zeros(n, bool)
@@ -453,6 +496,7 @@ def track_seeds(refseg_dir: Union[str, Path], mean_images: Callable[[int], Dict[
                     flows[j] = RunFlow(refseg_dir / f'segment_{j:02d}')
             hop = prev['c'][:n] + carry_seeds(prev['c'][:n], flows[k - 1], flows[k],
                                               _carry_volumes(segments, k, o.carry_volumes), o.neighbours_for_fallback)
+            del flows[k - 1]          # ~0.3 GB per run; only the next switch needs run k's
             start, radii, theta, prior = hop.copy(), prev['r'][:n], prev['th'][:n], prev['r'][:n]
             own_index = {int(g): i for i, g in enumerate(gids_k) if not carried_k[i]}
             if o.anchor:
