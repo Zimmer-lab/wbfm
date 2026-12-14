@@ -57,14 +57,23 @@ def laser_states_from_user_data(user_data: dict) -> pd.DataFrame:
     return pd.DataFrame(rows, columns=['source', 'emission', 'power_set_point'])
 
 
+def emitting(states: pd.DataFrame) -> pd.Series:
+    """
+    Per row of a laser states table: whether the source was really on, i.e. emission ON and a power set point that
+    is not 0. A source reported as ON at set point 0 emits nothing, so it counts as off. A set point that was not
+    saved (NaN) does not make an ON source off.
+    """
+    return states.emission.astype(bool) & (states.power_set_point != 0)
+
+
 def summarize_laser_states(states: pd.DataFrame, laser_sources: Dict[str, int] = None) -> dict:
     """
     From laser_states_from_user_data rows (with a 'time' column when several volumes were sampled): the wavelengths
-    whose source is on in any sampled volume, sources that are on but not in laser_sources, and whether the states
-    (emission and power) are the same in all sampled volumes.
+    whose source is on (see emitting: ON at a set point of 0 is off) in any sampled volume, sources that are on but
+    not in laser_sources, and whether the states (emission and power) are the same in all sampled volumes.
     """
     laser_sources = LASER_SOURCES if laser_sources is None else laser_sources
-    on = states[states.emission]
+    on = states[emitting(states)]
     lasers_on = sorted({laser_sources[s] for s in on.source if s in laser_sources})
     unknown = sorted({s for s in on.source if s not in laser_sources})
     constant = True
@@ -131,7 +140,8 @@ def laser_states_to_config_entry(lasers: dict, laser_sources: Dict[str, int] = N
         read_from: /path/to/raw/worm_Ch0
     emission and power_set_point are single values if they are the same in all sampled volumes, otherwise lists (one
     value per sampled volume). power_set_point is in the laser controller's units (null if not saved);
-    wavelength_nm is null for sources not in laser_sources.
+    wavelength_nm is null for sources not in laser_sources. emission is the raw device state; a source with emission
+    true at power_set_point 0 is kept here but counts as off (see emitting).
     """
     laser_sources = LASER_SOURCES if laser_sources is None else laser_sources
     states = lasers['states']

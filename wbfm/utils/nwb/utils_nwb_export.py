@@ -859,8 +859,8 @@ def zimmer_excitation_optics(video_keys: list, lasers: dict = None):
     on_str = _format_wavelengths(lasers_on) if lasers_on else "none of the known lasers"
     note = f"Excitation lasers on (Micro-Manager device states in the raw NDTiff metadata{sampled}): {on_str}."
     if states is not None and len(states):
-        from wbfm.utils.general.utils_laser_metadata import LASER_SOURCES
-        on_sources = sorted(set(states.source[states.emission]))
+        from wbfm.utils.general.utils_laser_metadata import LASER_SOURCES, emitting
+        on_sources = sorted(set(states.source[emitting(states)]))
         known = [s for s in on_sources if s in LASER_SOURCES]
         if known:
             note += " Laser power set points (laser controller units): " + ", ".join(

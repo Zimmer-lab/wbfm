@@ -45,6 +45,39 @@ def test_unknown_source_is_reported():
     assert out['lasers_on'] == [561] and out['unknown_sources_on'] == ['LBX laser source 6']
 
 
+def _with_power(user_data, source, power):
+    user_data[f'{source}-Power set point'] = {'scalar': power, 'type': 'STRING'}
+    return user_data
+
+
+def test_source_on_at_set_point_zero_is_off():
+    # Known source: ON at 0 is off, ON at > 0 is on
+    off = summarize_laser_states(laser_states_from_user_data(
+        _with_power(_user_data(lbx5_on=True), 'LBX laser source 5', '0.000000')))
+    assert off['lasers_on'] == [561]
+    on = summarize_laser_states(laser_states_from_user_data(
+        _with_power(_user_data(lbx5_on=True), 'LBX laser source 5', '0.100000')))
+    assert on['lasers_on'] == [488, 561]
+    # Unknown source at 0 (as LBX laser source 6 in the 2024-04 immobilized recording): not flagged
+    quiet = summarize_laser_states(laser_states_from_user_data(
+        _with_power(_user_data(lbx6_on=True), 'LBX laser source 6', '0.0')))
+    assert quiet['unknown_sources_on'] == [] and quiet['lasers_on'] == [561]
+    loud = summarize_laser_states(laser_states_from_user_data(
+        _with_power(_user_data(lbx6_on=True), 'LBX laser source 6', '2.0')))
+    assert loud['unknown_sources_on'] == ['LBX laser source 6']
+
+
+def test_set_point_zero_kept_in_stored_entry():
+    states = laser_states_from_user_data(_with_power(_user_data(lbx6_on=True), 'LBX laser source 6', '0.0'))
+    lasers = summarize_laser_states(states)
+    lasers['states'] = states
+    entry = laser_states_to_config_entry(lasers)
+    assert entry['unknown_sources_on'] == []
+    # The raw device state is still stored, and reads back as off
+    assert entry['sources']['LBX laser source 6'] == dict(wavelength_nm=None, emission=True, power_set_point=0.0)
+    assert summarize_laser_states(laser_states_from_config_entry(entry))['unknown_sources_on'] == []
+
+
 def test_change_during_recording_is_flagged():
     a = laser_states_from_user_data(_user_data()).assign(time=0)
     b = laser_states_from_user_data(_user_data(obis_power='20.0')).assign(time=100)

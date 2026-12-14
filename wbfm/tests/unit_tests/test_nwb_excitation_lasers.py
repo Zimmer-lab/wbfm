@@ -21,15 +21,16 @@ DEFAULT_ORDER = ['561.0-617.0-73.0m', '488.0-525.0-50.0m']
 DEFAULT_VOLUME_DESCRIPTION = 'Imaging plane used to acquire calcium imaging data'
 
 
-def _entry(lbx5_on=True, lbx6_on=False):
+def _entry(lbx5_on=True, lbx6_on=False, lbx5_power=5.6, lbx6_power=0.0):
+    # lasers_on_nm / unknown_sources_on are only for human readers; they are recomputed from 'sources' when read
     return {
         'lasers_on_nm': [488, 561] if lbx5_on else [561],
         'unknown_sources_on': ['LBX laser source 6'] if lbx6_on else [],
         'constant': True,
         'sampled_volumes': [0, 3, 5],
         'sources': {
-            'LBX laser source 5': {'wavelength_nm': 488, 'emission': lbx5_on, 'power_set_point': 5.6},
-            'LBX laser source 6': {'wavelength_nm': None, 'emission': lbx6_on, 'power_set_point': 0.0},
+            'LBX laser source 5': {'wavelength_nm': 488, 'emission': lbx5_on, 'power_set_point': lbx5_power},
+            'LBX laser source 6': {'wavelength_nm': None, 'emission': lbx6_on, 'power_set_point': lbx6_power},
             'Obis laser source 3': {'wavelength_nm': 561, 'emission': True, 'power_set_point': 30.0},
         },
         'read_from': '/raw/worm_Ch0',
@@ -79,7 +80,7 @@ def test_without_stored_lasers_optics_unchanged_and_noted(tmp_path, full_export)
 
 
 def test_both_lasers_on_optics_unchanged_and_described(tmp_path, full_export):
-    fname = full_export(_project(entry=_entry(lbx6_on=True)), tmp_path)
+    fname = full_export(_project(entry=_entry(lbx6_on=True, lbx6_power=1.5)), tmp_path)
     session, volume, order, channels, comments = _optics(fname)
     assert order == DEFAULT_ORDER and channels == _default_channels()
     assert comments == "GFP-GCaMP channel is the GCaMP signal, mScarlet is the reference signal"
@@ -107,6 +108,23 @@ def test_561_only_green_channel_has_561_excitation(tmp_path, full_export):
         assert ': 561 nm.' in text and 'LBX laser source 5' not in text
         assert 'The 488 nm laser was off, so GFP-GCaMP was not excited' in text
     assert 'the excitation laser of GFP-GCaMP was off' in comments
+
+
+def test_sources_on_at_set_point_zero_count_as_off(tmp_path, full_export):
+    # The unknown source at 0 is not mentioned, and the 488 nm source at 0 makes the green channel 561 nm excited
+    fname = full_export(_project(entry=_entry(lbx6_on=True, lbx5_power=0.0)), tmp_path)
+    session, volume, order, channels, _ = _optics(fname)
+    assert order == ['561.0-617.0-73.0m', '561.0-525.0-50.0m'] and channels['GFP-GCaMP'][0] == 561.0
+    for text in (session, volume):
+        assert ': 561 nm.' in text and 'LBX laser source' not in text and 'unknown wavelength' not in text
+        assert 'The 488 nm laser was off' in text
+
+    # Unknown source at 0 next to both lasers: optics and text as without it
+    (tmp_path / 'both').mkdir()
+    fname = full_export(_project(entry=_entry(lbx6_on=True)), tmp_path / 'both')
+    session, _, order, channels, _ = _optics(fname)
+    assert order == DEFAULT_ORDER and channels == _default_channels()
+    assert ': 488 and 561 nm.' in session and 'LBX laser source 6' not in session
 
 
 @pytest.mark.parametrize('single_channel', [False, True])
