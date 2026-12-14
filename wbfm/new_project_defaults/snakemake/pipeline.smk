@@ -215,39 +215,53 @@ if owns_segmentation and write_reference_tracks:
 elif local_reference_outputs:
     ruleorder: restore_reference_tracks > combine_tracking_and_tracklets > postprocess_matches_to_tracklets
 
-from wbfm.utils.projects.utils_snakemake_records import get_recorded_rule
+from wbfm.utils.projects.utils_snakemake_records import is_recorded_producer, is_recorded_input_unchanged
 
 
-def _made_by(output_fname, rule_name):
-    """True if output_fname exists and Snakemake's record says that rule_name made it"""
-    return os.path.exists(output_fname) and get_recorded_rule(project_dir, output_fname) == rule_name
+def _made_by(output_fname, rule_name, input_fnames):
+    """True if output_fname exists and Snakemake's record says that rule_name made it from exactly these inputs"""
+    return os.path.exists(output_fname) and is_recorded_producer(project_dir, output_fname, rule_name, input_fnames)
+
+
+def _up_to_date(output_fname, input_fname):
+    """As Snakemake judges a small input file: not newer than the output, or newer but with the recorded content"""
+    return (os.path.getmtime(output_fname) >= os.path.getmtime(input_fname) or
+            is_recorded_input_unchanged(project_dir, output_fname, input_fname))
 
 
 # For skipping some steps, use ruleorder
-# But keep the rule that made a finished output: switching rules changes its recorded input set, and Snakemake would then
-# rerun it and every later step. E.g. the first run of a new project makes the frames with build_frame_objects (there
-# is no segmentation yet), and the next run would otherwise redo steps 2-4 with alt_build_frame_objects
+# But keep the rule that made a finished output: switching rules changes its recorded code or input set, and Snakemake
+# would then rerun it and every later step. E.g. the first run of a new project makes the bounding boxes, masks and frames
+# with preprocessing, segmentation and build_frame_objects (nothing exists yet), and the next run would otherwise redo
+# steps 2-4 with the alt_ rules. This needs the finished segmentation (zip), because build_frame_objects and
+# barlow_embedding depend on its rule
+bounding_boxes = os.path.join(project_dir, "dat/bounding_boxes.pickle")
 frame_dat = os.path.join(project_dir, "2-training_data/raw/frame_dat.pickle")
 barlow_embedding_fname = os.path.join(project_dir, "3-tracking/barlow_tracker/worm_tracker_barlow.pickle")
 segmentation_done = project_data.check_segmentation()
 if segmentation_done:
     print("Detected completed segmentation; allowing rules that skip segmentation")
-if segmentation_done and not _made_by(frame_dat, 'build_frame_objects'):
+keep_segmentation_rule = (owns_segmentation and os.path.exists(bounding_boxes) and
+                          _made_by(raw_masks_zip, 'segmentation', [project_cfg_fname, bounding_boxes]))
+masks_inputs = [_raw_segmentation_masks(), metadata_output]
+if segmentation_done and not (
+        (keep_segmentation_rule or not owns_segmentation) and
+        _made_by(frame_dat, 'build_frame_objects', [project_cfg_fname] + masks_inputs)):
     ruleorder: alt_build_frame_objects > build_frame_objects
 else:
     ruleorder: build_frame_objects > alt_build_frame_objects
-if segmentation_done and not _made_by(barlow_embedding_fname, 'barlow_embedding'):
+if segmentation_done and not (
+        (keep_segmentation_rule or not owns_segmentation) and
+        _made_by(barlow_embedding_fname, 'barlow_embedding', [project_cfg_fname, metadata_output])):
     ruleorder: alt_barlow_embedding > barlow_embedding
 else:
     ruleorder: barlow_embedding > alt_barlow_embedding
 
-# In reference projects, later steps depend on the segmentation outputs and so on these rules' outputs. Keep the rule that
-# made a finished output, as above
-bounding_boxes = os.path.join(project_dir, "dat/bounding_boxes.pickle")
+# Later steps depend on these rules' outputs if the rules above are kept, and in reference projects
 # (Only while the bounding boxes are up to date: after e.g. an edit of the project config, rebuild them without the raw
 # data, as for any project)
-if (reference_project and preprocessing_ready and get_recorded_rule(project_dir, bounding_boxes) == 'preprocessing'
-        and os.path.exists(bounding_boxes) and os.path.getmtime(bounding_boxes) >= os.path.getmtime(project_cfg_fname)):
+if (preprocessing_ready and os.path.exists(bounding_boxes) and _made_by(bounding_boxes, 'preprocessing', [project_cfg_fname])
+        and _up_to_date(bounding_boxes, project_cfg_fname)):
     ruleorder: preprocessing > alt_preprocessing
 elif preprocessing_ready:
     print("Detected completed preprocessing; allowing rules that skip preprocessing")
@@ -257,8 +271,7 @@ else:
 
 if owns_segmentation:
     # As above (alt_segmentation has no bounding boxes in its input set)
-    if (reference_project and get_recorded_rule(project_dir, raw_masks_zip) == 'segmentation'
-            and os.path.exists(bounding_boxes)):
+    if keep_segmentation_rule:
         ruleorder: segmentation > alt_segmentation
     elif preprocessing_ready and (reference_project or project_data.check_segmentation_metadata()):
         ruleorder: alt_segmentation > segmentation

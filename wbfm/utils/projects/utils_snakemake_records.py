@@ -5,6 +5,7 @@ old projects from the masks.zarr folder to masks.zarr.zip without snakemake re-r
 Used by wbfm/scripts/hardcoded_protocols/fix_old_projects/zip_raw_segmentation.py, and to check that a project was
 converted before its snakefile is refreshed
 """
+import hashlib
 import json
 import os
 import shutil
@@ -83,13 +84,55 @@ def _get_record_fname(project_dir: str, output_fname: str) -> str:
     return os.path.join(metadata_dir, *['@' + c for c in chunks[:-1]], chunks[-1])
 
 
-def get_recorded_rule(project_dir: str, output_fname: str) -> Optional[str]:
-    """The rule that last made output_fname according to snakemake's record, or None (no or unreadable record)"""
+def _get_record(project_dir: str, output_fname: str) -> dict:
+    """Snakemake's record of output_fname, or an empty dict (no or unreadable record)"""
     try:
         with open(_get_record_fname(project_dir, output_fname)) as f:
-            return json.load(f).get('rule')
-    except (OSError, ValueError, AttributeError):
-        return None
+            record = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return record if isinstance(record, dict) else {}
+
+
+def get_recorded_rule(project_dir: str, output_fname: str) -> Optional[str]:
+    """The rule that last made output_fname according to snakemake's record, or None (no or unreadable record)"""
+    return _get_record(project_dir, output_fname).get('rule')
+
+
+def is_recorded_producer(project_dir: str, output_fname: str, rule_name: str, input_fnames: List[str]) -> bool:
+    """
+    True if snakemake's record says that rule_name made output_fname from exactly these input files
+
+    Snakemake (7.32, default --rerun-triggers) re-runs a job if the rule or the set of input files differs from the
+    record, so a finished output should keep being made by this rule
+    """
+    record = _get_record(project_dir, output_fname)
+    recorded_input = record.get('input')
+    if record.get('rule') != rule_name or not isinstance(recorded_input, list):
+        return False
+    return {os.path.normpath(str(f)) for f in recorded_input} == {os.path.normpath(str(f)) for f in input_fnames}
+
+
+def is_recorded_input_unchanged(project_dir: str, output_fname: str, input_fname: str) -> bool:
+    """
+    True if the content of input_fname is unchanged since output_fname was made, according to the checksum in snakemake's
+    record. Snakemake (7.32) records the checksums of small input files, and does not re-run a job if such an input is
+    newer than the output but unchanged (e.g. project_config.yaml rewritten with the same content)
+    """
+    checksums = _get_record(project_dir, output_fname).get('input_checksums')
+    if not isinstance(checksums, dict):
+        return False
+    recorded = checksums.get(str(input_fname))
+    if recorded is None:
+        return False
+    sha256 = hashlib.sha256()
+    try:
+        with open(input_fname, 'rb') as f:
+            for block in iter(lambda: f.read(1 << 16), b''):
+                sha256.update(block)
+    except OSError:
+        return False
+    return sha256.hexdigest() == recorded
 
 
 def _write_atomically(fname: str, write_func, like_fname: str) -> None:
