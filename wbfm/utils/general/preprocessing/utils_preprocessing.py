@@ -1,5 +1,6 @@
 import concurrent
 import concurrent.futures
+import copy
 import dataclasses
 import logging
 import pickle
@@ -63,6 +64,10 @@ def background_subtract_single_channel(raw_fname, background_fname, num_frames, 
 
 
 def read_background(background_fname, num_frames, num_slices, preprocessing_settings=None):
+    if preprocessing_settings is not None and preprocessing_settings.do_background_subtraction:
+        # Preprocess the background like the data, but do not subtract the background from itself
+        preprocessing_settings = copy.copy(preprocessing_settings)
+        preprocessing_settings.do_background_subtraction = False
     background_video_list = []
     with tifffile.TiffFile(background_fname) as background_tiff:
         for i in tqdm(range(num_frames)):
@@ -187,6 +192,73 @@ class PreprocessingSettings(RawFluorescenceData):
         else:
             return self.background_red is not None
 
+    def find_background_or_disable(self, do_background_subtraction: bool = None):
+        """
+        Sets do_background_subtraction (if None: the value in the preprocessing config, default True) and, if it is
+        on, finds and loads the backgrounds; turns it off with a warning if they are not found or empty
+
+        Call before preprocessing: the settings object cached by ModularProjectConfig.get_preprocessing_class may have
+        been created by a reader with background subtraction off (e.g. ProjectData.load_final_project_data)
+        """
+        if do_background_subtraction is None:
+            config = self.cfg_preprocessing.config if self.cfg_preprocessing is not None else {}
+            do_background_subtraction = bool(config.get('do_background_subtraction', True))
+        self.do_background_subtraction = do_background_subtraction
+        if not do_background_subtraction:
+            return
+        if self.cfg_project is None and self.background_fname_red is None:
+            logging.warning("No project config to find the background with; turning off background subtraction")
+            self.do_background_subtraction = False
+            return
+        self._clear_cached_backgrounds()
+        try:
+            if not self.background_is_ready:
+                self.find_background_files_from_raw_data_path(force_search=True)
+        except FileNotFoundError as e:
+            logging.warning(f"Did not find background ({e}); turning off background subtraction")
+            self.do_background_subtraction = False
+            return
+        if self.background_red is None or (not self.is_single_channel and self.background_green is None):
+            logging.warning(f"Background files ({self.background_fname_red}, {self.background_fname_green}) could not "
+                            f"be loaded; turning off background subtraction")
+            self.do_background_subtraction = False
+
+    def _clear_cached_backgrounds(self):
+        # A background read before its filename was set is cached as None
+        self.__dict__.pop('background_red', None)
+        self.__dict__.pop('background_green', None)
+
+    def get_background(self, which_channel: str):
+        """The background image (2d, already reduced by reset_background_per_pixel) for this channel, or None if
+        background subtraction is off"""
+        if not self.do_background_subtraction:
+            return None
+        if which_channel == 'red':
+            return self.background_red
+        elif which_channel == 'green':
+            return self.background_green
+        raise NotImplementedError(f"Unrecognized channel: {which_channel}")
+
+    def check_background_for_volumes(self, which_channel: str, volume_shape):
+        """
+        Before preprocessing all volumes of a channel (and before any threads): load the background and check that it
+        can be subtracted from volumes of volume_shape (z, y, x). Warns if background subtraction is on but there is
+        no background (perform_preprocessing then skips it); raises ValueError if the background is the wrong shape
+        """
+        if not self.do_background_subtraction:
+            logging.info(f"Background subtraction is off for channel {which_channel}")
+            return
+        background = self.get_background(which_channel)
+        if background is None:
+            logging.warning(f"Background subtraction is on, but there is no {which_channel} background; NOT "
+                            f"subtracting a background (find_background_or_disable finds it for a project)")
+            return
+        if tuple(background.shape) != tuple(volume_shape[-2:]):
+            raise ValueError(f"The {which_channel} background has shape {background.shape}, which does not match the "
+                             f"volumes {tuple(volume_shape)}")
+        logging.info(f"Subtracting the {which_channel} background (mean {np.mean(background):.1f}, min "
+                     f"{np.min(background)}, after keeping reset_background_per_pixel) from every volume")
+
     @cached_property
     def deconvolution_scaler(self):
         return ImageScaler(self.reset_background_per_pixel)
@@ -262,6 +334,7 @@ class PreprocessingSettings(RawFluorescenceData):
         self.cfg_preprocessing.update_self_on_disk()
 
         # Actually load data
+        self._clear_cached_backgrounds()
         _, _ = self.background_red, self.background_green
 
     def _single_channel_raw_index(self) -> int:
@@ -310,6 +383,7 @@ class PreprocessingSettings(RawFluorescenceData):
         self.cfg_preprocessing.update_self_on_disk()
 
         # Actually load data (only once; the green background is the same file)
+        self._clear_cached_backgrounds()
         _ = self.background_red
 
     def load_background(self, background_fname):
@@ -827,29 +901,18 @@ def perform_preprocessing(single_volume_raw: np.ndarray,
     if s.final_dtype == 'uint8':
         logging.warning("This dtype should be uint16, not uint8. For now, it is ignored")
 
-    if which_channel == 'red':
-        alpha = s.alpha_red
-        background = s.background_red
-    elif which_channel == 'green':
-        alpha = s.alpha_green
-        background = s.background_green
-    else:
+    if which_channel not in ('red', 'green'):
         raise NotImplementedError(f"Unrecognized channel: {which_channel}")
 
     if s.starting_plane is not None:
         single_volume_raw = single_volume_raw[s.starting_plane:, ...]
 
     if s.do_background_subtraction:
-        try:
+        # Note: this must not change the settings object, which is shared by the threads and both channels; the
+        # background is checked once before all volumes (check_background_for_volumes). Skipped if there is none
+        background = s.get_background(which_channel)
+        if background is not None:
             single_volume_raw = uint_safe_subtraction(single_volume_raw, background)
-        except ValueError:
-            logging.warning(f"The background {background.shape} was not the correct shape {single_volume_raw.shape}")
-
-        except TypeError:
-            logging.warning(f"Background was incorrect type: {background}")
-        finally:
-            logging.warning("Setting 'do_background_subtraction' to False")
-            s.do_background_subtraction = False
 
     if s.do_filtering:
         raise NotImplementedError
@@ -997,6 +1060,9 @@ def preprocess_all_frames(video_dat_4d: da, p: PreprocessingSettings, which_chan
     # Load data and preprocess
     num_total_frames = video_dat_4d.shape[0]
     frame_list = list(range(num_total_frames))
+
+    # Load the background once, before the threads; raises if it is the wrong shape
+    p.check_background_for_volumes(which_channel, video_dat_4d.shape)
 
     # Note: this saves alpha to disk
     p.calculate_alpha_from_data(video_dat_4d, which_channel=which_channel, num_volumes_to_load=min(10, num_total_frames))

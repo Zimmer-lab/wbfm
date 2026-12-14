@@ -627,6 +627,9 @@ def preprocess_fluorescence_data(cfg, to_zip_zarr_using_7z, DEBUG=False):
     single_channel = cfg.is_single_channel
     with safe_cd(project_dir):
         preprocessing_settings = cfg.get_preprocessing_class()
+        # Loading the project above cached the settings with background subtraction off (readers do not need the
+        # background); preprocessing uses the value in the preprocessing config
+        preprocessing_settings.find_background_or_disable()
 
         if single_channel:
             # One channel only: no camera alignment, no mirroring, and the one channel is processed (once) as red
