@@ -754,10 +754,15 @@ class PreprocessingSettings(RawFluorescenceData):
         return num_frames
 
     def _shape_of_raw_data(self) -> Optional[tuple]:
-        """Shape (time, z, y, x) of the raw red data, or None if it can't be opened (e.g. it was deleted)"""
+        """
+        Shape (time, z, y, x) of the raw red data, or None if it can't be opened
+
+        For example, it was deleted, or it is a (legacy) bigtiff and num_slices is not in the config: a bigtiff can't be
+        reshaped without it (TiffFormatError, raised before checking if the file exists)
+        """
         try:
             dat = self.open_raw_data_as_4d_dask()
-        except FileNotFoundError as e:
+        except (FileNotFoundError, TiffFormatError) as e:
             logging.debug(f"Could not open the raw data: {e}")
             return None
         if dat is None:
@@ -773,6 +778,32 @@ class PreprocessingSettings(RawFluorescenceData):
             return None
         return tuple(zarr_reader_folder_or_zipstore(fname).shape)
 
+    # Key in deprecated_dataset_params: the num_frames that record_num_frames_from_preprocessed_data stored. If num_frames
+    # still has this value, it was not chosen by the user, so preprocessing again may replace it
+    RECORDED_NUM_FRAMES_KEY = 'num_frames_recorded_from_preprocessed_data'
+
+    def _forget_recorded_num_frames(self) -> bool:
+        """
+        Removes num_frames from the config if a previous run of record_num_frames_from_preprocessed_data stored it
+
+        If num_frames was changed since (or set in dataset_params), it is the user's choice and is kept; only the
+        outdated record is removed. Projects without the record (made before it existed) are unchanged
+
+        Returns
+        -------
+        True if num_frames was removed
+        """
+        deprecated = self.cfg_project.config.get('deprecated_dataset_params', None) or {}
+        recorded = deprecated.get(self.RECORDED_NUM_FRAMES_KEY, None)
+        if recorded is None:
+            return False
+        del deprecated[self.RECORDED_NUM_FRAMES_KEY]
+        user_set_num_frames = self.cfg_project.config['dataset_params'].get('num_frames', None) is not None
+        if user_set_num_frames or deprecated.get('num_frames', None) != recorded:
+            return False
+        deprecated['num_frames'] = None
+        return True
+
     def record_num_frames_from_preprocessed_data(self) -> Optional[int]:
         """
         Saves the number of volumes of the preprocessed red data as num_frames in the project config
@@ -781,12 +812,36 @@ class PreprocessingSettings(RawFluorescenceData):
         The bigtiff path (calculate_total_number_of_frames_from_bigtiff) already stores num_frames at the same place.
 
         Does nothing if num_frames is already set (e.g. a user-chosen subset), or if start_volume is not 0, because
-        num_frames counts the volumes after start_volume
+        num_frames counts the volumes after start_volume.
+        Exception: a num_frames that a previous run stored (and that was not changed since) is replaced, because
+        preprocessing again can change the length of the video (e.g. bigtiff_start_volume). Which value was stored is
+        kept in deprecated_dataset_params (RECORDED_NUM_FRAMES_KEY)
 
         Returns
         -------
         The stored number, or None if nothing was stored
         """
+        deprecated = self.cfg_project.config.get('deprecated_dataset_params', None) or {}
+        had_record = deprecated.get(self.RECORDED_NUM_FRAMES_KEY, None) is not None
+        forgot_previous = self._forget_recorded_num_frames()
+        num_frames = self._num_frames_from_preprocessed_data_if_allowed()
+        if num_frames is not None:
+            config = self.cfg_project.config
+            if config.get('deprecated_dataset_params', None) is None:
+                config['deprecated_dataset_params'] = {}
+            config['deprecated_dataset_params']['num_frames'] = num_frames
+            config['deprecated_dataset_params'][self.RECORDED_NUM_FRAMES_KEY] = num_frames
+            self.cfg_project.logger.info(f"Stored num_frames={num_frames} (from the preprocessed red data) in the "
+                                         f"project config")
+        elif forgot_previous:
+            self.cfg_project.logger.info("Removed num_frames stored by a previous preprocessing run from the project "
+                                         "config")
+        if num_frames is not None or had_record:
+            self.cfg_project.update_self_on_disk()
+        return num_frames
+
+    def _num_frames_from_preprocessed_data_if_allowed(self) -> Optional[int]:
+        """Length of the preprocessed red data, or None if num_frames should not be stored (see record_num_frames...)"""
         if self.num_frames is not None:
             return None
         config = self.cfg_project.config
@@ -801,14 +856,7 @@ class PreprocessingSettings(RawFluorescenceData):
         if shape is None:
             logging.warning("No preprocessed red data found; not storing num_frames")
             return None
-        num_frames = int(shape[0])
-        if config.get('deprecated_dataset_params', None) is None:
-            config['deprecated_dataset_params'] = {}
-        config['deprecated_dataset_params']['num_frames'] = num_frames
-        self.cfg_project.update_self_on_disk()
-        self.cfg_project.logger.info(f"Stored num_frames={num_frames} (from the preprocessed red data) in the project "
-                                     f"config")
-        return num_frames
+        return int(shape[0])
 
     def get_path_to_preprocessed_data(self, red_not_green=True, DEBUG=False) -> Optional[str]:
         """
