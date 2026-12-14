@@ -62,6 +62,15 @@ except FileNotFoundError:
     raw_data_config_fname = "NOTFOUND_raw_data_config_fname"
     worm_config = dict()
 
+# A placeholder (NOTFOUND_...) for missing raw data or a missing setting of its config is also an input of the rules
+# that use it: Snakemake can't run these rules then, so it keeps their finished outputs as they are (e.g. after the raw
+# data was deleted), instead of re-making them with the placeholder. Nothing is added if the raw data is there, which
+# keeps the recorded input sets
+worm_config = worm_config or dict()
+ventral = worm_config.get('ventral', 'NOTFOUND')
+missing_ventral = ["NOTFOUND_ventral_in_raw_data_config"] if ventral == 'NOTFOUND' else []
+missing_raw_data_dir = [] if os.path.isdir(raw_data_dir) else [raw_data_dir]
+
 # Additionally update the paths used for the behavior pipeline (note that this needs to be loaded even if behavior is not run)
 hardcoded_paths = load_hardcoded_neural_network_paths()
 # Update the config with the hardcoded paths, but keep the original config if any matching keys are found
@@ -579,9 +588,10 @@ rule create_centerline:
 # Benjamin-style rule that directly reads the config file
 rule invert_curvature_sign:
     input:
-        spline_K = f"{output_behavior_dir}/skeleton_spline_K.csv"
+        spline_K = f"{output_behavior_dir}/skeleton_spline_K.csv",
+        missing_ventral = missing_ventral
     params:
-        ventral = worm_config["ventral"],
+        ventral = ventral,
     output:
         spline_K_signed = f"{output_behavior_dir}/skeleton_spline_K_signed.csv"
     run:
@@ -633,8 +643,10 @@ rule average_xy_coords:
 rule hilbert_transform_on_kymogram:
     input:
         spline_K = f"{output_behavior_dir}/skeleton_spline_K_signed.csv",
+        # ancient: the folder changes whenever any file is written to it, which would otherwise re-run this rule. Not
+        # only a param, because that would change the recorded input set of finished projects, which also re-runs it
+        output_path = ancient(f"{output_behavior_dir}/"), # Ulises' functions expect the final slash
     params:
-        # Not an input: the folder changes whenever any file is written to it, which would re-run this rule
         output_path = f"{output_behavior_dir}/", # Ulises' functions expect the final slash
         fs = config["sampling_frequency"],
         window = config["hilbert_averaging_window"]
@@ -766,7 +778,8 @@ rule self_touch:
 rule calculate_parameters:
     #So far it only calculates speed
     input:
-        curvature_file = f"{output_behavior_dir}/skeleton_spline_K_signed.csv" #This is used as a parameter because it is only used to find the main dir
+        curvature_file = f"{output_behavior_dir}/skeleton_spline_K_signed.csv", #This is used as a parameter because it is only used to find the main dir
+        missing_raw_data_dir = missing_raw_data_dir
     output:
         speed_file = f"{output_behavior_dir}/raw_worm_speed.csv" # This is never produced, so this will always run
     params:
@@ -802,7 +815,8 @@ rule make_behaviour_figure:
         pc_file = f"{output_behavior_dir}/principal_components.csv",
         beh_annotation_file = f"{output_behavior_dir}/beh_annotation.csv",
         speed_file = f"{output_behavior_dir}/signed_worm_speed.csv",
-        turns_annotation = f"{output_behavior_dir}/turns_annotation.csv"
+        turns_annotation = f"{output_behavior_dir}/turns_annotation.csv",
+        missing_raw_data_dir = missing_raw_data_dir
     output:
         figure = f"{output_behavior_dir}/behavioral_summary_figure.pdf" #This is never produced, so it will always run
     params:

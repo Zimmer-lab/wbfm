@@ -75,6 +75,15 @@ except FileNotFoundError:
     raw_data_config_fname = "NOTFOUND_raw_data_config_fname"
     worm_config = dict(ventral='NOTFOUND')
 
+# A placeholder (NOTFOUND_...) for missing raw data or a missing setting of its config is also an input of the rules
+# that use it: Snakemake can't run these rules then, so it keeps their finished outputs as they are (e.g. after the raw
+# data was deleted), instead of re-making them with the placeholder. Nothing is added if the raw data is there, which
+# keeps the recorded input sets
+worm_config = worm_config or dict()
+ventral = worm_config.get('ventral', 'NOTFOUND')
+missing_ventral = ["NOTFOUND_ventral_in_raw_data_config"] if ventral == 'NOTFOUND' else []
+missing_raw_data_dir = [] if os.path.isdir(raw_data_dir) else [raw_data_dir]
+
 # Additionally update the paths used for the behavior pipeline (note that this needs to be loaded even if behavior is not run)
 hardcoded_paths = load_hardcoded_neural_network_paths()
 # Update the config with the hardcoded paths, but keep the original config if any matching keys are found
@@ -214,69 +223,6 @@ if owns_segmentation and write_reference_tracks:
     ruleorder: alt_segmentation > combine_tracking_and_tracklets > postprocess_matches_to_tracklets
 elif local_reference_outputs:
     ruleorder: restore_reference_tracks > combine_tracking_and_tracklets > postprocess_matches_to_tracklets
-
-from wbfm.utils.projects.utils_snakemake_records import is_recorded_producer, is_recorded_input_unchanged
-
-
-def _made_by(output_fname, rule_name, input_fnames):
-    """True if output_fname exists and Snakemake's record says that rule_name made it from exactly these inputs"""
-    return os.path.exists(output_fname) and is_recorded_producer(project_dir, output_fname, rule_name, input_fnames)
-
-
-def _up_to_date(output_fname, input_fname):
-    """As Snakemake judges a small input file: not newer than the output, or newer but with the recorded content"""
-    return (os.path.getmtime(output_fname) >= os.path.getmtime(input_fname) or
-            is_recorded_input_unchanged(project_dir, output_fname, input_fname))
-
-
-# For skipping some steps, use ruleorder
-# But keep the rule that made a finished output: switching rules changes its recorded code or input set, and Snakemake
-# would then rerun it and every later step. E.g. the first run of a new project makes the bounding boxes, masks and frames
-# with preprocessing, segmentation and build_frame_objects (nothing exists yet), and the next run would otherwise redo
-# steps 2-4 with the alt_ rules. This needs the finished segmentation (zip), because build_frame_objects and
-# barlow_embedding depend on its rule
-bounding_boxes = os.path.join(project_dir, "dat/bounding_boxes.pickle")
-frame_dat = os.path.join(project_dir, "2-training_data/raw/frame_dat.pickle")
-barlow_embedding_fname = os.path.join(project_dir, "3-tracking/barlow_tracker/worm_tracker_barlow.pickle")
-segmentation_done = project_data.check_segmentation()
-if segmentation_done:
-    print("Detected completed segmentation; allowing rules that skip segmentation")
-keep_segmentation_rule = (owns_segmentation and os.path.exists(bounding_boxes) and
-                          _made_by(raw_masks_zip, 'segmentation', [project_cfg_fname, bounding_boxes]))
-masks_inputs = [_raw_segmentation_masks(), metadata_output]
-if segmentation_done and not (
-        (keep_segmentation_rule or not owns_segmentation) and
-        _made_by(frame_dat, 'build_frame_objects', [project_cfg_fname] + masks_inputs)):
-    ruleorder: alt_build_frame_objects > build_frame_objects
-else:
-    ruleorder: build_frame_objects > alt_build_frame_objects
-if segmentation_done and not (
-        (keep_segmentation_rule or not owns_segmentation) and
-        _made_by(barlow_embedding_fname, 'barlow_embedding', [project_cfg_fname, metadata_output])):
-    ruleorder: alt_barlow_embedding > barlow_embedding
-else:
-    ruleorder: barlow_embedding > alt_barlow_embedding
-
-# Later steps depend on these rules' outputs if the rules above are kept, and in reference projects
-# (Only while the bounding boxes are up to date: after e.g. an edit of the project config, rebuild them without the raw
-# data, as for any project)
-if (preprocessing_ready and os.path.exists(bounding_boxes) and _made_by(bounding_boxes, 'preprocessing', [project_cfg_fname])
-        and _up_to_date(bounding_boxes, project_cfg_fname)):
-    ruleorder: preprocessing > alt_preprocessing
-elif preprocessing_ready:
-    print("Detected completed preprocessing; allowing rules that skip preprocessing")
-    ruleorder: alt_preprocessing > preprocessing
-else:
-    ruleorder: preprocessing > alt_preprocessing
-
-if owns_segmentation:
-    # As above (alt_segmentation has no bounding boxes in its input set)
-    if keep_segmentation_rule:
-        ruleorder: segmentation > alt_segmentation
-    elif preprocessing_ready and (reference_project or project_data.check_segmentation_metadata()):
-        ruleorder: alt_segmentation > segmentation
-    else:
-        ruleorder: segmentation > alt_segmentation
 
 #
 # Snakemake for overall targets (either with or without behavior)
@@ -491,6 +437,70 @@ rule alt_barlow_embedding:
     run:
         _run_helper("pipeline_alternate.3-embed_using_barlow", str(input.cfg),
             model_fname=config["barlow_model_path"])
+
+#
+# Which rules make the outputs of steps 0-3a (after the rules, because this needs their code)
+#
+# For skipping some steps, use ruleorder: the alt_ rules don't need the raw data or the segmentation rule
+# But keep the rule that made a finished output: switching rules changes its recorded input set, and Snakemake would
+# then rerun it and every later step. E.g. the first run of a new project makes the bounding boxes, masks and frames
+# with preprocessing, segmentation and build_frame_objects (nothing exists yet), and the next run would otherwise redo
+# steps 2-4 with the alt_ rules
+# Keeping build_frame_objects or barlow_embedding also brings in the jobs that make their inputs (segmentation and
+# preprocessing), so only keep them if Snakemake would re-run none of these: otherwise, e.g. a changed rule code (from
+# an updated pipeline.smk) or an edited project config would re-run segmentation, which first deletes the finished masks
+# (and needs the raw data). Then the alt_ rules are used, which re-run steps 2-4 but keep the segmentation
+from wbfm.utils.projects.utils_snakemake_records import is_recorded_job_unchanged
+
+
+def _job_unchanged(rule_name):
+    """True if Snakemake's records show that it would not re-run the (only) job of this rule, which has no params"""
+    try:
+        from base64 import b64encode
+        from snakemake.persistence import pickle_code
+        job_rule = getattr(rules, rule_name).rule
+        # As snakemake.persistence.Persistence._code (7.32)
+        code = b64encode(pickle_code(job_rule.run_func.__code__)).decode()
+    except (AttributeError, ImportError) as e:
+        logging.warning(f"Could not get the code of rule {rule_name} to compare with its record ({e}); "
+                        f"assuming it changed")
+        return False
+    return is_recorded_job_unchanged(project_dir, rule_name, code, [str(f) for f in job_rule.input],
+                                     [str(f) for f in job_rule.output])
+
+
+segmentation_done = project_data.check_segmentation()
+if segmentation_done:
+    print("Detected completed segmentation; allowing rules that skip segmentation")
+
+# (After e.g. an edit of the project config, rebuild the bounding boxes without the raw data, as for any project)
+if preprocessing_ready and not _job_unchanged('preprocessing'):
+    print("Detected completed preprocessing; allowing rules that skip preprocessing")
+    ruleorder: alt_preprocessing > preprocessing
+    bounding_boxes_rule = 'alt_preprocessing'
+else:
+    ruleorder: preprocessing > alt_preprocessing
+    bounding_boxes_rule = 'preprocessing'
+
+# alt_segmentation has no bounding boxes in its input set
+keep_segmentation_rule = owns_segmentation and _job_unchanged(bounding_boxes_rule) and _job_unchanged('segmentation')
+if owns_segmentation:
+    if keep_segmentation_rule:
+        ruleorder: segmentation > alt_segmentation
+    elif preprocessing_ready and (reference_project or project_data.check_segmentation_metadata()):
+        ruleorder: alt_segmentation > segmentation
+    else:
+        ruleorder: segmentation > alt_segmentation
+
+segmentation_inputs_kept = keep_segmentation_rule or not owns_segmentation
+if segmentation_done and not (segmentation_inputs_kept and _job_unchanged('build_frame_objects')):
+    ruleorder: alt_build_frame_objects > build_frame_objects
+else:
+    ruleorder: build_frame_objects > alt_build_frame_objects
+if segmentation_done and not (segmentation_inputs_kept and _job_unchanged('barlow_embedding')):
+    ruleorder: alt_barlow_embedding > barlow_embedding
+else:
+    ruleorder: barlow_embedding > alt_barlow_embedding
 
 #
 # Traces
@@ -774,9 +784,10 @@ rule create_centerline:
 # Benjamin-style rule that directly reads the config file
 rule invert_curvature_sign:
     input:
-        spline_K = f"{output_behavior_dir}/skeleton_spline_K__equi_dist_segment_2D_smoothed.csv"
+        spline_K = f"{output_behavior_dir}/skeleton_spline_K__equi_dist_segment_2D_smoothed.csv",
+        missing_ventral = missing_ventral
     params:
-        ventral = worm_config['ventral'],
+        ventral = ventral,
     output:
         spline_K_signed = f"{output_behavior_dir}/skeleton_spline_K__equi_dist_segment_2D_smoothed_signed.csv"
     run:
@@ -828,8 +839,10 @@ rule average_xy_coords:
 rule hilbert_transform_on_kymogram:
     input:
         spline_K = f"{output_behavior_dir}/skeleton_spline_K__equi_dist_segment_2D_smoothed_signed.csv",
+        # ancient: the folder changes whenever any file is written to it, which would otherwise re-run this rule. Not
+        # only a param, because that would change the recorded input set of finished projects, which also re-runs it
+        output_path = ancient(f"{output_behavior_dir}/"), # Ulises' functions expect the final slash
     params:
-        # Not an input: the folder changes whenever any file is written to it, which would re-run this rule
         output_path = f"{output_behavior_dir}/", # Ulises' functions expect the final slash
         fs = config["sampling_frequency"],
         window = config["hilbert_averaging_window"]
@@ -961,7 +974,8 @@ rule self_touch:
 rule calculate_parameters:
     #So far it only calculates speed
     input:
-        curvature_file = f"{output_behavior_dir}/skeleton_spline_K__equi_dist_segment_2D_smoothed_signed.csv" #This is used as a parameter because it is only used to find the main dir
+        curvature_file = f"{output_behavior_dir}/skeleton_spline_K__equi_dist_segment_2D_smoothed_signed.csv", #This is used as a parameter because it is only used to find the main dir
+        missing_raw_data_dir = missing_raw_data_dir
     output:
         speed_file = f"{output_behavior_dir}/raw_worm_speed.csv" # This is never produced, so this will always run
     params:
@@ -997,7 +1011,8 @@ rule make_behaviour_figure:
         pc_file = f"{output_behavior_dir}/principal_components.csv",
         beh_annotation_file = f"{output_behavior_dir}/beh_annotation.csv",
         speed_file = f"{output_behavior_dir}/signed_worm_speed.csv",
-        turns_annotation = f"{output_behavior_dir}/turns_annotation.csv"
+        turns_annotation = f"{output_behavior_dir}/turns_annotation.csv",
+        missing_raw_data_dir = missing_raw_data_dir
     output:
         figure = f"{output_behavior_dir}/behavioral_summary_figure.pdf" #This is never produced, so it will always run
     params:

@@ -31,10 +31,10 @@ def workflow_project(tmp_path, monkeypatch):
     return sp
 
 
-def _planned_jobs(targets):
+def _planned_jobs(targets, snakefile='pipeline.smk'):
     import snakemake
     messages = []
-    assert snakemake.snakemake('pipeline.smk', targets=targets, cores=1, dryrun=True, log_handler=[messages.append])
+    assert snakemake.snakemake(snakefile, targets=targets, cores=1, dryrun=True, log_handler=[messages.append])
     return [m['name'] for m in messages if m['level'] == 'job_info']
 
 
@@ -58,7 +58,7 @@ def test_finished_behavior_without_raw_data(workflow_project):
     assert _planned_jobs(['behavior']) == []
 
 
-def _record_first_run(sp, producer, output, zip_masks=True):
+def _record_first_run(sp, producer, output, zip_masks=True, snakefile='pipeline.smk'):
     """Records the rules of a first run as Snakemake would, without running the steps: touch mode records the real rule
     code and inputs (it only touches existing outputs)"""
     import pickle
@@ -74,7 +74,7 @@ def _record_first_run(sp, producer, output, zip_masks=True):
     (sp.project_dir / 'dat/bounding_boxes.pickle').write_bytes(pickle.dumps(None))
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_bytes(b'finished')
-    assert snakemake.snakemake('pipeline.smk', targets=targets, allowed_rules=rules, forcerun=rules, cores=1,
+    assert snakemake.snakemake(snakefile, targets=targets, allowed_rules=rules, forcerun=rules, cores=1,
                                touch=True, no_hooks=True)
 
 
@@ -112,3 +112,130 @@ def test_unzipped_masks_never_rerun_segmentation(workflow_project):
     output = sp.project_dir / '2-training_data/raw/frame_dat.pickle'
     _record_first_run(sp, 'build_frame_objects', output, zip_masks=False)
     assert _planned_jobs([str(output)]) == ['alt_build_frame_objects']
+
+
+def _old_snakefile(old_text, new_text):
+    """A copy of the shipped pipeline.smk with an older version of some text, as an older project would have recorded"""
+    shipped = Path('pipeline.smk').read_text()
+    assert new_text in shipped
+    Path('pipeline_old.smk').write_text(shipped.replace(new_text, old_text))
+    return 'pipeline_old.smk'
+
+
+@pytest.mark.parametrize('change', ['segmentation_code', 'preprocessing_code', 'edited_config'])
+def test_changed_segmentation_or_preprocessing_is_not_rerun(workflow_project, change):
+    """
+    Keeping build_frame_objects also keeps the segmentation and preprocessing jobs that make its inputs; if Snakemake
+    would re-run one of them (e.g. its rule code is older, or the project config was edited), it would first delete the
+    finished masks (and need the raw data). Then use the alternative rule as before, which doesn't depend on the
+    segmentation
+    """
+    pytest.importorskip('snakemake')
+    sp = workflow_project
+    output = sp.project_dir / '2-training_data/raw/frame_dat.pickle'
+    if change == 'segmentation_code':
+        # As recorded by an older pipeline.smk (e.g. 089c0f2a), before segmentation used the allocated threads
+        snakefile = _old_snakefile('_run_helper("1-segment_video", str(input.cfg))',
+                                   '_run_helper("1-segment_video", str(input.cfg), cpu_limit=threads)')
+    elif change == 'preprocessing_code':
+        snakefile = _old_snakefile('        _run_helper("0b-preprocess_working_copy_of_data", str(input.cfg))\n',
+                                   '        try:\n'
+                                   '            shell("ml p7zip")  # Needed on the cluster as of May 2025\n'
+                                   '        except:\n'
+                                   '            # Then we are running locally, so ignore\n'
+                                   '            pass\n'
+                                   '        _run_helper("0b-preprocess_working_copy_of_data", str(input.cfg))\n')
+    else:
+        snakefile = 'pipeline.smk'
+    _record_first_run(sp, 'build_frame_objects', output, snakefile=snakefile)
+    if change == 'edited_config':
+        with open(sp.project_config_fname, 'a') as f:
+            f.write('\n# edited after the first run\n')
+        later = time.time() + 60
+        os.utime(sp.project_config_fname, (later, later))
+    else:
+        # Same as a first run with the shipped rules
+        assert _planned_jobs([str(output)], snakefile=snakefile) == []
+    assert _planned_jobs([str(output)]) == ['alt_build_frame_objects']
+
+
+def _write_raw_data_config(behavior_dir, ventral='left'):
+    from wbfm.utils.general.utils_hardcoded import default_raw_data_config
+    YAML().dump(dict(default_raw_data_config(), ventral=ventral), behavior_dir / 'raw_data_config.yaml')
+
+
+def _record_behavior(behavior_dir, rules, finished, snakefile='pipeline.smk'):
+    """Writes the finished behavior outputs, and records the given rules as Snakemake would (touch mode)"""
+    import snakemake
+    for fname in FINISHED_BEHAVIOR_OUTPUTS:
+        (behavior_dir / fname).write_text('finished')
+        os.utime(behavior_dir / fname, (finished, finished))
+    outputs = {'invert_curvature_sign': 'skeleton_spline_K__equi_dist_segment_2D_smoothed_signed.csv',
+               'hilbert_transform_on_kymogram': 'hilbert_inst_amplitude.csv'}
+    targets = [str(behavior_dir / outputs[r]) for r in rules]
+    assert snakemake.snakemake(snakefile, targets=targets, allowed_rules=rules, forcerun=rules, cores=1, touch=True,
+                               no_hooks=True)
+
+
+@pytest.mark.parametrize('upstream_changed', [False, True])
+def test_finished_behavior_without_raw_data_config(workflow_project, upstream_changed):
+    """
+    Older projects only had the raw data config (e.g. ventral: left) next to the raw data, so it can be deleted with it.
+    Then the finished signed curvature must not be re-made with the placeholder ventral: NOTFOUND (and neither the steps
+    after it), even if its input is newer
+    """
+    pytest.importorskip('snakemake')
+    from snakemake.persistence import Persistence
+    from wbfm.utils.projects.project_config_classes import ModularProjectConfig
+    sp = workflow_project
+    behavior_dir = Path(ModularProjectConfig(str(sp.project_config_fname)).get_behavior_config().absolute_subfolder)
+    finished = time.time() - 3600
+    os.utime(sp.project_config_fname, (finished - 60, finished - 60))
+    _write_raw_data_config(behavior_dir)
+    _record_behavior(behavior_dir, ['invert_curvature_sign', 'hilbert_transform_on_kymogram'], finished)
+    signed = behavior_dir / 'skeleton_spline_K__equi_dist_segment_2D_smoothed_signed.csv'
+    assert Persistence().params(str(signed)) == ["'left'"]
+    assert _planned_jobs(['behavior']) == []
+
+    (behavior_dir / 'raw_data_config.yaml').unlink()
+    if upstream_changed:
+        (behavior_dir / 'skeleton_spline_K__equi_dist_segment_2D_smoothed.csv').write_text('changed')
+    assert _planned_jobs(['behavior']) == []
+
+
+def test_missing_behavior_output_without_raw_data_config_fails(workflow_project):
+    """Without its config, a missing signed curvature can't be made: Snakemake fails instead of using a placeholder"""
+    pytest.importorskip('snakemake')
+    import snakemake
+    from wbfm.utils.projects.project_config_classes import ModularProjectConfig
+    sp = workflow_project
+    behavior_dir = Path(ModularProjectConfig(str(sp.project_config_fname)).get_behavior_config().absolute_subfolder)
+    for fname in FINISHED_BEHAVIOR_OUTPUTS:
+        (behavior_dir / fname).write_text('finished')
+    signed = 'skeleton_spline_K__equi_dist_segment_2D_smoothed_signed.csv'
+    (behavior_dir / signed).unlink()
+    messages = []
+    assert not snakemake.snakemake('pipeline.smk', targets=[str(behavior_dir / signed)], cores=1, dryrun=True,
+                                   log_handler=[messages.append])
+    assert not [m for m in messages if m['level'] == 'job_info']
+
+
+def test_finished_hilbert_keeps_recorded_input_set(workflow_project):
+    """
+    Projects finished with an older pipeline.smk recorded the behavior folder as an input of the Hilbert transform: it
+    stays in the input set (a change would re-run it), but files written to the folder later don't re-run it either
+    """
+    pytest.importorskip('snakemake')
+    from snakemake.persistence import Persistence
+    from wbfm.utils.projects.project_config_classes import ModularProjectConfig
+    sp = workflow_project
+    behavior_dir = Path(ModularProjectConfig(str(sp.project_config_fname)).get_behavior_config().absolute_subfolder)
+    finished = time.time() - 3600
+    old_snakefile = _old_snakefile('output_path = f"{output_behavior_dir}/",',
+                                   'output_path = ancient(f"{output_behavior_dir}/"),')
+    _write_raw_data_config(behavior_dir)
+    _record_behavior(behavior_dir, ['hilbert_transform_on_kymogram'], finished, snakefile=old_snakefile)
+    recorded = Persistence().input(str(behavior_dir / 'hilbert_inst_amplitude.csv'))
+    assert os.path.normpath(str(behavior_dir)) in recorded
+    (behavior_dir / 'notes.txt').write_text('written after the behavior pipeline')
+    assert _planned_jobs([str(behavior_dir / 'hilbert_inst_amplitude.csv')]) == []

@@ -99,18 +99,39 @@ def get_recorded_rule(project_dir: str, output_fname: str) -> Optional[str]:
     return _get_record(project_dir, output_fname).get('rule')
 
 
-def is_recorded_producer(project_dir: str, output_fname: str, rule_name: str, input_fnames: List[str]) -> bool:
+def is_recorded_job_unchanged(project_dir: str, rule_name: str, code: Optional[str], input_fnames: List[str],
+                              output_fnames: List[str]) -> bool:
     """
-    True if snakemake's record says that rule_name made output_fname from exactly these input files
+    True if snakemake (7.32, default --rerun-triggers) would not re-run this job of a rule without params, judging only
+    by its own record (not by the jobs that make its inputs): all outputs exist, and the record of each says that
+    rule_name made it with this code (as snakemake.persistence.Persistence._code) from exactly these input files, none
+    of which is newer than the oldest output, unless its content is unchanged (recorded checksum of a small file)
 
-    Snakemake (7.32, default --rerun-triggers) re-runs a job if the rule or the set of input files differs from the
-    record, so a finished output should keep being made by this rule
+    Use code=None if it is unknown: then the job counts as changed. Stricter than snakemake, which only compares what
+    is recorded (e.g. no record at all is no change), so that an unknown or incomplete record also counts as changed
     """
-    record = _get_record(project_dir, output_fname)
-    recorded_input = record.get('input')
-    if record.get('rule') != rule_name or not isinstance(recorded_input, list):
+    if code is None or not output_fnames:
         return False
-    return {os.path.normpath(str(f)) for f in recorded_input} == {os.path.normpath(str(f)) for f in input_fnames}
+    input_set = {os.path.normpath(str(f)) for f in input_fnames}
+    try:
+        oldest_output = min(_get_snakemake_mtime(str(f)) for f in output_fnames)
+    except OSError:
+        return False
+    for output_fname in output_fnames:
+        record = _get_record(project_dir, str(output_fname))
+        recorded_input = record.get('input')
+        if (record.get('rule') != rule_name or record.get('code') != code or not isinstance(recorded_input, list) or
+                {os.path.normpath(str(f)) for f in recorded_input} != input_set):
+            return False
+    for input_fname in input_fnames:
+        try:
+            if _get_snakemake_mtime(str(input_fname)) <= oldest_output:
+                continue
+        except OSError:
+            return False
+        if not all(is_recorded_input_unchanged(project_dir, str(f), str(input_fname)) for f in output_fnames):
+            return False
+    return True
 
 
 def is_recorded_input_unchanged(project_dir: str, output_fname: str, input_fname: str) -> bool:
