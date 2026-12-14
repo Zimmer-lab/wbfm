@@ -37,6 +37,9 @@ def main(_config, _run, _log):
     created as single-channel automatically (dataset_params.single_channel: true, red_fname == green_fname).
     To force this when both channels exist (Ch0 is then used), add:
         dataset_params.single_channel=True
+    To choose the channel, pass a string contained in the name of exactly one raw channel folder (behavior 'BH'
+    folders are ignored); it is kept in project_config.yaml:
+        dataset_params.single_channel=Ch1
     See docs/single_channel_design.md
     """
     sacred.commands.print_config(_run)

@@ -21,7 +21,10 @@ dataset_params:
   # As of January 2022
   red_and_green_mirrored: False
   segment_and_track_on_green_channel: False  # Optional; may improve performance for dim red channels
-  single_channel: False  # True if only one fluorescence channel was recorded; see docs/single_channel_design.md
+  # True if only one fluorescence channel was recorded (detected automatically if only one raw channel folder exists;
+  # if both exist, True uses Ch0). A string (e.g. Ch1) uses the one raw channel folder whose name contains it.
+  # See docs/single_channel_design.md
+  single_channel: False
 
 deprecated_dataset_params:
   # In time

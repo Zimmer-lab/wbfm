@@ -18,7 +18,7 @@ from wbfm.utils.external.custom_errors import NoBehaviorDataError, IncompleteCon
 from wbfm.utils.general.utils_logging import setup_logger_object, setup_root_logger
 from wbfm.utils.general.utils_filenames import check_exists, resolve_mounted_path_in_current_os, \
     get_sequential_filename, get_location_of_new_project_defaults, is_absolute_in_any_os, \
-    get_location_of_alternative_project_defaults
+    get_location_of_alternative_project_defaults, parse_single_channel_setting
 from wbfm.utils.projects.utils_project import safe_cd, update_project_config_path, \
     update_snakemake_config_path, RawFluorescenceData
 from wbfm.utils.external.utils_yaml import edit_config, load_config
@@ -679,8 +679,13 @@ class ModularProjectConfig(ConfigFileWithProjectContext):
         structural code that reads "red" and activity code that reads "green" both work. Two-channel trace modes
         (ratio, dr_over_r_*, ...) are meaningless for such projects and must not be used; see
         docs/single_channel_design.md.
+
+        dataset_params.single_channel may also be a string (e.g. 'Ch1'): the raw channel folder chosen at project
+        creation (see parse_single_channel_setting); a non-empty string means single channel.
         """
-        return bool(self.config.get('dataset_params', {}).get('single_channel', False))
+        dataset_params = self.config.get('dataset_params', None) or {}
+        is_single_channel, _ = parse_single_channel_setting(dataset_params.get('single_channel', False))
+        return is_single_channel
 
     @property
     def num_frames(self):

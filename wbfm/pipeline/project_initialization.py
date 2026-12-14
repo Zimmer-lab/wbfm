@@ -19,7 +19,8 @@ from wbfm.utils.general.utils_filenames import error_if_dot_in_name
 
 from wbfm.utils.general.utils_filenames import get_sequential_filename, add_name_suffix, \
     get_location_of_new_project_defaults, get_both_bigtiff_fnames_from_parent_folder, \
-    get_ndtiff_fnames_from_parent_folder, generate_output_data_names
+    get_ndtiff_fnames_from_parent_folder, generate_output_data_names, parse_single_channel_setting, \
+    get_raw_channel_fname_matching_name
 from wbfm.utils.projects.utils_project import get_relative_project_name, safe_cd, update_project_config_path, \
     update_snakemake_config_path, update_nwb_config_path
 from wbfm.utils.external.custom_errors import IncompleteConfigFileError
@@ -157,11 +158,17 @@ def build_project_structure_from_config(config: dict, logger: logging.Logger = N
     green_fname, red_fname = \
         config.get('green_bigtiff_fname', None), config.get('red_bigtiff_fname', None)
     # Single-channel recordings: only one raw channel folder, or explicitly requested (see _resolve_single_channel)
+    # The request may name the raw channel folder to use, e.g. dataset_params.single_channel=Ch1
     single_channel_requested = _single_channel_requested_in_new_config(config)
+    channel_name_pattern = _single_channel_name_pattern_in_new_config(config)
     single_channel = False
     # First try for the new format: ndtiff
     is_btf = False
-    if parent_data_folder is not None:
+    if channel_name_pattern is not None:
+        green_fname, red_fname, is_btf = _select_single_channel_by_name(parent_data_folder, channel_name_pattern,
+                                                                        green_fname, red_fname, logger)
+        single_channel = True
+    elif parent_data_folder is not None:
         green_fname, red_fname = get_ndtiff_fnames_from_parent_folder(parent_data_folder)
         green_fname, red_fname, single_channel = _resolve_single_channel(green_fname, red_fname,
                                                                          single_channel_requested, logger)
@@ -211,7 +218,8 @@ def build_project_structure_from_config(config: dict, logger: logging.Logger = N
     if single_channel:
         # Set after creation (not via the update dict) so that the other dataset_params keys are kept
         dataset_params = dict(project_config.config.get('dataset_params', None) or {})
-        dataset_params['single_channel'] = True
+        # Keep the channel name pattern, if any, so the choice is visible in the project config
+        dataset_params['single_channel'] = channel_name_pattern if channel_name_pattern is not None else True
         project_config.config['dataset_params'] = dataset_params
         project_config.update_self_on_disk()
         assert project_config.is_single_channel
@@ -300,7 +308,67 @@ def _single_channel_requested_in_new_config(config: dict) -> bool:
     ModularProjectConfig.is_single_channel instead
     """
     dataset_params = config.get('dataset_params', None) or {}
-    return bool(dataset_params.get('single_channel', False))
+    is_single_channel, _ = parse_single_channel_setting(dataset_params.get('single_channel', False))
+    return is_single_channel
+
+
+def _single_channel_name_pattern_in_new_config(config: dict):
+    """
+    The raw channel requested by name for a single-channel project, e.g. 'Ch1' from:
+        python 0a-create_new_project.py with ... dataset_params.single_channel=Ch1
+
+    Returns None if single_channel is a bool (or missing)
+    """
+    dataset_params = config.get('dataset_params', None) or {}
+    _, channel_name_pattern = parse_single_channel_setting(dataset_params.get('single_channel', False))
+    return channel_name_pattern
+
+
+def _select_single_channel_by_name(parent_data_folder, channel_name_pattern: str, green_fname=None, red_fname=None,
+                                   logger=None):
+    """
+    Single-channel project using the raw channel whose folder name contains channel_name_pattern
+
+    With a parent data folder, the channel folders inside it are searched (NDTiff, else bigtiff; behavior 'BH' folders
+    excluded), see get_raw_channel_fname_matching_name. Without one, the pattern is matched against the channel folder
+    names of the directly passed raw filenames (green_fname, red_fname).
+
+    Returns
+    -------
+    green_fname, red_fname, is_btf: both names point to the chosen raw channel
+    """
+    if logger is None:
+        logger = logging.getLogger(__name__)
+    if parent_data_folder is not None:
+        the_channel, is_btf = get_raw_channel_fname_matching_name(parent_data_folder, channel_name_pattern)
+    else:
+        given = [f for f in (red_fname, green_fname) if f is not None]
+        if not given:
+            raise FileNotFoundError(f"dataset_params.single_channel='{channel_name_pattern}', but neither "
+                                    f"parent_data_folder nor raw data filenames were given")
+        # btf files are inside their channel folder; ndtiff 'files' are the channel folder itself
+        channel_folder_names = {f: (Path(f).name if Path(f).is_dir() else Path(f).parent.name) for f in given}
+        matches = sorted({f for f, name in channel_folder_names.items() if channel_name_pattern in name})
+        if len(matches) != 1:
+            raise ValueError(f"dataset_params.single_channel='{channel_name_pattern}' must match exactly one of the "
+                             f"raw channel folders {sorted(set(channel_folder_names.values()))}, but matches "
+                             f"{len(matches)}: {matches}")
+        the_channel = matches[0]
+        # These came from the *_bigtiff_fname keys, which get_raw_data_fname reads first: overwrite both of them
+        is_btf = True
+    if not _channel_index_inferable_from_name(the_channel, is_btf):
+        logger.warning(f"The chosen raw channel {the_channel} does not end in _Ch0 or _Ch1; background subtraction "
+                       f"(if used) will look for the Ch0 background")
+    logger.info(f"Single channel requested by name ('{channel_name_pattern}'); using: {the_channel}")
+    return the_channel, the_channel, is_btf
+
+
+def _channel_index_inferable_from_name(fname, is_btf) -> bool:
+    """Whether PreprocessingSettings._single_channel_raw_index can tell Ch0 / Ch1 from this raw filename"""
+    fname = Path(fname)
+    names = [fname.name, fname.parent.name] if is_btf else [fname.name]
+    return any(n.endswith(('_Ch0', '_Ch1')) or any(f'_Ch{i}{s}' in n for i in (0, 1) for s in ('bigtiff', '_bigtiff'))
+               for n in names)
 
 
 def _resolve_single_channel(green_fname, red_fname, single_channel_requested: bool, logger=None):
@@ -311,6 +379,7 @@ def _resolve_single_channel(green_fname, red_fname, single_channel_requested: bo
         - Both channels found and single channel not requested: unchanged (two-channel project)
         - Exactly one channel found (either Ch0 or Ch1): single channel, both names point to that channel
         - Both channels found and single channel requested: single channel using Ch0 (red)
+          (to choose another channel, set dataset_params.single_channel to a string; see _select_single_channel_by_name)
         - No channel found: unchanged (the search failed)
 
     See docs/single_channel_design.md
