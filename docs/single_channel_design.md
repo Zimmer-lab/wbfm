@@ -20,8 +20,9 @@ Usage: `0a-create_new_project.py` detects a raw folder with a single `*_Ch0` or 
 two-channel folder (e.g. Ch1 a copy of Ch0) as single-channel pass `dataset_params.single_channel=True`.
 
 Known pre-existing issues found on the way (not fixed, they would change two-channel outputs): background
-subtraction is switched off after the first volume (`perform_preprocessing`'s `finally:`). Interpolated paper
-traces require a fixed `np.random` seed for reproducibility (PPCA).
+subtraction is switched off after the first volume (`perform_preprocessing`'s `finally:`; fixed 2026-12, see
+`PreprocessingSettings.find_background_or_disable`). Interpolated paper traces require a fixed `np.random` seed for
+reproducibility (PPCA).
 
 ## Why
 

@@ -32,7 +32,7 @@ from wbfm.utils.external.utils_rigid_alignment import align_stack_to_middle_slic
     cumulative_alignment_of_stack, apply_alignment_matrix_to_stack, calculate_alignment_matrix_two_stacks, \
     estimate_camera_alignment_tiles, check_camera_alignment, CameraAlignmentFitError
 from wbfm.utils.projects.project_config_classes import ModularProjectConfig, ConfigFileWithProjectContext
-from wbfm.utils.general.utils_filenames import add_name_suffix
+from wbfm.utils.general.utils_filenames import add_name_suffix, is_folder_ndtiff_format
 from wbfm.utils.external.utils_yaml import edit_config
 from wbfm.utils.general.video_and_data_conversion.import_video_as_array import get_single_volume
 from wbfm.utils.projects.utils_project import RawFluorescenceData
@@ -68,19 +68,85 @@ def read_background(background_fname, num_frames, num_slices, preprocessing_sett
         # Preprocess the background like the data, but do not subtract the background from itself
         preprocessing_settings = copy.copy(preprocessing_settings)
         preprocessing_settings.do_background_subtraction = False
+    if not Path(background_fname).exists():
+        raise FileNotFoundError(f"Background not found: {background_fname}")
     background_video_list = []
-    with tifffile.TiffFile(background_fname) as background_tiff:
-        for i in tqdm(range(num_frames)):
-            try:
-                background_volume = get_single_volume(background_tiff, i, num_slices, dtype='uint16')
-            except IndexError:
-                # The file should be found, but isn't long enough
-                break
-            # Note: this will do rigid rotation
-            background_volume = perform_preprocessing(background_volume, preprocessing_settings, i)
+    if Path(background_fname).is_dir():
+        # NDTiff: the background is the channel folder (with NDTiff.index), read like the raw data
+        for i, background_volume in enumerate(_read_ndtiff_background_volumes(background_fname, num_frames)):
+            if preprocessing_settings is not None:
+                background_volume = perform_preprocessing(background_volume, preprocessing_settings, i)
             background_video_list.append(background_volume)
-    logging.info(f"Read background tiff file of shape: {background_video_list[0].shape}")
+    else:
+        with tifffile.TiffFile(background_fname) as background_tiff:
+            for i in tqdm(range(num_frames)):
+                try:
+                    background_volume = get_single_volume(background_tiff, i, num_slices, dtype='uint16')
+                except IndexError:
+                    # The file should be found, but isn't long enough
+                    break
+                # Note: this will do rigid rotation
+                background_volume = perform_preprocessing(background_volume, preprocessing_settings, i)
+                background_video_list.append(background_volume)
+    if len(background_video_list) == 0:
+        raise IndexError(f"The background {background_fname} has no volumes")
+    logging.info(f"Read background of shape: {background_video_list[0].shape} ({len(background_video_list)} volumes)")
     return background_video_list
+
+
+def _read_ndtiff_background_volumes(background_folder, num_frames) -> List[np.ndarray]:
+    """The first num_frames volumes (z, y, x) of an NDTiff background recording, read with the raw data reader"""
+    dat = MicroscopeDataReader(str(background_folder), as_raw_tiff=False, verbose=0).dask_array
+    dat = da.squeeze(dat)
+    if dat.ndim == 2:
+        dat = dat[None, None]
+    elif dat.ndim == 3:
+        # One volume (or one plane over time): any of them is the same physical camera image
+        dat = dat[None]
+    if dat.ndim != 4:
+        raise ValueError(f"Expected a 4d NDTiff background (time, z, y, x) in {background_folder}, got {dat.shape}")
+    return [np.asarray(dat[i], dtype='uint16') for i in range(min(num_frames, dat.shape[0]))]
+
+
+def is_background_channel_folder(name: str, channel_index: int) -> bool:
+    """
+    A subfolder of the day's background folder with the background of raw channel channel_index (0: red, 1: green, as
+    for the raw data); behavior (BH) folders are not
+    Examples: 2022-11-27_17-55_background_Ch0 (.btf inside), 2025-06-18_16-06_background_Ch0 (NDTiff),
+    background-channel-0
+    """
+    if 'BH' in name:
+        return False
+    return ('background' in name and f'_Ch{channel_index}' in name) or (f'background-channel-{channel_index}' in name)
+
+
+def find_background_in_channel_folder(subfolder) -> Optional[str]:
+    """The background in a background channel folder: a .btf file with 'background' in its name, or else the folder
+    itself if it is an NDTiff recording; None if there is neither"""
+    subfolder = Path(subfolder)
+    for file in sorted(subfolder.iterdir()):
+        if file.is_file() and 'background' in file.name and file.name.endswith('.btf'):
+            return str(file)
+    if is_folder_ndtiff_format(subfolder):
+        return str(subfolder)
+    return None
+
+
+def find_background_for_channel(folder_for_background, channel_index: int) -> str:
+    """The background (.btf file or NDTiff folder) of raw channel channel_index in the day's background folder; raises
+    FileNotFoundError if there is none"""
+    candidates = [s for s in sorted(Path(folder_for_background).iterdir())
+                  if s.is_dir() and is_background_channel_folder(s.name, channel_index)]
+    if not candidates:
+        raise FileNotFoundError(f"Could not find a Ch{channel_index} background folder in {folder_for_background}")
+    found = [f for f in (find_background_in_channel_folder(s) for s in candidates) if f is not None]
+    if not found:
+        raise FileNotFoundError(f"Could not find a Ch{channel_index} background file (.btf) or NDTiff recording in "
+                                f"{[str(s) for s in candidates]}")
+    if len(found) > 1:
+        logging.warning(f"Found {len(found)} Ch{channel_index} backgrounds in {folder_for_background}; using the "
+                        f"first: {found}")
+    return found[0]
 
 
 @dataclass
@@ -103,9 +169,14 @@ class PreprocessingSettings(RawFluorescenceData):
     do_filtering: bool = False
     filter_opt: List = field(default_factory=lambda: {'high_freq': 2.0, 'low_freq': 5000.0})
 
+    # do_background_subtraction: requested (the preprocessing step turns it off with a warning if there is no
+    # background); background_subtraction_applied: written by the preprocessing step, whether the saved preprocessed
+    # data had the background subtracted (None: preprocessed before this was recorded, i.e. before 2026-12: not
+    # subtracted)
     do_background_subtraction: bool = True
     background_fname_red: str = None
     background_fname_green: str = None
+    background_subtraction_applied: bool = None
 
     reset_background: bool = True
     reset_background_per_pixel: int = 75
@@ -212,16 +283,21 @@ class PreprocessingSettings(RawFluorescenceData):
             return
         self._clear_cached_backgrounds()
         try:
-            if not self.background_is_ready:
+            if not self._backgrounds_loaded():
                 self.find_background_files_from_raw_data_path(force_search=True)
         except FileNotFoundError as e:
-            logging.warning(f"Did not find background ({e}); turning off background subtraction")
+            logging.warning(f"Did not find a background recording ({e}); the preprocessed data will NOT be background "
+                            f"subtracted (turning off background subtraction)")
             self.do_background_subtraction = False
             return
-        if self.background_red is None or (not self.is_single_channel and self.background_green is None):
+        if not self._backgrounds_loaded():
             logging.warning(f"Background files ({self.background_fname_red}, {self.background_fname_green}) could not "
-                            f"be loaded; turning off background subtraction")
+                            f"be loaded; the preprocessed data will NOT be background subtracted (turning off "
+                            f"background subtraction)")
             self.do_background_subtraction = False
+
+    def _backgrounds_loaded(self) -> bool:
+        return self.background_red is not None and (self.is_single_channel or self.background_green is not None)
 
     def _clear_cached_backgrounds(self):
         # A background read before its filename was set is cached as None
@@ -244,20 +320,27 @@ class PreprocessingSettings(RawFluorescenceData):
         Before preprocessing all volumes of a channel (and before any threads): load the background and check that it
         can be subtracted from volumes of volume_shape (z, y, x). Warns if background subtraction is on but there is
         no background (perform_preprocessing then skips it); raises ValueError if the background is the wrong shape
+
+        Returns whether the background will be subtracted
         """
         if not self.do_background_subtraction:
             logging.info(f"Background subtraction is off for channel {which_channel}")
-            return
+            return False
         background = self.get_background(which_channel)
+        if background is None and self.cfg_project is not None:
+            # Not searched yet (e.g. this object came from get_preprocessing_class, which does not load backgrounds)
+            self.find_background_or_disable(True)
+            background = self.get_background(which_channel)
         if background is None:
             logging.warning(f"Background subtraction is on, but there is no {which_channel} background; NOT "
-                            f"subtracting a background (find_background_or_disable finds it for a project)")
-            return
+                            f"subtracting a background")
+            return False
         if tuple(background.shape) != tuple(volume_shape[-2:]):
             raise ValueError(f"The {which_channel} background has shape {background.shape}, which does not match the "
                              f"volumes {tuple(volume_shape)}")
         logging.info(f"Subtracting the {which_channel} background (mean {np.mean(background):.1f}, min "
                      f"{np.min(background)}, after keeping reset_background_per_pixel) from every volume")
+        return True
 
     @cached_property
     def deconvolution_scaler(self):
@@ -286,6 +369,14 @@ class PreprocessingSettings(RawFluorescenceData):
             return None
 
     def find_background_files_from_raw_data_path(self, force_search=False):
+        """
+        Finds the backgrounds in the background folder of the recording day (next to the raw data folder; see
+        ModularProjectConfig.get_folder_with_background), saves their names in the preprocessing config, and loads
+        them. Raw channel Ch0 is red and Ch1 green, as for the raw data. Each background is a .btf file in a
+        <...>background<...>_Ch<i> subfolder, or that subfolder itself if it is an NDTiff recording
+
+        Single-channel projects: only the background of the one raw channel, stored under both the red and green keys
+        """
         if self.background_fname_red is not None:
             logging.info(f"Already has background at {self.background_fname_red}")
             if not force_search:
@@ -294,48 +385,28 @@ class PreprocessingSettings(RawFluorescenceData):
         folder_for_background = self.cfg_project.get_folder_with_background()
         logging.info(f"Attempting to find new background files in parent folder {folder_for_background}")
         if self.is_single_channel:
-            self._find_single_channel_background_file(folder_for_background)
-            return
-
-        for subfolder in folder_for_background.iterdir():
-
-            n = subfolder.name
-            if 'BH' in n:
-                # This is a behavior folder, which is not what we want
-                continue
-
-            subfolder_is_ch0 = ('background' in n and '_Ch0' in n) or ('background-channel-0' in n)
-            subfolder_is_ch1 = ('background' in n and '_Ch1' in n) or ('background-channel-1' in n)
-
-            if subfolder.is_dir() and subfolder_is_ch0:
-                # Red channel
-                for file in subfolder.iterdir():
-                    if file.is_file() and 'background' in file.name and file.name.endswith('.btf'):
-                        self.background_fname_red = str(file)
-                        logging.info(f"Found red channel background at: {file}")
-                        break
-                else:
-                    raise FileNotFoundError(f"Could not find red background file within {folder_for_background}")
-            elif subfolder.is_dir() and subfolder_is_ch1:
-                # Green channel
-                for file in subfolder.iterdir():
-                    if file.is_file() and 'background' in file.name and file.name.endswith('.btf'):
-                        self.background_fname_green = str(file)
-                        logging.info(f"Found green channel background at: {file}")
-                        break
-                else:
-                    raise FileNotFoundError(f"Could not find green background file within {folder_for_background}")
+            channel_index = self._single_channel_raw_index()
+            background_fname_red = find_background_for_channel(folder_for_background, channel_index)
+            background_fname_green = background_fname_red
+            logging.info(f"Found single-channel (Ch{channel_index}) background at: {background_fname_red}")
+        else:
+            background_fname_red = find_background_for_channel(folder_for_background, 0)
+            background_fname_green = find_background_for_channel(folder_for_background, 1)
+            logging.info(f"Found red (Ch0) background at: {background_fname_red}")
+            logging.info(f"Found green (Ch1) background at: {background_fname_green}")
 
         # Also update the preprocessing file on disk
-        if not self.background_fname_red or not self.background_fname_green:
-            raise FileNotFoundError(f"{self.background_fname_red} and {self.background_fname_green}")
-        self.cfg_preprocessing.config['background_fname_red'] = self.background_fname_red
-        self.cfg_preprocessing.config['background_fname_green'] = self.background_fname_green
+        self.background_fname_red = background_fname_red
+        self.background_fname_green = background_fname_green
+        self.cfg_preprocessing.config['background_fname_red'] = background_fname_red
+        self.cfg_preprocessing.config['background_fname_green'] = background_fname_green
         self.cfg_preprocessing.update_self_on_disk()
 
-        # Actually load data
+        # Actually load data (single channel: only once; the green background is the same file)
         self._clear_cached_backgrounds()
-        _, _ = self.background_red, self.background_green
+        _ = self.background_red
+        if not self.is_single_channel:
+            _ = self.background_green
 
     def _single_channel_raw_index(self) -> int:
         """Which raw channel (0 or 1) a single-channel project uses; read from the raw data name (default 0)"""
@@ -350,42 +421,6 @@ class PreprocessingSettings(RawFluorescenceData):
                 return 1
         return 0
 
-    def _find_single_channel_background_file(self, folder_for_background):
-        """
-        Like the two-channel search in find_background_files_from_raw_data_path, but only requires the background of
-        the one raw channel, and stores it under both the red and green keys
-        """
-        channel_index = self._single_channel_raw_index()
-        background_fname = None
-        for subfolder in folder_for_background.iterdir():
-            n = subfolder.name
-            if 'BH' in n or not subfolder.is_dir():
-                continue
-            is_this_channel = ('background' in n and f'_Ch{channel_index}' in n) or \
-                              (f'background-channel-{channel_index}' in n)
-            if not is_this_channel:
-                continue
-            for file in subfolder.iterdir():
-                if file.is_file() and 'background' in file.name and file.name.endswith('.btf'):
-                    background_fname = str(file)
-                    logging.info(f"Found single-channel (Ch{channel_index}) background at: {file}")
-                    break
-            else:
-                raise FileNotFoundError(f"Could not find Ch{channel_index} background file within "
-                                        f"{folder_for_background}")
-        if background_fname is None:
-            raise FileNotFoundError(f"Could not find a Ch{channel_index} background folder in {folder_for_background}")
-
-        self.background_fname_red = background_fname
-        self.background_fname_green = background_fname
-        self.cfg_preprocessing.config['background_fname_red'] = background_fname
-        self.cfg_preprocessing.config['background_fname_green'] = background_fname
-        self.cfg_preprocessing.update_self_on_disk()
-
-        # Actually load data (only once; the green background is the same file)
-        self._clear_cached_backgrounds()
-        _ = self.background_red
-
     def load_background(self, background_fname):
         num_frames = 10
         try:
@@ -393,6 +428,9 @@ class PreprocessingSettings(RawFluorescenceData):
                                                     preprocessing_settings=None)
         except IndexError:
             logging.warning(f"Found the background file at {background_fname}, but it was empty")
+            return None
+        except (KeyError, ValueError, tifffile.TiffFileError) as e:
+            logging.warning(f"Found the background at {background_fname}, but could not read it: {e!r}")
             return None
         # Add a new truly constant background value, to keep anything from going negative
         new_background = self.reset_background_per_pixel

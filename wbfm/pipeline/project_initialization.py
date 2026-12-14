@@ -687,6 +687,23 @@ def preprocess_fluorescence_data(cfg, to_zip_zarr_using_7z, DEBUG=False):
         # before preprocessing and would overwrite the new filenames and alphas on disk with stale values
         cfg_preprocessing_used = preprocessing_settings.cfg_preprocessing
         cfg_preprocessing_used.config['bounding_boxes_fname'] = bbox_fname
+        # Record whether the saved preprocessed data is background subtracted (both channels); a reused red channel
+        # keeps what was recorded when it was written
+        if reuse_red:
+            red_subtracted = cfg_preprocessing_used.config.get('background_subtraction_applied', None)
+        else:
+            red_subtracted = preprocessing_settings.get_background('red') is not None
+        green_subtracted = single_channel or preprocessing_settings.get_background('green') is not None
+        subtraction_applied = bool(red_subtracted and green_subtracted) if red_subtracted is not None else None
+        cfg_preprocessing_used.config['background_subtraction_applied'] = subtraction_applied
+        preprocessing_settings.background_subtraction_applied = subtraction_applied
+        if subtraction_applied:
+            logger.info(f"The preprocessed data is background subtracted (backgrounds: "
+                        f"{preprocessing_settings.background_fname_red}, {preprocessing_settings.background_fname_green})")
+        else:
+            logger.warning(f"The preprocessed data is NOT background subtracted (background_subtraction_applied: "
+                           f"{subtraction_applied}; do_background_subtraction in the preprocessing config: "
+                           f"{cfg_preprocessing_used.config.get('do_background_subtraction')})")
         cfg_preprocessing_used.update_self_on_disk()
     if to_zip_zarr_using_7z:
         # Reload the config file to make sure all filenames are correct
