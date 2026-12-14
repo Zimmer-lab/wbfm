@@ -692,7 +692,10 @@ class PreprocessingSettings(RawFluorescenceData):
 
     def get_num_slices_robust(self):
         """
-        Tries to read from the config file, but if that fails then read the raw data file
+        Tries to read from the config file, then the raw data file, then the preprocessed red data
+
+        The preprocessed data is only used if it was not rescaled in z (rescale_to_target_z), because otherwise it has
+        a different number of planes than the raw data. It is needed if the raw data was deleted after the pipeline ran
 
         Returns
         -------
@@ -700,8 +703,13 @@ class PreprocessingSettings(RawFluorescenceData):
         """
         num_slices = self.num_slices
         if num_slices is None:
-            dat = self.open_raw_data_as_4d_dask()
-            num_slices = dat.shape[1]
+            shape = self._shape_of_raw_data()
+            if shape is None and self.rescale_to_target_z is None:
+                shape = self.shape_of_preprocessed_data()
+            if shape is None:
+                raise FileNotFoundError("num_slices is not in the config, and neither the raw nor the (unrescaled) "
+                                        "preprocessed data could be opened")
+            num_slices = shape[1]
         return num_slices
 
     @property
@@ -723,19 +731,84 @@ class PreprocessingSettings(RawFluorescenceData):
 
     def get_num_frames_robust(self):
         """
-        Tries to read from the config file, but if that fails then read the raw data file
+        Tries to read from the config file, then the raw data file, then the preprocessed red data
 
-        If the raw data file is not found, then raises FileNotFoundError
+        The preprocessed data is needed for projects whose raw data was deleted (or moved) after preprocessing, and
+        which were made before preprocessing stored num_frames in the config (see record_num_frames_from_preprocessed_data)
+
+        If none of these are found, then raises FileNotFoundError
 
         Returns
         -------
 
         """
-        num_slices = self.num_frames
-        if num_slices is None:
+        num_frames = self.num_frames
+        if num_frames is None:
+            shape = self._shape_of_raw_data()
+            if shape is None:
+                shape = self.shape_of_preprocessed_data()
+            if shape is None:
+                raise FileNotFoundError("num_frames is not in the config, and neither the raw nor the preprocessed "
+                                        "data could be opened")
+            num_frames = shape[0]
+        return num_frames
+
+    def _shape_of_raw_data(self) -> Optional[tuple]:
+        """Shape (time, z, y, x) of the raw red data, or None if it can't be opened (e.g. it was deleted)"""
+        try:
             dat = self.open_raw_data_as_4d_dask()
-            num_slices = dat.shape[0]
-        return num_slices
+        except FileNotFoundError as e:
+            logging.debug(f"Could not open the raw data: {e}")
+            return None
+        if dat is None:
+            return None
+        return tuple(dat.shape)
+
+    def shape_of_preprocessed_data(self, red_not_green=True) -> Optional[tuple]:
+        """Shape (time, z, y, x) of the preprocessed data (zarr folder or zip), or None if it does not exist"""
+        if self.cfg_preprocessing is None:
+            return None
+        fname = self.get_path_to_preprocessed_data(red_not_green=red_not_green)
+        if fname is None or not Path(fname).exists():
+            return None
+        return tuple(zarr_reader_folder_or_zipstore(fname).shape)
+
+    def record_num_frames_from_preprocessed_data(self) -> Optional[int]:
+        """
+        Saves the number of volumes of the preprocessed red data as num_frames in the project config
+
+        This makes the project independent of the raw data: without it, get_num_frames_robust has to open the raw data.
+        The bigtiff path (calculate_total_number_of_frames_from_bigtiff) already stores num_frames at the same place.
+
+        Does nothing if num_frames is already set (e.g. a user-chosen subset), or if start_volume is not 0, because
+        num_frames counts the volumes after start_volume
+
+        Returns
+        -------
+        The stored number, or None if nothing was stored
+        """
+        if self.num_frames is not None:
+            return None
+        config = self.cfg_project.config
+        # Check both config sections: the start_volume property only reads the deprecated one if the new one is None
+        start_volumes = [(config.get(section, None) or {}).get('start_volume', None)
+                         for section in ('dataset_params', 'deprecated_dataset_params')]
+        if any(start not in (0, None) for start in start_volumes):
+            logging.warning(f"start_volume is not 0 ({start_volumes}); not storing num_frames from the preprocessed "
+                            f"data")
+            return None
+        shape = self.shape_of_preprocessed_data(red_not_green=True)
+        if shape is None:
+            logging.warning("No preprocessed red data found; not storing num_frames")
+            return None
+        num_frames = int(shape[0])
+        if config.get('deprecated_dataset_params', None) is None:
+            config['deprecated_dataset_params'] = {}
+        config['deprecated_dataset_params']['num_frames'] = num_frames
+        self.cfg_project.update_self_on_disk()
+        self.cfg_project.logger.info(f"Stored num_frames={num_frames} (from the preprocessed red data) in the project "
+                                     f"config")
+        return num_frames
 
     def get_path_to_preprocessed_data(self, red_not_green=True, DEBUG=False) -> Optional[str]:
         """

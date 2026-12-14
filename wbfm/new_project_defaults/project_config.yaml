@@ -27,7 +27,7 @@ deprecated_dataset_params:
   # In time
   start_volume: 0 # SHOULD BE 0 (except special visualizations)
   bigtiff_start_volume: 0 # The video itself should be changed
-  num_frames: null # Should be set in the metadata of the ndtiff file
+  num_frames: null # Number of volumes; if null, preprocessing stores it (so the raw data is not needed afterwards)
   # In z
   num_slices: 22 # Should be set in the metadata of the ndtiff file
 
