@@ -38,7 +38,14 @@ except (NoBehaviorDataError, RawDataFormatError, FileNotFoundError) as e:
     logging.warning(f"No behavior data found, behavior will not run. Only 'traces' can be processed. "
                     f"Error message: {e}")
     raw_data_dir = "NOTFOUND_raw_data_dir"
-    output_behavior_dir = "NOTFOUND_output_behavior_dir"
+    # The outputs are in the project, so they don't need the raw data: finished behavior outputs (e.g. after the raw
+    # data was deleted) are kept, and a target that needs them doesn't fail just because the raw data is missing
+    try:
+        output_behavior_dir = project_config.get_behavior_config().absolute_subfolder or "NOTFOUND_output_behavior_dir"
+    except FileNotFoundError:
+        output_behavior_dir = "NOTFOUND_output_behavior_dir"
+    # Its name comes from the raw background video. It is a temporary output, so it isn't needed once the behavior
+    # outputs are finished
     background_img = "NOTFOUND_background_img"
     background_video = "NOTFOUND_background_video"
     behavior_btf = "NOTFOUND_behavior_btf"
@@ -208,19 +215,34 @@ if owns_segmentation and write_reference_tracks:
 elif local_reference_outputs:
     ruleorder: restore_reference_tracks > combine_tracking_and_tracklets > postprocess_matches_to_tracklets
 
+from wbfm.utils.projects.utils_snakemake_records import get_recorded_rule
+
+
+def _made_by(output_fname, rule_name):
+    """True if output_fname exists and Snakemake's record says that rule_name made it"""
+    return os.path.exists(output_fname) and get_recorded_rule(project_dir, output_fname) == rule_name
+
+
 # For skipping some steps, use ruleorder
-if project_data.check_segmentation():
+# But keep the rule that made a finished output: switching rules changes its recorded input set, and Snakemake would then
+# rerun it and every later step. E.g. the first run of a new project makes the frames with build_frame_objects (there
+# is no segmentation yet), and the next run would otherwise redo steps 2-4 with alt_build_frame_objects
+frame_dat = os.path.join(project_dir, "2-training_data/raw/frame_dat.pickle")
+barlow_embedding_fname = os.path.join(project_dir, "3-tracking/barlow_tracker/worm_tracker_barlow.pickle")
+segmentation_done = project_data.check_segmentation()
+if segmentation_done:
     print("Detected completed segmentation; allowing rules that skip segmentation")
+if segmentation_done and not _made_by(frame_dat, 'build_frame_objects'):
     ruleorder: alt_build_frame_objects > build_frame_objects
-    ruleorder: alt_barlow_embedding > barlow_embedding
 else:
     ruleorder: build_frame_objects > alt_build_frame_objects
+if segmentation_done and not _made_by(barlow_embedding_fname, 'barlow_embedding'):
+    ruleorder: alt_barlow_embedding > barlow_embedding
+else:
     ruleorder: barlow_embedding > alt_barlow_embedding
 
 # In reference projects, later steps depend on the segmentation outputs and so on these rules' outputs. Keep the rule that
-# made a finished output: switching rules changes its recorded code or input set, and Snakemake would then rerun it and
-# every later step
-from wbfm.utils.projects.utils_snakemake_records import get_recorded_rule
+# made a finished output, as above
 bounding_boxes = os.path.join(project_dir, "dat/bounding_boxes.pickle")
 # (Only while the bounding boxes are up to date: after e.g. an edit of the project config, rebuild them without the raw
 # data, as for any project)
@@ -793,8 +815,8 @@ rule average_xy_coords:
 rule hilbert_transform_on_kymogram:
     input:
         spline_K = f"{output_behavior_dir}/skeleton_spline_K__equi_dist_segment_2D_smoothed_signed.csv",
-        output_path = f"{output_behavior_dir}/", # Ulises' functions expect the final slash
     params:
+        # Not an input: the folder changes whenever any file is written to it, which would re-run this rule
         output_path = f"{output_behavior_dir}/", # Ulises' functions expect the final slash
         fs = config["sampling_frequency"],
         window = config["hilbert_averaging_window"]

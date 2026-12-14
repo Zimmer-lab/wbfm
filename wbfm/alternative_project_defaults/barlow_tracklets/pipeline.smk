@@ -33,7 +33,14 @@ except (NoBehaviorDataError, RawDataFormatError, FileNotFoundError) as e:
     logging.warning(f"No behavior data found, behavior will not run. Only 'traces' can be processed. "
                     f"Error message: {e}")
     raw_data_dir = "NOTFOUND_raw_data_dir"
-    output_behavior_dir = "NOTFOUND_output_behavior_dir"
+    # The outputs are in the project, so they don't need the raw data: finished behavior outputs (e.g. after the raw
+    # data was deleted) are kept, and a target that needs them doesn't fail just because the raw data is missing
+    try:
+        output_behavior_dir = project_config.get_behavior_config().absolute_subfolder or "NOTFOUND_output_behavior_dir"
+    except FileNotFoundError:
+        output_behavior_dir = "NOTFOUND_output_behavior_dir"
+    # Its name comes from the raw background video. It is a temporary output, so it isn't needed once the behavior
+    # outputs are finished
     background_img = "NOTFOUND_background_img"
     background_video = "NOTFOUND_background_video"
     behavior_btf = "NOTFOUND_behavior_btf"
@@ -630,8 +637,8 @@ rule average_xy_coords:
 rule hilbert_transform_on_kymogram:
     input:
         spline_K = f"{output_behavior_dir}/skeleton_spline_K__equi_dist_segment_2D_smoothed_signed.csv",
-        output_path = f"{output_behavior_dir}/", # Ulises' functions expect the final slash
     params:
+        # Not an input: the folder changes whenever any file is written to it, which would re-run this rule
         output_path = f"{output_behavior_dir}/", # Ulises' functions expect the final slash
         fs = config["sampling_frequency"],
         window = config["hilbert_averaging_window"]
