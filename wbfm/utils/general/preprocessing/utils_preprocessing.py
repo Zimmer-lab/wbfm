@@ -266,7 +266,8 @@ class PreprocessingSettings(RawFluorescenceData):
     def find_background_or_disable(self, do_background_subtraction: bool = None):
         """
         Sets do_background_subtraction (if None: the value in the preprocessing config, default True) and, if it is
-        on, finds and loads the backgrounds; turns it off with a warning if they are not found or empty
+        on, finds and loads the backgrounds; turns it off with a warning if they are not found, can not be read, or
+        are brighter than the data (background_matches_data)
 
         Call before preprocessing: the settings object cached by ModularProjectConfig.get_preprocessing_class may have
         been created by a reader with background subtraction off (e.g. ProjectData.load_final_project_data)
