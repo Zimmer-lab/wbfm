@@ -685,10 +685,6 @@ def preprocess_fluorescence_data(cfg, to_zip_zarr_using_7z, DEBUG=False):
         cfg_preprocessing_used = preprocessing_settings.cfg_preprocessing
         cfg_preprocessing_used.config['bounding_boxes_fname'] = bbox_fname
         cfg_preprocessing_used.update_self_on_disk()
-
-        # Store the number of volumes, so that later steps don't need the raw data (which may be deleted)
-        # The (deprecated) bigtiff path above already stored it; this covers ndtiff and nwb raw data
-        preprocessing_settings.record_num_frames_from_preprocessed_data()
     if to_zip_zarr_using_7z:
         # Reload the config file to make sure all filenames are correct
         preprocessing_settings = cfg.get_preprocessing_class()
