@@ -295,9 +295,59 @@ class PreprocessingSettings(RawFluorescenceData):
                             f"be loaded; the preprocessed data will NOT be background subtracted (turning off "
                             f"background subtraction)")
             self.do_background_subtraction = False
+            return
+        if not self.background_matches_data():
+            self.do_background_subtraction = False
 
     def _backgrounds_loaded(self) -> bool:
         return self.background_red is not None and (self.is_single_channel or self.background_green is not None)
+
+    def background_matches_data(self, num_volumes: int = 3) -> bool:
+        """
+        Checks that the backgrounds are not brighter than the dark part of the data: after subtracting the background
+        (which keeps reset_background_per_pixel), the 5th percentile of a few raw volumes (most of the field of view
+        is empty) should be near reset_background_per_pixel. A background recorded under other conditions (e.g. the
+        barlow test data: the green background is ~85 counts brighter than the recording's empty pixels) would push
+        most of the data to 0, and the traces' per-voxel subtraction of reset_background_per_pixel below 0.
+
+        Returns False (with a warning) if any channel's level is below half of reset_background_per_pixel; True if
+        they match or the raw data can not be read here
+        """
+        min_level = self.reset_background_per_pixel / 2
+        channels = [('red', True)] if self.is_single_channel else [('red', True), ('green', False)]
+        for which_channel, red_not_green in channels:
+            background = self.get_background(which_channel)
+            try:
+                video = self.open_raw_data_as_4d_dask(red_not_green=red_not_green)
+            except (FileNotFoundError, TiffFormatError, ValueError) as e:
+                logging.info(f"Not checking the {which_channel} background against the raw data ({e!r})")
+                continue
+            if video is None or background is None:
+                continue
+            ts = np.unique(np.linspace(0, video.shape[0] - 1, num_volumes + 2).astype(int)[1:-1])
+            levels = []
+            for t in ts:
+                vol = np.asarray(video[t])
+                if not np.any(vol) or tuple(vol.shape[-2:]) != tuple(background.shape):
+                    continue  # Empty (dropped) volume; the shape is checked before preprocessing
+                levels.append(np.percentile(vol[:, ::4, ::4].astype(float) - background[::4, ::4].astype(float), 5))
+            if not levels:
+                continue
+            level = float(np.median(levels))
+            if level < min_level:
+                logging.warning(f"The {which_channel} background ({self.get_background_fname(which_channel)}) is "
+                                f"brighter than the empty pixels of the data: after subtracting it, their level would "
+                                f"be {level:.0f} instead of about reset_background_per_pixel "
+                                f"({self.reset_background_per_pixel}); was it recorded under other conditions? The "
+                                f"preprocessed data will NOT be background subtracted (turning off background "
+                                f"subtraction for both channels)")
+                return False
+            logging.info(f"The {which_channel} background matches the data (empty pixels at {level:.0f} after "
+                         f"subtracting it)")
+        return True
+
+    def get_background_fname(self, which_channel: str):
+        return self.background_fname_red if which_channel == 'red' else self.background_fname_green
 
     def _clear_cached_backgrounds(self):
         # A background read before its filename was set is cached as None

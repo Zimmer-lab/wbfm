@@ -81,6 +81,7 @@ def fake_ndtiff_backgrounds(monkeypatch):
     opened = []
 
     def fake_reader(fname, as_raw_tiff=False, verbose=0):
+        fname = str(fname)
         opened.append(fname)
         assert Path(fname, 'NDTiff.index').exists()
         channel_index = 1 if fname.endswith('_Ch1') else 0
@@ -223,3 +224,21 @@ def test_find_background_for_channel_layouts(tmp_path):
     (only_bh / '2026-01-01_background_Ch0').mkdir()
     with pytest.raises(FileNotFoundError):
         find_background_for_channel(only_bh, 0)
+
+
+def test_background_brighter_than_the_data_is_not_subtracted(tmp_path, fake_raw_data, warp_mat_spy,
+                                                              fake_ndtiff_backgrounds, monkeypatch, caplog):
+    """A background recorded under other conditions (brighter than the data's empty pixels, like the barlow test
+    data's green background) would push most voxels to 0: preprocessing warns and subtracts nothing"""
+    videos, _ = fake_raw_data
+    monkeypatch.setattr(utils_preprocessing, 'MicroscopeDataReader', lambda fname, **kwargs: SimpleNamespace(
+        dask_array=da.full((1, 3, 1, NUM_PLANES, SZ, SZ), 190 if str(fname).endswith('_Ch1') else 100, dtype='uint16')))
+    cfg = _create_project_with_background(tmp_path, (0, 1), 'ndtiff')
+    with caplog.at_level(logging.WARNING):
+        cfg = run_preprocessing(cfg, zip_zarr=False)
+    assert 'green background' in caplog.text and 'brighter than the empty pixels' in caplog.text
+    assert cfg.get_preprocessing_config().config['background_subtraction_applied'] is False
+    p = cfg.get_preprocessing_class(do_background_subtraction=False)
+    for red in (True, False):
+        dat = np.array(zarr_reader_folder_or_zipstore(p.get_path_to_preprocessed_data(red_not_green=red)))
+        np.testing.assert_array_equal(dat, videos[red])
