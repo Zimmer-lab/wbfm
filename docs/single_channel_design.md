@@ -48,7 +48,8 @@ meaningless). Two channels should not be required.
   - any two-channel mode (`ratio`, `dr_over_r_*`, `*_over_*`, `linear_model*`, `*ransac`, `tmac`, ...) raises a
     clear `ValueError` on a single-channel project instead of returning ~1.
 - **NWB export and import.** Export assumes GFP-GCaMP optics with 488 nm excitation and issues a warning so the
-  acquisition metadata can be checked. On import, `SignalFluorescence` supplies the channel intensities.
+  acquisition metadata can be checked; if the laser states stored with the project show that the 488 nm laser was
+  off, the channel gets the excitation that was on instead (see `zimmer_excitation_optics`). On import, `SignalFluorescence` supplies the channel intensities.
   `ProjectData.nwb_dff_traces` holds the exported `SignalDFoF` series, including files that only contain
   normalized traces. For a single-channel acquisition the fluorescence is accessible under both channel names.
 - **Snakemake**: targets unchanged (both trace files still exist).

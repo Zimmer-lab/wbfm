@@ -1,0 +1,153 @@
+"""
+NWB export of the excitation lasers stored with a project (behavior/raw_data_config.yaml, see utils_laser_metadata).
+
+Uses the synthetic stand-in project of test_single_channel_nwb; no cluster data.
+"""
+from datetime import datetime, timezone
+from types import SimpleNamespace
+
+import h5py
+import numpy as np
+import pytest
+from pynwb import NWBFile
+
+import wbfm.utils.nwb.utils_nwb_export as nwb_export
+from wbfm.tests.unit_tests.test_laser_metadata import _lasers
+from wbfm.tests.unit_tests.test_single_channel_nwb import _FakeProjectData, _load, _close, full_export  # noqa: F401
+from wbfm.utils.general.utils_laser_metadata import RAW_DATA_CONFIG_KEY
+from wbfm.utils.nwb.utils_nwb_export import nwb_using_project_data, zimmer_excitation_optics
+
+DEFAULT_ORDER = ['561.0-617.0-73.0m', '488.0-525.0-50.0m']
+DEFAULT_VOLUME_DESCRIPTION = 'Imaging plane used to acquire calcium imaging data'
+
+
+def _entry(lbx5_on=True, lbx6_on=False):
+    return {
+        'lasers_on_nm': [488, 561] if lbx5_on else [561],
+        'unknown_sources_on': ['LBX laser source 6'] if lbx6_on else [],
+        'constant': True,
+        'sampled_volumes': [0, 3, 5],
+        'sources': {
+            'LBX laser source 5': {'wavelength_nm': 488, 'emission': lbx5_on, 'power_set_point': 5.6},
+            'LBX laser source 6': {'wavelength_nm': None, 'emission': lbx6_on, 'power_set_point': 0.0},
+            'Obis laser source 3': {'wavelength_nm': 561, 'emission': True, 'power_set_point': 30.0},
+        },
+        'read_from': '/raw/worm_Ch0',
+    }
+
+
+def _project(single_channel=False, entry=None):
+    project = _FakeProjectData(single_channel=single_channel)
+    config = {'strain': 'ZIM2165'}
+    if entry is not None:
+        config[RAW_DATA_CONFIG_KEY] = entry
+    project.project_config.get_raw_data_config = lambda: SimpleNamespace(has_valid_self_path=False, config=config)
+    return project
+
+
+def _optics(fname):
+    """session description, imaging volume description, channel order, and {channel: (excitation, description)}"""
+    with h5py.File(fname, 'r') as f:
+        volume = f['general/optophysiology/CalciumImVol']
+        channels = {k: (float(volume[k]['excitation_lambda'][()]), volume[k]['description'][()].decode())
+                    for k in volume if isinstance(volume[k], h5py.Group)
+                    and volume[k].attrs.get('neurodata_type') == 'OpticalChannelPlus'}
+        order = list(f['processing/CalciumActivity/order_optical_channels/channels'][:].astype(str))
+        comments = None
+        for name in ('CalciumImageSeries', 'RawCalciumImageSeries'):
+            if name in f['acquisition']:
+                comments = f['acquisition'][name].attrs['comments']
+        return (f['session_description'][()].decode(), volume['description'][()].decode(), order, channels,
+                comments)
+
+
+def _default_channels():
+    return {'mScarlet': (561.0, 'mScarlet channel, 561.0 nm excitation, 617.0/73.0 nm emission; '
+                                'emission filter Chroma ET 617.0/73.0'),
+            'GFP-GCaMP': (488.0, 'GFP-GCaMP channel, 488.0 nm excitation, 525.0/50.0 nm emission; '
+                                 'emission filter Chroma ET 525.0/50.0')}
+
+
+def test_without_stored_lasers_optics_unchanged_and_noted(tmp_path, full_export):
+    fname = full_export(_project(), tmp_path)
+    session, volume, order, channels, comments = _optics(fname)
+    assert order == DEFAULT_ORDER and channels == _default_channels()
+    assert volume == DEFAULT_VOLUME_DESCRIPTION
+    assert comments == "GFP-GCaMP channel is the GCaMP signal, mScarlet is the reference signal"
+    assert session.startswith('Add a description for the experiment/session')
+    assert 'Excitation lasers: not recorded' in session and '561 nm for mScarlet, 488 nm for GFP-GCaMP' in session
+
+
+def test_both_lasers_on_optics_unchanged_and_described(tmp_path, full_export):
+    fname = full_export(_project(entry=_entry(lbx6_on=True)), tmp_path)
+    session, volume, order, channels, comments = _optics(fname)
+    assert order == DEFAULT_ORDER and channels == _default_channels()
+    assert comments == "GFP-GCaMP channel is the GCaMP signal, mScarlet is the reference signal"
+    for text in (session, volume):
+        assert 'Excitation lasers on (Micro-Manager device states in the raw NDTiff metadata, at 3 volumes' in text
+        assert ': 488 and 561 nm.' in text
+        assert '488 nm (LBX laser source 5) 5.6, 561 nm (Obis laser source 3) 30' in text
+        assert 'Also on, with unknown wavelength: LBX laser source 6.' in text
+        assert 'was off' not in text and 'not recorded' not in text
+    assert volume.startswith(DEFAULT_VOLUME_DESCRIPTION)
+
+
+def test_561_only_green_channel_has_561_excitation(tmp_path, full_export):
+    fname = full_export(_project(entry=_entry(lbx5_on=False)), tmp_path)
+    session, volume, order, channels, comments = _optics(fname)
+    # The red channel is unchanged; the green channel was excited at 561 nm, not 488 nm
+    assert order == ['561.0-617.0-73.0m', '561.0-525.0-50.0m']
+    assert channels['mScarlet'] == _default_channels()['mScarlet']
+    excitation, description = channels['GFP-GCaMP']
+    assert excitation == 561.0
+    assert 'the 488 nm laser was off in this recording (excitation: 561 nm), so GFP-GCaMP was not excited' \
+        in description
+    assert '488.0 nm excitation' not in description
+    for text in (session, volume):
+        assert ': 561 nm.' in text and 'LBX laser source 5' not in text
+        assert 'The 488 nm laser was off, so GFP-GCaMP was not excited' in text
+    assert 'the excitation laser of GFP-GCaMP was off' in comments
+
+
+@pytest.mark.parametrize('single_channel', [False, True])
+def test_raw_only_export_uses_stored_lasers(tmp_path, monkeypatch, single_channel):
+    monkeypatch.setattr(nwb_export, 'check_all_needed_data_for_step', lambda *args, **kwargs: False)
+    project = _project(single_channel=single_channel, entry=_entry(lbx5_on=False))
+    _, fname = nwb_using_project_data(project, include_image_data=True, output_folder=str(tmp_path))
+    session, volume, order, channels, comments = _optics(fname)
+    assert order[-1] == '561.0-525.0-50.0m' and channels['GFP-GCaMP'][0] == 561.0
+    assert len(order) == (1 if single_channel else 2)
+    assert 'The 488 nm laser was off' in session and 'was off' in comments
+
+    loaded = _load(fname)
+    try:
+        assert loaded.is_single_channel == single_channel
+    finally:
+        _close(loaded)
+
+
+def test_unreadable_stored_lasers_export_as_not_recorded(tmp_path, full_export):
+    # e.g. a hand-edited entry
+    fname = full_export(_project(entry={'sources': 'not a mapping'}), tmp_path)
+    session, _, order, _, _ = _optics(fname)
+    assert order == DEFAULT_ORDER and 'Excitation lasers: not recorded' in session
+
+
+def test_excitation_optics_without_known_lasers():
+    # Only an unknown source is on: neither channel's laser, and the actual wavelength is unknown (NaN)
+    lasers = _lasers(dict(obis_on=False, lbx6_on=True))
+    channel_metadata, note, off = zimmer_excitation_optics(['red', 'green'], lasers)
+    assert off == ['red', 'green']
+    assert all(wave.startswith('nan-') for _, _, wave in channel_metadata)
+    assert 'none of the known lasers' in note and 'LBX laser source 6' in note
+    # Non-constant states are flagged
+    changing = _lasers(dict(lbx5_on=True), dict(lbx5_on=True, obis_power='20.0'))
+    channel_metadata, note, off = zimmer_excitation_optics(['red', 'green'], changing)
+    assert channel_metadata is None and off == []
+    assert 'changed during the recording' in note and '561 nm (Obis laser source 3) 27/20' in note
+    # The NaN wavelengths are written as such
+    nwbfile = NWBFile(session_description='t', identifier='t', session_start_time=datetime(2024, 1, 1, tzinfo=timezone.utc))
+    volume, _ = nwb_export.build_optical_channel_objects(
+        nwbfile.create_device(name='d'), [0.3, 0.3, 1.5], ['red', 'green'],
+        channel_metadata=zimmer_excitation_optics(['red', 'green'], lasers)[0])
+    assert all(np.isnan(c.excitation_lambda) for c in volume.optical_channel_plus)

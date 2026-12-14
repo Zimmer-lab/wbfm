@@ -231,6 +231,8 @@ def build_project_structure_from_config(config: dict, logger: logging.Logger = N
     # Rename, because the original name is just "config.yaml"
     new_fname = osp.join(beh_folder, 'raw_data_config.yaml')
     shutil.copy(raw_data_config_fname, new_fname)
+    # Which lasers were on is only in the raw NDTiff metadata, so keep a copy with the project
+    _store_excitation_lasers_at_creation(new_fname, red_fname, is_btf, logger)
 
     # If there is a neuropal dataset to add, do so
     if 'neuropal_path' in config:
@@ -240,6 +242,32 @@ def build_project_structure_from_config(config: dict, logger: logging.Logger = N
         add_neuropal_to_project(project_fname, neuropal_path, copy_data=copy_data)
 
     return project_fname
+
+
+def _store_excitation_lasers_at_creation(raw_data_config_fname, red_fname, is_btf, logger=None):
+    """
+    Add the excitation laser states of the raw NDTiff (see utils_laser_metadata) to the project's copy of the raw data
+    config. Bigtiff raw data has no laser metadata and is skipped; a failure to read or write is only a warning, so
+    that project creation does not depend on it. Returns the stored entry, or None.
+    """
+    if logger is None:
+        logger = logging.getLogger(__name__)
+    if is_btf:
+        logger.info("Raw data is bigtiff, which has no laser metadata; excitation lasers are not stored")
+        return None
+    from wbfm.utils.general.utils_laser_metadata import excitation_lasers, laser_states_to_config_entry, \
+        write_laser_states_to_raw_data_config
+    try:
+        lasers = excitation_lasers(red_fname)
+        entry = laser_states_to_config_entry(lasers, read_from=red_fname)
+        write_laser_states_to_raw_data_config(raw_data_config_fname, entry)
+    except Exception as e:
+        logger.warning(f"Could not store the excitation laser states of {red_fname} in {raw_data_config_fname} "
+                       f"(continuing without them): {type(e).__name__}: {e}")
+        return None
+    logger.info(f"Stored excitation lasers in the raw data config: {entry['lasers_on_nm']} nm on "
+                f"(constant: {entry['constant']}, unknown sources on: {entry['unknown_sources_on']})")
+    return entry
 
 
 def get_absolute_project_name(basename, project_config_updates):
