@@ -833,10 +833,14 @@ def zimmer_excitation_optics(video_keys: list, lasers: dict = None):
     (as from utils_laser_metadata.stored_excitation_lasers; None if they are not recorded).
 
     The optical channels keep the default Zimmer optics (laser_properties) when the laser of each channel's
-    fluorophore was on, or when the laser states are not recorded. A channel whose fluorophore's laser was off (e.g.
-    the green channel of a 561 nm only recording) gets the excitation that actually reached the sample: the one laser
-    that was on, or NaN if that is not a single known wavelength. Its description says that its fluorophore was not
-    excited.
+    fluorophore was on, or when the laser states are not recorded. A channel whose fluorophore's laser was reported
+    off (e.g. the green channel of a 561 nm only recording) gets the excitation that actually reached the sample: the
+    one known laser that was on, or NaN if that is not a single known wavelength (also if a source of unknown
+    wavelength was on). Its description says that its fluorophore was not excited. A laser whose source is not in the
+    metadata at all is not taken to be off: its channel keeps the default optics, and the note says its state is
+    unknown.
+
+    Wavelengths come from lasers['laser_sources'] (the mapping the summary was made with; default LASER_SOURCES).
 
     Returns
     -------
@@ -852,23 +856,32 @@ def zimmer_excitation_optics(video_keys: list, lasers: dict = None):
                 + ", ".join(defaults) + "), not the recorded laser states.")
         return None, note, []
 
+    from wbfm.utils.general.utils_laser_metadata import LASER_SOURCES, emitting
+    laser_sources = lasers.get('laser_sources') or LASER_SOURCES
     lasers_on = [float(w) for w in lasers['lasers_on']]
+    unknown_on = list(lasers.get('unknown_sources_on') or [])
     states = lasers.get('states')
+    if states is not None and len(states):
+        # Wavelengths whose source is in the metadata (on or off)
+        reported = {float(laser_sources[s]) for s in states.source.unique() if s in laser_sources}
+    else:
+        reported = set(lasers_on)
     n_volumes = states.time.nunique() if states is not None and 'time' in states else None
     sampled = f", at {n_volumes} volumes sampled over the recording" if n_volumes else ""
     on_str = _format_wavelengths(lasers_on) if lasers_on else "none of the known lasers"
     note = f"Excitation lasers on (Micro-Manager device states in the raw NDTiff metadata{sampled}): {on_str}."
     if states is not None and len(states):
-        from wbfm.utils.general.utils_laser_metadata import LASER_SOURCES, emitting
         on_sources = sorted(set(states.source[emitting(states)]))
-        known = [s for s in on_sources if s in LASER_SOURCES]
+        known = [s for s in on_sources if s in laser_sources]
         if known:
             note += " Laser power set points (laser controller units): " + ", ".join(
-                f"{LASER_SOURCES[s]} nm ({s}) {_format_set_points(states[states.source == s])}" for s in known) + "."
-    if lasers.get('unknown_sources_on'):
-        note += (" Also on, with unknown wavelength: " + ", ".join(lasers['unknown_sources_on']) + ".")
+                f"{laser_sources[s]:g} nm ({s}) {_format_set_points(states[states.source == s])}"
+                for s in known) + "."
+    if unknown_on:
+        note += (" Also on, with unknown wavelength: " + ", ".join(unknown_on) + ".")
     if not lasers.get('constant', True):
-        note += " The laser states changed during the recording."
+        note += (" The laser states were not the same in all sampled volumes (they changed, or a source was not "
+                 "reported in every volume).")
 
     channel_metadata, off_channels = [], []
     for key in video_keys:
@@ -876,9 +889,16 @@ def zimmer_excitation_optics(video_keys: list, lasers: dict = None):
         if excitation in lasers_on:
             channel_metadata.append(laser_properties(key)[-1])
             continue
+        if excitation not in reported:
+            # Not in the metadata: unknown, not off
+            channel_metadata.append(laser_properties(key)[-1])
+            note += (f" The state of the {excitation:g} nm laser is not in the metadata; the {fluorophore} channel "
+                     f"gives the standard {excitation:g} nm excitation.")
+            continue
         off_channels.append(key)
-        actual = lasers_on[0] if len(lasers_on) == 1 else np.nan
-        actual_str = f"{actual:g} nm" if len(lasers_on) == 1 else "unknown"
+        single = len(lasers_on) == 1 and not unknown_on
+        actual = lasers_on[0] if single else np.nan
+        actual_str = f"{actual:g} nm" if single else "unknown"
         description = (f"{fluorophore} emission channel, {emission}/{width} nm emission; the {excitation:g} nm laser "
                        f"was off in this recording (excitation: {actual_str}), so {fluorophore} was not excited; "
                        f"emission filter Chroma ET {emission}/{width}")

@@ -162,10 +162,64 @@ def test_excitation_optics_without_known_lasers():
     changing = _lasers(dict(lbx5_on=True), dict(lbx5_on=True, obis_power='20.0'))
     channel_metadata, note, off = zimmer_excitation_optics(['red', 'green'], changing)
     assert channel_metadata is None and off == []
-    assert 'changed during the recording' in note and '561 nm (Obis laser source 3) 27/20' in note
+    assert 'not the same in all sampled volumes' in note and '561 nm (Obis laser source 3) 27/20' in note
     # The NaN wavelengths are written as such
     nwbfile = NWBFile(session_description='t', identifier='t', session_start_time=datetime(2024, 1, 1, tzinfo=timezone.utc))
     volume, _ = nwb_export.build_optical_channel_objects(
         nwbfile.create_device(name='d'), [0.3, 0.3, 1.5], ['red', 'green'],
         channel_metadata=zimmer_excitation_optics(['red', 'green'], lasers)[0])
     assert all(np.isnan(c.excitation_lambda) for c in volume.optical_channel_plus)
+
+
+def _summary(user_data, laser_sources=None):
+    from wbfm.utils.general.utils_laser_metadata import laser_states_from_user_data, summarize_laser_states
+    states = laser_states_from_user_data(user_data)
+    lasers = summarize_laser_states(states, laser_sources)
+    lasers['states'] = states
+    return lasers
+
+
+def test_unreported_laser_is_not_taken_as_off(tmp_path, full_export):
+    from wbfm.tests.unit_tests.test_laser_metadata import _user_data
+    # Only the 561 nm source is in the metadata: the 488 nm state is unknown, not off
+    user_data = {k: v for k, v in _user_data().items() if not k.startswith('LBX laser source 5')}
+    channel_metadata, note, off = zimmer_excitation_optics(['red', 'green'], _summary(user_data))
+    assert channel_metadata is None and off == []
+    assert 'The state of the 488 nm laser is not in the metadata' in note and 'was off' not in note
+
+    # Same in a full export of a stored entry without the 488 nm source
+    entry = _entry(lbx5_on=False)
+    del entry['sources']['LBX laser source 5']
+    fname = full_export(_project(entry=entry), tmp_path)
+    session, _, order, channels, _ = _optics(fname)
+    assert order == DEFAULT_ORDER and channels == _default_channels()
+    assert 'The state of the 488 nm laser is not in the metadata' in session and 'was off' not in session
+
+
+def test_unknown_source_on_leaves_the_excitation_unknown(tmp_path, full_export):
+    # 561 nm on, 488 nm off, and a source of unknown wavelength on: the green channel's excitation is unknown
+    fname = full_export(_project(entry=_entry(lbx5_on=False, lbx6_on=True, lbx6_power=1.5)), tmp_path)
+    session, _, order, channels, _ = _optics(fname)
+    assert order[0] == '561.0-617.0-73.0m' and order[1] == 'nan-525.0-50.0m'
+    assert channels['mScarlet'][0] == 561.0 and np.isnan(channels['GFP-GCaMP'][0])
+    assert '(excitation: unknown)' in channels['GFP-GCaMP'][1]
+    assert 'Also on, with unknown wavelength: LBX laser source 6.' in session
+
+
+def test_wavelength_mapping_is_used_consistently():
+    from wbfm.tests.unit_tests.test_laser_metadata import _user_data
+    # A setup where slot 3 is the 488 nm laser and slot 5 the 561 nm one (only slot 3 on)
+    mapping = {'Obis laser source 3': 488, 'LBX laser source 5': 561}
+    channel_metadata, note, off = zimmer_excitation_optics(['red', 'green'], _summary(_user_data(), mapping))
+    assert ': 488 nm.' in note and '488 nm (Obis laser source 3) 27' in note and '561 nm (Obis' not in note
+    assert off == ['red'] and 'The 561 nm laser was off' in note
+    assert [wave for _, _, wave in channel_metadata] == ['488.0-617.0-73.0m', '488.0-525.0-50.0m']
+
+    # The mapping stored with a project's entry (wavelength_nm) is the one used in the export
+    entry = _entry(lbx5_on=False)
+    entry['sources']['Obis laser source 3']['wavelength_nm'] = 488
+    entry['sources']['LBX laser source 5']['wavelength_nm'] = 561
+    from wbfm.utils.nwb.utils_nwb_export import _stored_excitation_lasers_or_none
+    lasers = _stored_excitation_lasers_or_none(_project(entry=entry))
+    assert lasers['lasers_on'] == [488] and lasers['laser_sources']['Obis laser source 3'] == 488
+    assert '488 nm (Obis laser source 3) 30' in zimmer_excitation_optics(['red', 'green'], lasers)[1]

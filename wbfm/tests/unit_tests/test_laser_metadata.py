@@ -1,4 +1,6 @@
 import logging
+import os
+import stat
 from types import SimpleNamespace
 
 import numpy as np
@@ -7,7 +9,8 @@ import pytest
 from ruamel.yaml import YAML
 
 import wbfm.utils.general.utils_laser_metadata as laser_metadata
-from wbfm.utils.general.utils_laser_metadata import (RAW_DATA_CONFIG_KEY, laser_states_from_user_data,
+from wbfm.utils.general.utils_laser_metadata import (RAW_DATA_CONFIG_KEY, NoLaserMetadataError,
+                                                     laser_states_from_user_data,
                                                      summarize_laser_states, laser_states_to_config_entry,
                                                      laser_states_from_config_entry, stored_excitation_lasers,
                                                      write_laser_states_to_raw_data_config,
@@ -280,3 +283,122 @@ def test_creation_hook_skips_bigtiff_and_survives_errors(tmp_path, monkeypatch, 
         assert _store_excitation_lasers_at_creation(str(fname), '/raw/worm_Ch0', is_btf=False) is None
     assert 'Could not store the excitation laser states' in caplog.text
     assert fname.read_text() == RAW_CONFIG_TEXT
+
+
+# Review follow-ups
+
+
+def _states(rows):
+    return pd.DataFrame(rows, columns=['time', 'source', 'emission', 'power_set_point'])
+
+
+def test_source_missing_from_some_volumes_stays_aligned():
+    # LBX 5: OFF, not reported, ON
+    rows = [(t, 'Obis laser source 3', True, 5.0) for t in (0, 1, 2)]
+    rows += [(0, 'LBX laser source 5', False, 3.0), (2, 'LBX laser source 5', True, 3.0)]
+    states = _states(rows)
+    lasers = summarize_laser_states(states)
+    lasers['states'] = states
+    assert not lasers['constant']  # not observed in every volume
+    entry = laser_states_to_config_entry(lasers)
+    assert entry['sources']['LBX laser source 5']['emission'] == [False, None, True]
+    assert entry['sources']['LBX laser source 5']['power_set_point'] == [3.0, None, 3.0]
+    assert entry['sources']['Obis laser source 3'] == dict(wavelength_nm=561, emission=True, power_set_point=5.0)
+    # Read back without the unreported volume, and the same summary
+    _states_equal(laser_states_from_config_entry(entry), states)
+    back = summarize_laser_states(laser_states_from_config_entry(entry))
+    assert back['lasers_on'] == [488, 561] and not back['constant']
+
+
+def test_source_missing_with_same_values_is_not_made_constant():
+    # Same values where reported: still a list, so the missing volumes are not filled in
+    rows = [(t, 'Obis laser source 3', True, 5.0) for t in (0, 1, 2)] + [(0, 'LBX laser source 5', True, 3.0)]
+    states = _states(rows)
+    lasers = summarize_laser_states(states)
+    lasers['states'] = states
+    entry = laser_states_to_config_entry(lasers)
+    assert entry['sources']['LBX laser source 5']['emission'] == [True, None, None]
+    _states_equal(laser_states_from_config_entry(entry), states)
+
+
+def test_stored_list_of_wrong_length_is_an_error():
+    entry = dict(sampled_volumes=[0, 1, 2], sources={'Obis laser source 3': dict(emission=[True, False])})
+    with pytest.raises(ValueError, match='2 values for 3 sampled volumes'):
+        laser_states_from_config_entry(entry)
+
+
+def test_no_laser_states_in_metadata_is_not_stored(tmp_path, monkeypatch):
+    empty = _states([])
+    lasers = summarize_laser_states(empty)
+    lasers['states'] = empty
+    with pytest.raises(NoLaserMetadataError):
+        laser_states_to_config_entry(lasers)
+
+    # An existing entry is kept, also with overwrite
+    monkeypatch.setattr(laser_metadata, '_as_project_config', lambda cfg: cfg)
+    raw = tmp_path / 'worm_Ch0'
+    raw.mkdir()
+    cfg = _FakeProjectConfig(tmp_path, raw_ndtiff=str(raw))
+    write_laser_states_to_raw_data_config(cfg.local, laser_states_to_config_entry(_lasers(dict())))
+    before = cfg.local.read_text()
+    monkeypatch.setattr(laser_metadata, 'excitation_lasers', lambda *a, **k: lasers)
+    with pytest.raises(NoLaserMetadataError):
+        store_excitation_lasers_in_project(cfg, overwrite=True)
+    assert cfg.local.read_text() == before
+
+
+def test_missing_raw_data_config_falls_back_to_raw(tmp_path, fake_raw_reader):
+    # As ModularProjectConfig.get_raw_data_config without any config file: defaults, without a valid path
+    from wbfm.utils.projects.project_config_classes import SubfolderConfigFile
+    raw = tmp_path / 'worm_Ch0'
+    raw.mkdir()
+    cfg = _FakeProjectConfig(tmp_path, raw_ndtiff=str(raw), with_local_config=False)
+    cfg.get_raw_data_config = lambda: SubfolderConfigFile(_self_path=None, _config={'laser_561': 260},
+                                                          project_dir=str(tmp_path))
+    assert stored_excitation_lasers(cfg) is None
+    out = excitation_lasers_of_project(cfg)
+    assert out['stored'] is False and out['lasers_on'] == [561]
+
+
+def test_stored_wavelength_mapping_is_used(tmp_path):
+    cfg = _FakeProjectConfig(tmp_path)
+    states = laser_states_from_user_data(_user_data(lbx5_on=True))
+    lasers = summarize_laser_states(states, {'Obis laser source 3': 560, 'LBX laser source 5': 490})
+    lasers['states'] = states
+    entry = laser_states_to_config_entry(lasers)
+    assert entry['sources']['Obis laser source 3']['wavelength_nm'] == 560
+    write_laser_states_to_raw_data_config(cfg.local, entry)
+    out = stored_excitation_lasers(cfg)
+    assert out['lasers_on'] == [490, 560]
+    assert out['laser_sources'] == {'Obis laser source 3': 560, 'LBX laser source 5': 490}
+
+
+def test_write_keeps_file_permissions(tmp_path):
+    fname = tmp_path / 'raw_data_config.yaml'
+    fname.write_text(RAW_CONFIG_TEXT)
+    os.chmod(fname, 0o600)
+    write_laser_states_to_raw_data_config(fname, laser_states_to_config_entry(_lasers(dict())))
+    assert stat.S_IMODE(os.stat(fname).st_mode) == 0o600
+    os.chmod(fname, 0o640)  # Replacing an existing entry (round-trip edit)
+    write_laser_states_to_raw_data_config(fname, laser_states_to_config_entry(_lasers(dict(lbx5_on=True))))
+    assert stat.S_IMODE(os.stat(fname).st_mode) == 0o640
+
+
+def test_backfill_script_goes_on_after_a_failed_project(tmp_path, monkeypatch):
+    import wbfm.scripts.hardcoded_protocols.fix_old_projects.store_laser_states_from_raw_folder as script
+    for name in ('a_unreadable', 'b_good', 'c_no_metadata'):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / 'project_config.yaml').write_text('project_dir: x\n')
+
+    def fake_store(project_fname, overwrite=False, dry_run=False):
+        name = os.path.basename(os.path.dirname(project_fname))
+        if name == 'a_unreadable':
+            raise Exception('Cannot find NDTiff index')  # what the ndtiff reader raises
+        if name == 'c_no_metadata':
+            raise NoLaserMetadataError('no laser device states')
+        return laser_states_to_config_entry(_lasers(dict()))
+    monkeypatch.setattr(script, 'store_excitation_lasers_in_project', fake_store)
+    results = script.store_all(str(tmp_path), dry_run=True)
+    assert results['a_unreadable'].startswith('FAILED') and 'Cannot find NDTiff index' in results['a_unreadable']
+    assert results['b_good'].startswith('would store (lasers on: [561] nm')
+    assert results['c_no_metadata'].startswith('skipped, nothing stored')

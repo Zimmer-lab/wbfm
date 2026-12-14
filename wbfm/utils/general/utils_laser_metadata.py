@@ -25,6 +25,7 @@ import contextlib
 import io
 import logging
 import math
+import shutil
 from pathlib import Path
 from typing import Dict, Iterable, Optional, Union
 
@@ -35,6 +36,10 @@ LASER_SOURCES = {'Obis laser source 3': 561, 'LBX laser source 5': 488}
 # Key in the project's behavior/raw_data_config.yaml. The experimenter's own laser_561 / laser_488 entries (power at
 # the sample in uW) are a different quantity and are never changed
 RAW_DATA_CONFIG_KEY = 'excitation_lasers_metadata'
+
+
+class NoLaserMetadataError(ValueError):
+    """The raw metadata has no laser device states at all (not the same as all lasers off)"""
 
 
 def laser_states_from_user_data(user_data: dict) -> pd.DataFrame:
@@ -70,17 +75,19 @@ def summarize_laser_states(states: pd.DataFrame, laser_sources: Dict[str, int] =
     """
     From laser_states_from_user_data rows (with a 'time' column when several volumes were sampled): the wavelengths
     whose source is on (see emitting: ON at a set point of 0 is off) in any sampled volume, sources that are on but
-    not in laser_sources, and whether the states (emission and power) are the same in all sampled volumes.
+    not in laser_sources, and whether the states (emission and power) are the same in all sampled volumes (not the
+    case if a source is missing from some of them). 'laser_sources' is the wavelength mapping that was used.
     """
-    laser_sources = LASER_SOURCES if laser_sources is None else laser_sources
+    laser_sources = dict(LASER_SOURCES if laser_sources is None else laser_sources)
     on = states[emitting(states)]
     lasers_on = sorted({laser_sources[s] for s in on.source if s in laser_sources})
     unknown = sorted({s for s in on.source if s not in laser_sources})
     constant = True
     if 'time' in states and states.time.nunique() > 1:
         per_source = states.groupby('source')[['emission', 'power_set_point']].nunique(dropna=False)
-        constant = bool((per_source <= 1).all().all())
-    return dict(lasers_on=lasers_on, unknown_sources_on=unknown, constant=constant)
+        observed_everywhere = bool((states.groupby('source').time.nunique() == states.time.nunique()).all())
+        constant = bool((per_source <= 1).all().all()) and observed_everywhere
+    return dict(lasers_on=lasers_on, unknown_sources_on=unknown, constant=constant, laser_sources=laser_sources)
 
 
 def read_laser_states(ndtiff_folder: Union[str, Path], times: Optional[Iterable[int]] = None,
@@ -139,12 +146,19 @@ def laser_states_to_config_entry(lasers: dict, laser_sources: Dict[str, int] = N
           Obis laser source 3: {wavelength_nm: 561, emission: true, power_set_point: 30.0}
         read_from: /path/to/raw/worm_Ch0
     emission and power_set_point are single values if they are the same in all sampled volumes, otherwise lists (one
-    value per sampled volume). power_set_point is in the laser controller's units (null if not saved);
-    wavelength_nm is null for sources not in laser_sources. emission is the raw device state; a source with emission
-    true at power_set_point 0 is kept here but counts as off (see emitting).
+    value per sampled volume; null where the source is missing from that volume's metadata). power_set_point is in
+    the laser controller's units (null if not saved). wavelength_nm is the mapping used (null for sources not in it);
+    reading the entry back uses it. emission is the raw device state; a source with emission true at
+    power_set_point 0 is kept here but counts as off (see emitting).
+
+    Raises NoLaserMetadataError if the metadata has no laser device states at all, which is not the same as all
+    lasers off, so that nothing is stored.
     """
+    laser_sources = lasers.get('laser_sources') if laser_sources is None else laser_sources
     laser_sources = LASER_SOURCES if laser_sources is None else laser_sources
     states = lasers['states']
+    if states is None or len(states) == 0:
+        raise NoLaserMetadataError("The raw metadata has no laser device states ('<source>-Emission' properties)")
     if 'time' not in states:
         states = states.assign(time=0)
     times = sorted(int(t) for t in states.time.unique())
@@ -154,11 +168,13 @@ def laser_states_to_config_entry(lasers: dict, laser_sources: Dict[str, int] = N
         return values[0] if len(set(values)) <= 1 else values
 
     sources = {}
-    for source, df in states.sort_values('time').groupby('source', sort=True):
+    for source, df in states.groupby('source', sort=True):
+        by_time = {int(t): row for t, row in zip(df.time, df.itertuples())}
+        # One value per sampled volume, None where the source was not reported
         sources[str(source)] = dict(
             wavelength_nm=laser_sources.get(source),
-            emission=plain([bool(v) for v in df.emission]),
-            power_set_point=plain([float(v) for v in df.power_set_point]),
+            emission=plain([bool(by_time[t].emission) if t in by_time else None for t in times]),
+            power_set_point=plain([float(by_time[t].power_set_point) if t in by_time else None for t in times]),
         )
     entry = dict(lasers_on_nm=[int(w) for w in lasers['lasers_on']],
                  unknown_sources_on=[str(u) for u in lasers['unknown_sources_on']],
@@ -171,33 +187,58 @@ def laser_states_to_config_entry(lasers: dict, laser_sources: Dict[str, int] = N
 
 
 def laser_states_from_config_entry(entry: dict) -> pd.DataFrame:
-    """The 'states' table (as from read_laser_states) of an entry written by laser_states_to_config_entry."""
+    """
+    The 'states' table (as from read_laser_states) of an entry written by laser_states_to_config_entry. Volumes where
+    a source was not reported have no row for it. Raises ValueError if a list does not have one value per sampled
+    volume.
+    """
     times = list(entry.get('sampled_volumes') or [0])
     rows = []
-    for i, t in enumerate(times):
-        for source, d in (entry.get('sources') or {}).items():
-            def at(v):
-                return v[i] if isinstance(v, (list, tuple)) else v
-            power = at(d.get('power_set_point'))
-            rows.append(dict(time=int(t), source=str(source), emission=bool(at(d.get('emission'))),
+    for source, d in (entry.get('sources') or {}).items():
+        values = {}
+        for key in ('emission', 'power_set_point'):
+            v = d.get(key)
+            if isinstance(v, (list, tuple)):
+                if len(v) != len(times):
+                    raise ValueError(f"Stored laser states of {source}: {key} has {len(v)} values for "
+                                     f"{len(times)} sampled volumes")
+                values[key] = list(v)
+            else:
+                values[key] = [v] * len(times)
+        for t, emission, power in zip(times, values['emission'], values['power_set_point']):
+            if emission is None:
+                continue  # Not reported in this volume
+            rows.append(dict(time=int(t), source=str(source), emission=bool(emission),
                              power_set_point=np.nan if power is None else float(power)))
     return pd.DataFrame(rows, columns=['time', 'source', 'emission', 'power_set_point'])
+
+
+def laser_sources_of_config_entry(entry: dict) -> Dict[str, int]:
+    """The wavelength mapping stored with an entry (wavelength_nm of each source); sources without one are unmapped"""
+    return {str(s): int(d['wavelength_nm']) for s, d in (entry.get('sources') or {}).items()
+            if isinstance(d, dict) and d.get('wavelength_nm') is not None}
 
 
 def stored_excitation_lasers(project_config, laser_sources: Dict[str, int] = None) -> Optional[dict]:
     """
     excitation_lasers as stored in the project's raw data config (see laser_states_to_config_entry), or None if they
-    are not stored. The wavelengths are recomputed from the stored states with laser_sources. The result also has
-    'stored': True and 'read_from' (the raw folder the states were read from).
+    are not stored (or there is no raw data config). The wavelengths are recomputed from the stored states with
+    laser_sources, by default the mapping stored with them (wavelength_nm). The result also has 'stored': True and
+    'read_from' (the raw folder the states were read from).
     """
+    from wbfm.utils.external.custom_errors import IncompleteConfigFileError
     try:
         raw_cfg = project_config.get_raw_data_config()
-    except FileNotFoundError:
+        config = getattr(raw_cfg, 'config', None) or {}
+    except (FileNotFoundError, IncompleteConfigFileError):
+        # No local or raw-folder config file: the project config falls back to defaults without a file
         return None
-    entry = (getattr(raw_cfg, 'config', None) or {}).get(RAW_DATA_CONFIG_KEY)
+    entry = config.get(RAW_DATA_CONFIG_KEY)
     if not isinstance(entry, dict) or not entry.get('sources'):
         return None
     states = laser_states_from_config_entry(entry)
+    if laser_sources is None:
+        laser_sources = laser_sources_of_config_entry(entry)
     out = summarize_laser_states(states, laser_sources)
     out['states'] = states
     out['stored'] = True
@@ -290,8 +331,10 @@ def write_laser_states_to_raw_data_config(raw_data_config_fname: Union[str, Path
     if new_text is None:
         cfg[RAW_DATA_CONFIG_KEY] = block
         new_text = dump(cfg)
+    # Atomic replace, keeping the permissions of the original file (a new file would get the umask's)
     tmp = fname.with_name(fname.name + '.tmp')
     tmp.write_text(new_text)
+    shutil.copymode(fname, tmp)
     tmp.replace(fname)
 
 
@@ -304,7 +347,8 @@ def store_excitation_lasers_in_project(project_config, ndtiff_folder: Union[str,
 
     Returns the entry (also with dry_run, which writes nothing), or None if one is already stored and overwrite is
     False. Raises FileNotFoundError if the project has no local raw data config, or no raw NDTiff (e.g. deleted, or
-    bigtiff).
+    bigtiff), and NoLaserMetadataError if the NDTiff metadata has no laser states; nothing is written then (an
+    existing entry is kept, also with overwrite).
     """
     cfg = _as_project_config(project_config)
     raw_data_config_fname = cfg.get_local_raw_data_config_filename()
