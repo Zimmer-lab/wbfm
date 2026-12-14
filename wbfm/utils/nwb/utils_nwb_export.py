@@ -857,7 +857,9 @@ def zimmer_excitation_optics(video_keys: list, lasers: dict = None):
         return None, note, []
 
     from wbfm.utils.general.utils_laser_metadata import LASER_SOURCES, emitting
-    laser_sources = lasers.get('laser_sources') or LASER_SOURCES
+    # An empty mapping is valid (no source has a known wavelength); the default is only for a missing one
+    laser_sources = lasers.get('laser_sources')
+    laser_sources = LASER_SOURCES if laser_sources is None else laser_sources
     lasers_on = [float(w) for w in lasers['lasers_on']]
     unknown_on = list(lasers.get('unknown_sources_on') or [])
     states = lasers.get('states')
@@ -866,7 +868,10 @@ def zimmer_excitation_optics(video_keys: list, lasers: dict = None):
         reported = {float(laser_sources[s]) for s in states.source.unique() if s in laser_sources}
     else:
         reported = set(lasers_on)
-    n_volumes = states.time.nunique() if states is not None and 'time' in states else None
+    if lasers.get('sampled_volumes'):
+        n_volumes = len(lasers['sampled_volumes'])  # Also volumes without laser states in their metadata
+    else:
+        n_volumes = states.time.nunique() if states is not None and 'time' in states else None
     sampled = f", at {n_volumes} volumes sampled over the recording" if n_volumes else ""
     on_str = _format_wavelengths(lasers_on) if lasers_on else "none of the known lasers"
     note = f"Excitation lasers on (Micro-Manager device states in the raw NDTiff metadata{sampled}): {on_str}."

@@ -152,7 +152,7 @@ def test_write_appends_and_keeps_experimenter_text(tmp_path):
     assert cfg['laser_561'] == 260 and cfg['laser_488'] == 985 and cfg['flyback_saved'] is False
     assert cfg[RAW_DATA_CONFIG_KEY]['lasers_on_nm'] == [561]
     _states_equal(laser_states_from_config_entry(cfg[RAW_DATA_CONFIG_KEY]), _lasers(dict())['states'])
-    assert not (tmp_path / 'raw_data_config.yaml.tmp').exists()
+    assert sorted(os.listdir(tmp_path)) == ['raw_data_config.yaml']  # No temporary file left
 
 
 def test_write_replaces_existing_entry(tmp_path):
@@ -402,3 +402,119 @@ def test_backfill_script_goes_on_after_a_failed_project(tmp_path, monkeypatch):
     assert results['a_unreadable'].startswith('FAILED') and 'Cannot find NDTiff index' in results['a_unreadable']
     assert results['b_good'].startswith('would store (lasers on: [561] nm')
     assert results['c_no_metadata'].startswith('skipped, nothing stored')
+
+
+# Second review
+
+
+ENTRY_561 = {'sampled_volumes': [0], 'sources': {
+    'Obis laser source 3': {'wavelength_nm': 561, 'emission': True, 'power_set_point': 5.0}}}
+
+
+def _template_project(tmp_path):
+    """A real (empty) project folder, copied from the new-project template"""
+    import shutil
+    import wbfm
+    project = tmp_path / 'proj'
+    shutil.copytree(os.path.join(os.path.dirname(wbfm.__file__), 'new_project_defaults'), project)
+    return project
+
+
+def test_relative_project_path_finds_stored_entry(tmp_path, monkeypatch):
+    project = _template_project(tmp_path)
+    raw_config = project / 'behavior' / 'raw_data_config.yaml'
+    raw_config.write_text(RAW_CONFIG_TEXT)
+    write_laser_states_to_raw_data_config(raw_config, ENTRY_561)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(laser_metadata, 'excitation_lasers', lambda *a, **k: pytest.fail('raw data read'))
+    out = excitation_lasers_of_project('proj/project_config.yaml')
+    assert out['stored'] is True and out['lasers_on'] == [561]
+
+
+def test_missing_behavior_and_raw_config_falls_back_to_raw(tmp_path, monkeypatch):
+    from wbfm.utils.projects.project_config_classes import ModularProjectConfig
+    project = _template_project(tmp_path)
+    os.remove(project / 'behavior' / 'behavior_config.yaml')
+    cfg = ModularProjectConfig(str(project / 'project_config.yaml'), log_to_file=False)
+    assert stored_excitation_lasers(cfg) is None  # Not an error
+    monkeypatch.setattr(laser_metadata, 'raw_ndtiff_folder_of_project', lambda cfg: '/raw/worm_Ch0')
+    monkeypatch.setattr(laser_metadata, 'excitation_lasers', lambda *a, **k: _lasers(dict()))
+    out = excitation_lasers_of_project(str(project / 'project_config.yaml'))
+    assert out['stored'] is False and out['lasers_on'] == [561]
+
+
+def test_volume_without_laser_states_is_kept(tmp_path, monkeypatch):
+    # Volume 1 has no laser states in its metadata at all; 0 and 2 agree
+    rows = [(t, s, e, p) for t in (0, 2) for s, e, p in [('Obis laser source 3', True, 5.0),
+                                                          ('LBX laser source 5', True, 3.0)]]
+    states = _states(rows)
+    monkeypatch.setattr(laser_metadata, 'read_laser_states',
+                        lambda *a, return_times=False, **k: (states, [0, 1, 2]) if return_times else states)
+    lasers = laser_metadata.excitation_lasers('/raw/worm_Ch0')
+    assert lasers['sampled_volumes'] == [0, 1, 2] and not lasers['constant']
+    entry = laser_states_to_config_entry(lasers)
+    assert entry['sampled_volumes'] == [0, 1, 2] and entry['constant'] is False
+    assert entry['sources']['Obis laser source 3']['emission'] == [True, None, True]
+
+    cfg = _FakeProjectConfig(tmp_path)
+    write_laser_states_to_raw_data_config(cfg.local, entry)
+    out = stored_excitation_lasers(cfg)
+    assert out['sampled_volumes'] == [0, 1, 2] and not out['constant'] and out['lasers_on'] == [488, 561]
+
+
+@pytest.mark.parametrize('emission', ['false', 'OFF', 'on', 1])
+def test_non_boolean_stored_emission_is_malformed(tmp_path, monkeypatch, caplog, emission):
+    entry = {'sampled_volumes': [0], 'sources': {
+        'LBX laser source 5': {'wavelength_nm': 488, 'emission': emission, 'power_set_point': 3.0},
+        'Obis laser source 3': {'wavelength_nm': 561, 'emission': True, 'power_set_point': 5.0}}}
+    with pytest.raises(ValueError, match='emission must be true or false'):
+        laser_states_from_config_entry(entry)
+    # Hand-edited into a project: a warning, and the raw data is read instead
+    cfg = _FakeProjectConfig(tmp_path, raw_ndtiff=str(tmp_path))
+    write_laser_states_to_raw_data_config(cfg.local, entry)
+    with pytest.raises(ValueError):
+        stored_excitation_lasers(cfg)
+    monkeypatch.setattr(laser_metadata, '_as_project_config', lambda c: c)
+    monkeypatch.setattr(laser_metadata, 'excitation_lasers', lambda *a, **k: _lasers(dict()))
+    with caplog.at_level(logging.WARNING):
+        out = excitation_lasers_of_project(cfg)
+    assert out['stored'] is False and 'malformed' in caplog.text
+
+
+def test_non_numeric_stored_power_is_malformed():
+    entry = {'sampled_volumes': [0], 'sources': {
+        'Obis laser source 3': {'wavelength_nm': 561, 'emission': True, 'power_set_point': 'high'}}}
+    with pytest.raises(ValueError, match='power_set_point must be a number'):
+        laser_states_from_config_entry(entry)
+
+
+def test_entry_summary_uses_the_mapping_it_stores():
+    # Summary made with the default mapping, entry written with a swapped one: the summary fields follow the entry
+    lasers = _lasers(dict())  # Only the Obis source (slot 3) on
+    swapped = {'Obis laser source 3': 488, 'LBX laser source 5': 561}
+    entry = laser_states_to_config_entry(lasers, laser_sources=swapped)
+    assert entry['lasers_on_nm'] == [488] and entry['sources']['Obis laser source 3']['wavelength_nm'] == 488
+    back = summarize_laser_states(laser_states_from_config_entry(entry),
+                                  laser_metadata.laser_sources_of_config_entry(entry))
+    assert back['lasers_on'] == entry['lasers_on_nm']
+
+
+def test_atomic_write_uses_a_unique_temp_file_and_cleans_up(tmp_path, monkeypatch):
+    fname = tmp_path / 'raw_data_config.yaml'
+    fname.write_text(RAW_CONFIG_TEXT)
+    other = tmp_path / 'raw_data_config.yaml.tmp'  # e.g. another writer's file: not touched
+    other.write_text('not mine')
+    write_laser_states_to_raw_data_config(fname, ENTRY_561)
+    assert other.read_text() == 'not mine'
+    assert sorted(os.listdir(tmp_path)) == ['raw_data_config.yaml', 'raw_data_config.yaml.tmp']
+
+    # A failure before the replace: the original is unchanged and the temporary file removed
+    before = fname.read_text()
+
+    def broken(*args, **kwargs):
+        raise OSError('disk full')
+    monkeypatch.setattr(laser_metadata.shutil, 'copymode', broken)
+    with pytest.raises(OSError, match='disk full'):
+        write_laser_states_to_raw_data_config(fname, laser_states_to_config_entry(_lasers(dict(lbx5_on=True))))
+    assert fname.read_text() == before
+    assert sorted(os.listdir(tmp_path)) == ['raw_data_config.yaml', 'raw_data_config.yaml.tmp']

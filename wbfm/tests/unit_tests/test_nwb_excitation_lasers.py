@@ -223,3 +223,40 @@ def test_wavelength_mapping_is_used_consistently():
     lasers = _stored_excitation_lasers_or_none(_project(entry=entry))
     assert lasers['lasers_on'] == [488] and lasers['laser_sources']['Obis laser source 3'] == 488
     assert '488 nm (Obis laser source 3) 30' in zimmer_excitation_optics(['red', 'green'], lasers)[1]
+
+
+def test_empty_wavelength_mapping_is_not_replaced_by_the_default():
+    from wbfm.tests.unit_tests.test_laser_metadata import _user_data
+    # No source has a known wavelength: the Obis source is an unknown source, and no laser is called off
+    lasers = _summary(_user_data(), laser_sources={})
+    assert lasers['laser_sources'] == {} and lasers['unknown_sources_on'] == ['Obis laser source 3']
+    channel_metadata, note, off = zimmer_excitation_optics(['red', 'green'], lasers)
+    assert channel_metadata is None and off == []
+    assert 'Also on, with unknown wavelength: Obis laser source 3.' in note
+    assert '561 nm (Obis' not in note and 'was off' not in note
+    assert 'The state of the 561 nm laser is not in the metadata' in note
+
+    # The same from a stored entry whose wavelengths are all null
+    entry = _entry()
+    for source in entry['sources'].values():
+        source['wavelength_nm'] = None
+    from wbfm.utils.nwb.utils_nwb_export import _stored_excitation_lasers_or_none
+    stored = _stored_excitation_lasers_or_none(_project(entry=entry))
+    assert stored['laser_sources'] == {} and stored['lasers_on'] == []
+    assert 'was off' not in zimmer_excitation_optics(['red', 'green'], stored)[1]
+
+
+def test_hand_edited_string_emission_exports_as_not_recorded(tmp_path, full_export):
+    entry = _entry(lbx5_on=False)
+    entry['sources']['LBX laser source 5']['emission'] = 'false'  # e.g. typed by hand; would read as on
+    fname = full_export(_project(entry=entry), tmp_path)
+    session, _, order, channels, _ = _optics(fname)
+    assert order == DEFAULT_ORDER and channels == _default_channels()
+    assert 'Excitation lasers: not recorded' in session
+
+
+def test_note_counts_volumes_without_laser_states():
+    lasers = _lasers(dict(lbx5_on=True))
+    lasers['sampled_volumes'] = [0, 100, 200]  # Only volume 0 had laser states
+    note = zimmer_excitation_optics(['red', 'green'], lasers)[1]
+    assert 'at 3 volumes sampled' in note
