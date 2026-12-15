@@ -20,9 +20,8 @@ Usage: `0a-create_new_project.py` detects a raw folder with a single `*_Ch0` or 
 channel of a two-channel folder (e.g. Ch1 a copy of Ch0) pass `dataset_params.single_channel_folder=Ch1` (see
 "Choosing the channel" below; the old bool `dataset_params.single_channel` is only read in existing projects).
 
-Known pre-existing issues found on the way (not fixed, they would change two-channel outputs): background
-subtraction is switched off after the first volume (`perform_preprocessing`'s `finally:`). Interpolated paper
-traces require a fixed `np.random` seed for reproducibility (PPCA).
+Since 2026-12, step 0b validates the background before writing and applies subtraction to every volume when enabled.
+Interpolated paper traces still require a fixed `np.random` seed for reproducibility (PPCA).
 
 ## Why
 
@@ -84,11 +83,12 @@ on the command line:
 - **Recorded**: the string stays in `project_config.yaml`; `red_fname` and `green_fname` both point to the chosen
   folder. Everything downstream reads the chosen channel through `red_fname`: preprocessing, the raw data config and
   laser metadata.
-- **Background**: the single-channel background lookup (`PreprocessingSettings._single_channel_raw_index`) takes the
-  channel index from the `_Ch<i>` at the end of the chosen folder (or bigtiff) name. If there is none, background
-  subtraction raises a `ValueError` saying how to fix it (set `background_fname_red` / `background_fname_green` in
-  `dat/preprocessing_config.yaml`, or `do_background_subtraction: false`) instead of using another channel's
-  background; creation already logs a warning.
+- **Background subtraction** is on by default. Automatic discovery uses the complete `_Ch<i>` suffix of the chosen
+  folder or BigTIFF name. For example, `_Ch2` never matches `_Ch20`. Step 0b requires one matching folder with one
+  BigTIFF or NDTiff recording, which it loads once for both channel names. If the suffix is missing, creation logs a
+  warning. Missing, ambiguous or invalid backgrounds raise `BackgroundSubtractionError` before step 0b writes output.
+  To specify the recording explicitly, set `background_fname_red` and `background_fname_green` to the same path in
+  `dat/preprocessing_config.yaml`. To skip subtraction, set `do_background_subtraction: false` there.
 
 ## Where two channels are assumed (survey, 2026-11-30; file:line at that time)
 

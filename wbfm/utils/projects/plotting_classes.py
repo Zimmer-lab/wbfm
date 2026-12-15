@@ -54,7 +54,7 @@ class TracePlotter:
     high_pass_sigma_seconds: float = None
     volumes_per_second: float = None
     min_confidence: float = None
-    background_per_pixel: float = None
+    background_per_pixel: Union[float, Dict[str, float]] = None
     preprocess_volume_correction: bool = False  # Alternate way to subtract background
 
     tspan: list = None
@@ -139,14 +139,16 @@ class TracePlotter:
             column_name = 'intensity_image'
         else:
             column_name = self.alternate_column_name
-        single_trace_preprocessed = trace_from_dataframe_factory(self.calculation_mode,
-                                                                 self.background_per_pixel,
-                                                                 self.bleach_correct,
-                                                                 self.preprocess_volume_correction,
-                                                                 column_name=column_name)
+
+        def trace_for(channel):
+            offset = self.background_per_pixel
+            if isinstance(offset, dict):
+                offset = offset[channel]
+            return trace_from_dataframe_factory(self.calculation_mode, offset, self.bleach_correct,
+                                                self.preprocess_volume_correction, column_name=column_name)
+
         # Experimental: df over f as individual unit, not trace alone
-        def calc_single_df_over_f(i, _df, quantile=0.2) -> pd.Series:
-            _y = single_trace_preprocessed(i, _df)
+        def calc_single_df_over_f(_y, quantile=0.2) -> pd.Series:
             if quantile == 0.5:
                 y0 = np.nanmedian(_y)  # Same as dr_over_r_50
             else:
@@ -160,6 +162,7 @@ class TracePlotter:
         if self.calculation_mode == 'likelihood':
             # First: use the tracks dataframe, not the traces ones
             df = self.final_tracks
+            single_trace_preprocessed = trace_for('green')  # likelihood ignores the offset
 
             def calc_y(i) -> pd.Series:
                 return single_trace_preprocessed(i, df)
@@ -167,16 +170,17 @@ class TracePlotter:
         elif self.channel_mode in ['red', 'green', 'df_over_f_20', 'df_over_f_50']:
             # Second: use a single traces dataframe (red OR green)
             df = self.get_single_dataframe_for_traces()
+            single_trace_preprocessed = trace_for('red' if self.channel_mode == 'red' else 'green')
 
             if self.channel_mode in ['red', 'green']:
                 def calc_y(i) -> pd.Series:
                     return single_trace_preprocessed(i, df)
             elif self.channel_mode == 'df_over_f_20':
                 def calc_y(i) -> pd.Series:
-                    return calc_single_df_over_f(i, df)
+                    return calc_single_df_over_f(single_trace_preprocessed(i, df))
             elif self.channel_mode == 'df_over_f_50':
                 def calc_y(i) -> pd.Series:
-                    return calc_single_df_over_f(i, df, quantile=0.5)
+                    return calc_single_df_over_f(single_trace_preprocessed(i, df), quantile=0.5)
             else:
                 raise NotImplementedError
 
@@ -186,14 +190,15 @@ class TracePlotter:
             if not trace_tables_share_neuron_ids(self.red_traces, self.green_traces):
                 raise ValueError(f"{self.channel_mode} requires corresponding red and green ROIs")
             df_red, df_green = self.get_two_dataframes_for_traces()
+            red_trace, green_trace = trace_for('red'), trace_for('green')
 
             if self.channel_mode == 'ratio':
                 def calc_y(i) -> pd.Series:
-                    return single_trace_preprocessed(i, df_green) / single_trace_preprocessed(i, df_red)
+                    return green_trace(i, df_green) / red_trace(i, df_red)
 
             elif self.channel_mode == 'ratio_df_over_f_20':
                 def calc_y(i) -> pd.Series:
-                    return calc_single_df_over_f(i, df_green) / calc_single_df_over_f(i, df_red)
+                    return calc_single_df_over_f(green_trace(i, df_green)) / calc_single_df_over_f(red_trace(i, df_red))
 
             elif self.channel_mode == 'linear_model':
                 assert self.alternate_dataframe_mode is None, "Not yet implemented"
@@ -216,8 +221,7 @@ class TracePlotter:
 
             elif self.channel_mode == 'ratio_then_linear_model':
                 def calc_y(_neuron_name) -> pd.Series:
-                    y_ratio = single_trace_preprocessed(_neuron_name, df_green) / \
-                              single_trace_preprocessed(_neuron_name, df_red)
+                    y_ratio = green_trace(_neuron_name, df_green) / red_trace(_neuron_name, df_red)
                     predictor_names = ['x', 'y', 'z', 't', 't_squared', 'area', 'area_squared']
                     opt = dict(predictor_names=predictor_names, neuron_name=_neuron_name, remove_intercept=False)
                     y_result_including_na = correct_trace_using_linear_model(df_red, y_ratio, **opt)
@@ -248,8 +252,8 @@ class TracePlotter:
             elif self.channel_mode == 'linear_model_only_fast':
                 def calc_y(_neuron_name) -> pd.Series:
                     # First get cleaned red and green traces
-                    r = single_trace_preprocessed(_neuron_name, df_red)
-                    g = single_trace_preprocessed(_neuron_name, df_green)
+                    r = red_trace(_neuron_name, df_red)
+                    g = green_trace(_neuron_name, df_green)
                     # Then decompose them into fast and slow components
                     r_fast, r_slow = fast_slow_decomposition(r)
                     g_fast, g_slow = fast_slow_decomposition(g)
@@ -264,8 +268,8 @@ class TracePlotter:
             elif self.channel_mode == 'linear_model_fast_and_slow':
                 def calc_y(_neuron_name) -> pd.Series:
                     # First get cleaned red and green traces
-                    r = single_trace_preprocessed(_neuron_name, df_red)
-                    g = single_trace_preprocessed(_neuron_name, df_green)
+                    r = red_trace(_neuron_name, df_red)
+                    g = green_trace(_neuron_name, df_green)
                     # Then decompose them into fast and slow components
                     r_fast, r_slow = fast_slow_decomposition(r)
                     g_fast, g_slow = fast_slow_decomposition(g)
@@ -283,21 +287,21 @@ class TracePlotter:
 
             elif self.channel_mode == 'dr_over_r_20':
                 def calc_y(i) -> pd.Series:
-                    ratio = single_trace_preprocessed(i, df_green) / single_trace_preprocessed(i, df_red)
+                    ratio = green_trace(i, df_green) / red_trace(i, df_red)
                     r0 = np.nanquantile(ratio, 0.2)
                     dr_over_r = (ratio - r0) / r0
                     return pd.Series(dr_over_r)
             elif self.channel_mode == 'dr_over_r_50':
                 def calc_y(i) -> pd.Series:
-                    ratio = single_trace_preprocessed(i, df_green) / single_trace_preprocessed(i, df_red)
+                    ratio = green_trace(i, df_green) / red_trace(i, df_red)
                     r0 = np.nanmedian(ratio)
                     dr_over_r = (ratio - r0) / r0
                     return pd.Series(dr_over_r)
 
             elif self.channel_mode == 'ratio_rolling_ransac':
                 def calc_y(i) -> pd.Series:
-                    _green = single_trace_preprocessed(i, df_green)
-                    _red = single_trace_preprocessed(i, df_red)
+                    _green = green_trace(i, df_green)
+                    _red = red_trace(i, df_red)
                     # Remove nan
                     valid_ind = _red.dropna().index.intersection(_green.dropna().index)
                     green_predicted = predict_using_rolling_ransac_filter_single_trace(_red[valid_ind],
@@ -305,8 +309,8 @@ class TracePlotter:
                     return pd.Series(_green[valid_ind] / green_predicted, index=valid_ind)
             elif self.channel_mode == 'green_rolling_ransac':
                 def calc_y(i) -> pd.Series:
-                    _green = single_trace_preprocessed(i, df_green)
-                    _red = single_trace_preprocessed(i, df_red)
+                    _green = green_trace(i, df_green)
+                    _red = red_trace(i, df_red)
                     valid_ind = _red.dropna().index.intersection(_green.dropna().index)
                     green_predicted = predict_using_rolling_ransac_filter_single_trace(_red[valid_ind],
                                                                                        _green[valid_ind])

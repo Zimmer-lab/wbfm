@@ -346,12 +346,10 @@ class ModularProjectConfig(ConfigFileWithProjectContext):
         preprocessing_settings = PreprocessingSettings.load_from_yaml(fname, do_background_subtraction)
         preprocessing_settings.cfg_preprocessing = self.get_preprocessing_config()
         preprocessing_settings.cfg_project = self
-        if not preprocessing_settings.background_is_ready:
-            try:
-                preprocessing_settings.find_background_files_from_raw_data_path()
-            except FileNotFoundError:
-                self.logger.warning("Did not find background; turning off background subtraction")
-                preprocessing_settings.do_background_subtraction = False
+        # Note: the backgrounds are not searched for or loaded here (only preprocessing needs them, and a project must
+        # load without its raw data). The preprocessing step calls prepare_background_subtraction(), which also resets
+        # do_background_subtraction to the config value: the object is cached, and the first caller may have turned
+        # it off (do_background_subtraction=False)
 
         self._preprocessing_class = preprocessing_settings
 

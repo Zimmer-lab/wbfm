@@ -1,0 +1,629 @@
+"""
+Background subtraction in preprocessing (step 0b): applied to every volume of both channels
+
+Previously perform_preprocessing turned do_background_subtraction off after its first call (a `finally:`), and the
+preprocessing step got the settings object that loading the project had cached with subtraction off, so no volume was
+subtracted
+"""
+import logging
+from pathlib import Path
+
+import dask.array as da
+import numpy as np
+import pandas as pd
+import pytest
+import tifffile
+from ndstorage import NDTiffDataset
+from ruamel.yaml import YAML
+
+import wbfm.utils.general.preprocessing.utils_preprocessing as utils_preprocessing
+import zarr
+
+from wbfm.utils.external.custom_errors import BackgroundSubtractionError
+
+from wbfm.utils.external.utils_zarr import zarr_reader_folder_or_zipstore
+from wbfm.utils.general.preprocessing.utils_preprocessing import PreprocessingSettings, perform_preprocessing, \
+    preprocess_all_frames, find_background_for_channel, read_background, preprocess_all_frames_using_config
+from wbfm.utils.projects.project_config_classes import ModularProjectConfig
+from wbfm.utils.projects.finished_project_data import ProjectData
+from wbfm.pipeline.project_initialization import build_project_structure_from_config
+from wbfm.tests.unit_tests.test_single_channel_creation import make_raw_folder, make_config
+from wbfm.tests.unit_tests.test_single_channel_preprocessing import use_local_project_defaults, fake_raw_data, \
+    warp_mat_spy, run_preprocessing, NUM_VOLUMES, NUM_PLANES, SZ  # noqa: F401 (fixtures)
+
+BACKGROUND_VALUE = 100  # Camera offset in the synthetic background recording
+
+
+def _settings_with_background(bg_red=25, bg_green=30):
+    s = PreprocessingSettings(do_rigid_alignment=False, align_green_red_cameras=False)
+    s.background_red = np.full((SZ, SZ), bg_red, dtype='uint16')
+    s.background_green = np.full((SZ, SZ), bg_green, dtype='uint16')
+    return s
+
+
+def test_perform_preprocessing_subtracts_every_call_and_does_not_change_the_settings():
+    s = _settings_with_background()
+    vol = np.full((NUM_PLANES, SZ, SZ), 300, dtype='uint16')
+    for i in range(3):
+        assert np.all(perform_preprocessing(vol, s, i, which_channel='red') == 275)
+        assert np.all(perform_preprocessing(vol, s, i, which_channel='green') == 270)
+    assert s.do_background_subtraction
+
+
+def test_subtraction_clips_at_zero():
+    s = _settings_with_background(bg_red=25)
+    vol = np.full((NUM_PLANES, SZ, SZ), 10, dtype='uint16')
+    out = perform_preprocessing(vol, s, 0, which_channel='red')
+    assert out.dtype == np.uint16
+    assert np.all(out == 0)
+
+
+def test_perform_preprocessing_requires_background_even_for_one_volume():
+    s = PreprocessingSettings()
+    vol = np.full((NUM_PLANES, SZ, SZ), 100, dtype='uint16')
+    with pytest.raises(BackgroundSubtractionError, match='red background'):
+        perform_preprocessing(vol, s)
+    s.do_background_subtraction = False
+    np.testing.assert_array_equal(perform_preprocessing(vol, s), vol)
+
+
+def test_preprocess_all_frames_subtracts_all_volumes(tmp_path, monkeypatch):
+    """The threaded loop over volumes: every volume is subtracted, in both channels"""
+    monkeypatch.setattr(PreprocessingSettings, 'calculate_alpha_from_data', lambda self, *args, **kwargs: None)
+    s = _settings_with_background()
+    s.raw_number_of_planes = NUM_PLANES
+    video = da.from_array(np.full((NUM_VOLUMES, NUM_PLANES, SZ, SZ), 300, dtype='uint16'),
+                          chunks=(1, NUM_PLANES, SZ, SZ))
+    for channel, expected in (('red', 275), ('green', 270)):
+        out = preprocess_all_frames(video, s, channel, str(tmp_path / f'{channel}.zarr'))
+        assert np.all(np.array(out) == expected), channel
+    assert s.do_background_subtraction
+
+
+def test_wrong_background_shape_raises(tmp_path, monkeypatch):
+    monkeypatch.setattr(PreprocessingSettings, 'calculate_alpha_from_data', lambda self, *args, **kwargs: None)
+    s = _settings_with_background()
+    s.raw_number_of_planes = NUM_PLANES
+    video = da.zeros((2, NUM_PLANES, SZ + 1, SZ), dtype='uint16', chunks=(1, NUM_PLANES, SZ + 1, SZ))
+    # An existing output (e.g. from an earlier run) must not be overwritten before the background is validated
+    out_fname = str(tmp_path / 'red.zarr')
+    zarr.save_array(out_fname, np.full((2, NUM_PLANES, SZ, SZ), 7, dtype='uint16'))
+    with pytest.raises(BackgroundSubtractionError, match='shape'):
+        preprocess_all_frames(video, s, 'red', out_fname)
+    assert np.all(np.array(zarr.open(out_fname)) == 7)
+
+
+def test_missing_background_raises_without_writing(tmp_path, monkeypatch):
+    """Background subtraction on, but no background (and no project to find one): an error, not a silent skip"""
+    monkeypatch.setattr(PreprocessingSettings, 'calculate_alpha_from_data', lambda self, *args, **kwargs: None)
+    s = PreprocessingSettings(do_rigid_alignment=False, align_green_red_cameras=False)
+    video = da.zeros((2, NUM_PLANES, SZ, SZ), dtype='uint16', chunks=(1, NUM_PLANES, SZ, SZ))
+    with pytest.raises(BackgroundSubtractionError, match='do_background_subtraction: false'):
+        preprocess_all_frames(video, s, 'red', str(tmp_path / 'red.zarr'))
+    assert not (tmp_path / 'red.zarr').exists()
+
+
+@pytest.fixture
+def fake_ndtiff_backgrounds(monkeypatch):
+    """Stand in for the indexed reads, recording which folders are opened."""
+    opened = []
+
+    def fake_reader(fname, num_frames):
+        fname = str(fname)
+        opened.append(fname)
+        assert Path(fname, 'NDTiff.index').exists()
+        channel_index = 1 if fname.endswith('_Ch1') else 0
+        return [np.full((NUM_PLANES, SZ, SZ), BACKGROUND_VALUE + 10 * channel_index, dtype='uint16')]
+
+    monkeypatch.setattr(utils_preprocessing, '_read_ndtiff_background_volumes', fake_reader)
+    return opened
+
+
+def _make_background_folder(day_folder, channels, background_format='btf', with_behavior=False):
+    """<day>/background/<background channel folders>: a .btf file inside, or NDTiff recordings (layout of e.g.
+    2025-06-18_16-06_background_Ch0/{..._NDTiffStack.tif, NDTiff.index})"""
+    background = Path(day_folder) / 'background'
+    names = [f'2026-01-01_background_Ch{c}' for c in channels]
+    if with_behavior:
+        names.append('2026-01-01_background_BH')
+    for name in names:
+        sub = background / name
+        sub.mkdir(parents=True)
+        if background_format == 'btf':
+            # 10 volumes of NUM_PLANES planes (the background is the mean image over the first 10 volumes)
+            tifffile.imwrite(str(sub / f'{name}bigtiff.btf'),
+                             np.full((10 * NUM_PLANES, SZ, SZ), BACKGROUND_VALUE, dtype='uint16'))
+        else:
+            (sub / 'NDTiff.index').write_bytes(b'')
+            (sub / f'{name}_NDTiffStack.tif').write_bytes(b'')
+    return background
+
+
+def _create_project_with_background(tmp_path, channels, background_format='btf'):
+    """<day>/raw/<dataset>/<channels> and <day>/raw/background/<background channel folders>"""
+    parent = make_raw_folder(tmp_path, channels=channels)
+    _make_background_folder(parent.parent, channels, background_format, with_behavior=True)
+    cfg = ModularProjectConfig(str(build_project_structure_from_config(make_config(parent, tmp_path))))
+    pre = cfg.get_preprocessing_config()
+    pre.config['do_rigid_alignment'] = False
+    pre.config['raw_number_of_planes'] = NUM_PLANES
+    pre.update_self_on_disk()
+    return ModularProjectConfig(cfg.absolute_self_path)
+
+
+@pytest.mark.parametrize('background_format', ['btf', 'ndtiff'])
+@pytest.mark.parametrize('channels', [(0, 1), (0,)])
+@pytest.mark.parametrize('do_background_subtraction', [True, False])
+def test_preprocessing_step_subtracts_background_from_every_volume(tmp_path, fake_raw_data, warp_mat_spy,
+                                                                   fake_ndtiff_backgrounds, channels,
+                                                                   do_background_subtraction, background_format):
+    videos, _ = fake_raw_data
+    cfg = _create_project_with_background(tmp_path, channels, background_format)
+    if not do_background_subtraction:
+        pre = cfg.get_preprocessing_config()
+        pre.config['do_background_subtraction'] = False
+        pre.update_self_on_disk()
+        cfg = ModularProjectConfig(cfg.absolute_self_path)
+    cfg = run_preprocessing(cfg, zip_zarr=False)
+
+    p = cfg.get_preprocessing_class(do_background_subtraction=False)
+    reset = p.reset_background_per_pixel
+    for red in (True, False) if len(channels) == 2 else (True,):
+        offset = 0
+        if do_background_subtraction:
+            # The fake NDTiff green background is 10 brighter (Ch1), to check the channels are not swapped
+            offset = BACKGROUND_VALUE - reset + (10 if background_format == 'ndtiff' and not red else 0)
+        dat = np.array(zarr_reader_folder_or_zipstore(p.get_path_to_preprocessed_data(red_not_green=red)))
+        # Identity camera alignment (warp_mat_spy) and no mirroring: only the subtraction
+        np.testing.assert_array_equal(dat, videos[red].astype(int) - offset)
+    pre_config = cfg.get_preprocessing_config().config
+    assert pre_config['background_subtraction_applied'] is do_background_subtraction
+    if do_background_subtraction:
+        day = cfg.get_folder_with_background()
+        expected_red = day / '2026-01-01_background_Ch0'
+        if background_format == 'btf':
+            expected_red = expected_red / '2026-01-01_background_Ch0bigtiff.btf'
+        assert pre_config['background_fname_red'] == str(expected_red)
+        if len(channels) == 2:
+            assert pre_config['background_fname_green'] == pre_config['background_fname_red'].replace('Ch0', 'Ch1')
+        if background_format == 'ndtiff':
+            assert sorted(fake_ndtiff_backgrounds) == [str(day / f'2026-01-01_background_Ch{c}') for c in channels]
+
+
+def _config_without_background(tmp_path, channels=(0, 1)):
+    parent = make_raw_folder(tmp_path, channels=channels)
+    cfg = ModularProjectConfig(str(build_project_structure_from_config(make_config(parent, tmp_path))))
+    pre = cfg.get_preprocessing_config()
+    assert pre.config['do_background_subtraction'] is True  # The default for new projects
+    pre.config['do_rigid_alignment'] = False
+    pre.config['raw_number_of_planes'] = NUM_PLANES
+    pre.update_self_on_disk()
+    return ModularProjectConfig(cfg.absolute_self_path)
+
+
+def test_preprocessing_without_background_raises(tmp_path, fake_raw_data, warp_mat_spy):
+    """On by default: with no background folder, preprocessing stops (before writing anything) and says how to
+    proceed"""
+    cfg = _config_without_background(tmp_path)
+    with pytest.raises(BackgroundSubtractionError, match='no background folder.*do_background_subtraction: false'):
+        run_preprocessing(cfg, zip_zarr=False)
+    assert warp_mat_spy == []  # Stopped before the camera alignment
+    pre_config = cfg.get_preprocessing_config().config
+    assert pre_config['preprocessed_red_fname'] is None
+    assert pre_config['background_subtraction_applied'] is None
+
+
+def test_direct_preprocessing_restores_setting_after_project_load(tmp_path, fake_raw_data):
+    cfg = ProjectData.load_final_project_data(_config_without_background(tmp_path)).project_config
+    assert not cfg.get_preprocessing_class().do_background_subtraction
+    out = tmp_path / 'red.zarr'
+    with pytest.raises(BackgroundSubtractionError, match='no background folder'):
+        preprocess_all_frames_using_config(cfg, which_channel='red', out_fname=str(out))
+    assert not out.exists()
+
+
+def test_null_does_not_disable_background_subtraction(tmp_path, fake_raw_data):
+    cfg = _config_without_background(tmp_path)
+    pre = cfg.get_preprocessing_config()
+    pre.config['do_background_subtraction'] = None
+    pre.update_self_on_disk()
+    with pytest.raises(BackgroundSubtractionError, match='must be true or false'):
+        run_preprocessing(cfg, zip_zarr=False)
+
+
+def test_raw_read_failure_during_background_check_raises(tmp_path, monkeypatch):
+    cfg = _create_project_with_background(tmp_path, (0, 1))
+
+    def unreadable(self, red_not_green):
+        raise OSError('unreadable raw video')
+
+    monkeypatch.setattr(PreprocessingSettings, 'open_raw_data_as_4d_dask', unreadable)
+    with pytest.raises(BackgroundSubtractionError, match='unreadable raw video'):
+        cfg.get_preprocessing_class().prepare_background_subtraction()
+    assert cfg.get_preprocessing_config().config['background_fname_red'] is None
+
+
+@pytest.mark.parametrize('channel, index', [('red', 0), ('green', 1)])
+def test_discovery_preserves_explicit_channel(tmp_path, fake_raw_data, channel, index):
+    cfg = _create_project_with_background(tmp_path, (0, 1))
+    folder = cfg.get_folder_with_background()
+    # This channel would be ambiguous if searched again.
+    selected = folder / f'other_background_Ch{index}' / 'background.btf'
+    selected.parent.mkdir()
+    tifffile.imwrite(str(selected), np.full((10 * NUM_PLANES, SZ, SZ), 90, dtype='uint16'))
+    pre = cfg.get_preprocessing_config()
+    pre.config[f'background_fname_{channel}'] = str(selected)
+    pre.update_self_on_disk()
+    p = ModularProjectConfig(cfg.absolute_self_path).get_preprocessing_class()
+    p.prepare_background_subtraction()
+    assert np.all(p.get_background(channel) == 90 - p.reset_background_per_pixel)
+    saved = cfg.get_preprocessing_config().config
+    assert saved[f'background_fname_{channel}'] == str(selected)
+    other = 'green' if index == 0 else 'red'
+    assert saved[f'background_fname_{other}'] == find_background_for_channel(folder, 1 - index)
+
+
+def test_single_channel_ignores_stale_green_background(tmp_path, fake_raw_data, fake_ndtiff_backgrounds):
+    cfg = _create_project_with_background(tmp_path, (1,), 'ndtiff')
+    red = find_background_for_channel(cfg.get_folder_with_background(), 1)
+    pre = cfg.get_preprocessing_config()
+    pre.config.update(background_fname_red=red, background_fname_green=str(tmp_path / 'stale.btf'))
+    pre.update_self_on_disk()
+    p = ModularProjectConfig(cfg.absolute_self_path).get_preprocessing_class()
+    p.prepare_background_subtraction()
+    assert p.background_green is p.background_red
+    assert p.background_fname_green == red
+    assert fake_ndtiff_backgrounds == [red]
+
+
+def test_single_channel_rejects_both_background_formats_in_one_folder(tmp_path, fake_raw_data):
+    cfg = _create_project_with_background(tmp_path, (1,))
+    folder = cfg.get_folder_with_background() / '2026-01-01_background_Ch1'
+    (folder / 'NDTiff.index').touch()
+    with pytest.raises(BackgroundSubtractionError, match=r'NDTiff.*Ch1.*\.btf'):
+        run_preprocessing(cfg, zip_zarr=False)
+    assert cfg.get_preprocessing_config().config['background_fname_red'] is None
+    assert not list((Path(cfg.project_dir) / 'dat').glob('*.zarr*'))
+
+
+def test_explicit_missing_recording_is_not_replaced_by_discovery(tmp_path, fake_raw_data):
+    cfg = _create_project_with_background(tmp_path, (0, 1))
+    pre = cfg.get_preprocessing_config()
+    pre.config['background_fname_red'] = str(tmp_path / 'missing.btf')
+    pre.update_self_on_disk()
+    with pytest.raises(BackgroundSubtractionError, match='missing.btf'):
+        run_preprocessing(cfg, zip_zarr=False)
+
+
+def test_preprocessing_with_subtraction_off_records_it(tmp_path, fake_raw_data, warp_mat_spy):
+    """Only an explicit do_background_subtraction: false preprocesses without a background"""
+    videos, _ = fake_raw_data
+    cfg = _config_without_background(tmp_path)
+    pre = cfg.get_preprocessing_config()
+    pre.config['do_background_subtraction'] = False
+    pre.update_self_on_disk()
+    cfg = run_preprocessing(ModularProjectConfig(cfg.absolute_self_path), zip_zarr=False)
+    assert cfg.get_preprocessing_config().config['background_subtraction_applied'] is False
+    p = cfg.get_preprocessing_class(do_background_subtraction=False)
+    for red in (True, False):
+        dat = np.array(zarr_reader_folder_or_zipstore(p.get_path_to_preprocessed_data(red_not_green=red)))
+        np.testing.assert_array_equal(dat, videos[red])
+
+
+def test_loading_the_settings_does_not_search_for_the_background(tmp_path, fake_raw_data, fake_ndtiff_backgrounds):
+    """A project must load without its raw data: get_preprocessing_class neither searches nor reads backgrounds"""
+    cfg = _create_project_with_background(tmp_path, (0, 1), 'ndtiff')
+    p = cfg.get_preprocessing_class()
+    assert p.do_background_subtraction
+    assert p.background_fname_red is None
+    assert fake_ndtiff_backgrounds == []
+    # Preprocessing finds them
+    p.prepare_background_subtraction()
+    assert p.background_fname_red.endswith('_Ch0')
+    assert np.all(p.background_red == BACKGROUND_VALUE - p.reset_background_per_pixel)
+    assert np.all(p.background_green == BACKGROUND_VALUE + 10 - p.reset_background_per_pixel)
+
+
+@pytest.mark.parametrize('prefix', ['background_Ch', 'background-channel-'])
+def test_two_channel_background_requires_complete_index(tmp_path, prefix):
+    wrong = tmp_path / f'{prefix}10'
+    wrong.mkdir()
+    (wrong / 'NDTiff.index').touch()
+    with pytest.raises(BackgroundSubtractionError, match='no Ch1 background folder'):
+        find_background_for_channel(tmp_path, 1)
+
+    correct = tmp_path / f'{prefix}1'
+    correct.mkdir()
+    (correct / 'NDTiff.index').touch()
+    assert find_background_for_channel(tmp_path, 1) == str(correct)
+
+
+def test_find_background_for_channel_layouts(tmp_path):
+    """Find a BigTIFF or NDTiff recording, skipping behavior (BH) folders and other channels."""
+    btf = _make_background_folder(tmp_path / 'btf_day', (0, 1), 'btf', with_behavior=True)
+    assert find_background_for_channel(btf, 0) == str(btf / '2026-01-01_background_Ch0' /
+                                                     '2026-01-01_background_Ch0bigtiff.btf')
+    nd = _make_background_folder(tmp_path / 'nd_day', (0, 1), 'ndtiff', with_behavior=True)
+    assert find_background_for_channel(nd, 0) == str(nd / '2026-01-01_background_Ch0')
+    assert find_background_for_channel(nd, 1) == str(nd / '2026-01-01_background_Ch1')
+    # Older naming, and names with a prefix (e.g. background2025-02-12_..._background_Ch0)
+    other = tmp_path / 'other_day' / 'background'
+    for name in ('background-channel-0', 'background2025-02-12_14-41_worm1_background_Ch1'):
+        (other / name).mkdir(parents=True)
+        (other / name / 'NDTiff.index').write_bytes(b'')
+    assert find_background_for_channel(other, 0) == str(other / 'background-channel-0')
+    assert find_background_for_channel(other, 1).endswith('worm1_background_Ch1')
+    # Only behavior, or an empty channel folder: not found
+    only_bh = _make_background_folder(tmp_path / 'bh_day', (), 'ndtiff', with_behavior=True)
+    with pytest.raises(BackgroundSubtractionError, match='no Ch0 background folder'):
+        find_background_for_channel(only_bh, 0)
+    (only_bh / '2026-01-01_background_Ch0').mkdir()
+    with pytest.raises(BackgroundSubtractionError, match='no Ch0 background file'):
+        find_background_for_channel(only_bh, 0)
+    # Ambiguous: two Ch0 backgrounds, or two .btf files in one folder
+    (nd / '2026-01-02_background_Ch0').mkdir()
+    (nd / '2026-01-02_background_Ch0' / 'NDTiff.index').write_bytes(b'')
+    with pytest.raises(BackgroundSubtractionError, match='2 Ch0 backgrounds'):
+        find_background_for_channel(nd, 0)
+    tifffile.imwrite(str(btf / '2026-01-01_background_Ch1' / 'other_background.btf'), np.zeros((2, 4, 4), 'uint16'))
+    with pytest.raises(BackgroundSubtractionError, match='several background .btf files'):
+        find_background_for_channel(btf, 1)
+
+
+def _bright_green_backgrounds(monkeypatch):
+    def read_volumes(fname, num_frames):
+        return [np.full((NUM_PLANES, SZ, SZ), 190 if str(fname).endswith('_Ch1') else 100, dtype='uint16')]
+
+    monkeypatch.setattr(utils_preprocessing, '_read_ndtiff_background_volumes', read_volumes)
+
+
+def test_background_brighter_than_the_data_raises(tmp_path, fake_raw_data, warp_mat_spy, fake_ndtiff_backgrounds,
+                                                  monkeypatch):
+    """A background recorded under other conditions (brighter than the data's empty pixels, like the barlow test
+    data's green background) would push most voxels to 0: preprocessing stops before writing anything"""
+    _bright_green_backgrounds(monkeypatch)
+    cfg = _create_project_with_background(tmp_path, (0, 1), 'ndtiff')
+    config_path = Path(cfg.get_preprocessing_config_filename())
+    before = config_path.read_bytes()
+    with pytest.raises(BackgroundSubtractionError, match='green background .* is brighter than the empty pixels'):
+        run_preprocessing(cfg, zip_zarr=False)
+    assert config_path.read_bytes() == before
+    pre_config = cfg.get_preprocessing_config().config
+    assert pre_config['preprocessed_red_fname'] is None
+    assert pre_config['background_subtraction_applied'] is None
+
+
+def test_direct_preprocessing_validates_saved_backgrounds(tmp_path, fake_raw_data, fake_ndtiff_backgrounds,
+                                                          monkeypatch):
+    """Backgrounds already named in the config are validated again by a direct
+    call of preprocess_all_frames_using_config, not just loaded"""
+    monkeypatch.setattr(PreprocessingSettings, 'calculate_alpha_from_data', lambda self, *args, **kwargs: None)
+    _bright_green_backgrounds(monkeypatch)
+    cfg = _create_project_with_background(tmp_path, (0, 1), 'ndtiff')
+    cfg.get_preprocessing_class().find_background_files_from_raw_data_path()
+    with pytest.raises(BackgroundSubtractionError):
+        cfg.get_preprocessing_class().prepare_background_subtraction()
+    assert cfg.get_preprocessing_config().config['background_fname_green'].endswith('_Ch1')
+    cfg = ModularProjectConfig(cfg.absolute_self_path)
+    out_fname = str(tmp_path / 'green.zarr')
+    with pytest.raises(BackgroundSubtractionError, match='brighter'):
+        preprocess_all_frames_using_config(cfg, which_channel='green', out_fname=out_fname)
+    assert not Path(out_fname).exists()
+
+
+def test_reset_background_false_keeps_no_offset(tmp_path, fake_raw_data, warp_mat_spy, fake_ndtiff_backgrounds):
+    """reset_background: false subtracts the whole background (the empty pixels go to ~0); a matching background must
+    pass the brightness check"""
+    videos, _ = fake_raw_data
+    cfg = _create_project_with_background(tmp_path, (0,), 'ndtiff')
+    pre = cfg.get_preprocessing_config()
+    pre.config['reset_background'] = False
+    pre.update_self_on_disk()
+    cfg = run_preprocessing(ModularProjectConfig(cfg.absolute_self_path), zip_zarr=False)
+    assert cfg.get_preprocessing_config().config['background_subtraction_applied'] is True
+    p = cfg.get_preprocessing_class(do_background_subtraction=False)
+    dat = np.array(zarr_reader_folder_or_zipstore(p.get_path_to_preprocessed_data(red_not_green=True)))
+    np.testing.assert_array_equal(dat, np.maximum(videos[True].astype(int) - BACKGROUND_VALUE, 0))
+    assert cfg.get_preprocessing_config().config['background_offsets'] == {'red': 0, 'green': 0}
+    assert ProjectData.load_final_project_data(cfg).background_per_pixel == 0
+
+
+def test_traces_use_each_channels_retained_offset(tmp_path, fake_raw_data, warp_mat_spy):
+    cfg = _create_project_with_background(tmp_path, (0, 1))
+    # A dim pixel limits the retained red offset to 50.5. Green keeps the requested 75.
+    red = find_background_for_channel(cfg.get_folder_with_background(), 0)
+    background = np.full((10 * NUM_PLANES, SZ, SZ), BACKGROUND_VALUE, dtype='uint16')
+    background[:, 0, 0] = 50
+    background[::2, 0, 0] = 51
+    tifffile.imwrite(red, background)
+    cfg = run_preprocessing(cfg, zip_zarr=False)
+    project = ProjectData.load_final_project_data(cfg)
+    frame = pd.DataFrame({('neuron_001', 'intensity_image'): [200.], ('neuron_001', 'area'): [2.]})
+    project.red_traces = frame
+    project.green_traces = frame.copy()
+    for mode, expected in [('red', 99), ('green', 50), ('ratio', 50 / 99)]:
+        _, y = project.calculate_traces(mode, 'integration', 'neuron_001', bleach_correct=False)
+        np.testing.assert_allclose(y, [expected])
+    assert cfg.get_preprocessing_config().config['background_offsets'] == {'red': 50.5, 'green': 75}
+
+    # Already corrected step-4 traces still take precedence over either retained offset.
+    traces = cfg.get_traces_config()
+    traces.config['traces']['subtracted_offsets'] = {'red': 50.5, 'green': 75}
+    traces.update_self_on_disk()
+    assert ProjectData.load_final_project_data(cfg).background_per_pixel == 0
+
+
+def test_legacy_trace_offset_without_recorded_background_offsets(tmp_path):
+    cfg = _config_without_background(tmp_path)
+    pre = cfg.get_preprocessing_config()
+    pre.config.pop('background_offsets', None)
+    pre.config.update(reset_background=False, reset_background_per_pixel=61)
+    # update_self_on_disk merges keys, so write the legacy file without the new key directly.
+    YAML().dump(pre.config, Path(pre.absolute_self_path))
+    assert ProjectData.load_final_project_data(ModularProjectConfig(cfg.absolute_self_path)).background_per_pixel == 61
+
+
+@pytest.mark.parametrize('first, second', [(False, True), (True, False)])
+def test_rerun_does_not_reuse_red_preprocessed_differently(tmp_path, fake_raw_data, warp_mat_spy,
+                                                           fake_ndtiff_backgrounds, first, second):
+    """An unzipped project preprocessed again with background subtraction switched: red is preprocessed again too,
+    so that both channels match"""
+    videos, _ = fake_raw_data
+    cfg = _create_project_with_background(tmp_path, (0, 1), 'ndtiff')
+    mtimes = []
+    for do_background_subtraction in (first, second):
+        pre = cfg.get_preprocessing_config()
+        pre.config['do_background_subtraction'] = do_background_subtraction
+        pre.update_self_on_disk()
+        cfg = run_preprocessing(ModularProjectConfig(cfg.absolute_self_path), zip_zarr=False)
+        assert cfg.get_preprocessing_config().config['background_subtraction_applied'] is do_background_subtraction
+        mtimes.append(_red_chunk_mtime(cfg))
+    assert mtimes[1] != mtimes[0]  # Red was written again
+    p = cfg.get_preprocessing_class(do_background_subtraction=False)
+    for red in (True, False):
+        offset = (BACKGROUND_VALUE - p.reset_background_per_pixel + (0 if red else 10)) if second else 0
+        dat = np.array(zarr_reader_folder_or_zipstore(p.get_path_to_preprocessed_data(red_not_green=red)))
+        np.testing.assert_array_equal(dat, videos[red].astype(int) - offset)
+
+
+def _red_chunk_mtime(cfg):
+    red = cfg.get_preprocessing_class(do_background_subtraction=False).get_path_to_preprocessed_data(red_not_green=True)
+    return (Path(red) / '0.0.0.0').stat().st_mtime_ns
+
+
+@pytest.mark.parametrize('change', ['filename', 'reset', 'offset', 'minimum', 'in_place', 'unknown'])
+def test_red_and_alignment_regenerated_when_background_changes(tmp_path, fake_raw_data, warp_mat_spy, change):
+    cfg = run_preprocessing(_create_project_with_background(tmp_path, (0, 1)), zip_zarr=False)
+    matrices, = (Path(cfg.project_dir) / 'dat').glob('*_preprocessed.pickle')
+    matrices.write_bytes(b'stale alignment must not be loaded')
+    pre = cfg.get_preprocessing_config()
+    if change == 'offset':
+        cfg.get_preprocessing_class(do_background_subtraction=False)  # Cached before the YAML edit
+    subtract = 25
+    if change in ('filename', 'in_place'):
+        selected = tmp_path / 'another.btf' if change == 'filename' else pre.config['background_fname_red']
+        tifffile.imwrite(str(selected), np.full((10 * NUM_PLANES, SZ, SZ), 90, dtype='uint16'))
+        pre.config['background_fname_red'] = str(selected)
+        subtract = 15
+    elif change == 'reset':
+        pre.config['reset_background'] = False
+        subtract = 100
+    elif change == 'offset':
+        pre.config['reset_background_per_pixel'] = 60
+        subtract = 40
+    elif change == 'minimum':
+        background = np.full((10 * NUM_PLANES, SZ, SZ), 100, dtype='uint16')
+        background[:, 0, 0] = 55
+        tifffile.imwrite(pre.config['background_fname_red'], background)
+        subtract = 45
+    else:
+        pre.config['red_background_fingerprint'] = None
+    pre.update_self_on_disk()
+    cfg = run_preprocessing(cfg, zip_zarr=False)
+    assert matrices.read_bytes() != b'stale alignment must not be loaded'
+    red = zarr.open(cfg.get_preprocessing_class().get_path_to_preprocessed_data(red_not_green=True))
+    expected = np.maximum(fake_raw_data[0][True].astype(int) - subtract, 0)
+    if change == 'minimum':
+        expected[:, :, 0, 0] = fake_raw_data[0][True][:, :, 0, 0]
+    np.testing.assert_array_equal(red[:], expected)
+
+
+def test_failed_green_rerun_clears_applied_status(tmp_path, fake_raw_data, warp_mat_spy, monkeypatch):
+    cfg = run_preprocessing(_create_project_with_background(tmp_path, (0, 1)), zip_zarr=False)
+    before = _red_chunk_mtime(cfg)
+
+    def fail_after_overwrite(self, video, which_channel, **kwargs):
+        assert which_channel == 'green'
+        raise RuntimeError('interrupted green')
+
+    monkeypatch.setattr(PreprocessingSettings, 'calculate_alpha_from_data', fail_after_overwrite)
+    with pytest.raises(RuntimeError, match='interrupted green'):
+        run_preprocessing(cfg, zip_zarr=False)
+    assert _red_chunk_mtime(cfg) == before
+    saved = cfg.get_preprocessing_config().config
+    assert saved['background_subtraction_applied'] is None
+    assert saved['background_offsets'] is None
+    assert saved['red_background_fingerprint'] is None
+
+
+def test_rerun_with_the_same_settings_reuses_red(tmp_path, fake_raw_data, warp_mat_spy, fake_ndtiff_backgrounds):
+    """(So that the test above does check that red is not reused)"""
+    cfg = _create_project_with_background(tmp_path, (0, 1), 'ndtiff')
+    cfg = run_preprocessing(cfg, zip_zarr=False)
+    before = _red_chunk_mtime(cfg)
+    cfg = run_preprocessing(cfg, zip_zarr=False)
+    assert _red_chunk_mtime(cfg) == before
+    assert cfg.get_preprocessing_config().config['background_subtraction_applied'] is True
+
+
+@pytest.mark.parametrize('index_bytes', [b'', b'\x00\x01\x02'])
+def test_unreadable_ndtiff_background_raises_with_its_path(tmp_path, index_bytes):
+    """The real NDTiff reader on an incomplete recording (empty or truncated NDTiff.index; ndstorage raises a plain
+    Exception or struct.error): a BackgroundSubtractionError that names the folder"""
+    folder = tmp_path / 'day' / 'background' / '2026-01-01_background_Ch0'
+    folder.mkdir(parents=True)
+    (folder / 'NDTiff.index').write_bytes(index_bytes)
+    with pytest.raises(BackgroundSubtractionError, match=str(folder)):
+        read_background(str(folder), 10, NUM_PLANES)
+    with pytest.raises(BackgroundSubtractionError, match='does not exist'):
+        read_background(str(folder.parent / 'missing'), 10, NUM_PLANES)
+
+
+def _write_ndtiff(folder, coordinates):
+    with NDTiffDataset(str(folder), writable=True, summary_metadata={}) as dataset:
+        for axes in coordinates:
+            value = 100 + 10 * axes.get('time', 0) + axes.get('z', 0)
+            dataset.put_image(axes, np.full((SZ, SZ), value, dtype='uint16'), {})
+        dataset.finish()
+
+
+def test_incomplete_ndtiff_background_raises(tmp_path):
+    _write_ndtiff(tmp_path, [dict(time=t, z=z) for t, z in [(0, 0), (0, 1), (1, 0)]])
+    with pytest.raises(BackgroundSubtractionError, match=f'incomplete.*{tmp_path}'):
+        read_background(str(tmp_path), 10, NUM_PLANES)
+
+
+@pytest.mark.parametrize('axis', ['channel', 'position'])
+def test_ndtiff_background_rejects_multiple_channels_or_positions(tmp_path, axis):
+    _write_ndtiff(tmp_path, [{'time': t, axis: index} for t in range(2) for index in range(2)])
+    with pytest.raises(BackgroundSubtractionError, match=axis):
+        read_background(str(tmp_path), 10, NUM_PLANES)
+
+
+@pytest.mark.parametrize('axes', [('time', 'channel', 'z'), ('time',), ('z',), ('position', 'channel')])
+def test_ndtiff_background_uses_named_axes(tmp_path, axes):
+    times = range(3) if 'time' in axes else range(1)
+    planes = range(2) if 'z' in axes else range(1)
+    _write_ndtiff(tmp_path, [{k: v for k, v in dict(time=t, z=z, position=4, channel=1).items() if k in axes}
+                             for t in times for z in planes])
+    volumes = read_background(str(tmp_path), 10, NUM_PLANES)
+    assert np.shape(volumes) == (len(times), len(planes), SZ, SZ)
+    np.testing.assert_array_equal(np.array(volumes)[:, :, 0, 0], [[100 + 10*t + z for z in planes] for t in times])
+
+
+def test_single_plane_ndtiff_background_keeps_the_time_axis(tmp_path):
+    """(position, time, channel, z=1, y, x): the first 10 time points are 10 volumes of one plane"""
+    folder = tmp_path / 'bg_Ch0'
+    folder.mkdir()
+    _write_ndtiff(folder, [dict(position=0, time=t, channel=0, z=0) for t in range(30)])
+    volumes = read_background(str(folder), 10, None)
+    assert len(volumes) == 10
+    assert volumes[0].shape == (1, SZ, SZ)
+    assert [int(v[0, 0, 0]) for v in volumes] == [100 + 10 * t for t in range(10)]
+
+
+def test_project_from_nwb_turns_background_subtraction_off(tmp_path, monkeypatch):
+    """An nwb file holds no background recording: its project is created with do_background_subtraction false"""
+    import wbfm.pipeline.project_initialization as project_initialization
+    from wbfm.tests.unit_tests.test_single_channel_creation import WORKTREE_DEFAULTS
+    from wbfm.utils.external.utils_yaml import load_config
+    monkeypatch.setattr(project_initialization, '_fill_physical_units_from_nwb_file', lambda *args, **kwargs: None)
+    nwb_file = tmp_path / 'recording.nwb'
+    nwb_file.write_bytes(b'')
+    config = load_config(Path(WORKTREE_DEFAULTS) / 'project_config.yaml')
+    config.update(project_dir=str(tmp_path / 'projects'), experimenter='test')
+    (tmp_path / 'projects').mkdir()
+    project_fname = project_initialization.build_project_structure_from_nwb_file(config, str(nwb_file),
+                                                                                 copy_nwb_file=True)
+    pre_config = ModularProjectConfig(str(project_fname)).get_preprocessing_config().config
+    assert pre_config['do_background_subtraction'] is False

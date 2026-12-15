@@ -13,7 +13,7 @@ from wbfm.utils.external.utils_zarr import zip_raw_data_zarr
 from wbfm.utils.general.preprocessing.bounding_boxes import generate_legacy_bbox_fname, \
     calculate_bounding_boxes_from_cfg_and_save
 from wbfm.utils.general.preprocessing.utils_preprocessing import PreprocessingSettings, \
-    preprocess_all_frames_using_config, background_subtract_single_channel
+    preprocess_all_frames_using_config
 from wbfm.utils.projects.project_config_classes import ModularProjectConfig
 from wbfm.utils.general.utils_filenames import error_if_dot_in_name
 
@@ -316,6 +316,14 @@ def build_project_structure_from_nwb_file(config, nwb_file, copy_nwb_file=False)
     project_config = ModularProjectConfig(project_fname)
     _fill_physical_units_from_nwb_file(project_config, target_nwb_filename_abs)
 
+    # An nwb file holds no background recording, so preprocessing its raw data (if any) can not subtract one; otherwise
+    # preprocessing would stop with a BackgroundSubtractionError
+    preprocessing_config = project_config.get_preprocessing_config()
+    preprocessing_config.config['do_background_subtraction'] = False
+    preprocessing_config.update_self_on_disk()
+    project_config.logger.info("Project from an nwb file: do_background_subtraction set to false (no background "
+                               "recording)")
+
     return project_fname
 
 
@@ -614,44 +622,6 @@ def zip_zarr_using_config(preprocessing_class: PreprocessingSettings):
     cfg.update_self_on_disk()
 
 
-def subtract_background_using_config(cfg: ModularProjectConfig, do_preprocessing=True, DEBUG=False):
-    """
-    Read a video of the background and the otherwise fully preprocessed data, and simply subtract
-
-    NOTE: if z-alignment (rotation) is used, then this can cause some artifacts
-    """
-
-    preprocessing_settings = cfg.get_preprocessing_class()
-    num_slices = preprocessing_settings.raw_number_of_planes
-    num_frames = 50
-    if DEBUG:
-        num_frames = 2
-
-    opt = dict(num_frames=num_frames, num_slices=num_slices, preprocessing_settings=preprocessing_settings,
-               DEBUG=DEBUG)
-    if not do_preprocessing:
-        opt['preprocessing_settings'] = None
-    raw_fname_red = preprocessing_settings.get_path_to_preprocessed_data(red_not_green=True)
-    background_fname_red = preprocessing_settings.cfg_preprocessing.config[f'background_fname_red']
-    raw_fname_green = preprocessing_settings.get_path_to_preprocessed_data(red_not_green=False)
-    background_fname_green = preprocessing_settings.cfg_preprocessing.config[f'background_fname_green']
-
-    if raw_fname_red == raw_fname_green:
-        # Single-channel projects: both channels are the same file, so only subtract once
-        red_fname_subtracted = background_subtract_single_channel(raw_fname_red, background_fname_red, **opt)
-        green_fname_subtracted = red_fname_subtracted
-    else:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
-            red_fname_subtracted = ex.submit(background_subtract_single_channel, raw_fname_red, background_fname_red,
-                                             **opt).result()
-            green_fname_subtracted = ex.submit(background_subtract_single_channel, raw_fname_green,
-                                               background_fname_green, **opt).result()
-    preprocessing_settings.cfg_preprocessing.config['preprocessed_red_fname'] = str(red_fname_subtracted)
-    preprocessing_settings.cfg_preprocessing.config['preprocessed_green_fname'] = str(green_fname_subtracted)
-
-    zip_zarr_using_config(preprocessing_settings)
-
-
 def calculate_total_number_of_frames_from_bigtiff(cfg):
     cfg.logger.warning("Deprecated function: calculate_total_number_of_frames_from_bigtiff")
     num_frames = cfg.num_frames
@@ -701,9 +671,6 @@ def preprocess_fluorescence_data(cfg, to_zip_zarr_using_7z, DEBUG=False):
     configured_single_channel = cfg.is_single_channel
     project_data = ProjectData.load_final_project_data(cfg, allow_hybrid_loading=True)
     cfg = project_data.project_config
-    if cfg.is_single_channel != configured_single_channel:
-        # Keep the inferred channel count for subsequent steps that load only the preprocessed files.
-        cfg.update_self_on_disk()
 
     options = {'tiff_not_zarr': False,
                'pad_to_align_with_original': False,
@@ -714,16 +681,25 @@ def preprocess_fluorescence_data(cfg, to_zip_zarr_using_7z, DEBUG=False):
     cfg.config['project_dir'] = project_dir
     preprocessing_cfg = cfg.get_preprocessing_config()
     red_output_fname, green_output_fname = generate_output_data_names(cfg)
-    # Open the raw data using the config file directly
-    _, is_btf = cfg.get_raw_data_fname(red_not_green=True)
-    if is_btf:
-        calculate_total_number_of_frames_from_bigtiff(cfg)
     bbox_fname = preprocessing_cfg.config.get('bounding_boxes_fname', None)
     if bbox_fname is None:
         bbox_fname = generate_legacy_bbox_fname(project_dir)
     single_channel = cfg.is_single_channel
     with safe_cd(project_dir):
         preprocessing_settings = cfg.get_preprocessing_class()
+        # Loading the project above cached the settings with background subtraction off (readers do not need the
+        # background); preprocessing uses the value in the preprocessing config. Raises BackgroundSubtractionError
+        # (before anything is written) if it is on and the backgrounds are missing or do not match the data
+        preprocessing_settings.prepare_background_subtraction(cfg_preprocessing=preprocessing_cfg)
+        do_subtraction = preprocessing_settings.do_background_subtraction
+        offsets, fingerprint = preprocessing_settings.background_settings_for_run()
+
+        # Defer project metadata writes until the background checks have passed.
+        if single_channel != configured_single_channel:
+            cfg.update_self_on_disk()
+        _, is_btf = cfg.get_raw_data_fname(red_not_green=True)
+        if is_btf:
+            calculate_total_number_of_frames_from_bigtiff(cfg)
 
         if single_channel:
             # One channel only: no camera alignment, no mirroring, and the one channel is processed (once) as red
@@ -743,7 +719,11 @@ def preprocess_fluorescence_data(cfg, to_zip_zarr_using_7z, DEBUG=False):
         fname = red_name.parent / (red_name.stem + "_preprocessed.pickle")
         preprocessing_settings.path_to_previous_warp_matrices = fname
 
-        reuse_red = Path(red_output_fname).exists() and fname.exists()
+        reuse_red = (Path(red_output_fname).exists() and fname.exists()
+                     and preprocessing_settings.background_subtraction_applied is do_subtraction
+                     and preprocessing_settings.red_background_fingerprint == fingerprint)
+        # Green is overwritten even when red is reused. A failed run must leave the result unknown.
+        preprocessing_settings.record_background_subtraction(None)
         if reuse_red:
             logger.info("Reusing preprocessed red and its saved per-volume alignment")
             if not single_channel:
@@ -751,6 +731,8 @@ def preprocess_fluorescence_data(cfg, to_zip_zarr_using_7z, DEBUG=False):
         else:
             logger.info("Preprocessing red...")
             preprocessing_settings.do_mirroring = False
+            preprocessing_settings.to_use_previous_warp_matrices = False
+            preprocessing_settings.all_warp_matrices.clear()
             assert preprocessing_settings.to_save_warp_matrices
             write_data_subset_using_config(cfg, preprocessing_settings=preprocessing_settings,
                                            which_channel='red', **options)
@@ -777,13 +759,16 @@ def preprocess_fluorescence_data(cfg, to_zip_zarr_using_7z, DEBUG=False):
         calculate_bounding_boxes_from_cfg_and_save(cfg, bbox_fname, red_not_green=True)
 
         bbox_fname = preprocessing_cfg.unresolve_absolute_path(bbox_fname)
-        # Note: update the config object that was used for preprocessing, not preprocessing_cfg, which was loaded
-        # before preprocessing and would overwrite the new filenames and alphas on disk with stale values
-        cfg_preprocessing_used = preprocessing_settings.cfg_preprocessing
-        cfg_preprocessing_used.config['bounding_boxes_fname'] = bbox_fname
-        cfg_preprocessing_used.update_self_on_disk()
-    if to_zip_zarr_using_7z:
-        # Reload the config file to make sure all filenames are correct
-        preprocessing_settings = cfg.get_preprocessing_class()
-        zip_zarr_using_config(preprocessing_settings)
+        preprocessing_cfg.config['bounding_boxes_fname'] = bbox_fname
+        if to_zip_zarr_using_7z:
+            zip_zarr_using_config(preprocessing_settings)
+        # Record whether the saved preprocessed data (both channels) is background subtracted: background subtraction
+        # either ran on every volume of both channels with validated backgrounds, or was off
+        preprocessing_settings.record_background_subtraction(do_subtraction, offsets, fingerprint)
+        if do_subtraction:
+            logger.info(f"The preprocessed data is background subtracted (backgrounds: "
+                        f"{preprocessing_settings.background_fname_red}, "
+                        f"{preprocessing_settings.background_fname_green})")
+        else:
+            logger.info("The preprocessed data is not background subtracted (do_background_subtraction: false)")
     logger.info("Finished.")

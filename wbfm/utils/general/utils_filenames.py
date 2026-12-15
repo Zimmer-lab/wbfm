@@ -9,7 +9,7 @@ from typing import Dict, List, Optional, Tuple, Union
 import numpy as np
 import pandas as pd
 
-from wbfm.utils.external.custom_errors import UnknownValueError, RawDataFormatError
+from wbfm.utils.external.custom_errors import UnknownValueError, RawDataFormatError, BackgroundSubtractionError
 
 
 @contextmanager
@@ -561,23 +561,35 @@ def raw_channel_index_from_fname(fname, is_btf: bool) -> Optional[int]:
     return None
 
 
+def find_background_in_channel_folder(subfolder) -> Optional[str]:
+    """Return the one background BigTIFF or NDTiff recording, or None for an empty channel folder."""
+    subfolder = Path(subfolder)
+    btf = [str(f) for f in sorted(subfolder.iterdir())
+           if f.is_file() and 'background' in f.name and f.name.endswith('.btf')]
+    if len(btf) > 1:
+        raise BackgroundSubtractionError(f"several background .btf files in {subfolder}: {btf}")
+    if is_folder_ndtiff_format(subfolder):
+        if btf:
+            raise BackgroundSubtractionError(f"found both an NDTiff background in {subfolder} and {btf[0]}")
+        return str(subfolder)
+    return btf[0] if btf else None
+
+
 def get_single_channel_background_fname(folder_for_background: Path, channel_index: int) -> str:
-    """Find exactly one background folder for this channel and one background BigTIFF inside it."""
+    """Require one folder for the selected raw channel and one background recording in that folder."""
     folders = sorted(p for p in folder_for_background.iterdir() if 'BH' not in p.name and p.is_dir())
     # Both naming conventions allow suffixes, but Ch2 must never select Ch20.
     pattern = re.compile(rf'background(?:.*_Ch|-channel-){channel_index}(?!\d)')
     matches = [p for p in folders if pattern.search(p.name)]
-    # FileNotFoundError would turn off background subtraction in get_preprocessing_class.
     if len(matches) != 1:
-        raise ValueError(f"Expected exactly one Ch{channel_index} background folder in {folder_for_background}, "
-                         f"found {len(matches)}. Candidates: {[p.name for p in folders]}")
+        raise BackgroundSubtractionError(
+            f"expected exactly one Ch{channel_index} background folder in {folder_for_background}, "
+            f"found {len(matches)}. Candidates: {[p.name for p in folders]}")
     folder = matches[0]
-    files = sorted(p for p in folder.iterdir() if p.is_file())
-    backgrounds = [p for p in files if 'background' in p.name and p.name.endswith('.btf')]
-    if len(backgrounds) != 1:
-        raise ValueError(f"Expected exactly one Ch{channel_index} background .btf file in {folder}, "
-                         f"found {len(backgrounds)}. Candidates: {[p.name for p in files]}")
-    return str(backgrounds[0])
+    background = find_background_in_channel_folder(folder)
+    if background is None:
+        raise BackgroundSubtractionError(f"no Ch{channel_index} background file (.btf) or NDTiff recording in {folder}")
+    return background
 
 
 def is_behavior_folder_name(name: str) -> bool:

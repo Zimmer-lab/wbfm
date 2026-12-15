@@ -21,7 +21,7 @@ from wbfm.pipeline.project_initialization import build_project_structure_from_co
 from wbfm.utils.general.preprocessing.utils_preprocessing import PreprocessingSettings
 from wbfm.utils.general.utils_filenames import parse_single_channel_folder, generate_output_data_names, \
     is_single_channel_from_dataset_params, raw_channel_index_from_fname, is_behavior_folder_name
-from wbfm.utils.external.custom_errors import IncompleteConfigFileError
+from wbfm.utils.external.custom_errors import BackgroundSubtractionError, IncompleteConfigFileError
 from wbfm.utils.external.utils_yaml import load_config
 from wbfm.utils.projects.project_config_classes import ModularProjectConfig
 
@@ -392,10 +392,9 @@ def test_string_selects_folder_without_channel_suffix(tmp_path, caplog):
     assert cfg.config['red_fname'] == str(other)
     assert 'does not end in _Ch<i>' in caplog.text
     p = preprocessing_class(cfg)
-    with pytest.raises(ValueError, match='does not end in _Ch<i>.*background_fname_red'):
+    with pytest.raises(BackgroundSubtractionError, match='does not end in _Ch<i>.*background_fname_red'):
         p._single_channel_raw_index()
-    # ValueError, not FileNotFoundError: background subtraction is not silently turned off
-    with pytest.raises(ValueError, match='do_background_subtraction'):
+    with pytest.raises(BackgroundSubtractionError, match='do_background_subtraction'):
         p.find_background_files_from_raw_data_path(force_search=True)
     assert p.background_fname_red is None
 

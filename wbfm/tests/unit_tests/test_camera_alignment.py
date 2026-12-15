@@ -109,7 +109,7 @@ def test_tile_shift_sign_convention():
 
 def _settings_with_raw(red4d, green4d):
     from wbfm.utils.general.preprocessing.utils_preprocessing import PreprocessingSettings
-    s = PreprocessingSettings()
+    s = PreprocessingSettings(do_background_subtraction=False)
     s._raw_red_data = red4d
     s._raw_green_data = green4d
     return s
@@ -146,7 +146,7 @@ def test_camera_alignment_is_applied_before_the_rigid_per_plane_alignment():
     vol = rng.uniform(0, 1000, (3, 64, 80)).astype(np.float32)
     cam = _similarity(2.0, 1.0, 3.0, -2.0, (40, 32))
     plane = {(1, 0): _similarity(0, 1.0, 1.5, 0.0, (40, 32)), (1, 2): _similarity(-1.0, 1.0, 0.0, 2.0, (40, 32))}
-    s = PreprocessingSettings(do_rigid_alignment=True, to_use_previous_warp_matrices=True)
+    s = PreprocessingSettings(do_background_subtraction=False, do_rigid_alignment=True, to_use_previous_warp_matrices=True)
     s.all_warp_matrices = {0: plane}
     s._camera_alignment_matrix = cam
     out = perform_preprocessing(vol.copy(), s, which_frame=0, which_channel='green')
