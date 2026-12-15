@@ -285,26 +285,10 @@ class PreprocessingSettings(RawFluorescenceData):
         Like the two-channel search in find_background_files_from_raw_data_path, but only requires the background of
         the one raw channel, and stores it under both the red and green keys
         """
+        from wbfm.utils.general.utils_filenames import get_single_channel_background_fname
         channel_index = self._single_channel_raw_index()
-        background_fname = None
-        for subfolder in folder_for_background.iterdir():
-            n = subfolder.name
-            if 'BH' in n or not subfolder.is_dir():
-                continue
-            is_this_channel = ('background' in n and f'_Ch{channel_index}' in n) or \
-                              (f'background-channel-{channel_index}' in n)
-            if not is_this_channel:
-                continue
-            for file in subfolder.iterdir():
-                if file.is_file() and 'background' in file.name and file.name.endswith('.btf'):
-                    background_fname = str(file)
-                    logging.info(f"Found single-channel (Ch{channel_index}) background at: {file}")
-                    break
-            else:
-                raise FileNotFoundError(f"Could not find Ch{channel_index} background file within "
-                                        f"{folder_for_background}")
-        if background_fname is None:
-            raise FileNotFoundError(f"Could not find a Ch{channel_index} background folder in {folder_for_background}")
+        background_fname = get_single_channel_background_fname(folder_for_background, channel_index)
+        logging.info(f"Found single-channel (Ch{channel_index}) background at: {background_fname}")
 
         self.background_fname_red = background_fname
         self.background_fname_green = background_fname

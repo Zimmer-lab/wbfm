@@ -387,6 +387,10 @@ def _select_single_channel_by_name(parent_data_folder, channel_name_pattern: str
                              f"raw channel folders {sorted(set(channel_folder_names.values()))}, but matches "
                              f"{len(matches)}: {matches}")
         the_channel = matches[0]
+        if not Path(the_channel).is_file():
+            raise FileNotFoundError(f"Selected BigTIFF for dataset_params.{SINGLE_CHANNEL_FOLDER_KEY}="
+                                    f"{channel_name_pattern!r} is missing or not a file: {the_channel}. "
+                                    f"Candidates: {given}")
         # These came from the *_bigtiff_fname keys, which get_raw_data_fname reads first: overwrite both of them
         is_btf = True
     if raw_channel_index_from_fname(the_channel, is_btf) is None:

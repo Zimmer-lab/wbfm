@@ -18,11 +18,7 @@ raise_if_legacy_single_channel_argument(sys.argv[1:])
 ex = Experiment(save_git_info=False)
 path = get_location_of_new_project_defaults()
 ex.add_config(os.path.join(path, 'project_config.yaml'))
-
-
-@ex.config
-def cfg(parent_data_folder):
-    pass
+ex.add_config(red_bigtiff_fname=None, green_bigtiff_fname=None)
 
 
 @ex.automain
@@ -48,4 +44,8 @@ def main(_config, _run, _log):
     """
     sacred.commands.print_config(_run)
 
+    # Keep unused CLI defaults out of the project config for NDTiff recordings.
+    for key in ('red_bigtiff_fname', 'green_bigtiff_fname'):
+        if _config[key] is None:
+            del _config[key]
     build_project_structure_from_config(_config, _log)

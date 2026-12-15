@@ -18,8 +18,8 @@ from wbfm.utils.external.utils_zarr import zarr_reader_folder_or_zipstore
 from wbfm.utils.general.preprocessing.utils_preprocessing import PreprocessingSettings
 from wbfm.utils.general.utils_filenames import generate_output_data_names
 from wbfm.utils.projects.project_config_classes import ModularProjectConfig
-from wbfm.tests.unit_tests.test_single_channel_creation import make_raw_folder, make_config, WORKTREE_DEFAULTS, \
-    DATASET_NAME
+from wbfm.tests.unit_tests.test_single_channel_creation import make_raw_folder, make_config, create_from_parent, \
+    WORKTREE_DEFAULTS, DATASET_NAME
 
 NUM_VOLUMES, NUM_PLANES, SZ = 12, 5, 32  # Note: alpha is calculated from the first 10 volumes
 
@@ -207,6 +207,46 @@ def test_single_channel_background_lookup(tmp_path):
     on_disk = cfg.get_preprocessing_config().config
     assert on_disk['background_fname_red'] == expected
     assert on_disk['background_fname_green'] == expected
+
+
+@pytest.mark.parametrize('prefix', ['2026-01-01_background_Ch', 'background-channel-'])
+def test_single_channel_background_matches_complete_index(tmp_path, prefix):
+    parent = make_raw_folder(tmp_path, channels=(0, 2))
+    cfg = create_from_parent(parent, tmp_path, 'Ch2')
+    background = parent.parent / 'background'
+    ch20 = background / f'{prefix}20'
+    ch20.mkdir(parents=True)
+    tifffile.imwrite(str(ch20 / 'background.btf'), np.full((44, 8, 8), 100, dtype='uint16'))
+
+    with pytest.raises(ValueError, match='Ch2') as e:
+        cfg.get_preprocessing_class()
+    assert ch20.name in str(e.value)
+    pre = cfg.get_preprocessing_config().config
+    assert pre['background_fname_red'] is pre['background_fname_green'] is None
+
+    ch2 = background / f'{prefix}2'
+    ch2.mkdir()
+    expected = ch2 / 'background.btf'
+    tifffile.imwrite(str(expected), np.full((44, 8, 8), 100, dtype='uint16'))
+    p = cfg.get_preprocessing_class()
+    assert p.background_fname_red == p.background_fname_green == str(expected)
+
+
+@pytest.mark.parametrize('separate_folders', [False, True])
+def test_ambiguous_single_channel_background_lists_candidates(tmp_path, separate_folders):
+    parent = make_raw_folder(tmp_path, channels=(1,))
+    cfg = create_from_parent(parent, tmp_path)
+    background = parent.parent / 'background'
+    first = background / 'background_Ch1'
+    second = background / 'background-channel-1' if separate_folders else first
+    first.mkdir(parents=True)
+    second.mkdir(exist_ok=True)
+    (first / 'background_a.btf').touch()
+    (second / 'background_b.btf').touch()
+    with pytest.raises(ValueError, match='Ch1') as e:
+        cfg.get_preprocessing_class()
+    candidates = [first.name, second.name] if separate_folders else ['background_a.btf', 'background_b.btf']
+    assert all(name in str(e.value) for name in candidates)
 
 
 @pytest.mark.parametrize('channels', [(0,), (0, 1)])

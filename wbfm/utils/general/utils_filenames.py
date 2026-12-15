@@ -4,7 +4,7 @@ import pickle
 import re
 from contextlib import contextmanager
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import Dict, Optional, Tuple, Union
+from typing import Dict, List, Optional, Tuple, Union
 
 import numpy as np
 import pandas as pd
@@ -561,6 +561,25 @@ def raw_channel_index_from_fname(fname, is_btf: bool) -> Optional[int]:
     return None
 
 
+def get_single_channel_background_fname(folder_for_background: Path, channel_index: int) -> str:
+    """Find exactly one background folder for this channel and one background BigTIFF inside it."""
+    folders = sorted(p for p in folder_for_background.iterdir() if 'BH' not in p.name and p.is_dir())
+    # Both naming conventions allow suffixes, but Ch2 must never select Ch20.
+    pattern = re.compile(rf'background(?:.*_Ch|-channel-){channel_index}(?!\d)')
+    matches = [p for p in folders if pattern.search(p.name)]
+    # FileNotFoundError would turn off background subtraction in get_preprocessing_class.
+    if len(matches) != 1:
+        raise ValueError(f"Expected exactly one Ch{channel_index} background folder in {folder_for_background}, "
+                         f"found {len(matches)}. Candidates: {[p.name for p in folders]}")
+    folder = matches[0]
+    files = sorted(p for p in folder.iterdir() if p.is_file())
+    backgrounds = [p for p in files if 'background' in p.name and p.name.endswith('.btf')]
+    if len(backgrounds) != 1:
+        raise ValueError(f"Expected exactly one Ch{channel_index} background .btf file in {folder}, "
+                         f"found {len(backgrounds)}. Candidates: {[p.name for p in files]}")
+    return str(backgrounds[0])
+
+
 def is_behavior_folder_name(name: str) -> bool:
     """
     Raw behavior recording folders, which are never fluorescence channels: 'BH' in the name (e.g. ..._Ch0-BH), or a
@@ -569,28 +588,24 @@ def is_behavior_folder_name(name: str) -> bool:
     return 'BH' in name or name.lower().endswith(('behaviour', 'behavior'))
 
 
-def _raw_channel_folder_candidates(parent_data_folder) -> Dict[str, Tuple[str, bool]]:
+def _raw_channel_folder_candidates(parent_data_folder) -> Dict[str, Tuple[List[Path], bool]]:
     """
-    Fluorescence channel folders directly inside parent_data_folder, as {folder name: (raw data filename, is_btf)}
+    Fluorescence channel folders directly inside parent_data_folder, as {folder name: (raw data paths, is_btf)}
 
-    The raw data filename is the folder itself for NDTiff, or the '<folder name>bigtiff.btf' (or
-    '<folder name>_bigtiff.btf') file inside it for bigtiffs. Behavior folders (is_behavior_folder_name) are never
-    candidates. Paths are absolute.
+    Keep the folder itself for NDTiff, or all matching bigtiffs until the user has selected a folder.
+    Behavior folders (is_behavior_folder_name) are never candidates. Paths are absolute.
     """
     candidates = {}
     for subfolder in sorted(Path(parent_data_folder).absolute().iterdir()):
         if not subfolder.is_dir() or is_behavior_folder_name(subfolder.name):
             continue
         if is_folder_ndtiff_format(subfolder):
-            candidates[subfolder.name] = (str(subfolder), False)
+            candidates[subfolder.name] = ([subfolder], False)
             continue
         btf_fnames = [subfolder / f'{subfolder.name}{suffix}' for suffix in ('bigtiff.btf', '_bigtiff.btf')]
         btf_fnames = [f for f in btf_fnames if f.is_file()]
-        if len(btf_fnames) > 1:
-            raise ValueError(f"Raw channel folder {subfolder} contains more than one raw bigtiff: "
-                             f"{[f.name for f in btf_fnames]}; remove one")
         if btf_fnames:
-            candidates[subfolder.name] = (str(btf_fnames[0]), True)
+            candidates[subfolder.name] = (btf_fnames, True)
     return candidates
 
 
@@ -605,7 +620,7 @@ def get_raw_channel_fname_matching_name(parent_data_folder, channel_name_pattern
     Raises
     ------
     FileNotFoundError: no raw channel folder at all
-    ValueError: no channel folder, or more than one, matches the pattern
+    ValueError: no unique matching channel folder, or more than one bigtiff in the selected folder
 
     Returns
     -------
@@ -626,7 +641,11 @@ def get_raw_channel_fname_matching_name(parent_data_folder, channel_name_pattern
     if len(matches) > 1:
         raise ValueError(f"{key} matches more than one raw channel folder in {parent_data_folder}: {matches} "
                          f"(candidates: {list(candidates)}); use a string that is only in the wanted folder name")
-    return candidates[matches[0]]
+    paths, is_btf = candidates[matches[0]]
+    if len(paths) > 1:
+        raise ValueError(f"Raw channel folder {parent_data_folder / matches[0]} contains more than one raw bigtiff: "
+                         f"{[f.name for f in paths]}; remove one")
+    return str(paths[0]), is_btf
 
 
 def is_folder_ndtiff_format(folder):

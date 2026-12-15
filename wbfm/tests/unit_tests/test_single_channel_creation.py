@@ -7,6 +7,8 @@ projects have the bool dataset_params.single_channel, which is still read but no
 See docs/single_channel_design.md
 """
 import copy
+import subprocess
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -439,6 +441,21 @@ def test_string_multiple_matches_mixed_ndtiff_and_btf(tmp_path):
     assert cfg.config['red_bigtiff_fname'] == str(btf_folder / f'{btf_folder.name}bigtiff.btf')
 
 
+def test_duplicate_bigtiffs_only_rejected_in_selected_folder(tmp_path):
+    parent = make_raw_folder(tmp_path, channels=(1,))
+    ch0 = parent / f'{DATASET_NAME}_Ch0'
+    ch0.mkdir()
+    variants = [ch0 / f'{ch0.name}{suffix}' for suffix in ('bigtiff.btf', '_bigtiff.btf')]
+    for path in variants:
+        path.touch()
+
+    cfg = create_from_parent(parent, tmp_path, 'Ch1')
+    assert cfg.get_raw_data_fname(True) == (parent / f'{DATASET_NAME}_Ch1', False)
+    with pytest.raises(ValueError, match='more than one raw bigtiff') as e:
+        create_from_parent(parent, tmp_path, 'Ch0')
+    assert all(path.name in str(e.value) for path in variants)
+
+
 @pytest.mark.parametrize('btf_behavior', [False, True])
 def test_string_no_channel_folders(tmp_path, btf_behavior):
     parent = make_raw_folder(tmp_path, channels=())
@@ -484,8 +501,43 @@ def test_string_with_direct_raw_filenames_creates_project(tmp_path, channel):
     assert preprocessing_class(cfg)._single_channel_raw_index() == channel
 
 
-def test_direct_raw_filenames_selector():
-    btf = {c: f'/data/{DATASET_NAME}/{DATASET_NAME}_Ch{c}/{DATASET_NAME}_Ch{c}bigtiff.btf' for c in (0, 1)}
+@pytest.mark.parametrize('direct_bigtiffs', [True, False])
+def test_optional_direct_bigtiffs_on_command_line(tmp_path, direct_bigtiffs):
+    if direct_bigtiffs:
+        config, _, btf = direct_btf_config(tmp_path, 'Ch1')
+        args = [f'red_bigtiff_fname={btf[0]}', f'green_bigtiff_fname={btf[1]}']
+        expected = (Path(btf[1]), True)
+    else:
+        parent = make_raw_folder(tmp_path)
+        config = make_config(parent, tmp_path)
+        args = [f'parent_data_folder={parent}']
+        expected = (parent / f'{DATASET_NAME}_Ch1', False)
+    script = Path(wbfm.__file__).parent / 'scripts' / '0a-create_new_project.py'
+    subprocess.run([sys.executable, str(script), 'with', *args, f"project_dir={config['project_dir']}",
+                    'dataset_params.single_channel_folder=Ch1'], cwd=tmp_path, check=True)
+    project_dir, = projects_created(tmp_path)
+    cfg = ModularProjectConfig(str(project_dir / 'project_config.yaml'))
+    assert cfg.single_channel_folder == 'Ch1'
+    assert cfg.get_raw_data_fname(True) == cfg.get_raw_data_fname(False) == expected
+    if not direct_bigtiffs:
+        assert 'red_bigtiff_fname' not in cfg.config and 'green_bigtiff_fname' not in cfg.config
+
+
+@pytest.mark.parametrize('is_directory', [False, True])
+def test_selected_direct_bigtiff_must_be_a_file(tmp_path, is_directory):
+    config, _, btf = direct_btf_config(tmp_path, 'Ch1')
+    selected = Path(btf[1]).with_name('missing_Ch1bigtiff.btf')
+    if is_directory:
+        selected.mkdir()
+    config['green_bigtiff_fname'] = str(selected)
+    with pytest.raises(FileNotFoundError) as e:
+        build_project_structure_from_config(config)
+    assert str(selected) in str(e.value)
+    assert projects_created(tmp_path) == []
+
+
+def test_direct_raw_filenames_selector(tmp_path):
+    _, parent, btf = direct_btf_config(tmp_path, 'Ch1')
     assert _select_single_channel_by_name(None, 'Ch1', btf[1], btf[0]) == (btf[1], btf[1], True)
     assert _select_single_channel_by_name(None, 'Ch0', btf[1], btf[0]) == (btf[0], btf[0], True)
     with pytest.raises(ValueError, match='exactly one'):
@@ -493,7 +545,7 @@ def test_direct_raw_filenames_selector():
     with pytest.raises(ValueError, match='exactly one'):
         _select_single_channel_by_name(None, 'Ch2', btf[1], btf[0])
     # A behavior folder is never a candidate
-    bh = f'/data/{DATASET_NAME}/{DATASET_NAME}_Ch0-BH/{DATASET_NAME}_Ch0-BHbigtiff.btf'
+    bh = str(parent / f'{DATASET_NAME}_Ch0-BH' / f'{DATASET_NAME}_Ch0-BHbigtiff.btf')
     with pytest.raises(ValueError, match='exactly one'):
         _select_single_channel_by_name(None, 'BH', btf[1], bh)
 
