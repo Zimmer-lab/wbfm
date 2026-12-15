@@ -32,7 +32,7 @@ from wbfm.utils.external.utils_pandas import convert_binary_columns_to_one_hot, 
 
 import itertools
 from wbfm.utils.nwb.utils_nwb_read import iter_plane_segmentation_tables
-from wbfm.utils.projects.finished_project_data import ProjectData
+from wbfm.utils.projects.finished_project_data import ProjectData, video_background_offsets
 from wbfm.utils.external.utils_neuron_names import int2name_neuron
 from wbfm.utils.projects.utils_project_status import check_all_needed_data_for_step, trace_tables_share_neuron_ids
 from wbfm.utils.general.utils_filenames import get_sequential_filename
@@ -374,7 +374,7 @@ def nwb_using_project_data(project_data: ProjectData, include_image_data=True, o
         all_videos = {'red': lambda: project_data.red_data, 'green': lambda: project_data.green_data}
         calcium_video_dict = {k: all_videos[k]() for k in video_channels}
         # Paper traces have already been corrected. The unchanged videos retain their own per-voxel offsets.
-        background_offsets = project_data.project_config.get_preprocessing_class().background_offsets
+        background_offsets = video_background_offsets(project_data)
         segmentation_video = project_data.segmentation
         # NeuronSegmentationID holds raw (pre-tracking) mask IDs, so the raw segmentation is written as well
         raw_segmentation_video = untracked_segmentation_or_none(project_data)
@@ -860,7 +860,7 @@ def convert_calcium_videos_to_nwb(nwbfile, video_dict: dict, device, CalcImaging
     if not raw_videos and background_offsets is not None:
         offsets = _validate_video_offsets([background_offsets.get(key) for key in video_dict], len(video_dict))
         nwbfile.add_scratch(offsets, name=_BACKGROUND_OFFSETS,
-                            description="Retained background in counts per voxel, in CalciumImageSeries channel order")
+                            description="Background correction in counts per voxel, in CalciumImageSeries channel order")
 
 
 def unrecorded_optics_channel_metadata(red_description, green_description):

@@ -78,7 +78,9 @@ on the command line:
 - **Errors** (listing the folder names): the string matches no candidate, more than one candidate, or there are no
   candidates at all. If raw filenames are passed directly (`red_bigtiff_fname` / `green_bigtiff_fname`, absolute
   paths) instead of `parent_data_folder`, the string must match exactly one of their channel folder names. Passing
-  both `parent_data_folder` and raw filenames is an error.
+  both `parent_data_folder` and raw filenames is an error. The selected folder must contain exactly one recording.
+  Two direct BigTIFF inputs need distinct filename stems because step 0b uses them to name the output videos.
+  A sole direct BigTIFF supplies both channel names.
 - **Old key**: `dataset_params.single_channel` is rejected at creation with a message pointing to
   `single_channel_folder` (`True` used to choose Ch0 silently when both channels exist).
 - **Recorded**: the string stays in `project_config.yaml`; `red_fname` and `green_fname` both point to the chosen

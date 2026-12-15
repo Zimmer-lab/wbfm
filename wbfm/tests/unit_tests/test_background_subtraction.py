@@ -24,6 +24,7 @@ from wbfm.utils.external.custom_errors import BackgroundSubtractionError
 from wbfm.utils.external.utils_zarr import zarr_reader_folder_or_zipstore
 from wbfm.utils.general.preprocessing.utils_preprocessing import PreprocessingSettings, perform_preprocessing, \
     preprocess_all_frames, find_background_for_channel, read_background, preprocess_all_frames_using_config
+from wbfm.utils.general.utils_filenames import get_single_channel_background_fname
 from wbfm.utils.projects.project_config_classes import ModularProjectConfig
 from wbfm.utils.projects.finished_project_data import ProjectData
 from wbfm.utils.projects.utils_project_status import check_preprocessed_data
@@ -504,6 +505,20 @@ def test_two_channel_background_requires_complete_index(tmp_path, prefix):
     assert find_background_for_channel(tmp_path, 1) == str(correct)
 
 
+@pytest.mark.parametrize('lookup', [get_single_channel_background_fname, find_background_for_channel])
+def test_background_lookup_excludes_behavior_recordings(tmp_path, lookup):
+    for suffix in ('BH', 'behavior', 'behaviour'):
+        folder = tmp_path / f'background_Ch1-{suffix}'
+        folder.mkdir()
+        (folder / 'NDTiff.index').touch()
+    with pytest.warns(RuntimeWarning, match='no Ch1 background folder'):
+        assert lookup(tmp_path, 1) is None
+    valid = tmp_path / 'background_Ch1'
+    valid.mkdir()
+    (valid / 'NDTiff.index').touch()
+    assert lookup(tmp_path, 1) == str(valid)
+
+
 def test_find_background_for_channel_layouts(tmp_path):
     """Find a BigTIFF or NDTiff recording, skipping behavior (BH) folders and other channels."""
     btf = _make_background_folder(tmp_path / 'btf_day', (0, 1), 'btf', with_behavior=True)
@@ -801,6 +816,39 @@ def test_preprocessing_excludes_other_writers_until_publication(tmp_path, fake_r
     cfg = run_preprocessing(cfg, zip_zarr=False)
     assert check_preprocessed_data(cfg)
     np.testing.assert_array_equal(ProjectData.load_final_project_data(cfg).red_data[:], fake_raw_data[0][True] - 25)
+
+
+def test_first_direct_single_channel_write_stays_incomplete(tmp_path, fake_raw_data):
+    cfg = _create_project_with_background(tmp_path, (0,))
+    pre = cfg.get_preprocessing_config()
+    pre.config['reset_background'] = False
+    pre.update_self_on_disk()
+    out = str(tmp_path / 'first.zarr')
+    write_data_subset_using_config(cfg, out_fname=out, which_channel='red', save_fname_in_red_not_green=True)
+    assert cfg.get_preprocessing_config().config['preprocessed_red_fname'] == out
+    assert not check_preprocessed_data(cfg)
+    loaded = ProjectData.load_final_project_data(cfg.absolute_self_path)
+    assert loaded.red_data is loaded.green_data is None
+    assert check_preprocessed_data(run_preprocessing(cfg, zip_zarr=False))
+
+
+@pytest.mark.parametrize('rediscover', [False, True])
+def test_explicit_settings_revalidate_before_each_write(tmp_path, fake_raw_data, rediscover):
+    cfg = _create_project_with_background(tmp_path, (0,))
+    settings = cfg.get_preprocessing_class()
+    out = str(tmp_path / 'subset.zarr')
+
+    def write():
+        write_data_subset_using_config(cfg, out_fname=out, which_channel='red', preprocessing_settings=settings)
+
+    write()
+    original = zarr.open(out, mode='r')[:]
+    tifffile.imwrite(settings.background_fname_red, np.full((NUM_PLANES, SZ, SZ), 500, dtype='uint16'))
+    if rediscover:
+        settings.find_background_files_from_raw_data_path(force_search=True)
+    with pytest.raises(BackgroundSubtractionError, match='brighter'):
+        write()
+    np.testing.assert_array_equal(zarr.open(out, mode='r')[:], original)
 
 
 @pytest.mark.parametrize('red', [True, False])

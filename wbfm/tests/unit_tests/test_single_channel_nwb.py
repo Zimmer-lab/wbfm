@@ -107,7 +107,7 @@ class _FakeProjectData:
         raw_red = da.from_array(self.red_data + 1)
         raw_green = raw_red if single_channel else da.from_array(self.green_data + 1)
         self.preprocessing = SimpleNamespace(
-            background_offsets=None,
+            background_offsets=None, reset_background_per_pixel=75,
             open_raw_data_as_4d_dask=lambda red_not_green=True: raw_red if red_not_green else raw_green)
 
     @staticmethod
@@ -436,8 +436,8 @@ def test_single_channel_export_warns_about_assumed_optics(tmp_path, full_export,
     assert any('assum' in record.message.lower() and '488' in record.message for record in caplog.records)
 
 
-@pytest.mark.parametrize('single_channel', [True, False])
-def test_retained_video_offsets_survive_nwb_reextraction(tmp_path, full_export, monkeypatch, single_channel):
+@pytest.mark.parametrize('single_channel,fallback', [(True, None), (False, None), (True, 0), (False, 23)])
+def test_retained_video_offsets_survive_nwb_reextraction(tmp_path, full_export, monkeypatch, single_channel, fallback):
     from wbfm.pipeline import project_initialization, traces
     from wbfm.tests.unit_tests.test_single_channel_creation import WORKTREE_DEFAULTS, make_config
     from wbfm.utils.nwb.utils_nwb_unpack import unpack_nwb_to_project_structure
@@ -445,7 +445,11 @@ def test_retained_video_offsets_survive_nwb_reextraction(tmp_path, full_export, 
 
     project = _FakeProjectData(single_channel)
     offsets = {'red': 0., 'green': 0. if single_channel else 50.}
-    project.preprocessing.background_offsets = offsets
+    if fallback is None:
+        project.preprocessing.background_offsets = offsets
+    else:
+        project.preprocessing.reset_background_per_pixel = fallback
+        offsets = dict.fromkeys(('red', 'green'), fallback)
     project.background_per_pixel = 0.  # Already corrected paper traces are independent of the stored videos.
     for channel, offset in offsets.items():
         getattr(project, f'{channel}_data')[:] = 11 + offset
@@ -467,6 +471,68 @@ def test_retained_video_offsets_survive_nwb_reextraction(tmp_path, full_export, 
     for channel in offsets:
         _, y = result.calculate_traces(channel, 'integration', NEURONS[0], bleach_correct=False)
         np.testing.assert_allclose(y, 11.)  # One voxel per mask
+
+
+@pytest.mark.parametrize('has_raw', [False, True])
+def test_preprocessing_keeps_only_source_video_offsets(tmp_path, full_export, monkeypatch, has_raw):
+    from wbfm.pipeline import project_initialization
+    from wbfm.tests.unit_tests.test_single_channel_creation import WORKTREE_DEFAULTS, make_config
+    from wbfm.utils.projects.project_config_classes import ModularProjectConfig
+
+    project = _FakeProjectData(single_channel=True)
+    offsets = {'red': 0., 'green': 0.}
+    project.preprocessing.background_offsets = offsets
+    if has_raw:
+        convert = nwb_export.convert_calcium_videos_to_nwb
+
+        def add_both(nwbfile, videos, *args, **kwargs):
+            convert(nwbfile, videos, *args, **kwargs)
+            convert(nwbfile, {'green': project.green_data + 75}, *args, raw_videos=True)
+
+        monkeypatch.setattr(nwb_export, 'convert_calcium_videos_to_nwb', add_both)
+    fname = full_export(project, tmp_path)
+    monkeypatch.setattr(project_initialization, 'get_location_of_new_project_defaults', lambda: WORKTREE_DEFAULTS)
+    path = project_initialization.build_project_structure_from_nwb_file(
+        make_config(tmp_path, tmp_path), fname, copy_nwb_file=True)
+    cfg = ModularProjectConfig(str(path))
+    pre = cfg.get_preprocessing_config()
+    pre.config['do_rigid_alignment'] = False
+    pre.update_self_on_disk()
+    project_initialization.preprocess_fluorescence_data(cfg, to_zip_zarr_using_7z=False)
+    loaded = ProjectData.load_final_project_data(str(path))
+    np.testing.assert_array_equal(loaded.red_data[:], project.red_data + (75 if has_raw else 0))
+    assert loaded.project_config.get_preprocessing_class().background_offsets == (None if has_raw else offsets)
+
+
+def test_hybrid_legacy_video_uses_local_fallback_only_for_imported_channel(tmp_path, full_export):
+    from wbfm.tests.fixtures.synthetic_project import make_synthetic_project
+    from wbfm.utils.projects.finished_project_data import video_background_offsets
+    from wbfm.utils.projects.project_config_classes import ModularProjectConfig
+
+    fname = full_export(_FakeProjectData(single_channel=False), tmp_path)
+    with h5py.File(fname, 'r+') as f:
+        del f['scratch/wbfm_background_offsets']
+    sp = make_synthetic_project(tmp_path, num_frames=T, num_neurons=len(NEURONS), background_per_pixel=67)
+    cfg = ModularProjectConfig(str(sp.project_config_fname))
+    pre = cfg.get_preprocessing_config()
+    green = sp.project_dir / pre.config['preprocessed_green_fname']
+    unavailable = green.rename(tmp_path / 'offline.zarr')
+    pre.config.update(background_offsets={'red': 13, 'green': 0})
+    pre.update_self_on_disk()
+    nc = cfg.get_nwb_config()
+    nc.config['nwb_filename'] = str(fname)
+    nc.update_self_on_disk()
+    loaded = ProjectData.load_final_project_data(cfg, allow_hybrid_loading=True)
+    try:
+        assert loaded.green_data is not None
+        assert cfg.get_preprocessing_class().background_offsets == {'red': 13, 'green': 67}
+        unavailable.rename(green)
+        local = ProjectData.load_final_project_data(cfg)
+        assert video_background_offsets(local) == {'red': 13, 'green': 0}
+        assert cfg.get_preprocessing_class(refresh=True).background_offsets == {'red': 13, 'green': 0}
+        assert video_background_offsets(loaded) == {'red': 13, 'green': 67}
+    finally:
+        _close(loaded)
 
 
 def test_malformed_video_offsets_raise(tmp_path, full_export):
@@ -607,6 +673,11 @@ def test_two_channel_images_with_only_signal_traces(tmp_path, full_export):
         values, attrs = old[:], dict(old.attrs)
         del acquisition['data']
         acquisition.create_dataset('data', data=np.repeat(values, 2, axis=-1)).attrs.update(attrs)
+        # The second video channel also needs a second calibration entry.
+        key = 'scratch/wbfm_background_offsets'
+        offsets, attrs = f[key][:], dict(f[key].attrs)
+        del f[key]
+        f.create_dataset(key, data=np.repeat(offsets, 2)).attrs.update(attrs)
     p = _load(fname)
     try:
         assert not p.is_single_channel

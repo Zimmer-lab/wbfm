@@ -320,12 +320,12 @@ def test_documented_background_transfer_reproduces_borrowed_traces(completed_pro
     pd.testing.assert_frame_equal(pd.read_hdf(dest / 'paper_traces.h5'), pd.read_hdf(src / 'paper_traces.h5'))
 
 
-@pytest.mark.parametrize('direct', [True, False])
-def test_extraction_refreshes_video_paths_and_calibration(tmp_path, direct):
+@pytest.mark.parametrize('mode', ['direct', 'refreshed', 'full'])
+def test_extraction_refreshes_video_paths_and_calibration(tmp_path, mode):
     import zarr
     sp = make_synthetic_project(tmp_path, num_frames=12, shape_xy=(24, 24))
     cfg = ModularProjectConfig(str(sp.project_config_fname))
-    if direct:
+    if mode != 'full':
         traces.full_step_4_make_traces_from_config(cfg, allow_only_global_tracker=True, make_paper_traces=False)
     cached = ProjectData.load_final_project_data(cfg)
     assert cached.background_per_pixel == 75
@@ -337,7 +337,9 @@ def test_extraction_refreshes_video_paths_and_calibration(tmp_path, direct):
         pre.config[f'preprocessed_{channel}_fname'] = path
     pre.config.update(background_subtraction_applied=True, background_offsets=offsets)
     pre.update_self_on_disk()
-    if direct:
+    if mode == 'refreshed':
+        traces.full_step_4_make_traces_from_config(cfg, allow_only_global_tracker=True, make_paper_traces=False)
+    if mode != 'full':
         traces.extract_traces_using_config(cached)
     else:
         traces.full_step_4_make_traces_from_config(cfg, allow_only_global_tracker=True, make_paper_traces=False)
@@ -346,6 +348,68 @@ def test_extraction_refreshes_video_paths_and_calibration(tmp_path, direct):
     for channel in offsets:
         _, y = project.calculate_traces(channel, 'integration', sp.neuron_names[0], bleach_correct=False)
         np.testing.assert_allclose(y, 11 * getattr(project, f'{channel}_traces')[sp.neuron_names[0]].area)
+
+
+def test_direct_extraction_reopens_replaced_archives_with_shared_config(tmp_path):
+    import zarr
+    from wbfm.utils.external.utils_zarr import zip_raw_data_zarr
+
+    sp = make_synthetic_project(tmp_path, single_channel=True, num_frames=12, shape_xy=(24, 24))
+    cfg = ModularProjectConfig(str(sp.project_config_fname))
+    path = sp.project_dir / 'dat/data.zarr'
+    shape = zarr.open(str(path), mode='r').shape
+    archive = str(zip_raw_data_zarr(path))
+    prep = cfg.get_preprocessing_class()
+    prep.cfg_preprocessing.config.update(preprocessed_red_fname=archive, preprocessed_green_fname=archive)
+    prep.cfg_preprocessing.update_self_on_disk()
+    traces.full_step_4_make_traces_from_config(cfg, allow_only_global_tracker=True, make_paper_traces=False)
+    cached = ProjectData.load_final_project_data(cfg)
+    prep = cfg.get_preprocessing_class()
+    prep.record_background_subtraction(None)
+    zarr.save_array(str(path), np.full(shape, 54, dtype='uint16'))
+    zip_raw_data_zarr(path)
+    prep.record_background_subtraction(True, {'red': 43, 'green': 43})
+    traces.extract_traces_using_config(cached)
+    project = ProjectData.load_final_project_data(str(sp.project_config_fname))
+    _, y = project.calculate_traces('red', 'integration', sp.neuron_names[0], bleach_correct=False)
+    np.testing.assert_allclose(y, 11 * project.red_traces[sp.neuron_names[0]].area)
+
+
+@pytest.mark.parametrize('direct', [False, True])
+def test_measurement_excludes_concurrent_preprocessing(tmp_path, monkeypatch, direct):
+    from wbfm.utils.general.preprocessing.utils_preprocessing import preprocessing_writer
+
+    sp = make_synthetic_project(tmp_path, num_frames=12, shape_xy=(24, 24))
+    cfg = ModularProjectConfig(str(sp.project_config_fname))
+    other = ModularProjectConfig(str(sp.project_config_fname))
+    if direct:
+        traces.full_step_4_make_traces_from_config(cfg, allow_only_global_tracker=True, make_paper_traces=False)
+    measure = traces.region_props_all_volumes
+    calls = []
+
+    def competing_writer(**kwargs):
+        with pytest.raises(RuntimeError, match='preprocessing.*in progress'):
+            with preprocessing_writer(other):
+                pass
+        calls.append(True)
+        return measure(**kwargs)
+
+    monkeypatch.setattr(traces, 'region_props_all_volumes', competing_writer)
+
+    def extract():
+        if direct:
+            traces.extract_traces_using_config(ProjectData.load_final_project_data(cfg))
+        else:
+            traces.full_step_4_make_traces_from_config(cfg, allow_only_global_tracker=True, make_paper_traces=False)
+
+    extract()
+    assert calls
+    green = sp.project_dir / '4-traces/green_traces.h5'
+    previous = green.read_bytes()
+    with preprocessing_writer(other):
+        with pytest.raises(RuntimeError, match='preprocessing.*in progress'):
+            extract()
+    assert green.read_bytes() == previous
 
 
 def test_extracted_offsets_follow_hdfs_across_reruns_and_borrowing(tmp_path, monkeypatch):

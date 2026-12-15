@@ -4,7 +4,7 @@ import shutil
 from collections import defaultdict
 from sklearn.preprocessing import StandardScaler
 from sklearn.pipeline import Pipeline
-from copy import copy
+from copy import copy, deepcopy
 from typing import Sequence, List, Optional
 import numpy as np
 import dask.array as da
@@ -158,6 +158,18 @@ def read_step4_traces(path, channel):
 
 
 _NWB_READER_OPTIONS = ('load_traces', 'lazy_segmentation', 'full_pynwb_read')
+
+
+def video_background_offsets(project_data):
+    """Correction for the open videos, independent of any already corrected trace tables."""
+    offsets = getattr(project_data, '_video_offsets', None)
+    if offsets is None:
+        # Standalone NWB handles and projects assembled in memory have no local config snapshot.
+        prep = project_data.project_config.get_preprocessing_class()
+        offsets = prep.background_offsets
+        if offsets is None:
+            return dict.fromkeys(('red', 'green'), prep.reset_background_per_pixel)
+    return dict(offsets)
 
 
 def _nwb_segmentation_to_tzxy(dat, lazy: bool) -> da.Array:
@@ -750,6 +762,12 @@ class ProjectData:
         obj.all_used_fnames = []
         preprocessing_settings = cfg.get_preprocessing_class(do_background_subtraction=False)
 
+        # Writers can mutate or replace the shared settings while this object still holds the old ZipStores.
+        obj._video_config = deepcopy(preprocessing_settings.cfg_preprocessing.config)
+        # A previous hybrid load may have substituted NWB offsets on the shared settings.
+        obj._video_offsets = obj._video_config.get('background_offsets')
+        if obj._video_offsets is None:
+            obj._video_offsets = dict.fromkeys(('red', 'green'), preprocessing_settings.reset_background_per_pixel)
         red_dat_fname = preprocessing_settings.get_path_to_preprocessed_data(red_not_green=True)
         green_dat_fname = preprocessing_settings.get_path_to_preprocessed_data(red_not_green=False)
         red_traces_fname = traces_cfg.resolve_relative_path(traces_cfg.config['traces'].get('red'))
@@ -835,8 +853,8 @@ class ProjectData:
                 return table.attrs['background_per_pixel']
             if traces_cfg.config['traces'].get('subtracted_offsets'):
                 return 0.0
-            if table is None and preprocessing_settings.background_offsets is not None:
-                return preprocessing_settings.background_offsets[channel]
+            if table is None:
+                return obj._video_offsets[channel]
             # Legacy tables predate recorded offsets. A later preprocessing run cannot recalibrate them.
             return preprocessing_settings.reset_background_per_pixel
 
@@ -969,6 +987,7 @@ class ProjectData:
                     if nwb_preprocessing_class.has_raw_data:
                         preprocessing_class._raw_red_data = nwb_preprocessing_class._raw_red_data
                         preprocessing_class._raw_green_data = nwb_preprocessing_class._raw_green_data
+                        preprocessing_class._raw_background_offsets = nwb_preprocessing_class._raw_background_offsets
                         _update_project_with_nwb_file_handles()
                         project_data.logger.info(f"Successfully imported raw data from nwb file")
                     else:
@@ -995,14 +1014,15 @@ class ProjectData:
                         nwb_value = getattr(project_data_nwb, field, None)
                         if nwb_value is not None:
                             setattr(project_data, field, nwb_value)
-                            if field in ('red_data', 'green_data') and nwb_preprocessing_class.background_offsets is not None:
+                            if field in ('red_data', 'green_data'):
                                 # Hybrid projects can supply just one video locally. Keep its own calibration.
                                 channel = field.split('_')[0]
-                                offsets = preprocessing_class.background_offsets
-                                if offsets is None:
-                                    offsets = dict.fromkeys(('red', 'green'), preprocessing_class.reset_background_per_pixel)
-                                preprocessing_class.background_offsets = {
-                                    **offsets, channel: nwb_preprocessing_class.background_offsets[channel]}
+                                imported = nwb_preprocessing_class.background_offsets
+                                offsets = video_background_offsets(project_data)
+                                offsets[channel] = (preprocessing_class.reset_background_per_pixel
+                                                    if imported is None else imported[channel])
+                                project_data._video_offsets = offsets
+                                preprocessing_class.background_offsets = dict(offsets)
                             if field == 'raw_segmentation':
                                 project_data.raw_segmentation_is_tracked = project_data_nwb.raw_segmentation_is_tracked
                             if update_handles:
@@ -1118,8 +1138,10 @@ class ProjectData:
             # Transpose data from TXYZC (or TXYZ) to TZXY, splitting the channels; one channel is used for both
             red, green, n_channels = nwb_calcium_data_to_red_green(nwb_obj.acquisition['CalciumImageSeries'].data)
             obj.red_data, obj.green_data = red, green
-            # Load this into the raw data as well; needed for certain steps
-            preprocessing_settings._raw_red_data, preprocessing_settings._raw_green_data = red, green
+            if 'RawCalciumImageSeries' not in nwb_obj.acquisition:
+                # Step 0b can use the calibrated video as input only when there is no raw acquisition.
+                preprocessing_settings._raw_red_data, preprocessing_settings._raw_green_data = red, green
+                preprocessing_settings._raw_background_offsets = preprocessing_settings.background_offsets
             if n_channels == 1:
                 obj.logger.debug("Only one video channel found; using it as both red and green (single channel)")
             elif n_channels > 2:

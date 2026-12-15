@@ -192,6 +192,8 @@ def build_project_structure_from_config(config: dict, logger: logging.Logger = N
             green_fname, red_fname, single_channel = _resolve_single_channel(green_fname, red_fname, logger)
             is_btf = True
     else:
+        # Direct inputs come from the *_bigtiff_fname keys, including a sole file aliased to both channels.
+        is_btf = True
         green_fname, red_fname, single_channel = _resolve_single_channel(green_fname, red_fname, logger)
     search_failed = _check_if_search_succeeded(config, green_fname, red_fname)
 
@@ -210,6 +212,9 @@ def build_project_structure_from_config(config: dict, logger: logging.Logger = N
             red_fname = osp.join(parent_data_folder, red_fname)
 
         if is_btf:
+            if not single_channel and Path(red_fname).stem == Path(green_fname).stem:
+                raise ValueError(f"Both BigTIFFs would write the same preprocessed video: {red_fname}, {green_fname}. "
+                                 "Use distinct file stems or select one channel with dataset_params.single_channel_folder.")
             logging.warning("Found bigtiff files, which are deprecated.")
             config['green_bigtiff_fname'] = green_fname
             config['red_bigtiff_fname'] = red_fname

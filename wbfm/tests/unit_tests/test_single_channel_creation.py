@@ -440,6 +440,19 @@ def test_string_multiple_matches_mixed_ndtiff_and_btf(tmp_path):
     assert cfg.config['red_bigtiff_fname'] == str(btf_folder / f'{btf_folder.name}bigtiff.btf')
 
 
+@pytest.mark.parametrize('suffix', ['bigtiff.btf', '_bigtiff.btf'])
+def test_mixed_formats_only_rejected_in_selected_folder(tmp_path, suffix):
+    parent = make_raw_folder(tmp_path)
+    ch0 = parent / f'{DATASET_NAME}_Ch0'
+    btf = ch0 / f'{ch0.name}{suffix}'
+    btf.touch()
+    cfg = create_from_parent(parent, tmp_path, 'Ch1')
+    assert cfg.get_raw_data_fname(True) == (parent / f'{DATASET_NAME}_Ch1', False)
+    with pytest.raises(ValueError, match='NDTiff and BigTIFF') as exc:
+        create_from_parent(parent, tmp_path, 'Ch0')
+    assert btf.name in str(exc.value)
+
+
 def test_duplicate_bigtiffs_only_rejected_in_selected_folder(tmp_path):
     parent = make_raw_folder(tmp_path, channels=(1,))
     ch0 = parent / f'{DATASET_NAME}_Ch0'
@@ -483,6 +496,26 @@ def direct_btf_config(tmp_path, single_channel_folder, stage_position=True):
     config = make_config(None, tmp_path, single_channel_folder=single_channel_folder)
     config['red_bigtiff_fname'], config['green_bigtiff_fname'] = btf[0], btf[1]
     return config, parent, btf
+
+
+def test_direct_bigtiffs_cannot_share_output_name(tmp_path):
+    config, _, btf = direct_btf_config(tmp_path, None)
+    for channel, file in zip(('red', 'green'), btf.values()):
+        src = Path(file)
+        config[f'{channel}_bigtiff_fname'] = str(src.rename(src.with_name('recording.btf')))
+    with pytest.raises(ValueError, match='same preprocessed.*recording'):
+        build_project_structure_from_config(config)
+    assert projects_created(tmp_path) == []
+
+
+@pytest.mark.parametrize('channel', [0, 1])
+def test_sole_direct_bigtiff_keeps_format_for_both_channels(tmp_path, channel):
+    config, parent, btf = direct_btf_config(tmp_path, None)
+    config.pop('red_bigtiff_fname' if channel else 'green_bigtiff_fname')
+    cfg = ModularProjectConfig(str(build_project_structure_from_config(config)))
+    assert cfg.is_single_channel
+    assert cfg.get_raw_data_fname(True) == cfg.get_raw_data_fname(False) == (Path(btf[channel]), True)
+    assert cfg.get_folder_for_all_channels() == parent
 
 
 @pytest.mark.parametrize('channel', [0, 1])

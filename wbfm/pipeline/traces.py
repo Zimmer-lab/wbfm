@@ -14,8 +14,10 @@ from wbfm.utils.external.utils_neuron_names import int2name_using_mode, name2int
 from wbfm.utils.external.utils_zarr import zip_raw_data_zarr
 from wbfm.utils.general.postprocessing.utils_metadata import region_props_all_volumes, \
     _convert_nested_dict_to_dataframe
+from wbfm.utils.general.preprocessing.utils_preprocessing import preprocessing_lock
 from wbfm.utils.general.utils_filenames import atomic_output_path
-from wbfm.utils.projects.finished_project_data import PAPER_TRACE_FILENAMES, ProjectData, resolve_trace_channel_mode
+from wbfm.utils.projects.finished_project_data import PAPER_TRACE_FILENAMES, ProjectData, resolve_trace_channel_mode, \
+    video_background_offsets
 from wbfm.utils.projects.utils_project import safe_cd
 from wbfm.utils.segmentation.util.utils_paths import owns_trace_outputs
 from wbfm.utils.traces.traces_pipeline import _unpack_configs_for_traces, match_segmentation_and_tracks_using_centroids, \
@@ -244,18 +246,22 @@ def extract_traces_using_config(project_data: ProjectData,
     Single-channel projects: the one channel (red_data, which is the same as green_data) is read once, and identical
     red and green trace files are written (both are expected by later steps)
     """
+    with preprocessing_lock(project_data.project_config):
+        _extract_traces(project_data, name_mode, green_output, published_gaps)
+
+
+def _extract_traces(project_data, name_mode, green_output, published_gaps):
+    """Measure and write both channels while holding the preprocessing lock."""
     project_cfg = project_data.project_config
-    prep = project_cfg.get_preprocessing_class()
-    if prep.incomplete_marker.exists():
+    if project_cfg.get_preprocessing_class().incomplete_marker.exists():
         raise RuntimeError("Preprocessing is incomplete. Finish step 0b before extracting traces.")
     # Step 4c can also be called directly with a project opened before preprocessing ran again.
     # Keep in-memory video overrides if the underlying config is unchanged.
-    if prep.cfg_preprocessing.config != project_cfg.get_preprocessing_config().config:
+    if getattr(project_data, '_video_config', None) != project_cfg.get_preprocessing_config().config:
         project_data = ProjectData.load_final_project_data(project_cfg.absolute_self_path,
                                                            allow_hybrid_loading=hasattr(project_data, '_nwb_io'),
                                                            skip_nwb_traces=True)
         project_cfg = project_data.project_config
-        prep = project_cfg.get_preprocessing_class()
     _check_reference_step1(project_data, published_gaps)
     traces_cfg = project_cfg.get_traces_config()
     coords, reindexed_masks, frame_list, params_start_volume = \
@@ -295,9 +301,7 @@ def extract_traces_using_config(project_data: ProjectData,
     final_neuron_names = get_names_from_df(df_red)
 
     # Calibrate the new measurements from the videos, even when project_data also loaded older trace tables.
-    retained = prep.background_offsets
-    if retained is None:
-        retained = dict.fromkeys(('red', 'green'), prep.reset_background_per_pixel)
+    retained = video_background_offsets(project_data)
     background = {channel: 0.0 if channel in offsets else retained[channel] for channel in ('red', 'green')}
     if single_channel:
         background['green'] = background['red']  # Both tables measure red, even on a two-channel acquisition.
@@ -599,7 +603,8 @@ def full_step_4_make_traces_from_config(project_cfg, allow_only_global_tracker=F
                                         **project_kwargs):
     """Publish traces and return the tracks filename used for matching, or write a two-volume debug preview."""
     project_kwargs['verbose'] = project_kwargs.get('verbose', 0)
-    with _locked_trace_outputs(project_cfg) as traces_cfg:
+    # Acquire both locks before moving any previous trace files or opening the videos.
+    with _locked_trace_outputs(project_cfg) as traces_cfg, preprocessing_lock(project_cfg):
         # Fresh extraction uses the current videos, even if an earlier extraction left a marker.
         project_cfg.get_preprocessing_class(do_background_subtraction=False, refresh=True)
         project_kwargs['initialization_kwargs'] = dict(project_kwargs.get('initialization_kwargs') or {})
@@ -669,8 +674,7 @@ def full_step_4_make_traces_from_config(project_cfg, allow_only_global_tracker=F
 
         # Reads masks from disk, and writes traces
         project_data = ProjectData.load_final_project_data(project_cfg, skip_nwb_traces=True, **project_kwargs)
-        extract_traces_using_config(project_data, name_mode='neuron', DEBUG=DEBUG, green_output=pending_green,
-                                    published_gaps=published_gaps)
+        _extract_traces(project_data, 'neuron', pending_green, published_gaps)
 
         single_channel = project_data.is_single_channel
         _mark_raw_traces_complete(marker, single_channel)

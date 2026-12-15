@@ -36,15 +36,15 @@ from wbfm.utils.external.utils_rigid_alignment import align_stack_to_middle_slic
     estimate_camera_alignment_tiles, check_camera_alignment, CameraAlignmentFitError
 from wbfm.utils.projects.project_config_classes import ModularProjectConfig, ConfigFileWithProjectContext
 from wbfm.utils.general.utils_filenames import add_name_suffix, find_background_in_channel_folder, \
-    get_single_channel_background_fname, raw_channel_index_from_fname, warn_missing_background
+    get_single_channel_background_fname, is_behavior_folder_name, raw_channel_index_from_fname, warn_missing_background
 from wbfm.utils.external.utils_yaml import edit_config
 from wbfm.utils.general.video_and_data_conversion.import_video_as_array import get_single_volume
 from wbfm.utils.projects.utils_project import RawFluorescenceData
 
 
 @contextmanager
-def preprocessing_writer(cfg, settings=None):
-    """Keep the same exclusive lock from reading the project settings through publishing the videos."""
+def preprocessing_lock(cfg):
+    """Prevent preprocessing writes and trace measurements from overlapping on the same videos."""
     if cfg is None or not cfg.has_valid_self_path:
         yield  # Standalone arrays and NWB handles have no project outputs.
         return
@@ -53,18 +53,34 @@ def preprocessing_writer(cfg, settings=None):
     try:
         lock.acquire(timeout=0)
     except Timeout as error:
-        raise RuntimeError(f"Another preprocessing write is in progress for {path}") from error
+        raise RuntimeError(f"Another preprocessing write or trace extraction is in progress for {path}") from error
     try:
-        # Explicit settings can outlive a different writer. Alpha and path updates write the entire YAML.
-        if settings is not None:
-            if settings.cfg_project is None:
-                settings.cfg_project = cfg
-            elif Path(settings.cfg_project.get_preprocessing_config_filename()).resolve() != path:
-                raise ValueError(f"Preprocessing settings belong to a different project than {path}")
-            settings.cfg_preprocessing = cfg.get_preprocessing_config()
-        yield
+        yield path
     finally:
         lock.release()
+
+
+@contextmanager
+def preprocessing_writer(cfg, settings=None):
+    """Keep the same exclusive lock from reading the project settings through publishing the videos."""
+    with preprocessing_lock(cfg) as path:
+        if settings is None or path is None:
+            yield
+            return
+        # Explicit settings can outlive a different writer. Alpha and path updates write the entire YAML.
+        if settings.cfg_project is None:
+            settings.cfg_project = cfg
+        elif Path(settings.cfg_project.get_preprocessing_config_filename()).resolve() != path:
+            raise ValueError(f"Preprocessing settings belong to a different project than {path}")
+        settings.cfg_preprocessing = cfg.get_preprocessing_config()
+        # Even a recording at the same path can change between direct writes.
+        settings._backgrounds_validated = False
+        requested = settings.do_background_subtraction
+        try:
+            yield
+        finally:
+            settings._backgrounds_validated = False
+            settings.do_background_subtraction = requested
 
 
 def read_background(background_fname, num_frames, num_slices) -> List[np.ndarray]:
@@ -143,7 +159,7 @@ def is_background_channel_folder(name: str, channel_index: int) -> bool:
     Examples: 2022-11-27_17-55_background_Ch0 (.btf inside), 2025-06-18_16-06_background_Ch0 (NDTiff),
     background-channel-0
     """
-    if 'BH' in name or 'background' not in name:
+    if is_behavior_folder_name(name) or 'background' not in name:
         return False
     # Two-channel projects also allow _Ch<i> before 'background'. Require the complete index in either layout.
     return re.search(rf'(?:_Ch|background-channel-){channel_index}(?!\d)', name) is not None
@@ -199,6 +215,8 @@ class PreprocessingSettings(RawFluorescenceData):
     background_fname_green: str = None
     background_subtraction_applied: bool = None
     background_offsets: dict = None
+    # Only set when the raw handles are an already calibrated NWB CalciumImageSeries.
+    _raw_background_offsets: dict = None
     red_background_fingerprint: dict = None
     # Set by prepare_background_subtraction for the current run; the offset each loaded background keeps
     _backgrounds_validated: bool = False
@@ -307,7 +325,6 @@ class PreprocessingSettings(RawFluorescenceData):
         if not isinstance(do_background_subtraction, bool):
             raise BackgroundSubtractionError("do_background_subtraction must be true or false")
         self.do_background_subtraction = do_background_subtraction
-        self._backgrounds_validated = False
         self._clear_cached_backgrounds()
         if not do_background_subtraction:
             logging.info("Background subtraction is off (do_background_subtraction: false)")
@@ -329,17 +346,20 @@ class PreprocessingSettings(RawFluorescenceData):
 
     def background_settings_for_run(self):
         """Snapshot the validated offsets and the exact red correction independently of editable config keys."""
-        offsets = None
+        offsets = self._raw_background_offsets
         if self.do_background_subtraction:
             offsets = {channel: self._background_offset_kept[self.get_background_fname(channel)]
                        for channel in ('red', 'green')}
+        elif offsets is not None and self.is_single_channel:
+            offsets = dict.fromkeys(('red', 'green'), offsets['red'])
         fingerprint = dict(applied=self.do_background_subtraction,
-                           filename=self.background_fname_red if offsets else None,
+                           filename=self.background_fname_red if self.do_background_subtraction else None,
                            reset_background=self.reset_background,
                            reset_background_per_pixel=self.reset_background_per_pixel,
                            retained_offset=offsets['red'] if offsets else None,
                            # A recording can also be replaced in place.
-                           image_sha256=hashlib.sha256(self.background_red.tobytes()).hexdigest() if offsets else None)
+                           image_sha256=hashlib.sha256(self.background_red.tobytes()).hexdigest()
+                           if self.do_background_subtraction else None)
         return offsets, fingerprint
 
     @property
@@ -368,9 +388,9 @@ class PreprocessingSettings(RawFluorescenceData):
         target = Path(out_fname).resolve()
         for red in (True, False):
             published = self.get_path_to_preprocessed_data(red_not_green=red)
-            if published and (replacing_channel or Path(published).resolve() == target):
+            if replacing_channel or (published and Path(published).resolve() == target):
                 self.record_background_subtraction(None)
-                logging.warning(f"Overwriting {target}. Rerun preprocessing to publish both channels together.")
+                logging.warning(f"Writing {target}. Run preprocessing to publish both channels together.")
                 return
 
     def validate_backgrounds_against_data(self, num_volumes: int = 3):
@@ -428,6 +448,7 @@ class PreprocessingSettings(RawFluorescenceData):
 
     def _clear_cached_backgrounds(self):
         # A background read before its filename was set is cached as None
+        self._backgrounds_validated = False
         self.__dict__.pop('background_red', None)
         self.__dict__.pop('background_green', None)
         self._background_offset_kept.clear()

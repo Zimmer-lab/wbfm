@@ -55,7 +55,8 @@ do_background_subtraction: true
 background_fname_red: null
 background_fname_green: null
 background_subtraction_applied: null
-# Null for unsubtracted videos. Step 4 then uses reset_background_per_pixel for uncorrected trace sums.
+# Videos imported from NWB can retain their source offsets even when step 0b skips subtraction.
+# When null, step 4 uses reset_background_per_pixel for uncorrected trace sums.
 background_offsets: null
 # Only reuse red and its alignment when the saved settings and background image still match.
 red_background_fingerprint: null
