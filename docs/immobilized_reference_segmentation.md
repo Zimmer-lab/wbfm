@@ -67,7 +67,7 @@ For a raw NWB recording shorter than ten volumes, preprocessing uses all availab
 |---|---|
 | Two channels, stable red label | Default red. Step 4 measures both fluorescence channels. |
 | Two channels, stable green label | Set `dataset_params.segment_and_track_on_green_channel: true` in `project_config.yaml`. Segmentation metadata brightness still uses red. |
-| One fluorescence channel | Project creation detects this and aliases both names to the one video. Verify `dataset_params.single_channel: true` (or the chosen channel name, e.g. `Ch1`; see [single_channel_design.md](single_channel_design.md)) and the input filenames. Both raw trace HDFs contain the same signal. |
+| One fluorescence channel | Project creation detects this and aliases both names to the one video. Verify `dataset_params.single_channel_folder` (the raw channel folder used, e.g. `..._Ch0` or the string given at creation such as `Ch1`; old projects: `single_channel: true`; see [single_channel_design.md](single_channel_design.md)) and the input filenames. Both raw trace HDFs contain the same signal. |
 | Distinct neuron populations in red and green | Set `segmentation_params.sum_red_and_green_channels: true` in the segment config after installing the preset below (the copy resets it), and turn green-only selection off. Step 1 uses the voxel-wise sum for motion estimation and StarDist. Step 4 extracts red and green traces separately. Snakemake does not track this setting: after changing it in a finished project, rerun step 1 and then step 4 with the direct commands under [Curation, reruns and recovery](#curation-reruns-and-recovery). |
 
 ## Enable and tune
@@ -249,7 +249,7 @@ If only paper traces fail, the raw HDFs remain usable. Correct the logged error 
 
 When `raw_traces_complete.npz` exists, the retry uses its saved NumPy random state to reproduce the in-process PPCA initialization. Bitwise reproduction of the paper residual and global caches also requires the same BLAS thread count. Changing it can introduce differences around `1e-14`.
 
-Step 4, the paper exporter and readers use dF/F when `dataset_params.single_channel` is true, including when the NWB contains two copies of the signal. The marker records the extraction mode for later use offline. For older NWB imports without a saved mode, either unpacker store (`preprocessed_red.zarr` or `preprocessed_green.zarr`, including ZIPs) identifies the import. The registered NWB supplies the channel count for these imports even when the old template left `single_channel` false. Rerun step 4 after changing the extraction mode.
+Step 4, the paper exporter and readers use dF/F for single-channel projects (`dataset_params.single_channel_folder`, or `single_channel: true` in old projects), including when the NWB contains two copies of the signal. The marker records the extraction mode for later use offline. For older NWB imports without a saved mode, either unpacker store (`preprocessed_red.zarr` or `preprocessed_green.zarr`, including ZIPs) identifies the import. The registered NWB supplies the channel count for these imports even when the old template left `single_channel` false. Rerun step 4 after changing the extraction mode.
 
 ```bash
 python "$repo/wbfm/scripts/postprocessing/4+export_paper_traces.py" with project_path="$cfg"

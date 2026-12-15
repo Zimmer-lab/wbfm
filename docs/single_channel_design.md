@@ -16,9 +16,9 @@ Status (2026-11-30): implemented on branch `immobilized-reference-segmentation`:
 - Two-channel step-4 output was verified byte-identical on a synthetic project, and the two-channel NWB structure
   identical, before vs after.
 
-Usage: `0a-create_new_project.py` detects a raw folder with a single `*_Ch0` or `*_Ch1` automatically; to treat a
-two-channel folder (e.g. Ch1 a copy of Ch0) as single-channel pass `dataset_params.single_channel=True` (uses Ch0),
-or choose the channel by name with `dataset_params.single_channel=Ch1` (see "Choosing the channel" below).
+Usage: `0a-create_new_project.py` detects a raw folder with a single `*_Ch0` or `*_Ch1` automatically; to use one
+channel of a two-channel folder (e.g. Ch1 a copy of Ch0) pass `dataset_params.single_channel_folder=Ch1` (see
+"Choosing the channel" below; the old bool `dataset_params.single_channel` is only read in existing projects).
 
 Known pre-existing issues found on the way (not fixed, they would change two-channel outputs): background
 subtraction is switched off after the first volume (`perform_preprocessing`'s `finally:`). Interpolated paper
@@ -33,12 +33,15 @@ meaningless). Two channels should not be required.
 
 ## Design: one channel, aliased to both names
 
-- **Flag**: `dataset_params.single_channel` in `project_config.yaml`: `true`, or a string naming the raw channel
-  (below), read via `ModularProjectConfig.is_single_channel` (the only accessor, always a bool; do not read the key
-  directly elsewhere). `parse_single_channel_setting` (`utils/general/utils_filenames.py`) interprets the value.
-- **Creation (0a)**: a raw folder with only one channel folder (`*_Ch0` or `*_Ch1`) is accepted; the flag is set
-  automatically and both `red_fname` and `green_fname` point to that one raw channel. If the flag is set to `true`
-  while both raw channels exist (e.g. Ch1 is a copy of Ch0), Ch0 is used.
+- **Flag**: `dataset_params.single_channel_folder` in `project_config.yaml`: a string contained in the name of the
+  one raw channel folder used (null / absent: two channels). Old projects instead have the bool
+  `dataset_params.single_channel`, which is still read (and is written for projects created from an NWB file, which
+  have no raw channel folder). Read only via `ModularProjectConfig.is_single_channel` (always a bool) and
+  `ModularProjectConfig.single_channel_folder`; do not read the keys directly elsewhere
+  (`is_single_channel_from_dataset_params` in `utils/general/utils_filenames.py` interprets them). Wrong types raise.
+- **Creation (0a)**: a raw folder with only one channel folder (`*_Ch0` or `*_Ch1`) is accepted; both `red_fname`
+  and `green_fname` point to that one raw channel and `single_channel_folder` is set to its folder name. With both
+  channels, `single_channel_folder` chooses one (below); there is no default channel.
 - **Preprocessing (0b)**: the one channel is preprocessed once (rigid alignment as usual, no camera alignment,
   no mirroring) and both `preprocessed_red_fname` and `preprocessed_green_fname` point to the same zarr. Nothing is
   stored twice. Background / alpha lookups only need the one channel.
@@ -57,30 +60,35 @@ meaningless). Two channels should not be required.
 
 ## Choosing the channel
 
-`dataset_params.single_channel` may be a string instead of a bool, e.g. on the command line:
+Set `dataset_params.single_channel_folder` to a string contained in the name of exactly one raw channel folder, e.g.
+on the command line:
 
-    python 0a-create_new_project.py with parent_data_folder=... project_dir=... dataset_params.single_channel=Ch1
+    python 0a-create_new_project.py with parent_data_folder=... project_dir=... dataset_params.single_channel_folder=Ch1
 
-| Value | Result |
+| `single_channel_folder` | Result |
 |---|---|
-| `false` (default) | two-channel project (unchanged) |
-| `true` | single channel; the only raw channel found, or Ch0 if both exist (unchanged) |
+| null / absent (default) | two channels; single channel only if the raw folder has just one channel folder |
 | a string, e.g. `Ch1` | single channel using the one raw channel folder whose name contains the string |
+| anything else (a bool, a number, `''`) | error listing the accepted values |
 
-With a string, the candidates are the fluorescence channel folders directly inside `parent_data_folder`: NDTiff
-folders, or (only if there are none) folders containing `<folder name>bigtiff.btf` / `<folder name>_bigtiff.btf`.
-Behavior folders (`BH` in the name, e.g. `..._Ch0-BH`) are never candidates. Any distinguishing substring works, not
-only `Ch0` / `Ch1`. Creation fails, listing the folder names, if the string matches no candidate, more than one
-candidate, or if there are no candidates at all. If raw filenames are passed directly (`red_bigtiff_fname` /
-`green_bigtiff_fname`) the string is matched against their channel folder names instead.
-
-The string is kept in `project_config.yaml`, so the choice stays visible; `red_fname` and `green_fname` both point to
-the chosen folder. Everything downstream reads the chosen channel through `red_fname`: preprocessing, the raw data
-config, laser metadata and the single-channel background lookup (`PreprocessingSettings._single_channel_raw_index`
-reads Ch0 / Ch1 from the end of the chosen folder or bigtiff name). For a folder that does not end in `_Ch0` / `_Ch1`
-the background lookup falls back to Ch0, and creation logs a warning.
-
-Strings `'true'` / `'false'` (any case) are read as the bools; `''` and `'none'` / `'null'` as false.
+- **Candidates**: the fluorescence channel folders directly inside `parent_data_folder`: NDTiff folders and folders
+  containing `<folder name>bigtiff.btf` / `<folder name>_bigtiff.btf`. Behavior folders (`BH` in the name, e.g.
+  `..._Ch0-BH`, or a name ending in `behaviour` / `behavior`; `is_behavior_folder_name`) are never candidates. Any
+  distinguishing substring works, not only `Ch0` / `Ch1`.
+- **Errors** (listing the folder names): the string matches no candidate, more than one candidate, or there are no
+  candidates at all. If raw filenames are passed directly (`red_bigtiff_fname` / `green_bigtiff_fname`, absolute
+  paths) instead of `parent_data_folder`, the string must match exactly one of their channel folder names. Passing
+  both `parent_data_folder` and raw filenames is an error.
+- **Old key**: `dataset_params.single_channel` is rejected at creation with a message pointing to
+  `single_channel_folder` (`True` used to choose Ch0 silently when both channels exist).
+- **Recorded**: the string stays in `project_config.yaml`; `red_fname` and `green_fname` both point to the chosen
+  folder. Everything downstream reads the chosen channel through `red_fname`: preprocessing, the raw data config and
+  laser metadata.
+- **Background**: the single-channel background lookup (`PreprocessingSettings._single_channel_raw_index`) takes the
+  channel index from the `_Ch<i>` at the end of the chosen folder (or bigtiff) name. If there is none, background
+  subtraction raises a `ValueError` saying how to fix it (set `background_fname_red` / `background_fname_green` in
+  `dat/preprocessing_config.yaml`, or `do_background_subtraction: false`) instead of using another channel's
+  background; creation already logs a warning.
 
 ## Where two channels are assumed (survey, 2026-11-30; file:line at that time)
 

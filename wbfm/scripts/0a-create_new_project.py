@@ -34,12 +34,12 @@ def main(_config, _run, _log):
         neuropal_path='/scratch/neurobiology/zimmer/ulises/wbfm/20220824/data/ZIM2319_worm2/20220824_ZIM2319_worm2_gfp_neuropal.h5'
 
     Single-channel recordings: if the parent folder contains only one channel (*_Ch0 or *_Ch1), the project is
-    created as single-channel automatically (dataset_params.single_channel: true, red_fname == green_fname).
-    To force this when both channels exist (Ch0 is then used), add:
-        dataset_params.single_channel=True
-    To choose the channel, pass a string contained in the name of exactly one raw channel folder (behavior 'BH'
-    folders are ignored); it is kept in project_config.yaml:
-        dataset_params.single_channel=Ch1
+    created as single-channel automatically (red_fname == green_fname, and dataset_params.single_channel_folder is
+    set to that folder's name). To use only one channel of a two-channel recording, pass a string contained in the
+    name of exactly one raw channel folder (behavior folders are ignored); it is kept in project_config.yaml:
+        dataset_params.single_channel_folder=Ch1
+    The string must match exactly one folder, otherwise creation fails and lists the folders. The old bool
+    dataset_params.single_channel is not accepted here (it is still read in existing projects).
     See docs/single_channel_design.md
     """
     sacred.commands.print_config(_run)

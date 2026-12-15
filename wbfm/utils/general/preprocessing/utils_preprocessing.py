@@ -265,17 +265,20 @@ class PreprocessingSettings(RawFluorescenceData):
         _, _ = self.background_red, self.background_green
 
     def _single_channel_raw_index(self) -> int:
-        """Which raw channel (0 or 1) a single-channel project uses; read from the raw data name (default 0)"""
+        """
+        Which raw channel (Ch<i>) a single-channel project uses, i.e. whose background to use: read from the end of the
+        raw channel folder (or bigtiff) name. Raises ValueError if it can not be read, instead of using another
+        channel's background
+        """
+        from wbfm.utils.general.utils_filenames import raw_channel_index_from_fname
         fname, is_btf = self.cfg_project.get_raw_data_fname(red_not_green=True)
-        if fname is None:
-            return 0
-        fname = Path(fname)
-        # ndtiff: the raw 'filename' is the channel folder; btf: the file is inside the channel folder
-        names = [fname.name, fname.parent.name] if is_btf else [fname.name]
-        for n in names:
-            if n.endswith('_Ch1') or '_Ch1bigtiff' in n or '_Ch1_bigtiff' in n:
-                return 1
-        return 0
+        index = raw_channel_index_from_fname(fname, is_btf) if fname is not None else None
+        if index is None:
+            raise ValueError(f"Can not tell which background belongs to the raw channel {fname} of this single-channel "
+                             f"project: its name does not end in _Ch<i>. Set background_fname_red and "
+                             f"background_fname_green (both to that channel's background) in "
+                             f"dat/preprocessing_config.yaml, or set do_background_subtraction: false there")
+        return index
 
     def _find_single_channel_background_file(self, folder_for_background):
         """
