@@ -241,41 +241,6 @@ if owns_segmentation and write_reference_tracks:
 elif local_reference_outputs:
     ruleorder: restore_reference_tracks > combine_tracking_and_tracklets > postprocess_matches_to_tracklets
 
-# For skipping some steps, use ruleorder
-if project_data.check_segmentation():
-    print("Detected completed segmentation; allowing rules that skip segmentation")
-    ruleorder: alt_build_frame_objects > build_frame_objects
-    ruleorder: alt_barlow_embedding > barlow_embedding
-else:
-    ruleorder: build_frame_objects > alt_build_frame_objects
-    ruleorder: barlow_embedding > alt_barlow_embedding
-
-# In reference projects, later steps depend on the segmentation outputs and so on these rules' outputs. Keep the rule that
-# made a finished output: switching rules changes its recorded code or input set, and Snakemake would then rerun it and
-# every later step
-from wbfm.utils.projects.utils_snakemake_records import get_recorded_rule
-bounding_boxes = os.path.join(project_dir, "dat/bounding_boxes.pickle")
-# (Only while the bounding boxes are up to date: after e.g. an edit of the project config, rebuild them without the raw
-# data, as for any project)
-if (reference_project and preprocessing_ready and get_recorded_rule(project_dir, bounding_boxes) == 'preprocessing'
-        and os.path.exists(bounding_boxes) and os.path.getmtime(bounding_boxes) >= os.path.getmtime(project_cfg_fname)):
-    ruleorder: preprocessing > alt_preprocessing
-elif preprocessing_ready:
-    print("Detected completed preprocessing; allowing rules that skip preprocessing")
-    ruleorder: alt_preprocessing > preprocessing
-else:
-    ruleorder: preprocessing > alt_preprocessing
-
-if owns_segmentation:
-    # As above (alt_segmentation has no bounding boxes in its input set)
-    if (reference_project and get_recorded_rule(project_dir, raw_masks_zip) == 'segmentation'
-            and os.path.exists(bounding_boxes)):
-        ruleorder: segmentation > alt_segmentation
-    elif preprocessing_ready and (reference_project or project_data.check_segmentation_metadata()):
-        ruleorder: alt_segmentation > segmentation
-    else:
-        ruleorder: segmentation > alt_segmentation
-
 #
 # Snakemake for overall targets (either with or without behavior)
 #
@@ -491,6 +456,83 @@ rule alt_barlow_embedding:
     run:
         _run_helper("pipeline_alternate.3-embed_using_barlow", str(input.cfg),
             model_fname=config["barlow_model_path"])
+
+#
+# Which rules make the outputs of steps 0-3a (after the rules, because this needs their code)
+#
+# For skipping some steps, use ruleorder: the alt_ rules don't need the raw data or the segmentation rule
+# But keep the rule that made a finished output: switching rules changes its recorded input set, and Snakemake would
+# then rerun it and every later step. E.g. the first run of a new project makes the bounding boxes, masks and frames
+# with preprocessing, segmentation and build_frame_objects (nothing exists yet), and the next run would otherwise redo
+# steps 2-4 with the alt_ rules
+# Keeping build_frame_objects or barlow_embedding also brings in the jobs that make their inputs (segmentation and
+# preprocessing), so only keep them if Snakemake would re-run none of these: otherwise, e.g. a changed rule code (from
+# an updated pipeline.smk) or an edited project config would re-run segmentation, which first deletes the finished masks
+# (and needs the raw data). Then the alt_ rules are used, which re-run steps 2-4 but keep the segmentation
+# Reference projects keep their own rules for this, below
+from wbfm.utils.projects.utils_snakemake_records import is_recorded_job_unchanged
+
+
+def _job_unchanged(rule_name):
+    """True if Snakemake's records show that it would not re-run the (only) job of this rule, which has no params"""
+    try:
+        from base64 import b64encode
+        from snakemake.persistence import pickle_code
+        job_rule = getattr(rules, rule_name).rule
+        # As snakemake.persistence.Persistence._code (7.32)
+        code = b64encode(pickle_code(job_rule.run_func.__code__)).decode()
+    except (AttributeError, ImportError) as e:
+        logging.warning(f"Could not get the code of rule {rule_name} to compare with its record ({e}); "
+                        f"assuming it changed")
+        return False
+    return is_recorded_job_unchanged(project_dir, rule_name, code, [str(f) for f in job_rule.input],
+                                     [str(f) for f in job_rule.output])
+
+
+segmentation_done = project_data.check_segmentation()
+if segmentation_done:
+    print("Detected completed segmentation; allowing rules that skip segmentation")
+
+if reference_project:
+    # Preserve the original reference workflow. Switching the masks' producer would also replace the
+    # automatic tracks used for curation, even when only the bounding boxes lack a Snakemake record.
+    from wbfm.utils.projects.utils_snakemake_records import get_recorded_rule
+    bounding_boxes = os.path.join(project_dir, "dat/bounding_boxes.pickle")
+    keep_preprocessing_rule = (preprocessing_ready and get_recorded_rule(project_dir, bounding_boxes) == 'preprocessing'
+                               and os.path.exists(bounding_boxes)
+                               and os.path.getmtime(bounding_boxes) >= os.path.getmtime(project_cfg_fname))
+    keep_segmentation_rule = (owns_segmentation and get_recorded_rule(project_dir, raw_masks_zip) == 'segmentation'
+                              and os.path.exists(bounding_boxes))
+    can_keep_frame_rules = False
+else:
+    keep_preprocessing_rule = _job_unchanged('preprocessing')
+    boxes_unchanged = keep_preprocessing_rule or (preprocessing_ready and _job_unchanged('alt_preprocessing'))
+    keep_segmentation_rule = owns_segmentation and boxes_unchanged and _job_unchanged('segmentation')
+    can_keep_frame_rules = keep_segmentation_rule or not owns_segmentation
+
+# After e.g. an edit of the project config, rebuild the bounding boxes without the raw data.
+if preprocessing_ready and not keep_preprocessing_rule:
+    print("Detected completed preprocessing; allowing rules that skip preprocessing")
+    ruleorder: alt_preprocessing > preprocessing
+else:
+    ruleorder: preprocessing > alt_preprocessing
+
+if owns_segmentation:
+    if keep_segmentation_rule:
+        ruleorder: segmentation > alt_segmentation
+    elif preprocessing_ready and (reference_project or project_data.check_segmentation_metadata()):
+        ruleorder: alt_segmentation > segmentation
+    else:
+        ruleorder: segmentation > alt_segmentation
+
+if segmentation_done and not (can_keep_frame_rules and _job_unchanged('build_frame_objects')):
+    ruleorder: alt_build_frame_objects > build_frame_objects
+else:
+    ruleorder: build_frame_objects > alt_build_frame_objects
+if segmentation_done and not (can_keep_frame_rules and _job_unchanged('barlow_embedding')):
+    ruleorder: alt_barlow_embedding > barlow_embedding
+else:
+    ruleorder: barlow_embedding > alt_barlow_embedding
 
 #
 # Traces
