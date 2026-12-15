@@ -675,9 +675,17 @@ class PreprocessingSettings(RawFluorescenceData):
         video = dat.dask_array
         if video.ndim == 6 and video.shape[0] == video.shape[2] == 1:
             return video[0, :, 0, ...]
-        dat_out = da.squeeze(video)
-        if dat_out.ndim == 3 and self.num_slices == 1:
-            return dat_out[:, None, ...]
+        # NDTiff writers can omit singleton axes. Keep Y and X intact and use
+        # the saved depth to distinguish a single stack from a time series.
+        singleton_axes = tuple(i for i, size in enumerate(video.shape[:-2]) if size == 1)
+        dat_out = da.squeeze(video, axis=singleton_axes)
+        if dat_out.ndim == 2 and self.num_slices == 1:
+            return dat_out[None, None, ...]
+        if dat_out.ndim == 3:
+            if self.num_slices == 1:
+                return dat_out[:, None, ...]
+            if self.num_slices == dat_out.shape[0]:
+                return dat_out[None, ...]
         if dat_out.ndim != 4:
             raise ValueError(f"Expected 4d data, got {dat_out.ndim}d data")
         return dat_out

@@ -19,7 +19,7 @@ def use_worktree_defaults(monkeypatch):
     monkeypatch.setattr(init, 'get_location_of_new_project_defaults', lambda: WORKTREE_DEFAULTS)
 
 
-def write_channel(parent, z, channel=0, nt=3, metadata=None, last_depth=None):
+def write_channel(parent, z, channel=0, nt=3, metadata=None, last_depth=None, omit_axes=()):
     folder = parent / f'{DATASET_NAME}_Ch{channel}'
     # A different intensity per plane makes missing, reordered or repeated planes visible.
     data = np.broadcast_to(np.arange(nt * z, dtype=np.uint16).reshape(nt, z, 1, 1) + 100, (nt, z, 16, 16)).copy()
@@ -27,7 +27,8 @@ def write_channel(parent, z, channel=0, nt=3, metadata=None, last_depth=None):
         for t, volume in enumerate(data):
             for i, image in enumerate(volume[:last_depth] if t == nt - 1 else volume):
                 md = metadata(t, i) if metadata else {}
-                dataset.put_image(dict(position=0, time=t, channel=0, z=i), image, md)
+                axes = dict(position=0, time=t, channel=0, z=i)
+                dataset.put_image({k: v for k, v in axes.items() if k not in omit_axes}, image, md)
         dataset.finish()
     return data
 
@@ -76,6 +77,22 @@ def test_ndtiff_to_zarr(tmp_path, z, nt, start, rescale):
     if rescale is None:
         np.testing.assert_array_equal(output[:], data[:, start:])
     assert PhysicalUnitConversion.load_from_config(cfg).frames_per_volume == z + 1
+
+
+@pytest.mark.parametrize('nt, z, omitted', [
+    (1, 14, ('position', 'channel')),
+    (1, 14, ('position', 'channel', 'time')),
+    (1, 1, ('position', 'channel')),
+    (1, 1, ('position', 'channel', 'z')),
+    (3, 1, ('channel', 'z')),
+    (3, 14, ('position', 'channel')),
+])
+def test_ndtiff_missing_singleton_axes(tmp_path, nt, z, omitted):
+    parent = make_raw_folder(tmp_path, channels=(0,))
+    data = write_channel(parent, z, nt=nt, omit_axes=omitted)
+    cfg = create(tmp_path, parent, 'flyback_saved: true\n')
+    video = cfg.get_preprocessing_class().open_raw_data_as_4d_dask()
+    np.testing.assert_array_equal(video.compute(), data)
 
 
 @pytest.mark.parametrize('start', [-1, 14, 0.5, True])

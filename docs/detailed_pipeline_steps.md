@@ -87,23 +87,7 @@ This is useful for example if different preprocessing is applied to the videos (
 
 ### Creating a project from a legacy BigTIFF
 
-For NDTiff, follow the [Zimmer lab instructions](running_the_pipeline_zimmer_lab.md). The following example is for legacy BigTIFF files.
-
-```bash
-RED_PATH="path/to/red/data"
-GREEN_PATH="path/to/green/data"
-PROJECT_DIR="path/to/new/project/location"
-
-COMMAND="scripts/0a-create_new_project.py"
-
-python $COMMAND with project_dir=$PROJECT_DIR red_bigtiff_fname=$RED_PATH green_bigtiff_fname=$GREEN_PATH
-```
-
-This is the most complicated step, and I recommend that you create a bash script.
-
-Speed: Fast
-
-Output: new project folder with project_config.yaml, and with 4 numbered subfolders
+Use the [single-recording command](running_the_pipeline_zimmer_lab.md#before-creating-a-project) with `parent_data_folder` pointing to the [acquisition folder](data_folder_organization.md#legacy-bigtiff) containing `config.yaml` and the channel folders. The script locates the `.btf` files and prints the path to the new `project_config.yaml`.
 
 ### Segmentation
 
