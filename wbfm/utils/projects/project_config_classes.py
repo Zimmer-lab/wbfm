@@ -346,7 +346,7 @@ class ModularProjectConfig(ConfigFileWithProjectContext):
         preprocessing_settings.cfg_preprocessing = self.get_preprocessing_config()
         preprocessing_settings.cfg_project = self
         # Note: the backgrounds are not searched for or loaded here (only preprocessing needs them, and a project must
-        # load without its raw data). The preprocessing step calls find_background_or_disable(), which also resets
+        # load without its raw data). The preprocessing step calls prepare_background_subtraction(), which also resets
         # do_background_subtraction to the config value: the object is cached, and the first caller may have turned
         # it off (do_background_subtraction=False)
 

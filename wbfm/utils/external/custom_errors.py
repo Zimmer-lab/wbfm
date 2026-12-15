@@ -146,6 +146,21 @@ class TiffFormatError(Exception):
         super().__init__(self.message)
 
 
+class BackgroundSubtractionError(Exception):
+    """
+    Background subtraction is requested (preprocessing config do_background_subtraction: true), but the background
+    recording is missing, ambiguous, unreadable or does not match the data
+    """
+    HOW_TO_PROCEED = ("Record a background for this day (<day>/background/<...>background<...>_Ch0 and _Ch1, .btf or "
+                      "NDTiff; or set background_fname_red / background_fname_green in dat/preprocessing_config.yaml), "
+                      "or set do_background_subtraction: false in dat/preprocessing_config.yaml to preprocess without "
+                      "background subtraction")
+
+    def __init__(self, message=""):
+        self.message = f"Background subtraction: {message}. {self.HOW_TO_PROCEED}"
+        super().__init__(self.message)
+
+
 class RawDataFormatError(Exception):
     def __init__(self, message=""):
         self.message = "Incorrectly formatted raw data; " + message

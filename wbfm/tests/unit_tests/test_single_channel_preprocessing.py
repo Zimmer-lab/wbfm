@@ -70,9 +70,11 @@ def create_project(tmp_path, channels):
     config = make_config(parent, tmp_path)
     project_fname = build_project_structure_from_config(config)
     cfg = ModularProjectConfig(str(project_fname))
-    # Speed: no rigid alignment needed for the checks here, and no background folder exists anyway
+    # Speed: no rigid alignment needed for the checks here; no background folder exists (background subtraction is
+    # tested in test_background_subtraction.py; without a background, preprocessing would stop with an error)
     pre = cfg.get_preprocessing_config()
     pre.config['do_rigid_alignment'] = False
+    pre.config['do_background_subtraction'] = False
     pre.update_self_on_disk()
     return ModularProjectConfig(str(project_fname))
 

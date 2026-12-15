@@ -78,6 +78,23 @@ done
 # Sleep, waiting for the projects to be created
 echo "Projects should have been created... starting to run the integration test"
 
+# Background subtraction is on by default, and preprocessing stops with an error without a matching background. The
+# immobilized test data has no background folder, and the barlow test data's own green background is ~85 counts
+# brighter than its recording (rejected), so these projects are preprocessed without background subtraction. The
+# freely moving test data has a matching background (.btf); nwb projects are created with it off.
+function turn_off_background_subtraction {
+    local CONFIGS
+    CONFIGS=$(find "$1" -path '*/dat/preprocessing_config.yaml')
+    if [ -z "$CONFIGS" ] || ! grep -q '^do_background_subtraction: true$' $CONFIGS; then
+        echo "Error: no 'do_background_subtraction: true' line to switch off in $1/*/dat/preprocessing_config.yaml"
+        exit 1
+    fi
+    sed -i 's/^do_background_subtraction: true$/do_background_subtraction: false/' $CONFIGS
+}
+for f in "immobilized" "immobilized_reference" "immobilized_reference_seed" "barlow"; do
+    turn_off_background_subtraction "$PARENT_PROJECT_DIR/$f"
+done
+
 # Modify snakemake slurm options to have very short jobs, then actually run
 SLURM_UPDATE_COMMAND=$CODE_DIR/"scripts/folder_analysis/copy_config_file_to_multiple_projects.sh"
 NEW_CONFIG=$CODE_DIR/"alternative_project_defaults/short_video/cluster_config.yaml"
