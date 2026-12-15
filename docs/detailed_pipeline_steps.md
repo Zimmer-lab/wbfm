@@ -85,9 +85,10 @@ This is useful for example if different preprocessing is applied to the videos (
 
 
 
-### Creating a project: command-line details
+### Creating a project from a legacy BigTIFF
 
-Command:
+For NDTiff, follow the [Zimmer lab instructions](running_the_pipeline_zimmer_lab.md). The following example is for legacy BigTIFF files.
+
 ```bash
 RED_PATH="path/to/red/data"
 GREEN_PATH="path/to/green/data"
@@ -106,13 +107,9 @@ Output: new project folder with project_config.yaml, and with 4 numbered subfold
 
 ### Segmentation
 
-Preparation:
-0. Make sure the project was initialized successfully!
-1. Open project_config.yaml and change the variables marked CHANGE ME
-..* In particular, manually check the video quality to make sure start_volume and num_frames are reasonable
-..* For now, num_slices must be set manually
-4. Open 1-segmentation/preprocessing_config.yaml and change the variables marked CHANGE ME
-5. For now, 1-segmentation/segment_config.yaml should not need to be updated
+For NDTiff, project creation sets the plane counts automatically. For legacy BigTIFF, check the number of pages per volume in `project_config.yaml` (`deprecated_dataset_params.num_slices`) and `dat/preprocessing_config.yaml` (`raw_number_of_planes`) before preprocessing.
+
+For [immobilized recordings](immobilized_reference_segmentation.md#quick-start), install the reference preset. Reference segmentation requires `start_volume` to stay at zero. Set `num_frames` only if you want to stop early. For freely moving recordings, start with the default segmentation settings.
 
 Command:
 ```bash

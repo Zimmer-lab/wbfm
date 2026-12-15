@@ -42,7 +42,9 @@ conda activate /lisc/data/scratch/neurobiology/zimmer/.conda/envs/wbfm/
 
 # Running the pipeline
 
-See: [Running the pipeline](docs/running_the_pipeline.md)
+- [Immobilized recordings, one or two channels](docs/immobilized_reference_segmentation.md#quick-start)
+- [Freely moving recordings](docs/running_the_pipeline.md)
+- [Zimmer lab NDTiff and batch project creation](docs/running_the_pipeline_zimmer_lab.md)
 
 # Summary of GUIs
 

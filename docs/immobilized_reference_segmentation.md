@@ -1,88 +1,106 @@
 # Reference segmentation for immobilized recordings
 
-Use this mode for immobilized recordings, where neurons drift but stay recognizable over tens to hundreds of volumes. Step 1 segments overlapping runs of the recording and links the neurons across them; step 4 extracts traces. For freely moving animals, use the ordinary tracking workflow.
+Use this workflow when neurons drift but stay recognizable over tens to hundreds of volumes. For freely moving animals, use the [tracking workflow](running_the_pipeline.md).
 
 ## Quick start
 
-For a two-channel recording with a stable red label. Everything after this section is reference, for when something goes wrong or your recording differs.
+For **one fluorescence channel** or **two channels with a stable red label**, make two changes in each new project. Copy the reference preset and enable seed traces. **NDTiff plane counts are automatic**, including for 14-plane recordings.
 
-1. Create the project:
+1. **Create a fresh project.** Activate the wbfm environment and run this from the repository root. Replace the paths and experimenter name. Point to the [acquisition folder](data_folder_organization.md#ndtiff) containing `config.yaml` and the channel folder(s). For [multiple recordings](running_the_pipeline_zimmer_lab.md#creating-multiple-projects) or [NWB input](#nwb-input), use the linked creation command instead.
 
    ```bash
+   repo="$PWD"
    python wbfm/scripts/0a-create_new_project.py with project_dir=/path/to/projects \
      experimenter=worm13 parent_data_folder=/path/to/acquisition
    ```
 
-2. Use the reference segmentation, with the project path the script printed:
+2. **Copy the reference preset.** Set `project` to the directory containing the printed `project_config.yaml`. If green is the stable label in a two-channel recording or each channel labels different neurons, [choose the reference channel](#which-channel-should-i-use) after copying.
 
    ```bash
    project=/path/to/created/project
-   cp wbfm/alternative_project_defaults/immobilized_reference/segment_config.yaml "$project/1-segmentation/"
+   cp "$repo/wbfm/alternative_project_defaults/immobilized_reference/segment_config.yaml" "$project/1-segmentation/"
    ```
 
-3. Turn on seed traces: in `$project/4-traces/traces_config.yaml`, change `seed_traces: {}` to `seed_traces: {enabled: true}`.
+3. **Enable seed traces.** In `$project/4-traces/traces_config.yaml`, replace the line `seed_traces: {}` with the following line. Skip this edit if you only need mask traces.
 
-4. Run:
+   ```yaml
+   seed_traces: {enabled: true}
+   ```
+
+4. **Run the workflow.** Preview the jobs first, then launch on the cluster. For a local run, use `bash RUNME.sh -c -s traces` in place of the last line.
 
    ```bash
    cd "$project/snakemake"
-   bash RUNME.sh
+   bash RUNME.sh -n -s traces
+   bash RUNME.sh -s traces
    ```
 
-The traces are in `$project/4-traces/red_seed_traces.h5` and `green_seed_traces.h5`.
+**After the run**, open `$project/4-traces/`. Use `green_seed_traces.h5` and `red_seed_traces.h5`, or `green_traces.h5` and `red_traces.h5` if you skipped seed traces. For one channel, either color gives the same signal. The rest of the guide covers special cases and [optional reference material](#reference).
 
-### Which traces to use
+---
 
-**For immobilized recordings, use the seed traces** (`red_seed_traces.h5` / `green_seed_traces.h5`). Step 4 also writes the mask traces (`red_traces.h5` / `green_traces.h5`, and the processed `paper_traces*.h5` made from them). Mask traces sum each neuron's mask, so they have no value in volumes where the neuron was not segmented or linked, and light from a touching neighbour spills in. Seed traces have a value for every neuron in every volume and share overlapping light between neighbours; see [Seed traces](#seed-traces-recommended) for how.
+## When to change settings
 
-Seed traces are raw red and green brightness per volume (columns `neuron_XXX`, by step-1 identity). The paper traces, the GUI and NWB export still use the mask traces, and curation does not change the seed traces. Compute the ratio (green / red) and any normalization yourself.
+### Which channel should I use?
 
-## Create the project and choose the channel
+| Recording | What to change |
+|---|---|
+| One fluorescence channel, including green saved as Ch0 | No channel edit. Project creation detects either Ch0 or Ch1. |
+| Two channels, stable red label | No channel edit. |
+| Two channels, stable green label | In `project_config.yaml`, under `dataset_params`, set `segment_and_track_on_green_channel: true`. |
+| Distinct neuron populations in red and green | In `1-segmentation/segment_config.yaml`, under `segmentation_params`, set `sum_red_and_green_channels: true`. Leave green-only selection off. |
 
-Activate the wbfm environment and run these commands from the checkout containing the production preset. Check the imported package and model in that environment, including on SLURM workers. The lab model path is set by `segmentation_paths.model_parent_folder` in the [wbfm installation config](../README.md).
+Inspect the preprocessed layers if you are unsure which neurons stay visible. Snakemake does not track the summed-channel setting. If you change it after a run, [rerun step 1 and then step 4 directly](#curation-reruns-and-recovery).
+
+### NDTiff planes and timing
+
+**Each recording in a batch can have a different depth.** Project creation reports the saved planes, discarded flyback planes and total camera frames per volume. For example, the [green test recording](integration_test.md) has 14 saved planes and one discarded exposure. At 20 ms per frame, each volume takes 15 × 20 ms = 300 ms. If all exposures are saved, only the saved planes count.
+
+- **If the saved depth differs from the acquisition config**, the NDTiff index takes precedence over `num_z_planes`. If the index gives no count, the project uses `num_z_planes` and logs a warning.
+- **If the spacing between planes differs from 1.5 µm**, set `zimmer_um_per_pixel_z` under `physical_units` in `project_config.yaml` to the microscope's z step in µm. Plane count and physical spacing are separate. The project does not import `z_step_size` automatically.
+- **If you see a timing warning**, check `exposure_time` (milliseconds per camera frame) in the acquisition `config.yaml`. When the first two volume intervals agree with the camera image numbers and the configured exposure, the project infers the discarded count from those numbers. Otherwise it keeps the configured timing. A known `physical_units.volumes_per_second` overrides the calculated rate.
+- **If the discarded count is missing**, check `flyback_saved`. Set it to `true` if every plane was saved. Otherwise specify `num_flyback_planes_discarded` in the acquisition config. This count can be zero.
+- **If the last volume is incomplete**, the reader fills missing planes with zeros. Exclude that sample from analysis. To stop reference segmentation at the last complete volume, set `num_frames` under `dataset_params` in `project_config.yaml` to the number of complete volumes before running step 1.
+- **Only to remove unwanted leading planes**, change `starting_plane` in `dat/preprocessing_config.yaml` before preprocessing. Zero keeps all saved planes and one skips the first. Cropping does not change the acquisition time. Leave `raw_number_of_planes` and `deprecated_dataset_params.num_slices` at their automatically detected values.
+- **For an older project with the wrong depth**, create a new project from the original acquisition in a separate folder and follow the [quick start](#quick-start). Updating the software leaves old project files and previously exported timestamps in place. Keep the old project if it contains manual edits.
+
+### NWB input
+
+Use this command for step 1 of the quick start, then continue with the preset. The file supplies the volume rate in Hz. Channel order is positional. See [NWB conventions](nwb_format.md) for the `CalciumImageSeries` and `RawCalciumImageSeries` axes T,X,Y,Z[,C].
 
 ```bash
 repo="$PWD"
-python -c 'from wbfm.utils.segmentation.util import utils_reference_segmentation as r; print(r.__file__)'
-CUDA_VISIBLE_DEVICES= python -c "from wbfm.utils.segmentation.util.utils_model import get_stardist_model; get_stardist_model('students_and_lukas_3d_zarr')"
-```
-
-Choose one creation command. Replace the example paths with your acquisition and destination.
-
-```bash
-# NDTiff acquisition folder containing *_Ch0 (red), *_Ch1 (green) and acquisition config.yaml
-python wbfm/scripts/0a-create_new_project.py with project_dir=/path/to/projects \
-  experimenter=worm13 parent_data_folder=/path/to/acquisition
-
-# NWB with CalciumImageSeries or RawCalciumImageSeries, volume rate in Hz and axes T,X,Y,Z[,C]
 python wbfm/scripts/0-create_new_project_from_nwb.py with project_dir=/path/to/projects \
   nwb_file=/path/to/recording.nwb copy_nwb_file=True unpack_nwb=True
 ```
 
-For NDTiff, check the per-plane exposure in milliseconds (`physical_units.exposure_time`, normally from the raw config) and `dat/preprocessing_config.yaml` fields `raw_number_of_planes` and `starting_plane`. NWB channel order is positional. Inspect the preprocessed red and green layers and check which neurons stay visible through the recording. [NWB conventions](nwb_format.md)
-
 For a raw NWB recording shorter than ten volumes, preprocessing uses all available volumes to estimate the intensity scale.
 
-| Recording | Reference channel |
-|---|---|
-| Two channels, stable red label | Default red. Step 4 measures both fluorescence channels. |
-| Two channels, stable green label | Set `dataset_params.segment_and_track_on_green_channel: true` in `project_config.yaml`. Segmentation metadata brightness still uses red. |
-| One fluorescence channel | Project creation detects this and aliases both names to the one video. Verify `dataset_params.single_channel: true` and the input filenames. Both raw trace HDFs contain the same signal. |
-| Distinct neuron populations in red and green | Set `segmentation_params.sum_red_and_green_channels: true` in the segment config after installing the preset below (the copy resets it), and turn green-only selection off. Step 1 uses the voxel-wise sum for motion estimation and StarDist. Step 4 extracts red and green traces separately. Snakemake does not track this setting: after changing it in a finished project, rerun step 1 and then step 4 with the direct commands under [Curation, reruns and recovery](#curation-reruns-and-recovery). |
+---
 
-## Enable and tune
+## Reference
 
-Use the new project path printed by the creation script. Install the production preset in a fresh project. Generic new projects start in `3d`. The ordinary `immobilized` preset also uses a different workflow.
+No further edits are needed for a first run. Use these sections to [monitor a job](#launch-and-monitor), [check results](#outputs-and-quality-checks), [tune segmentation](#tune-reference-segmentation) or [recover a run](#curation-reruns-and-recovery).
+
+### Which traces to use
+
+Seed traces report brightness for each neuron detected in the first run, with one row per volume and one column per neuron. They separate overlapping signals from neighbours. The GUI, paper traces and NWB export use mask traces, which can have gaps. Curation leaves seed traces unchanged. [How seed traces work](#seed-traces-recommended)
+
+For one channel, both names point to the same video. For two channels, step 1 uses the chosen reference for motion estimation and StarDist. The summed option adds red and green voxel by voxel. Segmentation metadata brightness still uses red for green-only selection. Step 4 measures both channels separately. Compute green / red yourself if you want a ratio.
+
+### Check the installation
+
+If a model or import fails, check the package and model in the environment used to launch the job, including on SLURM workers. The lab model path is set by `segmentation_paths.model_parent_folder` in the [wbfm installation config](../README.md).
 
 ```bash
-project=/absolute/path/to/created/project
-cfg="$project/project_config.yaml"
-cp "$repo/wbfm/alternative_project_defaults/immobilized_reference/segment_config.yaml" \
-   "$project/1-segmentation/segment_config.yaml"
+python -c 'from wbfm.utils.segmentation.util import utils_reference_segmentation as r; print(r.__file__)'
+CUDA_VISIBLE_DEVICES= python -c "from wbfm.utils.segmentation.util.utils_model import get_stardist_model; get_stardist_model('students_and_lukas_3d_zarr')"
 cmp "$repo/wbfm/new_project_defaults/snakemake/pipeline.smk" "$project/snakemake/pipeline.smk"
 ```
 
-In `1-segmentation/segment_config.yaml`, `segmentation_type: reference_propagation` selects the mode. Tune the sibling mapping `reference_segmentation_params`.
+### Tune reference segmentation
+
+The reference preset sets `segmentation_type: reference_propagation` in `1-segmentation/segment_config.yaml`. Generic projects start in `3d`, and the ordinary `immobilized` preset uses a different workflow. The following settings are under `reference_segmentation_params`.
 
 | Setting | Starting value and when to change it |
 |---|---|
@@ -99,21 +117,9 @@ With fixed motion windows (`flow_adaptive_step: null`), Step 1 assigns each meas
 
 A complete 8 × 8 motion tile or mask-matching patch can pass its quality gate when it has intensity variation. The matching patch (`flow_mask_patch`) must cover at least two image pixels. A flat patch has undefined correlation and fails the mask-quality gate even with local search enabled.
 
-## Launch and monitor
+### Launch and monitor
 
-From the project-local workflow, dry-run first, then choose one launch command. The default identity tracks let the `traces` target skip steps 2 and 3 and behavior. An older project's Snakefile may need refreshing. The default workflow accepts finished, unzipped masks borrowed from another project. If the owner has since zipped them and the borrower’s input records still name the directory, refresh stops and gives a migration command. Run it on the borrower, then retry the refresh. For alternative workflows with fixed local mask outputs, follow the command for the store named in the message. [Updating an existing project](updating_existing_projects.md)
-
-```bash
-cd "$project/snakemake"
-bash RUNME.sh -n -s traces
-bash RUNME.sh -c -s traces    # local
-# or, from the cluster
-bash RUNME.sh -s traces       # SLURM
-```
-
-Auto scheduling budgets up to four workers per simultaneous run. It uses CPU affinity, the workflow's thread allocation, `SLURM_CPUS_PER_TASK` and an explicitly configured `n_workers` as CPU ceilings. It fits the largest uncached run into 85% of available memory, accounting for host, cgroup and SLURM memory limits. The estimate includes the model, worker volumes and adaptive slab flow fields. Both segmentation rules request 40 threads. The standard, long-video and short-video SLURM profiles allocate 40 CPUs and 256 GiB for 36 hours, 60 hours and 1 hour, respectively. When refreshing an older profile, a missing `alt_segmentation` entry inherits the project’s `segmentation` settings. An explicit run count overrides the automatic memory limit. Check the estimated GiB and chosen concurrency in the project log.
-
-On the short test recording (22 × 650 × 900 voxels, six slabs), three simultaneous first passes used 5.1–5.4 GiB each at peak, sampled as the summed resident size of a run process and its workers. The estimate was 9.7 GiB for the longest 40-volume run. At 300 volumes, one float16 flow field takes 3.92 GiB (300 × 6 slabs × 2 components × 650 × 900 × 2 bytes). The four-worker estimate is 23.3 GiB per run including temporaries, model and worker volumes.
+The [quick start](#quick-start) launches the `traces` target. The default identity tracks let it skip steps 2 and 3 and behavior. An older project's Snakefile may need refreshing. The default workflow accepts finished, unzipped masks borrowed from another project. If the owner has since zipped them and the borrower’s input records still name the directory, refresh stops and gives a migration command. Run it on the borrower, then retry the refresh. For alternative workflows with fixed local mask outputs, follow the command for the store named in the message. [Updating an existing project](updating_existing_projects.md)
 
 Run only one controller per project. From another terminal, use `squeue -u "$USER"` on SLURM and read `snakemake/log_snakemake_step-<jobid>.out`. Both execution modes write project logs. Stage times and the first-pass ETA appear in the step-1 log. Linking, shared-mask propagation, stitching and metadata follow the first pass.
 
@@ -123,11 +129,20 @@ ls "$project"/1-segmentation/reference_segmentation/segment_*/run_params.json
 tail -f "$(ls -t "$project"/log/step_1*.log | head -1)"  # Ctrl-C to stop watching
 ```
 
+<details>
+<summary>CPU and memory requirements, scheduling and example runtimes</summary>
+
+Auto scheduling budgets up to four workers per simultaneous run. It uses CPU affinity, the workflow's thread allocation, `SLURM_CPUS_PER_TASK` and an explicitly configured `n_workers` as CPU ceilings. It fits the largest uncached run into 85% of available memory, accounting for host, cgroup and SLURM memory limits. The estimate includes the model, worker volumes and adaptive slab flow fields. Both segmentation rules request 40 threads. The standard, long-video and short-video SLURM profiles allocate 40 CPUs and 256 GiB for 36 hours, 60 hours and 1 hour, respectively. When refreshing an older profile, a missing `alt_segmentation` entry inherits the project’s `segmentation` settings. An explicit run count overrides the automatic memory limit. Check the estimated GiB and chosen concurrency in the project log.
+
+On the short test recording (22 × 650 × 900 voxels, six slabs), three simultaneous first passes used 5.1–5.4 GiB each at peak, sampled as the summed resident size of a run process and its workers. The estimate was 9.7 GiB for the longest 40-volume run. At 300 volumes, one float16 flow field takes 3.92 GiB (300 × 6 slabs × 2 components × 650 × 900 × 2 bytes). The four-worker estimate is 23.3 GiB per run including temporaries, model and worker volumes.
+
 For comparison, a local CPU run on 62 volumes of 22 × 650 × 900 voxels took **16 min 45 s** from project creation through trace plots. It ran the first passes sequentially with the short 20/20 preset, three uncached runs, 24 available cores and four OpenMP threads. The slowest run's first pass took 4 min 11 s. Production 150/150 runs process more volumes per reference.
 
 A later back-to-back check on the shared machine used the same short preset and CPU limits. The fresh sequential control took 1 h 36 min 53 s through trace plots. Three concurrent first passes with four workers each brought that to 54 min 18 s. The first passes themselves took 48 min 56 s sequentially and 21 min 58 s concurrently. Mask, track and trace arrays matched bitwise.
 
-## Outputs and quality checks
+</details>
+
+### Outputs and quality checks
 
 - **Step 1.** `1-segmentation/segment_config.yaml` points to the stitched raw masks (normally `masks.zarr.zip`) and `metadata.pickle`. Keep the entire `reference_segmentation/` folder, including `segments.npz`, `tracks_stitched.h5` and every `segment_*/`. Step 4 needs the per-run measurements. Step 1 also writes `2-training_data/all_tracklets.pickle`, `3-tracking/global2tracklet.pickle` and `3-tracking/postprocessing/combined_3d_tracks.h5`.
 - **Run QC.** Run 1 in `reference_segmentation/qc_runs.csv`, the max-projection table and figure, and the step-1 log corresponds to `segment_00/`. The project diagnostics table uses the same one-based `run` and also returns the zero-based `segment_index` for segmented runs. A single-reference run writes one QC row covering the full processed range. Volume numbers are zero-based. Each run includes its start index and excludes its end index. Compare detections before/after the cap, active tiles and `mean_presence` (fraction of run mask–volume pairs observed). A blank pre-cap count means an older saturated cache lacks that count. A drop in presence or many new identities next to few links warrants inspection. `carried` counts added masks. Check `diagnostics/maxproj.png` and compare low `single_p10` with `floor_p10` in `maxproj_summary.csv` for the same run. Compare older max-projection reports by start volume. Inspect raw planes and masks across the suspect switch.
@@ -216,6 +231,7 @@ For NWB recordings, the red and green trace views list the ROIs measured in each
 
 ```bash
 cd "$repo"
+cfg="$project/project_config.yaml"
 python wbfm/gui/trace_explorer.py -p "$cfg" --load_tracklets --force_tracklets_to_be_sparse
 # After saving tracklet corrections, rebuild final tracks and extract traces directly
 python wbfm/scripts/postprocessing/3b+update_after_manual_annotation.py with project_path="$cfg"
