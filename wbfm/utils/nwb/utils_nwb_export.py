@@ -292,7 +292,7 @@ def nwb_using_project_data(project_data: ProjectData, include_image_data=True, o
     single_channel = project_data.is_single_channel
     # Which paper-trace mode fills each exported channel. The 'ratio' entry is the dF/F-like trace saved as
     # SignalDFoF; the other keys are the background-subtracted channel traces.
-    # Single channel: red and green are the same data, so the channel is exported once, as the Signal (no Reference),
+    # Single channel: both tables measure red, so the channel is exported once, as the Signal (no Reference),
     # and the dF/F comes from the single-channel trace mode instead of the (meaningless) ratio.
     paper_trace_modes = get_nwb_paper_trace_modes(single_channel)
     # The tracking dataframes provide positions and labels; 'ratio' reuses those of the base channel
@@ -406,11 +406,16 @@ def nwb_using_project_data(project_data: ProjectData, include_image_data=True, o
         background_offsets = segmentation_video = raw_segmentation_video = None
         if include_image_data:
             source = current_video_source(project_data)
-            calcium_video_dict = {k: getattr(source, f'{k}_data') for k in video_channels}
-            for channel, video in calcium_video_dict.items():
+            # Step 4 measures red in single-channel mode, even when a distinct green video exists.
+            offsets = video_background_offsets(source)
+            background_offsets = {}
+            for key in video_channels:
+                channel = 'red' if single_channel else key
+                video = getattr(source, f'{channel}_data')
                 if video is None:
                     raise FileNotFoundError(f"Cannot export NWB images because the {channel} video is missing")
-            background_offsets = video_background_offsets(source)
+                calcium_video_dict[key] = video
+                background_offsets[key] = offsets.get(channel)
             segmentation_video = project_data.segmentation
             raw_segmentation_video = untracked_segmentation_or_none(project_data)
 

@@ -247,7 +247,7 @@ def extract_traces_using_config(project_data: ProjectData,
     """
     Final step that loops through original data and extracts traces using labeled masks
 
-    Single-channel projects: the one channel (red_data, which is the same as green_data) is read once, and identical
+    Single-channel projects: the measured channel (red_data) is read once, and identical
     red and green trace files are written (both are expected by later steps)
     """
     # Multiple projects can read the same videos, but only one extraction can stage this project's HDFs.
@@ -260,8 +260,9 @@ def _extract_traces(project_data, name_mode, green_output, published_gaps):
     """Measure and write both channels while holding the preprocessing lock."""
     project_data = current_video_source(project_data)
     project_cfg = project_data.project_config
-    _check_reference_step1(project_data, published_gaps)
     traces_cfg = project_cfg.get_traces_config()
+    _require_owned_traces(project_cfg, traces_cfg)
+    _check_reference_step1(project_data, published_gaps)
     coords, reindexed_masks, frame_list, params_start_volume = \
         _unpack_configs_for_extraction(project_cfg, traces_cfg)
 

@@ -29,7 +29,8 @@ from wbfm.utils.projects.project_config_classes import ModularProjectConfig
 from wbfm.utils.projects.finished_project_data import ProjectData
 from wbfm.utils.projects.utils_project_status import check_preprocessed_data
 from wbfm.pipeline.project_initialization import build_project_structure_from_config, write_data_subset_using_config
-from wbfm.tests.unit_tests.test_single_channel_creation import make_raw_folder, make_config, create_from_parent
+from wbfm.tests.unit_tests.test_single_channel_creation import make_raw_folder, make_config, create_from_parent, \
+    direct_btf_config
 from wbfm.tests.unit_tests.test_single_channel_preprocessing import use_local_project_defaults, fake_raw_data, \
     warp_mat_spy, run_preprocessing, NUM_VOLUMES, NUM_PLANES, SZ  # noqa: F401 (fixtures)
 
@@ -378,6 +379,36 @@ def test_stale_discovery_preserves_published_preprocessing(tmp_path, fake_raw_da
     assert cached.cfg_preprocessing.config == expected
 
 
+def test_subset_with_cached_settings_respects_new_background_selection(tmp_path, fake_raw_data):
+    cfg = _create_project_with_background(tmp_path, (0, 1))
+    cached = cfg.get_preprocessing_class()
+    selected = tmp_path / 'selected.btf'
+    tifffile.imwrite(str(selected), np.full((10 * NUM_PLANES, SZ, SZ), 90, dtype='uint16'))
+    pre = cfg.get_preprocessing_config()
+    pre.config['background_fname_red'] = str(selected)
+    pre.update_self_on_disk()
+
+    out = str(tmp_path / 'subset.zarr')
+    write_data_subset_using_config(cfg, out_fname=out, which_channel='red', preprocessing_settings=cached)
+    assert cfg.get_preprocessing_config().config['background_fname_red'] == str(selected)
+    np.testing.assert_array_equal(zarr.open(out, mode='r')[:], fake_raw_data[0][True] - 15)
+
+
+def test_subset_rejects_conflicting_background_overrides(tmp_path):
+    cfg = _create_project_with_background(tmp_path, (0, 1))
+    cached = cfg.get_preprocessing_class()
+    cached.background_fname_green = str(tmp_path / 'override.btf')
+    pre = cfg.get_preprocessing_config()
+    pre.config.update(background_fname_red=str(tmp_path / 'new_red.btf'),
+                      background_fname_green=str(tmp_path / 'selected.btf'))
+    pre.update_self_on_disk()
+    with pytest.raises(BackgroundSubtractionError, match='background_fname_green changed'):
+        write_data_subset_using_config(cfg, out_fname=str(tmp_path / 'subset.zarr'), which_channel='red',
+                                       preprocessing_settings=cached)
+    assert cached.background_fname_red is None
+    assert cfg.get_preprocessing_config().config == pre.config
+
+
 def test_stale_discovery_rejects_conflicting_background_selection(tmp_path):
     cfg = _create_project_with_background(tmp_path, (0, 1))
     cached = cfg.get_preprocessing_class()
@@ -520,6 +551,28 @@ def test_loading_the_settings_does_not_search_for_the_background(tmp_path, fake_
     assert np.all(p.background_green == BACKGROUND_VALUE + 10 - p.reset_background_per_pixel)
 
 
+def test_direct_bigtiffs_use_their_own_camera_backgrounds(tmp_path, fake_raw_data, fake_ndtiff_backgrounds):
+    config, parent, btf = direct_btf_config(tmp_path, None)
+    config.update(red_bigtiff_fname=btf[1], green_bigtiff_fname=btf[0])
+    _make_background_folder(parent.parent, (0, 1), 'ndtiff')
+    cfg = ModularProjectConfig(str(build_project_structure_from_config(config)))
+    settings = cfg.get_preprocessing_class()
+    settings.prepare_background_subtraction()
+    assert settings.background_fname_red.endswith('_Ch1')
+    assert settings.background_fname_green.endswith('_Ch0')
+    np.testing.assert_array_equal(settings.background_red, 35)
+    np.testing.assert_array_equal(settings.background_green, 25)
+
+
+def test_direct_bigtiff_with_conflicting_camera_indices_raises(tmp_path):
+    config, _, btf = direct_btf_config(tmp_path, None)
+    red = Path(btf[0])
+    config['red_bigtiff_fname'] = str(red.rename(red.with_name('other_Ch2bigtiff.btf')))
+    cfg = ModularProjectConfig(str(build_project_structure_from_config(config)))
+    with pytest.raises(BackgroundSubtractionError, match='other_Ch2bigtiff'):
+        cfg.get_preprocessing_class().prepare_background_subtraction()
+
+
 @pytest.mark.parametrize('prefix', ['background_Ch', 'background-channel-'])
 def test_two_channel_background_requires_complete_index(tmp_path, prefix):
     wrong = tmp_path / f'{prefix}10'
@@ -601,6 +654,24 @@ def test_background_brighter_than_the_data_raises(tmp_path, fake_raw_data, warp_
     pre_config = cfg.get_preprocessing_config().config
     assert pre_config['preprocessed_red_fname'] is None
     assert pre_config['background_subtraction_applied'] is None
+
+
+@pytest.mark.parametrize('channels,channel', [((0,), 'red'), ((0, 1), 'green'), (None, 'red')])
+def test_preprocess_all_frames_validates_supplied_video_before_overwrite(tmp_path, fake_raw_data, channels, channel):
+    if channels is None:
+        folder = _make_background_folder(tmp_path, (0,))
+        settings = PreprocessingSettings(background_fname_red=find_background_for_channel(folder, 0),
+                                         raw_number_of_planes=NUM_PLANES)
+    else:
+        settings = _create_project_with_background(tmp_path, channels).get_preprocessing_class()
+    videos, opened = fake_raw_data
+    video = da.full(videos[True].shape, 5, dtype='uint16')
+    out = str(tmp_path / f'{channel}.zarr')
+    zarr.save_array(out, np.full(video.shape, 7, dtype='uint16'))
+    with pytest.raises(BackgroundSubtractionError, match=f'{channel} background .* is brighter'):
+        preprocess_all_frames(video, settings, channel, out)
+    assert (channel == 'red') not in opened  # No read of that channel's original recording.
+    np.testing.assert_array_equal(zarr.open(out, mode='r')[:], 7)
 
 
 def test_direct_preprocessing_validates_saved_backgrounds(tmp_path, fake_raw_data, fake_ndtiff_backgrounds,

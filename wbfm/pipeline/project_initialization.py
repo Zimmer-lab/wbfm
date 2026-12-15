@@ -216,6 +216,8 @@ def build_project_structure_from_config(config: dict, logger: logging.Logger = N
                 for fname in (red_fname, green_fname):
                     if not Path(fname).is_file():
                         raise FileNotFoundError(f"Selected BigTIFF is missing or not a file: {fname}")
+                    if is_behavior_folder_name(Path(fname).parent.name):
+                        raise ValueError(f"Cannot use a behavior recording as fluorescence data: {fname}")
             if not single_channel and Path(red_fname).stem == Path(green_fname).stem:
                 raise ValueError(f"Both BigTIFFs would write the same preprocessed video: {red_fname}, {green_fname}. "
                                  "Use distinct file stems or select one channel with dataset_params.single_channel_folder.")

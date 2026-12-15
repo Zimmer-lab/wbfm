@@ -191,6 +191,17 @@ def test_single_channel_export_structure(tmp_path, full_export):
         assert 'GFP-GCaMP' in optical and 'mScarlet' not in optical
 
 
+def test_single_channel_export_uses_measured_red_video_and_offset(tmp_path, full_export):
+    # Step 4 can measure just red even when both preprocessed videos exist.
+    project = _FakeProjectData(single_channel=True)
+    project.red_data = np.full_like(project.green_data, 51)
+    project.green_data[:] = 83
+    project.preprocessing.background_offsets = {'red': 40, 'green': 60}
+    with h5py.File(full_export(project, tmp_path), 'r') as f:
+        np.testing.assert_array_equal(f['scratch/wbfm_background_offsets'][:], [40])
+        np.testing.assert_array_equal(f['acquisition/CalciumImageSeries/data'][:], 51)
+
+
 def test_single_channel_export_without_image_data(tmp_path, full_export):
     project = _FakeProjectData(single_channel=True)
     fname = full_export(project, tmp_path, include_image_data=False)

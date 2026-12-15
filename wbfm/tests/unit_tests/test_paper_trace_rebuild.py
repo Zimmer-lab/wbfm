@@ -398,6 +398,61 @@ def test_direct_extraction_reopens_replaced_archives_with_shared_config(tmp_path
     np.testing.assert_allclose(y, 11 * project.red_traces[sp.neuron_names[0]].area)
 
 
+def test_direct_extraction_rejects_borrowed_trace_config(completed_project, tmp_path):
+    owner = completed_project
+    sp = make_synthetic_project(tmp_path, project_name='borrower', num_frames=24, shape_xy=(24, 24),
+                                background_per_pixel=51)
+    borrower = ModularProjectConfig(str(sp.project_config_fname))
+    borrower.config['subfolder_configs']['traces'] = str(owner.get_traces_config().absolute_self_path)
+    borrower.update_self_on_disk()
+    project = ProjectData.load_final_project_data(borrower)
+    outputs = [Path(owner.project_dir) / f'4-traces/{channel}_traces.h5' for channel in ('red', 'green')]
+    before = [path.read_bytes() for path in outputs]
+    with traces._trace_output_lock(owner):
+        with pytest.raises(ValueError, match='Cannot write borrowed trace outputs'):
+            traces.extract_traces_using_config(project)
+    assert [path.read_bytes() for path in outputs] == before
+
+
+def test_direct_extraction_uses_fallback_from_zipped_video_config(tmp_path):
+    from wbfm.pipeline.project_initialization import zip_zarr_using_config
+
+    sp = make_synthetic_project(tmp_path, num_frames=12, shape_xy=(24, 24))
+    cfg = ModularProjectConfig(str(sp.project_config_fname))
+    traces.full_step_4_make_traces_from_config(cfg, allow_only_global_tracker=True, make_paper_traces=False)
+    cached = cfg.get_preprocessing_class()
+    assert cached.reset_background_per_pixel == 75
+    pre = cfg.get_preprocessing_config()
+    pre.config.update(reset_background_per_pixel=51, background_offsets=None)
+    pre.update_self_on_disk()
+    zip_zarr_using_config(cached)
+    traces.extract_traces_using_config(ProjectData.load_final_project_data(cfg))
+    loaded = ProjectData.load_final_project_data(str(sp.project_config_fname))
+    for table in (loaded.red_traces, loaded.green_traces):
+        assert table.attrs['background_per_pixel'] == 51
+
+
+def test_inaccessible_optional_video_allows_reading_traces(completed_project, tmp_path, caplog, monkeypatch):
+    private = tmp_path / 'private/red.zarr'
+    pre = completed_project.get_preprocessing_config()
+    pre.config['preprocessed_red_fname'] = str(private)
+    pre.update_self_on_disk()
+    stat = Path.stat
+
+    def restricted_stat(path, *args, **kwargs):
+        if path == private:
+            raise PermissionError("No access to shared directory")
+        return stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, 'stat', restricted_stat)
+    project = ProjectData.load_final_project_data(completed_project)
+    assert project.red_data is None
+    assert project.red_traces is not None
+    assert str(private) in caplog.text
+    with pytest.raises(FileNotFoundError, match='red video is missing'):
+        traces.extract_traces_using_config(project)
+
+
 def test_extract_from_read_only_borrowed_preprocessing(tmp_path):
     owner = make_synthetic_project(tmp_path, num_frames=12, shape_xy=(24, 24), background_per_pixel=51)
     local = make_synthetic_project(tmp_path, project_name='borrower', num_frames=12, shape_xy=(24, 24))

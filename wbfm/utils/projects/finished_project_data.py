@@ -168,6 +168,9 @@ def _video_store_identity(path):
         info = Path(path).stat()
     except FileNotFoundError:
         return None
+    except PermissionError as error:
+        logging.warning("Cannot access optional video %s: %s", path, error)
+        return None
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
 
 
@@ -792,10 +795,12 @@ class ProjectData:
 
         # Writers can mutate or replace the shared settings while this object still holds the old ZipStores.
         obj._video_config = deepcopy(preprocessing_settings.cfg_preprocessing.config)
+        obj._video_fallback_offset = obj._video_config.get('reset_background_per_pixel',
+                                                           type(preprocessing_settings).reset_background_per_pixel)
         # A previous hybrid load may have substituted NWB offsets on the shared settings.
         obj._video_offsets = obj._video_config.get('background_offsets')
         if obj._video_offsets is None:
-            obj._video_offsets = dict.fromkeys(('red', 'green'), preprocessing_settings.reset_background_per_pixel)
+            obj._video_offsets = dict.fromkeys(('red', 'green'), obj._video_fallback_offset)
         red_dat_fname = preprocessing_settings.get_path_to_preprocessed_data(red_not_green=True)
         green_dat_fname = preprocessing_settings.get_path_to_preprocessed_data(red_not_green=False)
         obj._video_stores = None if require_step4_traces else (
@@ -888,7 +893,7 @@ class ProjectData:
             if table is None:
                 return obj._video_offsets[channel]
             # Legacy tables predate recorded offsets. A later preprocessing run cannot recalibrate them.
-            return preprocessing_settings.reset_background_per_pixel
+            return obj._video_fallback_offset
 
         offsets = dict(red=trace_offset('red', red_traces), green=trace_offset('green', green_traces))
         # Keep the scalar interface whenever both channels retained the same offset.
@@ -1051,7 +1056,7 @@ class ProjectData:
                                 channel = field.split('_')[0]
                                 imported = nwb_preprocessing_class.background_offsets
                                 offsets = video_background_offsets(project_data)
-                                offsets[channel] = (preprocessing_class.reset_background_per_pixel
+                                offsets[channel] = (project_data._video_fallback_offset
                                                     if imported is None else imported[channel])
                                 project_data._video_offsets = offsets
                                 preprocessing_class.background_offsets = dict(offsets)

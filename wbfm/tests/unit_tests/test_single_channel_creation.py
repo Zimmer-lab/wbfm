@@ -571,6 +571,17 @@ def test_selected_direct_bigtiff_must_be_a_file(tmp_path, is_directory, selector
     assert projects_created(tmp_path) == []
 
 
+@pytest.mark.parametrize('sole', [True, False])
+def test_direct_behavior_bigtiff_without_selector_rejected(tmp_path, sole):
+    config, parent, _ = direct_btf_config(tmp_path, None)
+    if sole:
+        config.pop('red_bigtiff_fname')
+    config['green_bigtiff_fname'] = str(next(parent.glob('*_Ch0-BH/*.btf')))
+    with pytest.raises(ValueError, match='behavior.*Ch0-BH'):
+        build_project_structure_from_config(config)
+    assert projects_created(tmp_path) == []
+
+
 def test_direct_raw_filenames_selector(tmp_path):
     _, parent, btf = direct_btf_config(tmp_path, 'Ch1')
     assert _select_single_channel_by_name(None, 'Ch1', btf[1], btf[0]) == (btf[1], btf[1], True)

@@ -53,7 +53,8 @@ meaningless). Two channels should not be required.
   - any two-channel mode (`ratio`, `dr_over_r_*`, `*_over_*`, `linear_model*`, `*ransac`, `tmac`, ...) raises a
     clear `ValueError` on a single-channel project instead of returning ~1.
 - **NWB export and import.** Export assumes GFP-GCaMP optics with 488 nm excitation and issues a warning so the
-  acquisition metadata can be checked. On import, `SignalFluorescence` supplies the channel intensities.
+  acquisition metadata can be checked. If both videos exist, single-channel export uses the red video and its
+  offset, matching step 4. On import, `SignalFluorescence` supplies the channel intensities.
   `ProjectData.nwb_dff_traces` holds the exported `SignalDFoF` series, including files that only contain
   normalized traces. For a single-channel acquisition the fluorescence is accessible under both channel names.
 - **Snakemake**: targets unchanged (both trace files still exist).
@@ -80,7 +81,8 @@ on the command line:
   paths) instead of `parent_data_folder`, the string must match exactly one of their channel folder names. Passing
   both `parent_data_folder` and raw filenames is an error. The selected folder must contain exactly one recording.
   Two direct BigTIFF inputs need distinct filename stems because step 0b uses them to name the output videos.
-  A sole direct BigTIFF supplies both channel names.
+  Automatic background discovery follows each BigTIFF's camera index, even when Ch1 is assigned to red.
+  The file and folder indices must agree when both are present. A sole direct BigTIFF supplies both channel names.
 - **Old key**: `dataset_params.single_channel` is rejected at creation with a message pointing to
   `single_channel_folder` (`True` used to choose Ch0 silently when both channels exist).
 - **Recorded**: the string stays in `project_config.yaml`; `red_fname` and `green_fname` both point to the chosen

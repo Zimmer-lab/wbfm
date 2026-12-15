@@ -43,10 +43,11 @@ to_save_warp_matrices: true
 to_use_previous_warp_matrices: false
 path_to_previous_warp_matrices: null  # This file may not exist, and will be written the first time
 
-# For background subtraction: the mean image of a background recording (the 'background' folder of the recording day,
-# next to the raw data folder; .btf or NDTiff, Ch0 red and Ch1 green; or the files named in background_fname_red /
-# background_fname_green) is subtracted from every volume. With reset_background enabled, each channel retains
-# reset_background_per_pixel or the minimum of its mean image, whichever is smaller, rounded down to whole counts.
+# Subtract the mean background image from every volume. Automatic discovery matches each raw camera index
+# to a .btf or NDTiff recording in the day's 'background' folder next to the raw data folder.
+# Set background_fname_red / background_fname_green to select recordings explicitly.
+# With reset_background enabled, each channel retains reset_background_per_pixel or the minimum of its mean image,
+# whichever is smaller, rounded down to whole counts.
 # If automatic discovery misses even one required channel, preprocessing warns and skips subtraction
 # for all channels. Set do_background_subtraction: false to skip the search and silence the warning.
 # A missing configured path, ambiguous or unreadable recording, wrong shape or overly bright background stops the run.
