@@ -1,5 +1,6 @@
 import concurrent
 import concurrent.futures
+import copy
 import dataclasses
 import hashlib
 import logging
@@ -35,7 +36,7 @@ from wbfm.utils.external.utils_rigid_alignment import align_stack_to_middle_slic
     estimate_camera_alignment_tiles, check_camera_alignment, CameraAlignmentFitError
 from wbfm.utils.projects.project_config_classes import ModularProjectConfig, ConfigFileWithProjectContext
 from wbfm.utils.general.utils_filenames import add_name_suffix, find_background_in_channel_folder, \
-    get_single_channel_background_fname, raw_channel_index_from_fname
+    get_single_channel_background_fname, raw_channel_index_from_fname, warn_missing_background
 from wbfm.utils.external.utils_yaml import edit_config
 from wbfm.utils.general.video_and_data_conversion.import_video_as_array import get_single_volume
 from wbfm.utils.projects.utils_project import RawFluorescenceData
@@ -83,7 +84,10 @@ def read_background(background_fname, num_frames, num_slices) -> List[np.ndarray
                     try:
                         background_volume = get_single_volume(background_tiff, i, num_slices, dtype='uint16')
                     except IndexError:
-                        # The file should be found, but isn't long enough
+                        # Short recordings are valid only if the last volume is complete.
+                        if len(background_tiff.pages) > i * num_slices:
+                            raise BackgroundSubtractionError(f"incomplete BigTIFF background {background_fname} "
+                                                             f"at volume {i}")
                         break
                     background_video_list.append(background_volume)
     except BackgroundSubtractionError:
@@ -145,20 +149,21 @@ def is_background_channel_folder(name: str, channel_index: int) -> bool:
     return re.search(rf'(?:_Ch|background-channel-){channel_index}(?!\d)', name) is not None
 
 
-def find_background_for_channel(folder_for_background, channel_index: int) -> str:
+def find_background_for_channel(folder_for_background, channel_index: int, *,
+                                on_missing=warn_missing_background) -> Optional[str]:
     """The background (.btf file or NDTiff folder) of raw channel channel_index in the day's background folder.
-    Raises BackgroundSubtractionError if there is none, or more than one"""
+    Report a missing recording and raise BackgroundSubtractionError for multiple recordings."""
     folder_for_background = Path(folder_for_background)
-    if not folder_for_background.is_dir():
-        raise BackgroundSubtractionError(f"no background folder {folder_for_background}")
+    if not folder_for_background.exists():
+        return on_missing(f"no background folder {folder_for_background}")
     candidates = [s for s in sorted(folder_for_background.iterdir())
                   if s.is_dir() and is_background_channel_folder(s.name, channel_index)]
     if not candidates:
-        raise BackgroundSubtractionError(f"no Ch{channel_index} background folder in {folder_for_background}")
+        return on_missing(f"no Ch{channel_index} background folder in {folder_for_background}")
     found = [f for f in (find_background_in_channel_folder(s) for s in candidates) if f is not None]
     if not found:
-        raise BackgroundSubtractionError(f"no Ch{channel_index} background file (.btf) or NDTiff recording in "
-                                         f"{[str(s) for s in candidates]}")
+        return on_missing(f"no Ch{channel_index} background file (.btf) or NDTiff recording in "
+                          f"{[str(s) for s in candidates]}")
     if len(found) > 1:
         raise BackgroundSubtractionError(f"{len(found)} Ch{channel_index} backgrounds in {folder_for_background}: "
                                          f"{found}; choose one with background_fname_red / background_fname_green")
@@ -185,8 +190,7 @@ class PreprocessingSettings(RawFluorescenceData):
     do_filtering: bool = False
     filter_opt: List = field(default_factory=lambda: {'high_freq': 2.0, 'low_freq': 5000.0})
 
-    # do_background_subtraction: if true, preprocessing subtracts the backgrounds, and raises an error if they are
-    # missing or do not match the data (see prepare_background_subtraction); false: no background subtraction.
+    # Requested in the config. Missing recordings disable subtraction for this run only, with a warning.
     # background_subtraction_applied: written by the preprocessing step, whether the saved preprocessed data had the
     # background subtracted (None: preprocessed before this was recorded, i.e. before 2026-12, so not subtracted; or a
     # preprocessing run that did not finish)
@@ -283,11 +287,9 @@ class PreprocessingSettings(RawFluorescenceData):
         Before preprocessing: sets do_background_subtraction (None: the value in the preprocessing config, default
         True) and, if it is on, finds, loads and validates the backgrounds of both channels against the raw data.
 
-        Raises BackgroundSubtractionError if they are missing, ambiguous, unreadable, of the wrong shape, or brighter
-        than the data. Nothing is turned off silently: only do_background_subtraction: false preprocesses without
-        background subtraction.
-
-        Search the day's background folder only for channels without a configured recording.
+        Search the day's background folder only for channels without a configured recording. If any are absent,
+        warn and skip subtraction for both channels. Ambiguous or invalid recordings and missing configured paths
+        raise BackgroundSubtractionError before writing output.
 
         Note: the settings object cached by ModularProjectConfig.get_preprocessing_class may have been created by a
         reader with background subtraction off (e.g. ProjectData.load_final_project_data). Config-driven runs pass
@@ -311,8 +313,8 @@ class PreprocessingSettings(RawFluorescenceData):
             logging.info("Background subtraction is off (do_background_subtraction: false)")
             return
         try:
-            self._resolve_background_files()
-            self.validate_backgrounds_against_data()
+            if not self._resolve_background_files(validate=True):
+                return
         except BackgroundSubtractionError:
             raise
         except Exception as e:
@@ -332,7 +334,7 @@ class PreprocessingSettings(RawFluorescenceData):
             offsets = {channel: self._background_offset_kept[self.get_background_fname(channel)]
                        for channel in ('red', 'green')}
         fingerprint = dict(applied=self.do_background_subtraction,
-                           filename=self.background_fname_red,
+                           filename=self.background_fname_red if offsets else None,
                            reset_background=self.reset_background,
                            reset_background_per_pixel=self.reset_background_per_pixel,
                            retained_offset=offsets['red'] if offsets else None,
@@ -373,7 +375,7 @@ class PreprocessingSettings(RawFluorescenceData):
 
     def validate_backgrounds_against_data(self, num_volumes: int = 3):
         """
-        Raises BackgroundSubtractionError unless each channel's background has the shape of the raw volumes and is not
+        Raises BackgroundSubtractionError unless each available background has the shape of the raw volumes and is not
         brighter than the data's empty pixels: after subtracting it, the 5th percentile of a few raw volumes (most of
         the field of view is empty) should be near the offset that the background keeps (reset_background_per_pixel,
         or 0 if reset_background is false). A background recorded under other conditions (e.g. the barlow test data:
@@ -381,10 +383,10 @@ class PreprocessingSettings(RawFluorescenceData):
         0, and the traces' per-voxel subtraction of reset_background_per_pixel below 0
         """
         for which_channel, red_not_green in self._channels():
-            background = self.get_background(which_channel)
             fname = self.get_background_fname(which_channel)
-            if background is None:
-                raise BackgroundSubtractionError(f"no {which_channel} background")
+            if fname is None:
+                continue  # Discovery reports missing channels after checking all available recordings.
+            background = self.get_background(which_channel)
             try:
                 video = self.open_raw_data_as_4d_dask(red_not_green=red_not_green)
             except FileNotFoundError as e:
@@ -445,26 +447,34 @@ class PreprocessingSettings(RawFluorescenceData):
         """
         Before preprocessing all volumes of a channel (before any output is written, and before the threads): if
         background subtraction is on, makes sure the backgrounds were validated for this run (for a project:
-        prepare_background_subtraction, which raises if they are missing or do not match the data), and that this
+        prepare_background_subtraction, which warns on absence and raises for invalid recordings), and that this
         channel's background fits volumes of volume_shape (z, y, x)
 
         Returns whether the background will be subtracted
         """
+        if self.do_background_subtraction and not self._backgrounds_validated and self.cfg_project is not None:
+            self.prepare_background_subtraction(True)
         if not self.do_background_subtraction:
             logging.info(f"Background subtraction is off for channel {which_channel}")
             return False
-        if not self._backgrounds_validated and self.cfg_project is not None:
-            self.prepare_background_subtraction(True)
-        background = self.get_background(which_channel)
+        background = self._background_for_volume(which_channel, volume_shape)
         if background is None:
-            raise BackgroundSubtractionError(f"background subtraction is on, but there is no {which_channel} "
-                                             f"background")
-        if tuple(background.shape) != tuple(volume_shape[-2:]):
-            raise BackgroundSubtractionError(f"the {which_channel} background has shape {background.shape}, which "
-                                             f"does not match the volumes {tuple(volume_shape)}")
+            return False
         logging.info(f"Subtracting the {which_channel} background (mean {np.mean(background):.1f}, min "
                      f"{np.min(background)}) from every volume")
         return True
+
+    def _background_for_volume(self, which_channel, volume_shape):
+        background = self.get_background(which_channel)
+        if background is None:
+            # A standalone caller may supply a path on the next call. Do not cache the failed lookup.
+            self.__dict__.pop(f'background_{which_channel}', None)
+            warn_missing_background(f"no {which_channel} background supplied (background_fname_{which_channel} "
+                                    "is unset)")
+        elif tuple(background.shape) != tuple(volume_shape[-2:]):
+            raise BackgroundSubtractionError(f"the {which_channel} background has shape {background.shape}, which "
+                                             f"does not match the volumes {tuple(volume_shape)}")
+        return background
 
     @cached_property
     def deconvolution_scaler(self):
@@ -497,32 +507,52 @@ class PreprocessingSettings(RawFluorescenceData):
 
         Single-channel projects use one background for both channels. A dormant Ch1 selection stays on disk.
 
-        Raises BackgroundSubtractionError if a background is missing or ambiguous
+        Warns if a background is missing. Ambiguous recordings raise BackgroundSubtractionError.
         """
-        self._resolve_background_files(force_search)
         self._clear_cached_backgrounds()
-        self._save_background_filenames()
+        if self._resolve_background_files(force_search):
+            self._save_background_filenames()
 
-    def _resolve_background_files(self, force_search=False):
-        names = {}
-        for index, (channel, _) in enumerate(self._channels()):
-            saved = self.get_background_fname(channel)
-            if saved is not None and not force_search:
-                # read_background reports a bad explicit path instead of substituting a different recording.
-                names[channel] = saved
-                continue
-            if self.cfg_project is None:
-                raise BackgroundSubtractionError(f"no {channel} background and no project to search for it")
-            try:
-                folder = self.cfg_project.get_folder_with_background()
-                if self.is_single_channel:
-                    names[channel] = get_single_channel_background_fname(folder, self._single_channel_raw_index())
-                else:
-                    names[channel] = find_background_for_channel(folder, index)
-            except OSError as e:
-                raise BackgroundSubtractionError(f"no background folder or unreadable {channel} background ({e})") from e
+    def _resolve_background_files(self, force_search=False, *, validate=False) -> bool:
+        # Leave explicit paths for read_background to validate, even if discovery fails on the other channel.
+        names = {channel: None if force_search else self.get_background_fname(channel)
+                 for channel, _ in self._channels()}
+        try:
+            missing = self._discover_background_files(names) if None in names.values() else []
+        except OSError as e:
+            raise BackgroundSubtractionError(f"could not search for backgrounds ({e})") from e
+        previous = self.background_fname_red, self.background_fname_green
         self.background_fname_red = names['red']
         self.background_fname_green = names.get('green', names['red'])
+        if validate:
+            self.validate_backgrounds_against_data()
+        if missing:
+            warn_missing_background("\n".join(missing))
+            self.do_background_subtraction = False
+            self.background_fname_red, self.background_fname_green = previous
+            self._clear_cached_backgrounds()
+            return False
+        return True
+
+    def _discover_background_files(self, names):
+        """Fill unset paths and collect missing recordings for one warning after validation."""
+        if self.cfg_project is None:
+            return [f"no {channel} background configured and no project to search for it"
+                    for channel, path in names.items() if path is None]
+        # An unknown channel is an error even when the day's background folder is absent.
+        raw_index = self._single_channel_raw_index() if self.is_single_channel else None
+        try:
+            folder = self.cfg_project.get_folder_with_background()
+        except FileNotFoundError as e:
+            return [str(e)]
+        missing = []
+        if self.is_single_channel:
+            names['red'] = get_single_channel_background_fname(folder, raw_index, on_missing=missing.append)
+        else:
+            for index, channel in enumerate(('red', 'green')):
+                if names[channel] is None:
+                    names[channel] = find_background_for_channel(folder, index, on_missing=missing.append)
+        return missing
 
     def _save_background_filenames(self):
         if self.cfg_preprocessing is None:
@@ -1085,11 +1115,10 @@ def perform_preprocessing(single_volume_raw: np.ndarray,
         single_volume_raw = single_volume_raw[s.starting_plane:, ...]
 
     if s.do_background_subtraction:
-        # Legacy single-volume callers can bypass the batch validation. Never skip a requested subtraction.
-        background = s.get_background(which_channel)
-        if background is None:
-            raise BackgroundSubtractionError(f"no {which_channel} background")
-        single_volume_raw = uint_safe_subtraction(single_volume_raw, background)
+        # Legacy single-volume callers can bypass the batch validation.
+        background = s._background_for_volume(which_channel, single_volume_raw.shape)
+        if background is not None:
+            single_volume_raw = uint_safe_subtraction(single_volume_raw, background)
 
     if s.do_filtering:
         raise NotImplementedError
@@ -1232,8 +1261,8 @@ def _preprocess_all_frames(video_dat_4d, p, which_channel, out_fname):
     chunk_sz = (1,) + total_sz[1:]
 
     # Validate (and load) the background once, before the output is created (overwrite=True would destroy an existing
-    # output) and before the threads; raises if it is missing or does not match the data
-    p.check_background_for_volumes(which_channel, video_dat_4d.shape)
+    # output) and before the threads. A missing recording produces one warning for the batch.
+    subtract = p.check_background_for_volumes(which_channel, video_dat_4d.shape)
 
     try:
         store = zarr.DirectoryStore(path=out_fname)
@@ -1258,6 +1287,10 @@ def _preprocess_all_frames(video_dat_4d, p, which_channel, out_fname):
 
     # Note: this saves alpha to disk
     p.calculate_alpha_from_data(video_dat_4d, which_channel=which_channel, num_volumes_to_load=min(10, num_total_frames))
+    if p.do_background_subtraction and not subtract:
+        # Standalone arrays have no config to restore the requested setting on the next run.
+        p = copy.copy(p)
+        p.do_background_subtraction = False
     start_volume = 0
 
     with tqdm(total=num_total_frames) as pbar:

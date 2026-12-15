@@ -19,10 +19,6 @@ ARGS="with parent_data_folder=$DATA_DIR project_dir=$PARENT_PROJECT_DIR experime
 # shellcheck disable=SC2086
 python "$COMMAND" $ARGS
 
-# The immobilized test data has no background recording: preprocess without background subtraction (on by default,
-# and preprocessing stops with an error without a background)
-sed -i 's/^do_background_subtraction: true$/do_background_subtraction: false/' "$PROJECT_PATH"/dat/preprocessing_config.yaml
-
 # Run using the snakemake pipeline from a bash (would be sbatch on the cluster) controller job
 cd "$PROJECT_PATH"/snakemake || exit
 echo "Running the pipeline in project $PWD"

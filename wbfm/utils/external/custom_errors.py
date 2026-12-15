@@ -148,8 +148,8 @@ class TiffFormatError(Exception):
 
 class BackgroundSubtractionError(Exception):
     """
-    Background subtraction is requested (preprocessing config do_background_subtraction: true), but the background
-    recording is missing, ambiguous, unreadable or does not match the data
+    Background subtraction failed due to invalid settings, a missing configured path, or an ambiguous,
+    unreadable or mismatched recording. Absence during automatic discovery only triggers a warning.
     """
     HOW_TO_PROCEED = ("Provide one .btf or NDTiff background per raw channel in <day>/background/<...>background<...>_Ch<i>, "
                       "set background_fname_red / background_fname_green in dat/preprocessing_config.yaml "

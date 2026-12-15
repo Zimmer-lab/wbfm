@@ -20,7 +20,8 @@ Usage: `0a-create_new_project.py` detects a raw folder with a single `*_Ch0` or 
 channel of a two-channel folder (e.g. Ch1 a copy of Ch0) pass `dataset_params.single_channel_folder=Ch1` (see
 "Choosing the channel" below; the old bool `dataset_params.single_channel` is only read in existing projects).
 
-Since 2026-12, step 0b validates the background before writing and applies subtraction to every volume when enabled.
+Since 2026-12, step 0b validates available backgrounds before writing and applies subtraction to every volume
+when enabled and a matching recording is available.
 Interpolated paper traces still require a fixed `np.random` seed for reproducibility (PPCA).
 
 ## Why
@@ -84,11 +85,13 @@ on the command line:
   folder. Everything downstream reads the chosen channel through `red_fname`: preprocessing, the raw data config and
   laser metadata.
 - **Background subtraction** is on by default. Automatic discovery uses the complete `_Ch<i>` suffix of the chosen
-  folder or BigTIFF name. For example, `_Ch2` never matches `_Ch20`. Step 0b requires one matching folder with one
-  BigTIFF or NDTiff recording, which it loads once for both channel names. If the suffix is missing, creation logs a
-  warning. Missing, ambiguous or invalid backgrounds raise `BackgroundSubtractionError` before step 0b writes output.
+  folder or BigTIFF name. For example, `_Ch2` never matches `_Ch20`. Step 0b loads one matching BigTIFF or NDTiff
+  recording for both channel names. If the day's background folder or the selected channel's recording is absent,
+  step 0b warns, continues without subtraction and records `background_subtraction_applied: false`. Uncorrected
+  trace sums still use `reset_background_per_pixel`. A missing raw channel suffix, ambiguous or invalid recording,
+  or missing explicitly configured file raises `BackgroundSubtractionError` before step 0b writes output.
   To specify the recording explicitly, set `background_fname_red` and `background_fname_green` to the same path in
-  `dat/preprocessing_config.yaml`. To skip subtraction, set `do_background_subtraction: false` there.
+  `dat/preprocessing_config.yaml`. To skip subtraction and silence the warning, set `do_background_subtraction: false`.
 
 ## Where two channels are assumed (survey, 2026-11-30; file:line at that time)
 

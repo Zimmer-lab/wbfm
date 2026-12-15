@@ -71,8 +71,7 @@ def create_project(tmp_path, channels):
     config = make_config(parent, tmp_path)
     project_fname = build_project_structure_from_config(config)
     cfg = ModularProjectConfig(str(project_fname))
-    # Speed: no rigid alignment needed for the checks here; no background folder exists (background subtraction is
-    # tested in test_background_subtraction.py; without a background, preprocessing would stop with an error)
+    # Skip rigid alignment and silence the missing-background warning for these synthetic videos.
     pre = cfg.get_preprocessing_config()
     pre.config['do_rigid_alignment'] = False
     pre.config['do_background_subtraction'] = False
@@ -183,13 +182,15 @@ def test_path_to_preprocessed_data_unset_is_none(tmp_path):
     assert p.get_path_to_preprocessed_data(red_not_green=False) is None
 
 
-def test_step_0b_rejects_missing_channel_suffix_before_writing(tmp_path, fake_raw_data):
+@pytest.mark.parametrize('with_background', [True, False])
+def test_step_0b_rejects_missing_channel_suffix_before_writing(tmp_path, fake_raw_data, with_background):
     """ProjectData loads with subtraction off, but step 0b must honor the default in the preprocessing config."""
     parent = make_raw_folder(tmp_path, channels=(0, 1))
     (parent / f'{DATASET_NAME}_Ch1').rename(parent / f'{DATASET_NAME}_GCaMP')
-    background = parent.parent / 'background' / 'background_Ch0'
-    background.mkdir(parents=True)
-    tifffile.imwrite(str(background / 'background.btf'), np.full((44, SZ, SZ), 100, dtype='uint16'))
+    if with_background:
+        background = parent.parent / 'background' / 'background_Ch0'
+        background.mkdir(parents=True)
+        tifffile.imwrite(str(background / 'background.btf'), np.full((44, SZ, SZ), 100, dtype='uint16'))
     cfg = create_from_parent(parent, tmp_path, 'GCaMP')
     assert cfg.get_preprocessing_config().config['do_background_subtraction'] is True
     configs = [Path(cfg.absolute_self_path), Path(cfg.get_preprocessing_config_filename())]
@@ -257,17 +258,21 @@ def test_single_channel_background_matches_complete_index(tmp_path, prefix, fake
     tifffile.imwrite(str(ch20 / 'background.btf'), np.full((44, SZ, SZ), 100, dtype='uint16'))
 
     p = cfg.get_preprocessing_class()
-    with pytest.raises(BackgroundSubtractionError, match='Ch2') as e:
+    with pytest.warns(RuntimeWarning, match='no Ch2 background folder') as caught:
         p.prepare_background_subtraction()
-    assert ch20.name in str(e.value)
+    assert ch20.name in str(caught[0].message)
+    assert not p.do_background_subtraction
     pre = cfg.get_preprocessing_config().config
     assert pre['background_fname_red'] is pre['background_fname_green'] is None
 
     ch2 = background / f'{prefix}2'
     ch2.mkdir()
+    with pytest.warns(RuntimeWarning, match='no Ch2 background file'):
+        p.find_background_files_from_raw_data_path()
     expected = ch2 / 'background.btf'
     tifffile.imwrite(str(expected), np.full((44, SZ, SZ), 100, dtype='uint16'))
     p.prepare_background_subtraction()
+    assert p.do_background_subtraction
     assert p.background_fname_red == p.background_fname_green == str(expected)
     assert p.background_green is p.background_red
 

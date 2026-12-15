@@ -317,8 +317,7 @@ def build_project_structure_from_nwb_file(config, nwb_file, copy_nwb_file=False)
     project_config = ModularProjectConfig(project_fname)
     offsets = _fill_physical_units_from_nwb_file(project_config, target_nwb_filename_abs)
 
-    # An nwb file holds no background recording, so preprocessing its raw data (if any) can not subtract one; otherwise
-    # preprocessing would stop with a BackgroundSubtractionError
+    # NWB files have no background recording. Disable discovery and keep any stored video offsets.
     preprocessing_config = project_config.get_preprocessing_config()
     preprocessing_config.config.update(do_background_subtraction=False, background_offsets=offsets)
     preprocessing_config.update_self_on_disk(raise_error_if_failed=True)
@@ -706,8 +705,7 @@ def _preprocess_fluorescence_data(cfg, to_zip_zarr_using_7z):
     with safe_cd(project_dir):
         preprocessing_settings = cfg.get_preprocessing_class()
         # Loading the project above cached the settings with background subtraction off (readers do not need the
-        # background); preprocessing uses the value in the preprocessing config. Raises BackgroundSubtractionError
-        # (before anything is written) if it is on and the backgrounds are missing or do not match the data
+        # background). Use the requested setting, then capture whether subtraction will actually run.
         preprocessing_settings.prepare_background_subtraction(cfg_preprocessing=preprocessing_cfg)
         do_subtraction = preprocessing_settings.do_background_subtraction
         offsets, fingerprint = preprocessing_settings.background_settings_for_run()
@@ -788,5 +786,5 @@ def _preprocess_fluorescence_data(cfg, to_zip_zarr_using_7z):
                         f"{preprocessing_settings.background_fname_red}, "
                         f"{preprocessing_settings.background_fname_green})")
         else:
-            logger.info("The preprocessed data is not background subtracted (do_background_subtraction: false)")
+            logger.info("The preprocessed data is not background subtracted")
     logger.info("Finished.")
