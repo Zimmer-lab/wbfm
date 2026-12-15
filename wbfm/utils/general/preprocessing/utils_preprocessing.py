@@ -5,6 +5,7 @@ import logging
 import pickle
 from pathlib import Path
 import threading
+import zipfile
 from dataclasses import dataclass, field
 from typing import List, Optional
 from skimage.transform import resize
@@ -35,6 +36,9 @@ from wbfm.utils.general.utils_filenames import add_name_suffix
 from wbfm.utils.external.utils_yaml import edit_config
 from wbfm.utils.general.video_and_data_conversion.import_video_as_array import get_single_volume
 from wbfm.utils.projects.utils_project import RawFluorescenceData
+
+
+PREPROCESSED_ATTR_REMOVED_VOLUMES = 'num_raw_volumes_removed_at_start'
 
 
 def background_subtract_single_channel(raw_fname, background_fname, num_frames, num_slices, preprocessing_settings,
@@ -162,6 +166,7 @@ class PreprocessingSettings(RawFluorescenceData):
     preprocessed_green_fname: str = None
 
     verbose: int = 0
+    pad_to_align_with_original: bool = False  # Keep the first bigtiff_start_volume volumes
 
     def __post_init__(self):
         if not self.alpha_is_ready:
@@ -692,7 +697,10 @@ class PreprocessingSettings(RawFluorescenceData):
 
     def get_num_slices_robust(self):
         """
-        Tries to read from the config file, but if that fails then read the raw data file
+        Tries to read from the config file, then the raw data file, then the preprocessed red data
+
+        The preprocessed data is only used if it was not rescaled in z (rescale_to_target_z), because otherwise it has
+        a different number of planes than the raw data. It is needed if the raw data was deleted after the pipeline ran
 
         Returns
         -------
@@ -700,8 +708,13 @@ class PreprocessingSettings(RawFluorescenceData):
         """
         num_slices = self.num_slices
         if num_slices is None:
-            dat = self.open_raw_data_as_4d_dask()
-            num_slices = dat.shape[1]
+            shape = self._shape_of_raw_data()
+            if shape is None and self.rescale_to_target_z is None:
+                shape = self.shape_of_preprocessed_data()
+            if shape is None:
+                raise FileNotFoundError("num_slices is not in the config, and neither the raw nor the (unrescaled) "
+                                        "preprocessed data could be opened")
+            num_slices = shape[1]
         return num_slices
 
     @property
@@ -723,19 +736,80 @@ class PreprocessingSettings(RawFluorescenceData):
 
     def get_num_frames_robust(self):
         """
-        Tries to read from the config file, but if that fails then read the raw data file
+        Tries to read from the config file, then the raw data file, then the preprocessed red data
 
-        If the raw data file is not found, then raises FileNotFoundError
+        Restore the leading volumes removed during preprocessing. Older stores lack the removal count, so we
+        assume their padding and bigtiff_start_volume settings have not changed. start_volume affects neither length.
+
+        If none of these are found, then raises FileNotFoundError
 
         Returns
         -------
 
         """
-        num_slices = self.num_frames
-        if num_slices is None:
+        num_frames = self.num_frames
+        if num_frames is None:
+            shape = self._shape_of_raw_data()
+            if shape is None:
+                shape = self.shape_of_preprocessed_data(include_removed_volumes=True)
+            if shape is None:
+                raise FileNotFoundError("num_frames is not in the config, and neither the raw nor the "
+                                        "preprocessed data could be opened")
+            num_frames = shape[0]
+        return num_frames
+
+    @property
+    def _configured_removed_volumes(self) -> int:
+        """Mirror the writer's trimming rule for stores without a recorded count."""
+        if self.pad_to_align_with_original:
+            return 0
+        deprecated = self.cfg_project.config.get('deprecated_dataset_params') or {}
+        return max(0, deprecated.get('bigtiff_start_volume') or 0)
+
+    def _shape_of_raw_data(self) -> Optional[tuple]:
+        """
+        Shape (time, z, y, x) of the raw red data, or None if it can't be opened
+
+        For example, it was deleted, or it is a (legacy) bigtiff and num_slices is not in the config: a bigtiff can't be
+        reshaped without it (TiffFormatError, raised before checking if the file exists)
+        """
+        try:
             dat = self.open_raw_data_as_4d_dask()
-            num_slices = dat.shape[0]
-        return num_slices
+        except (FileNotFoundError, TiffFormatError) as e:
+            logging.debug(f"Could not open the raw data: {e}")
+            return None
+        if dat is None:
+            return None
+        return tuple(dat.shape)
+
+    def shape_of_preprocessed_data(self, red_not_green=True, *, include_removed_volumes=False) -> Optional[tuple]:
+        """
+        Return the stored (time, z, y, x) shape, optionally restoring the original time dimension.
+
+        Missing or unreadable stores return None so ProjectData can still infer the length from traces.
+        """
+        if self.cfg_preprocessing is None:
+            return None
+        fname = self.get_path_to_preprocessed_data(red_not_green=red_not_green)
+        try:
+            if fname is None or not Path(fname).exists():
+                return None
+            dat = zarr_reader_folder_or_zipstore(fname)
+            if getattr(dat, 'ndim', None) != 4:
+                raise ValueError("Expected a four-dimensional video")
+            shape = tuple(dat.shape)
+            if not include_removed_volumes:
+                return shape
+            # Zarr loads attributes lazily, so reading them can fail even if the array opened.
+            removed = dat.attrs.get(PREPROCESSED_ATTR_REMOVED_VOLUMES)
+            if removed is not None and (not isinstance(removed, int) or removed < 0):
+                raise ValueError(f"Invalid removed volume count {removed!r}")
+        except (zipfile.BadZipFile, OSError, KeyError, ValueError, zarr.errors.MetadataError, NotImplementedError) as e:
+            logging.warning(f"Could not read the preprocessed data {fname}: {e!r}")
+            return None
+        if removed is None:
+            removed = self._configured_removed_volumes
+        return (shape[0] + removed, *shape[1:])
 
     def get_path_to_preprocessed_data(self, red_not_green=True, DEBUG=False) -> Optional[str]:
         """
