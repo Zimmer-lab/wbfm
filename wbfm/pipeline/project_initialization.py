@@ -335,13 +335,25 @@ def _single_channel_folder_in_new_config(config: dict):
     if LEGACY_SINGLE_CHANNEL_KEY in dataset_params:
         raise ValueError(f"dataset_params.{LEGACY_SINGLE_CHANNEL_KEY} (value {dataset_params[LEGACY_SINGLE_CHANNEL_KEY]!r}) "
                          f"is no longer accepted when creating a project; use dataset_params.{SINGLE_CHANNEL_FOLDER_KEY} "
-                         f"instead: {SINGLE_CHANNEL_FOLDER_HELP} (behavior 'BH' folders are ignored). Leave it unset for "
+                         f"instead: {SINGLE_CHANNEL_FOLDER_HELP} (behavior folders are ignored). Leave it unset for "
                          f"two channels; a raw folder with only one channel folder is detected automatically.")
     try:
         return parse_single_channel_folder(dataset_params.get(SINGLE_CHANNEL_FOLDER_KEY, None))
     except (TypeError, ValueError) as e:
         raise type(e)(f"{e}. Example: python 0a-create_new_project.py with ... "
                       f"dataset_params.{SINGLE_CHANNEL_FOLDER_KEY}=Ch1") from e
+
+
+def raise_if_legacy_single_channel_argument(argv):
+    """
+    For the command line of 0a-create_new_project.py: the old dataset_params.single_channel=... is rejected with the
+    same message as in _single_channel_folder_in_new_config (sacred would reject it as an unknown key, without saying
+    which key to use)
+    """
+    prefix = f'dataset_params.{LEGACY_SINGLE_CHANNEL_KEY}='
+    for arg in argv:
+        if arg.startswith(prefix):
+            _single_channel_folder_in_new_config({'dataset_params': {LEGACY_SINGLE_CHANNEL_KEY: arg[len(prefix):]}})
 
 
 def _select_single_channel_by_name(parent_data_folder, channel_name_pattern: str, green_fname=None, red_fname=None,

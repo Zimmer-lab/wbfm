@@ -1,4 +1,5 @@
 import os
+import sys
 
 import sacred
 from sacred import Experiment
@@ -7,9 +8,12 @@ import cgitb
 from wbfm.utils.general.utils_filenames import get_location_of_new_project_defaults
 
 cgitb.enable(format='text')
-from wbfm.pipeline.project_initialization import build_project_structure_from_config
+from wbfm.pipeline.project_initialization import build_project_structure_from_config, \
+    raise_if_legacy_single_channel_argument
 
 SETTINGS.CONFIG.READ_ONLY_CONFIG = False
+# The old key is not in the project template, so sacred would reject it with a message that does not say what to use
+raise_if_legacy_single_channel_argument(sys.argv[1:])
 
 ex = Experiment(save_git_info=False)
 path = get_location_of_new_project_defaults()

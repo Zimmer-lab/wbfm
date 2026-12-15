@@ -15,7 +15,7 @@ import pytest
 import wbfm
 import wbfm.pipeline.project_initialization as project_initialization
 from wbfm.pipeline.project_initialization import build_project_structure_from_config, _resolve_single_channel, \
-    _select_single_channel_by_name
+    _select_single_channel_by_name, raise_if_legacy_single_channel_argument
 from wbfm.utils.general.preprocessing.utils_preprocessing import PreprocessingSettings
 from wbfm.utils.general.utils_filenames import parse_single_channel_folder, generate_output_data_names, \
     is_single_channel_from_dataset_params, raw_channel_index_from_fname, is_behavior_folder_name
@@ -285,6 +285,13 @@ def test_legacy_key_rejected_at_creation(tmp_path, legacy):
         create(tmp_path, channels=(0, 1), legacy_single_channel=legacy)
     assert 'no longer accepted' in str(e.value)
     assert projects_created(tmp_path) == []
+
+
+def test_legacy_key_rejected_on_command_line():
+    """0a-create_new_project.py checks its arguments, because sacred would reject the unknown key unhelpfully"""
+    raise_if_legacy_single_channel_argument(['with', 'parent_data_folder=/x', 'dataset_params.single_channel_folder=Ch1'])
+    with pytest.raises(ValueError, match='no longer accepted.*single_channel_folder'):
+        raise_if_legacy_single_channel_argument(['with', 'parent_data_folder=/x', 'dataset_params.single_channel=True'])
 
 
 @pytest.mark.parametrize('value, error', [(True, TypeError), (False, TypeError), (1, TypeError), ('', ValueError),
