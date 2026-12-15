@@ -180,3 +180,52 @@ def test_changed_ventral_without_raw_data_fails_before_deleting(finished_behavio
     assert finished_behavior.read_text() == 'finished'
     for fname in FINISHED_BEHAVIOR_OUTPUTS:
         assert (behavior_dir / fname).read_text() == 'finished', fname
+
+
+@pytest.mark.parametrize('stage_positions', [None, 'recording-TablePosRecord.txt', 'recordingTablePosRecord.txt'])
+def test_behavior_raw_data_check_needs_stage_positions(tmp_path, stage_positions):
+    """The raw data folder can exist without the stage positions, which the speed and the figure read"""
+    from types import SimpleNamespace
+    from wbfm.utils.projects.utils_project import check_behavior_raw_data
+    raw_dir = tmp_path / 'raw'
+    raw_dir.mkdir()
+    if stage_positions:
+        (raw_dir / stage_positions).write_text('positions')
+    jobs = [SimpleNamespace(rule=SimpleNamespace(name=name), output=[f'{name}.out'])
+            for name in ['calculate_parameters', 'make_behaviour_figure', 'annotate_turns']]
+    if stage_positions == 'recording-TablePosRecord.txt':
+        check_behavior_raw_data(str(raw_dir), jobs)
+        return
+    with pytest.raises(ValueError) as e:
+        check_behavior_raw_data(str(raw_dir), jobs)
+    assert 'make_behaviour_figure.out' in str(e.value)
+    assert ('calculate_parameters.out' in str(e.value)) == (stage_positions is None)
+    assert 'annotate_turns' not in str(e.value)
+    # Not needed by the other jobs
+    check_behavior_raw_data(str(tmp_path / 'missing'), jobs[2:])
+
+
+@pytest.mark.parametrize('ventral', ['left', 'right'])
+def test_changed_ventral_without_curvature_to_re_make_fails(finished_behavior, ventral):
+    """
+    Without the raw data and the unsigned curvature, the signed curvature can't be re-made, and Snakemake would silently
+    keep the one made with the other ventral side. The behavior targets fail instead; nothing is changed
+    """
+    import snakemake
+    behavior_dir = finished_behavior.parent
+    for fname in ['skeleton_spline_K__equi_dist_segment_2D_smoothed.csv', 'skeleton_spline_X_coords.csv',
+                  'skeleton_spline_K.csv']:
+        (behavior_dir / fname).unlink(missing_ok=True)
+    _write_raw_data_config(behavior_dir, ventral=ventral)
+    if ventral == 'left':
+        # As recorded
+        assert _planned_jobs(['behavior']) == []
+        return
+    assert not snakemake.snakemake('pipeline.smk', targets=['behavior'], cores=1, dryrun=True)
+    # Also a real run that only uses it, e.g. for one output
+    hilbert = str(behavior_dir / 'hilbert_inst_amplitude.csv')
+    assert not snakemake.snakemake('pipeline.smk', targets=[hilbert], cores=1)
+    assert finished_behavior.read_text() == 'finished'
+    for fname in FINISHED_BEHAVIOR_OUTPUTS:
+        if (behavior_dir / fname).exists():
+            assert (behavior_dir / fname).read_text() == 'finished', fname

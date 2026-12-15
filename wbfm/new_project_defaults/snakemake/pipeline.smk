@@ -81,6 +81,21 @@ if ventral not in ('left', 'right'):
     ventral = 'NOTFOUND'
 missing_ventral = ["NOTFOUND_ventral_in_raw_data_config"] if ventral == 'NOTFOUND' else []
 
+# A finished signed curvature that was made with the other ventral side must be re-made. If it can't be (no raw data,
+# and nothing to re-make it from), its producer can't run and Snakemake would silently keep it: then the behavior
+# targets fail instead, with this placeholder input (and a real run that uses it fails in onstart)
+from wbfm.utils.projects.utils_project import check_signed_curvature_ventral
+signed_curvature_fname = f"{output_behavior_dir}/skeleton_spline_K__equi_dist_segment_2D_smoothed_signed.csv"
+signed_curvature_error = check_signed_curvature_ventral(
+    project_dir, signed_curvature_fname, ventral,
+    [[f"{output_behavior_dir}/skeleton_spline_K__equi_dist_segment_2D_smoothed.csv"],
+     [f"{output_behavior_dir}/skeleton_spline_X_coords.csv", f"{output_behavior_dir}/skeleton_spline_Y_coords.csv"]],
+    os.path.isdir(raw_data_dir))
+if signed_curvature_error:
+    logging.error(signed_curvature_error)
+signed_curvature_check = (["NOTFOUND_raw_data_to_re_make_signed_curvature_with_current_ventral_side"]
+                          if signed_curvature_error else [])
+
 # Additionally update the paths used for the behavior pipeline (note that this needs to be loaded even if behavior is not run)
 hardcoded_paths = load_hardcoded_neural_network_paths()
 # Update the config with the hardcoded paths, but keep the original config if any matching keys are found
@@ -188,6 +203,9 @@ onstart:
     # Snakemake 7.32 prepares jobs by deleting their declared outputs, before the run block.
     from wbfm.utils.projects.utils_project import check_behavior_raw_data
     check_behavior_raw_data(raw_data_dir, workflow.persistence.dag.needrun_jobs())
+    if signed_curvature_error and any(os.path.normpath(str(f)) == os.path.normpath(signed_curvature_fname)
+                                      for job in workflow.persistence.dag.jobs for f in job.input):
+        raise ValueError(signed_curvature_error + ". No jobs were started.")
     if reference_project:
         scheduled = {job.rule.name for job in workflow.persistence.dag.needrun_jobs()}
         if 'restore_reference_tracks' in scheduled:
@@ -274,13 +292,15 @@ rule traces_and_behavior:
         traces=trace_inputs,
         #trace_summary=os.path.join(output_visualization_directory, "heatmap_with_behavior.mp4"),
         beh_figure=f"{output_behavior_dir}/behavioral_summary_figure.pdf",
-        beh_hilbert=f"{output_behavior_dir}/hilbert_inst_amplitude.csv"
+        beh_hilbert=f"{output_behavior_dir}/hilbert_inst_amplitude.csv",
+        signed_curvature_check=signed_curvature_check
 
 
 rule behavior:
     input:
         beh_figure= f"{output_behavior_dir}/behavioral_summary_figure.pdf",
-        beh_hilbert=f"{output_behavior_dir}/hilbert_inst_amplitude.csv"
+        beh_hilbert=f"{output_behavior_dir}/hilbert_inst_amplitude.csv",
+        signed_curvature_check=signed_curvature_check
 
 #
 # Snakemake for traces

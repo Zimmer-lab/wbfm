@@ -92,6 +92,17 @@ def get_recorded_rule(project_dir: str, output_fname: str) -> Optional[str]:
         return None
 
 
+def get_recorded_params(project_dir: str, output_fname: str) -> Optional[list]:
+    """The params (sorted reprs) with which output_fname was last made according to snakemake's record, or None (no or
+    unreadable record)"""
+    try:
+        with open(_get_record_fname(project_dir, output_fname)) as f:
+            params = json.load(f).get('params')
+    except (OSError, ValueError, AttributeError):
+        return None
+    return params if isinstance(params, list) else None
+
+
 def _write_atomically(fname: str, write_func, like_fname: str) -> None:
     """Writes fname via a temporary file, with the permissions (and, if it exists, the time) of like_fname"""
     tmp_fname = fname + '.partial'
