@@ -107,6 +107,7 @@ class _FakeProjectData:
         raw_red = da.from_array(self.red_data + 1)
         raw_green = raw_red if single_channel else da.from_array(self.green_data + 1)
         self.preprocessing = SimpleNamespace(
+            background_offsets=None,
             open_raw_data_as_4d_dask=lambda red_not_green=True: raw_red if red_not_green else raw_green)
 
     @staticmethod
@@ -433,6 +434,49 @@ def test_nwb_calcium_data_to_red_green(shape):
 def test_single_channel_export_warns_about_assumed_optics(tmp_path, full_export, caplog):
     full_export(_FakeProjectData(single_channel=True), tmp_path)
     assert any('assum' in record.message.lower() and '488' in record.message for record in caplog.records)
+
+
+@pytest.mark.parametrize('single_channel', [True, False])
+def test_retained_video_offsets_survive_nwb_reextraction(tmp_path, full_export, monkeypatch, single_channel):
+    from wbfm.pipeline import project_initialization, traces
+    from wbfm.tests.unit_tests.test_single_channel_creation import WORKTREE_DEFAULTS, make_config
+    from wbfm.utils.nwb.utils_nwb_unpack import unpack_nwb_to_project_structure
+    from wbfm.utils.projects.project_config_classes import ModularProjectConfig
+
+    project = _FakeProjectData(single_channel)
+    offsets = {'red': 0., 'green': 0. if single_channel else 50.}
+    project.preprocessing.background_offsets = offsets
+    project.background_per_pixel = 0.  # Already corrected paper traces are independent of the stored videos.
+    for channel, offset in offsets.items():
+        getattr(project, f'{channel}_data')[:] = 11 + offset
+    fname = full_export(project, tmp_path)
+    monkeypatch.setattr(project_initialization, 'get_location_of_new_project_defaults', lambda: WORKTREE_DEFAULTS)
+    path = project_initialization.build_project_structure_from_nwb_file(
+        make_config(tmp_path, tmp_path), fname, copy_nwb_file=True)
+    cfg = ModularProjectConfig(str(path))
+    pre = cfg.get_preprocessing_config()
+    assert pre.config['background_offsets'] == offsets
+    # Also exercise a hybrid project that only has an NWB path, without imported calibration in YAML.
+    pre.config['background_offsets'] = None
+    pre.update_self_on_disk()
+    unpack_nwb_to_project_structure(str(path))
+    loaded = ProjectData.load_final_project_data(str(path))
+    assert loaded.project_config.get_preprocessing_class().background_offsets == offsets
+    traces.extract_traces_using_config(loaded)
+    result = ProjectData.load_final_project_data(str(path))
+    for channel in offsets:
+        _, y = result.calculate_traces(channel, 'integration', NEURONS[0], bleach_correct=False)
+        np.testing.assert_allclose(y, 11.)  # One voxel per mask
+
+
+def test_malformed_video_offsets_raise(tmp_path, full_export):
+    project = _FakeProjectData(single_channel=False)
+    project.preprocessing.background_offsets = {'red': 0., 'green': 50.}
+    fname = full_export(project, tmp_path)
+    with h5py.File(fname, 'r+') as f:
+        f['scratch/wbfm_background_offsets'][1] = np.nan
+    with pytest.raises(ValueError, match='wbfm_background_offsets'):
+        _load(fname)
 
 
 @pytest.mark.parametrize('single_channel', [True, False])

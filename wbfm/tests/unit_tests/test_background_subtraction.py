@@ -26,8 +26,9 @@ from wbfm.utils.general.preprocessing.utils_preprocessing import PreprocessingSe
     preprocess_all_frames, find_background_for_channel, read_background, preprocess_all_frames_using_config
 from wbfm.utils.projects.project_config_classes import ModularProjectConfig
 from wbfm.utils.projects.finished_project_data import ProjectData
-from wbfm.pipeline.project_initialization import build_project_structure_from_config
-from wbfm.tests.unit_tests.test_single_channel_creation import make_raw_folder, make_config
+from wbfm.utils.projects.utils_project_status import check_preprocessed_data
+from wbfm.pipeline.project_initialization import build_project_structure_from_config, write_data_subset_using_config
+from wbfm.tests.unit_tests.test_single_channel_creation import make_raw_folder, make_config, create_from_parent
 from wbfm.tests.unit_tests.test_single_channel_preprocessing import use_local_project_defaults, fake_raw_data, \
     warp_mat_spy, run_preprocessing, NUM_VOLUMES, NUM_PLANES, SZ  # noqa: F401 (fixtures)
 
@@ -222,6 +223,56 @@ def test_direct_preprocessing_restores_setting_after_project_load(tmp_path, fake
     assert not out.exists()
 
 
+@pytest.mark.parametrize('enabled', [True, False])
+def test_subset_uses_current_config_despite_cached_settings(tmp_path, fake_raw_data, enabled):
+    if enabled:
+        cfg = ProjectData.load_final_project_data(_create_project_with_background(tmp_path, (0,))).project_config
+        assert not cfg.get_preprocessing_class().do_background_subtraction
+    else:
+        cfg = _config_without_background(tmp_path, (0,))
+        assert cfg.get_preprocessing_class().do_background_subtraction
+        pre = cfg.get_preprocessing_config()
+        pre.config['do_background_subtraction'] = False
+        pre.update_self_on_disk()
+    out = tmp_path / 'subset.zarr'
+    write_data_subset_using_config(cfg, out_fname=str(out), which_channel='red')
+    np.testing.assert_array_equal(zarr.open(str(out), mode='r')[:], fake_raw_data[0][True] - (25 if enabled else 0))
+
+
+@pytest.mark.parametrize('legacy', [False, True])
+def test_direct_preprocessing_resolves_explicit_background_in_project(tmp_path, fake_raw_data, monkeypatch, legacy):
+    cfg = _config_without_background(tmp_path, (0,))
+    relative = 'dat/custom.btf'
+    pre = cfg.get_preprocessing_config()
+    pre.config['background_fname_red'] = relative
+    pre.update_self_on_disk()
+    if legacy:
+        Path(pre.absolute_self_path).rename(Path(cfg.project_dir) / 'preprocessing_config.yaml')
+    # A same-named recording in the working directory must never be selected.
+    (tmp_path / 'dat').mkdir()
+    for folder, value in [(Path(cfg.project_dir), 100), (tmp_path, 90)]:
+        tifffile.imwrite(str(folder / relative), np.full((10 * NUM_PLANES, SZ, SZ), value, dtype='uint16'))
+    monkeypatch.chdir(tmp_path)
+    out = preprocess_all_frames_using_config(cfg, which_channel='red', out_fname=str(tmp_path / 'red.zarr'))
+    np.testing.assert_array_equal(out[:], fake_raw_data[0][True] - 25)
+    assert cfg.get_preprocessing_config().config['background_fname_red'] == relative
+
+
+def test_background_check_uses_only_retained_planes(tmp_path, fake_raw_data):
+    cfg = _create_project_with_background(tmp_path, (0,))
+    pre = cfg.get_preprocessing_config()
+    pre.config.update(starting_plane=1, rescale_to_target_z=NUM_PLANES - 1)
+    pre.update_self_on_disk()
+    raw = fake_raw_data[0][True]
+    raw[:, 0] = 0
+    cfg = run_preprocessing(cfg, zip_zarr=False)
+    assert ProjectData.load_final_project_data(cfg).red_data.shape[1] == NUM_PLANES - 1
+    raw[:, 0] = 100
+    raw[:, 1:] = 0
+    with pytest.raises(BackgroundSubtractionError, match='sampled red raw volumes .* are empty'):
+        run_preprocessing(cfg, zip_zarr=False)
+
+
 def test_null_does_not_disable_background_subtraction(tmp_path, fake_raw_data):
     cfg = _config_without_background(tmp_path)
     pre = cfg.get_preprocessing_config()
@@ -284,6 +335,55 @@ def test_single_channel_rejects_both_background_formats_in_one_folder(tmp_path, 
         run_preprocessing(cfg, zip_zarr=False)
     assert cfg.get_preprocessing_config().config['background_fname_red'] is None
     assert not list((Path(cfg.project_dir) / 'dat').glob('*.zarr*'))
+
+
+def test_single_channel_choice_saves_selected_background_calibration(tmp_path, fake_raw_data):
+    parent = make_raw_folder(tmp_path, channels=(0, 2))
+    folder = _make_background_folder(parent.parent, (0, 2, 20))
+    cfg = create_from_parent(parent, tmp_path, single_channel_folder='Ch2')
+    pre = cfg.get_preprocessing_config()
+    pre.config.update(do_rigid_alignment=False, raw_number_of_planes=NUM_PLANES)
+    pre.update_self_on_disk()
+
+    selected = folder / '2026-01-01_background_Ch2' / '2026-01-01_background_Ch2bigtiff.btf'
+    background = np.full((10 * NUM_PLANES, SZ, SZ), BACKGROUND_VALUE, dtype='uint16')
+    background[:, 0, 0] = 55  # Only Ch2 limits the retained offset below the default of 75.
+    tifffile.imwrite(str(selected), background)
+    cfg = run_preprocessing(cfg, zip_zarr=False)
+
+    saved = cfg.get_preprocessing_config().config
+    assert saved['background_fname_red'] == saved['background_fname_green'] == str(selected)
+    assert saved['background_offsets'] == {'red': 55, 'green': 55}
+    fingerprint = saved['red_background_fingerprint']
+    assert fingerprint['filename'] == str(selected)
+    assert fingerprint['retained_offset'] == 55
+    video = ProjectData.load_final_project_data(cfg).red_data
+    np.testing.assert_array_equal(video[:], fake_raw_data[0][True] - (background[0] - 55))
+
+
+@pytest.mark.parametrize('explicit', [True, False])
+def test_single_channel_rerun_preserves_green_selection(tmp_path, fake_raw_data, warp_mat_spy,
+                                                       fake_ndtiff_backgrounds, explicit):
+    cfg = _create_project_with_background(tmp_path, (0, 1), 'ndtiff')
+    green = find_background_for_channel(cfg.get_folder_with_background(), 1)
+    if explicit:
+        pre = cfg.get_preprocessing_config()
+        pre.config['background_fname_green'] = green
+        pre.update_self_on_disk()
+        # Rediscovery would now be ambiguous.
+        other = Path(green).with_name('other_background_Ch1')
+        other.mkdir()
+        (other / 'NDTiff.index').touch()
+        (other / 'other_NDTiffStack.tif').touch()
+    cfg.config['dataset_params']['single_channel'] = True
+    cfg.update_self_on_disk()
+    cfg = run_preprocessing(cfg, zip_zarr=False)
+    assert cfg.get_preprocessing_config().config['background_fname_green'] == (green if explicit else None)
+    cfg.config['dataset_params']['single_channel'] = False
+    cfg.update_self_on_disk()
+    cfg = run_preprocessing(cfg, zip_zarr=False)
+    assert cfg.get_preprocessing_config().config['background_fname_green'] == green
+    np.testing.assert_array_equal(ProjectData.load_final_project_data(cfg).green_data[:], fake_raw_data[0][False] - 35)
 
 
 def test_explicit_missing_recording_is_not_replaced_by_discovery(tmp_path, fake_raw_data):
@@ -411,6 +511,20 @@ def test_direct_preprocessing_validates_saved_backgrounds(tmp_path, fake_raw_dat
     assert not Path(out_fname).exists()
 
 
+@pytest.mark.parametrize('invalid', [-2, np.inf, -np.inf, np.nan, True, 'invalid', None])
+def test_invalid_retained_offset_leaves_published_video_intact(tmp_path, fake_raw_data, warp_mat_spy, invalid):
+    cfg = run_preprocessing(_create_project_with_background(tmp_path, (0,)), zip_zarr=False)
+    before = _red_chunk_mtime(cfg)
+    pre = cfg.get_preprocessing_config()
+    pre.config['reset_background_per_pixel'] = invalid
+    pre.update_self_on_disk()
+    with pytest.raises(BackgroundSubtractionError, match='reset_background_per_pixel.*finite.*nonnegative'):
+        run_preprocessing(cfg, zip_zarr=False)
+    assert check_preprocessed_data(cfg)
+    assert _red_chunk_mtime(cfg) == before
+    assert cfg.get_preprocessing_config().config['background_offsets'] == {'red': 75, 'green': 75}
+
+
 def test_reset_background_false_keeps_no_offset(tmp_path, fake_raw_data, warp_mat_spy, fake_ndtiff_backgrounds):
     """reset_background: false subtracts the whole background (the empty pixels go to ~0); a matching background must
     pass the brightness check"""
@@ -430,25 +544,31 @@ def test_reset_background_false_keeps_no_offset(tmp_path, fake_raw_data, warp_ma
 
 def test_traces_use_each_channels_retained_offset(tmp_path, fake_raw_data, warp_mat_spy):
     cfg = _create_project_with_background(tmp_path, (0, 1))
-    # A dim pixel limits the retained red offset to 50.5. Green keeps the requested 75.
+    # A fractional minimum of 50.5 limits the red offset to 50 whole counts. Green keeps 75.
     red = find_background_for_channel(cfg.get_folder_with_background(), 0)
     background = np.full((10 * NUM_PLANES, SZ, SZ), BACKGROUND_VALUE, dtype='uint16')
     background[:, 0, 0] = 50
     background[::2, 0, 0] = 51
     tifffile.imwrite(red, background)
+    for video in fake_raw_data[0].values():
+        video[0, 0, 1, :2] = BACKGROUND_VALUE
+        video[1, 0, 1, :2] = BACKGROUND_VALUE + 25
     cfg = run_preprocessing(cfg, zip_zarr=False)
     project = ProjectData.load_final_project_data(cfg)
-    frame = pd.DataFrame({('neuron_001', 'intensity_image'): [200.], ('neuron_001', 'area'): [2.]})
-    project.red_traces = frame
-    project.green_traces = frame.copy()
-    for mode, expected in [('red', 99), ('green', 50), ('ratio', 50 / 99)]:
+    for channel, video in [('red', project.red_data), ('green', project.green_data)]:
+        sums = video[:2, 0, 1, :2].sum(axis=1).astype(float)
+        frame = pd.DataFrame({('neuron_001', 'intensity_image'): sums, ('neuron_001', 'area'): [2., 2.]})
+        setattr(project, f'{channel}_traces', frame)
+    for mode in ('red', 'green'):
         _, y = project.calculate_traces(mode, 'integration', 'neuron_001', bleach_correct=False)
-        np.testing.assert_allclose(y, [expected])
-    assert cfg.get_preprocessing_config().config['background_offsets'] == {'red': 50.5, 'green': 75}
+        np.testing.assert_allclose(y, [0, 50])
+    _, ratio = project.calculate_traces('ratio', 'integration', 'neuron_001', bleach_correct=False)
+    np.testing.assert_allclose(np.asarray(ratio)[1], 1)
+    assert cfg.get_preprocessing_config().config['background_offsets'] == {'red': 50, 'green': 75}
 
     # Already corrected step-4 traces still take precedence over either retained offset.
     traces = cfg.get_traces_config()
-    traces.config['traces']['subtracted_offsets'] = {'red': 50.5, 'green': 75}
+    traces.config['traces']['subtracted_offsets'] = {'red': 50, 'green': 75}
     traces.update_self_on_disk()
     assert ProjectData.load_final_project_data(cfg).background_per_pixel == 0
 
@@ -528,22 +648,111 @@ def test_red_and_alignment_regenerated_when_background_changes(tmp_path, fake_ra
     np.testing.assert_array_equal(red[:], expected)
 
 
-def test_failed_green_rerun_clears_applied_status(tmp_path, fake_raw_data, warp_mat_spy, monkeypatch):
+@pytest.mark.parametrize('interrupted', ['red', 'green'])
+def test_failed_rerun_hides_both_videos_until_retry(tmp_path, fake_raw_data, warp_mat_spy, monkeypatch, interrupted):
+    from wbfm.utils.segmentation.util.utils_reference_segmentation import reference_preprocessed_paths
     cfg = run_preprocessing(_create_project_with_background(tmp_path, (0, 1)), zip_zarr=False)
+    cached = ProjectData.load_final_project_data(cfg)
     before = _red_chunk_mtime(cfg)
+    red_path = Path(cfg.get_preprocessing_class().get_path_to_preprocessed_data())
+    if interrupted == 'red':
+        pre = cfg.get_preprocessing_config()
+        pre.config['reset_background'] = False
+        pre.update_self_on_disk()
 
     def fail_after_overwrite(self, video, which_channel, **kwargs):
-        assert which_channel == 'green'
-        raise RuntimeError('interrupted green')
+        assert which_channel == interrupted
+        raise RuntimeError(f'interrupted {which_channel}')
 
-    monkeypatch.setattr(PreprocessingSettings, 'calculate_alpha_from_data', fail_after_overwrite)
-    with pytest.raises(RuntimeError, match='interrupted green'):
-        run_preprocessing(cfg, zip_zarr=False)
-    assert _red_chunk_mtime(cfg) == before
+    with monkeypatch.context() as patch:
+        patch.setattr(PreprocessingSettings, 'calculate_alpha_from_data', fail_after_overwrite)
+        with pytest.raises(RuntimeError, match=f'interrupted {interrupted}'):
+            run_preprocessing(cfg, zip_zarr=False)
     saved = cfg.get_preprocessing_config().config
+    if interrupted == 'green':
+        assert (red_path / '0.0.0.0').stat().st_mtime_ns == before
     assert saved['background_subtraction_applied'] is None
     assert saved['background_offsets'] is None
     assert saved['red_background_fingerprint'] is None
+    assert not cached.check_preprocessed_data()
+    cfg = ModularProjectConfig(cfg.absolute_self_path)
+    assert not ProjectData.load_final_project_data(cfg).check_preprocessed_data()
+    assert not check_preprocessed_data(cfg)
+    assert not any(reference_preprocessed_paths(cfg).values())
+    cfg = run_preprocessing(cfg, zip_zarr=False)
+    assert check_preprocessed_data(cfg)
+    project = ProjectData.load_final_project_data(cfg)
+    assert project.check_preprocessed_data()
+    for red, video in [(True, project.red_data), (False, project.green_data)]:
+        correction = 100 if interrupted == 'red' else 25
+        np.testing.assert_array_equal(video[:], np.maximum(fake_raw_data[0][red].astype(int) - correction, 0))
+
+
+def test_preprocessing_excludes_other_writers_until_publication(tmp_path, fake_raw_data, warp_mat_spy, monkeypatch):
+    import wbfm.pipeline.project_initialization as initialization
+    cfg = run_preprocessing(_create_project_with_background(tmp_path, (0, 1)), zip_zarr=False)
+    red = cfg.get_preprocessing_class().get_path_to_preprocessed_data()
+    other = ModularProjectConfig(cfg.absolute_self_path)
+    original = initialization.calculate_bounding_boxes_and_save
+
+    def competing_writers(*args):
+        assert not check_preprocessed_data(other)
+        settings = other.get_preprocessing_class()
+        with pytest.raises(RuntimeError, match='preprocessing.*in progress'):
+            preprocess_all_frames(da.from_array(fake_raw_data[0][True]), settings, 'red', red)
+        with pytest.raises(RuntimeError, match='preprocessing.*in progress'):
+            preprocess_all_frames_using_config(other, which_channel='red', out_fname=red)
+        with pytest.raises(RuntimeError, match='preprocessing.*in progress'):
+            write_data_subset_using_config(other, out_fname=red, which_channel='red')
+        with pytest.raises(RuntimeError, match='preprocessing.*in progress'):
+            initialization.zip_zarr_using_config(settings)
+        with pytest.raises(RuntimeError, match='preprocessing.*in progress'):
+            initialization.crop_zarr_using_config(other)
+        with pytest.raises(RuntimeError, match='preprocessing.*in progress'):
+            run_preprocessing(other, zip_zarr=False)
+        return original(*args)
+
+    monkeypatch.setattr(initialization, 'calculate_bounding_boxes_and_save', competing_writers)
+    cfg = run_preprocessing(cfg, zip_zarr=False)
+    assert check_preprocessed_data(cfg)
+    np.testing.assert_array_equal(ProjectData.load_final_project_data(cfg).red_data[:], fake_raw_data[0][True] - 25)
+
+
+@pytest.mark.parametrize('red', [True, False])
+def test_subset_replacing_channel_path_invalidates_pair(tmp_path, fake_raw_data, warp_mat_spy, red):
+    cfg = run_preprocessing(_create_project_with_background(tmp_path, (0, 1)), zip_zarr=False)
+    out = str(tmp_path / 'replacement.zarr')
+    channel = 'red' if red else 'green'
+    write_data_subset_using_config(cfg, out_fname=out, which_channel=channel, save_fname_in_red_not_green=red)
+    pre = cfg.get_preprocessing_config().config
+    assert pre[f'preprocessed_{channel}_fname'] == out
+    assert not check_preprocessed_data(cfg)
+    for key in ('background_subtraction_applied', 'background_offsets', 'red_background_fingerprint'):
+        assert pre[key] is None
+    assert check_preprocessed_data(run_preprocessing(cfg, zip_zarr=False))
+
+
+def test_only_overwriting_a_published_channel_invalidates_reuse(tmp_path, fake_raw_data, warp_mat_spy):
+    cfg = run_preprocessing(_create_project_with_background(tmp_path, (0, 1)), zip_zarr=False)
+    pre = cfg.get_preprocessing_config()
+    red = pre.resolve_relative_path_from_config('preprocessed_red_fname')
+    pre.config['do_background_subtraction'] = False
+    pre.update_self_on_disk()
+    preprocess_all_frames_using_config(cfg, which_channel='red', out_fname=str(tmp_path / 'other.zarr'))
+    saved = cfg.get_preprocessing_config().config
+    assert saved['background_subtraction_applied'] is True
+    assert saved['red_background_fingerprint'] == pre.config['red_background_fingerprint']
+    assert check_preprocessed_data(cfg)
+    out = preprocess_all_frames_using_config(cfg, which_channel='red', out_fname=red)
+    np.testing.assert_array_equal(out[:], fake_raw_data[0][True])
+    assert not check_preprocessed_data(cfg)
+    pre = cfg.get_preprocessing_config()
+    for key in ('background_subtraction_applied', 'background_offsets', 'red_background_fingerprint'):
+        assert pre.config[key] is None
+    pre.config['do_background_subtraction'] = True
+    pre.update_self_on_disk()
+    cfg = run_preprocessing(cfg, zip_zarr=False)
+    np.testing.assert_array_equal(ProjectData.load_final_project_data(cfg).red_data[:], fake_raw_data[0][True] - 25)
 
 
 def test_rerun_with_the_same_settings_reuses_red(tmp_path, fake_raw_data, warp_mat_spy, fake_ndtiff_backgrounds):

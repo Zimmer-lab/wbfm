@@ -295,8 +295,12 @@ def test_overlapping_retries_preserve_successful_publication(completed_project):
 def test_documented_background_transfer_reproduces_borrowed_traces(completed_project, tmp_path):
     import shutil
     owner = completed_project
-    traces.finish_step_4_paper_traces(owner)
     src = Path(owner.project_dir) / '4-traces'
+    # Legacy HDFs require the guide's manual calibration transfer.
+    for channel in ('red', 'green'):
+        with pd.HDFStore(src / f'{channel}_traces.h5', mode='a') as store:
+            del store.get_storer('df_with_missing').attrs.background_per_pixel
+    traces.finish_step_4_paper_traces(owner)
     sp = make_synthetic_project(tmp_path, project_name='borrower', num_frames=24, background_per_pixel=74)
     borrower = ModularProjectConfig(str(sp.project_config_fname))
     dest = sp.project_dir / '4-traces'
@@ -314,3 +318,80 @@ def test_documented_background_transfer_reproduces_borrowed_traces(completed_pro
     exec(example, {'owner': owner, 'borrower': borrower})
     traces.finish_step_4_paper_traces(ModularProjectConfig(str(sp.project_config_fname)))
     pd.testing.assert_frame_equal(pd.read_hdf(dest / 'paper_traces.h5'), pd.read_hdf(src / 'paper_traces.h5'))
+
+
+@pytest.mark.parametrize('direct', [True, False])
+def test_extraction_refreshes_video_paths_and_calibration(tmp_path, direct):
+    import zarr
+    sp = make_synthetic_project(tmp_path, num_frames=12, shape_xy=(24, 24))
+    cfg = ModularProjectConfig(str(sp.project_config_fname))
+    if direct:
+        traces.full_step_4_make_traces_from_config(cfg, allow_only_global_tracker=True, make_paper_traces=False)
+    cached = ProjectData.load_final_project_data(cfg)
+    assert cached.background_per_pixel == 75
+    pre = ModularProjectConfig(str(sp.project_config_fname)).get_preprocessing_config()
+    offsets = {'red': 0, 'green': 60}
+    for channel, offset in offsets.items():
+        path = f'dat/new_{channel}.zarr'
+        zarr.save_array(str(sp.project_dir / path), np.full(cached.red_data.shape, offset + 11, dtype='uint16'))
+        pre.config[f'preprocessed_{channel}_fname'] = path
+    pre.config.update(background_subtraction_applied=True, background_offsets=offsets)
+    pre.update_self_on_disk()
+    if direct:
+        traces.extract_traces_using_config(cached)
+    else:
+        traces.full_step_4_make_traces_from_config(cfg, allow_only_global_tracker=True, make_paper_traces=False)
+    project = ProjectData.load_final_project_data(str(sp.project_config_fname))
+    assert project.background_per_pixel == offsets
+    for channel in offsets:
+        _, y = project.calculate_traces(channel, 'integration', sp.neuron_names[0], bleach_correct=False)
+        np.testing.assert_allclose(y, 11 * getattr(project, f'{channel}_traces')[sp.neuron_names[0]].area)
+
+
+def test_extracted_offsets_follow_hdfs_across_reruns_and_borrowing(tmp_path, monkeypatch):
+    sp = make_synthetic_project(tmp_path, num_frames=12, shape_xy=(24, 24))
+    owner = ModularProjectConfig(str(sp.project_config_fname))
+    pre = owner.get_preprocessing_config()
+    offsets = {'red': 0, 'green': 60}
+    pre.config.update(background_subtraction_applied=True, background_offsets=offsets)
+    pre.update_self_on_disk()
+    traces.full_step_4_make_traces_from_config(owner, allow_only_global_tracker=True, make_paper_traces=False)
+
+    def check_calibration(project):
+        assert project.background_per_pixel == offsets
+        name = sp.neuron_names[0]
+        for channel, offset in offsets.items():
+            frame = getattr(project, f'{channel}_traces')[name]
+            _, y = project.calculate_traces(channel, 'integration', name, bleach_correct=False)
+            np.testing.assert_allclose(y, frame.intensity_image - offset * frame.area)
+
+    # Both an interrupted rerun and a successful change leave these measurements untouched.
+    for current in (None, {'red': 40, 'green': 50}):
+        pre.config.update(background_offsets=current, background_subtraction_applied=True if current else None)
+        pre.update_self_on_disk()
+        check_calibration(ProjectData.load_final_project_data(str(sp.project_config_fname)))
+
+    other = make_synthetic_project(tmp_path, project_name='borrower', num_frames=12, background_per_pixel=74)
+    borrower = ModularProjectConfig(str(other.project_config_fname))
+    tc = borrower.get_traces_config()
+    tc.config['traces']['subtracted_offsets'] = {'red': 74, 'green': 74}  # From the borrower's own extraction.
+    for channel in offsets:
+        tc.config['traces'][channel] = str(sp.project_dir / '4-traces' / f'{channel}_traces.h5')
+    tc.update_self_on_disk()
+    check_calibration(ProjectData.load_final_project_data(borrower))
+    monkeypatch.setattr(traces, 'calc_paper_traces_using_config', check_calibration)
+    traces.finish_step_4_paper_traces(borrower)
+
+    # A new extraction using only the red video must calibrate both copies from the current red channel.
+    owner = ModularProjectConfig(str(sp.project_config_fname))
+    owner.config['dataset_params']['single_channel'] = True
+    owner.update_self_on_disk()
+    traces.full_step_4_make_traces_from_config(owner, allow_only_global_tracker=True, make_paper_traces=False)
+    assert ProjectData.load_final_project_data(owner).background_per_pixel == 40
+
+
+def test_invalid_trace_offset_is_not_replaced_by_config(completed_project):
+    with pd.HDFStore(Path(completed_project.project_dir) / '4-traces/red_traces.h5', mode='a') as store:
+        store.get_storer('df_with_missing').attrs.background_per_pixel = np.nan
+    with pytest.raises(ValueError, match='Invalid background_per_pixel.*red_traces.h5'):
+        traces.finish_step_4_paper_traces(completed_project)

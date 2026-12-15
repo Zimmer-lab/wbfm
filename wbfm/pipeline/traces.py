@@ -245,12 +245,25 @@ def extract_traces_using_config(project_data: ProjectData,
     red and green trace files are written (both are expected by later steps)
     """
     project_cfg = project_data.project_config
+    prep = project_cfg.get_preprocessing_class()
+    if prep.incomplete_marker.exists():
+        raise RuntimeError("Preprocessing is incomplete. Finish step 0b before extracting traces.")
+    # Step 4c can also be called directly with a project opened before preprocessing ran again.
+    # Keep in-memory video overrides if the underlying config is unchanged.
+    if prep.cfg_preprocessing.config != project_cfg.get_preprocessing_config().config:
+        project_data = ProjectData.load_final_project_data(project_cfg.absolute_self_path,
+                                                           allow_hybrid_loading=hasattr(project_data, '_nwb_io'),
+                                                           skip_nwb_traces=True)
+        project_cfg = project_data.project_config
+        prep = project_cfg.get_preprocessing_class()
     _check_reference_step1(project_data, published_gaps)
     traces_cfg = project_cfg.get_traces_config()
     coords, reindexed_masks, frame_list, params_start_volume = \
         _unpack_configs_for_extraction(project_cfg, traces_cfg)
 
     single_channel = project_data.is_single_channel
+    if project_data.red_data is None:
+        raise FileNotFoundError("The red video is missing from this project")
     if not single_channel and project_data.green_data is None:
         raise FileNotFoundError("The green video is missing from this two-channel project")
     opt = dict(name_mode=name_mode, reindexed_masks=reindexed_masks,
@@ -281,7 +294,14 @@ def extract_traces_using_config(project_data: ProjectData,
         traces_cfg.config['traces'].pop('subtracted_offsets', None)
     final_neuron_names = get_names_from_df(df_red)
 
-    _save_traces_as_hdf_and_update_configs(final_neuron_names, df_green, df_red, traces_cfg, green_output)
+    # Calibrate the new measurements from the videos, even when project_data also loaded older trace tables.
+    retained = prep.background_offsets
+    if retained is None:
+        retained = dict.fromkeys(('red', 'green'), prep.reset_background_per_pixel)
+    background = {channel: 0.0 if channel in offsets else retained[channel] for channel in ('red', 'green')}
+    if single_channel:
+        background['green'] = background['red']  # Both tables measure red, even on a two-channel acquisition.
+    _save_traces_as_hdf_and_update_configs(final_neuron_names, df_green, df_red, traces_cfg, background, green_output)
     level_qc_file = Path(traces_cfg.absolute_subfolder) / 'qc_level_match.csv'
     if level_qc:
         # per neuron x boundary: a large factor can also mean the runs followed different cells; check those neurons
@@ -581,6 +601,7 @@ def full_step_4_make_traces_from_config(project_cfg, allow_only_global_tracker=F
     project_kwargs['verbose'] = project_kwargs.get('verbose', 0)
     with _locked_trace_outputs(project_cfg) as traces_cfg:
         # Fresh extraction uses the current videos, even if an earlier extraction left a marker.
+        project_cfg.get_preprocessing_class(do_background_subtraction=False, refresh=True)
         project_kwargs['initialization_kwargs'] = dict(project_kwargs.get('initialization_kwargs') or {})
         project_kwargs['initialization_kwargs']['_is_single_channel'] = resolve_trace_channel_mode(
             project_cfg, for_extraction=True)

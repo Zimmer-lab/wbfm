@@ -5,6 +5,7 @@ import hashlib
 import logging
 import pickle
 import re
+from contextlib import contextmanager
 from pathlib import Path
 import threading
 from dataclasses import dataclass, field
@@ -12,6 +13,7 @@ from typing import List, Optional
 from skimage.transform import resize
 
 from imutils import MicroscopeDataReader
+from filelock import FileLock, Timeout
 from methodtools import lru_cache
 
 import dask.array as da
@@ -23,7 +25,6 @@ from scipy import ndimage as ndi
 from tifffile import tifffile
 from tqdm.auto import tqdm
 from types import SimpleNamespace
-from pathlib import Path
 
 from wbfm.utils.external.utils_zarr import zarr_reader_folder_or_zipstore
 from wbfm.utils.external.custom_errors import MustBeFiniteError, TiffFormatError, BackgroundSubtractionError
@@ -38,6 +39,31 @@ from wbfm.utils.general.utils_filenames import add_name_suffix, find_background_
 from wbfm.utils.external.utils_yaml import edit_config
 from wbfm.utils.general.video_and_data_conversion.import_video_as_array import get_single_volume
 from wbfm.utils.projects.utils_project import RawFluorescenceData
+
+
+@contextmanager
+def preprocessing_writer(cfg, settings=None):
+    """Keep the same exclusive lock from reading the project settings through publishing the videos."""
+    if cfg is None or not cfg.has_valid_self_path:
+        yield  # Standalone arrays and NWB handles have no project outputs.
+        return
+    path = Path(cfg.get_preprocessing_config_filename()).resolve()
+    lock = FileLock(str(path.with_suffix('.lock')))
+    try:
+        lock.acquire(timeout=0)
+    except Timeout as error:
+        raise RuntimeError(f"Another preprocessing write is in progress for {path}") from error
+    try:
+        # Explicit settings can outlive a different writer. Alpha and path updates write the entire YAML.
+        if settings is not None:
+            if settings.cfg_project is None:
+                settings.cfg_project = cfg
+            elif Path(settings.cfg_project.get_preprocessing_config_filename()).resolve() != path:
+                raise ValueError(f"Preprocessing settings belong to a different project than {path}")
+            settings.cfg_preprocessing = cfg.get_preprocessing_config()
+        yield
+    finally:
+        lock.release()
 
 
 def read_background(background_fname, num_frames, num_slices) -> List[np.ndarray]:
@@ -314,14 +340,36 @@ class PreprocessingSettings(RawFluorescenceData):
                            image_sha256=hashlib.sha256(self.background_red.tobytes()).hexdigest() if offsets else None)
         return offsets, fingerprint
 
+    @property
+    def incomplete_marker(self):
+        # A separate marker is also visible to readers that cached the config before an overwrite.
+        return Path(self.cfg_preprocessing.absolute_self_path).with_suffix('.incomplete')
+
     def record_background_subtraction(self, applied, offsets=None, fingerprint=None):
         """Keep reader-cached settings and the on-disk record of the saved volumes in sync."""
+        if applied is None:
+            self.incomplete_marker.touch()
         self.background_subtraction_applied = applied
         self.background_offsets = offsets
         self.red_background_fingerprint = fingerprint
         self.cfg_preprocessing.config.update(background_subtraction_applied=applied, background_offsets=offsets,
                                              red_background_fingerprint=fingerprint)
         self.cfg_preprocessing.update_self_on_disk(raise_error_if_failed=True)
+        if applied is not None:
+            # Only a complete preprocessing run can publish the pair and its calibration.
+            self.incomplete_marker.unlink()
+
+    def invalidate_if_overwriting_channel(self, out_fname, *, replacing_channel=False):
+        """A direct write cannot certify the background or alignment of the pair."""
+        if self.cfg_project is None or self.incomplete_marker.exists():
+            return
+        target = Path(out_fname).resolve()
+        for red in (True, False):
+            published = self.get_path_to_preprocessed_data(red_not_green=red)
+            if published and (replacing_channel or Path(published).resolve() == target):
+                self.record_background_subtraction(None)
+                logging.warning(f"Overwriting {target}. Rerun preprocessing to publish both channels together.")
+                return
 
     def validate_backgrounds_against_data(self, num_volumes: int = 3):
         """
@@ -353,7 +401,8 @@ class PreprocessingSettings(RawFluorescenceData):
             ts = np.unique(np.linspace(0, video.shape[0] - 1, num_volumes + 2).astype(int)[1:-1])
             levels = []
             for t in ts:
-                vol = np.asarray(video[t])
+                # perform_preprocessing discards flyback planes before subtracting the background.
+                vol = np.asarray(video[t, self.starting_plane:])
                 if not np.any(vol):
                     continue  # Empty (dropped) volume
                 levels.append(np.percentile(vol[:, ::4, ::4].astype(float) - background[::4, ::4].astype(float), 5))
@@ -446,7 +495,7 @@ class PreprocessingSettings(RawFluorescenceData):
         Ch0 is red and Ch1 green, as for the raw data. Each background is a .btf file in a <...>background<...>_Ch<i>
         subfolder, or that subfolder itself if it is an NDTiff recording
 
-        Single-channel projects: only the background of the one raw channel, stored under both the red and green keys
+        Single-channel projects use one background for both channels. A dormant Ch1 selection stays on disk.
 
         Raises BackgroundSubtractionError if a background is missing or ambiguous
         """
@@ -478,10 +527,15 @@ class PreprocessingSettings(RawFluorescenceData):
     def _save_background_filenames(self):
         if self.cfg_preprocessing is None:
             return
-        names = dict(background_fname_red=self.background_fname_red, background_fname_green=self.background_fname_green)
+        names = dict(background_fname_red=self.background_fname_red)
+        # A two-camera project may temporarily use just Ch0. Only persist an alias for a shared raw file.
+        if not self.is_single_channel or (
+                self.cfg_preprocessing.config.get('background_fname_green') is None
+                and self.cfg_project.get_raw_data_fname(True) == self.cfg_project.get_raw_data_fname(False)):
+            names['background_fname_green'] = self.background_fname_green
         if any(self.cfg_preprocessing.config.get(k) != v for k, v in names.items()):
             self.cfg_preprocessing.config.update(names)
-            self.cfg_preprocessing.update_self_on_disk()
+            self.cfg_preprocessing.update_self_on_disk(raise_error_if_failed=True)
 
     def _single_channel_raw_index(self) -> int:
         """
@@ -501,19 +555,26 @@ class PreprocessingSettings(RawFluorescenceData):
         reset_background; less if the background is darker than that somewhere), so that this offset is kept in the
         subtracted data. Raises BackgroundSubtractionError (with the path) if it can not be read
         """
+        requested = self.reset_background_per_pixel
+        if self.reset_background and (isinstance(requested, bool)
+                                      or not isinstance(requested, (int, float, np.integer, np.floating))
+                                      or not np.isfinite(requested) or requested < 0):
+            raise BackgroundSubtractionError(f"reset_background_per_pixel must be finite and nonnegative, "
+                                             f"got {requested!r}")
         num_frames = 10
-        background_video_list = read_background(background_fname, num_frames, self.raw_number_of_planes)
-        # Add a new truly constant background value, to keep anything from going negative
-        new_background = self.reset_background_per_pixel
+        # Keep the configured name portable, resolving it only for the read (including mounted paths).
+        path = background_fname
+        if self.cfg_preprocessing is not None:
+            path = self.cfg_preprocessing.resolve_relative_path(background_fname)
+        background_video_list = read_background(path, num_frames, self.raw_number_of_planes)
         # Get a single image, because that's the physical camera
         background_video_mean = np.mean(np.mean(background_video_list, axis=0), axis=0)
         if self.reset_background:
-            min_background_val = np.min(background_video_mean)
-            if new_background > min_background_val:
-                logging.warning(f"Can't set new background value to requested {new_background}, "
-                                f"because some values would be negative. Using {min_background_val} instead")
-                new_background = min_background_val
-
+            # Use whole counts for both the correction image and the level retained in the uint16 video.
+            new_background = np.floor(min(self.reset_background_per_pixel, np.min(background_video_mean)))
+            if new_background < self.reset_background_per_pixel:
+                logging.warning(f"Requested background of {self.reset_background_per_pixel} counts exceeds the "
+                                f"available whole counts. Keeping {new_background} instead.")
             background_video_mean -= new_background
         else:
             new_background = 0
@@ -940,6 +1001,10 @@ class PreprocessingSettings(RawFluorescenceData):
         -------
 
         """
+        if self.incomplete_marker.exists():
+            logging.warning(f"Preprocessing is incomplete ({self.incomplete_marker}). Rerun preprocessing before "
+                            "using the videos.")
+            return None
         if red_not_green:
             fname = self.cfg_preprocessing.resolve_relative_path_from_config('preprocessed_red_fname')
         else:
@@ -1119,6 +1184,12 @@ def preprocess_all_frames_using_config(config: ModularProjectConfig,
     -------
 
     """
+    with preprocessing_writer(config, preprocessing_settings):
+        return _preprocess_channel_from_config(config, preprocessing_settings, which_channel, out_fname)
+
+
+def _preprocess_channel_from_config(config, preprocessing_settings, which_channel, out_fname):
+    """Caller owns the project writer lock through any subsequent path updates."""
     if preprocessing_settings is None:
         p = config.get_preprocessing_class()
         # A project reader may have cached settings with subtraction disabled. Standalone NWB handles have no YAML.
@@ -1128,7 +1199,7 @@ def preprocess_all_frames_using_config(config: ModularProjectConfig,
         p = preprocessing_settings
 
     video_dat_4d = p.open_raw_data_as_4d_dask(red_not_green=(which_channel == 'red'))
-    return preprocess_all_frames(video_dat_4d, p, which_channel, out_fname, DEBUG=DEBUG)
+    return _preprocess_all_frames(video_dat_4d, p, which_channel, out_fname)
 
 
 def preprocess_all_frames(video_dat_4d: da, p: PreprocessingSettings, which_channel: str, out_fname: str,
@@ -1147,7 +1218,11 @@ def preprocess_all_frames(video_dat_4d: da, p: PreprocessingSettings, which_chan
     -------
 
     """
+    with preprocessing_writer(p.cfg_project, p):
+        return _preprocess_all_frames(video_dat_4d, p, which_channel, out_fname)
 
+
+def _preprocess_all_frames(video_dat_4d, p, which_channel, out_fname):
     total_sz = video_dat_4d.shape
     if p.rescale_to_target_z is not None:
         total_sz = list(total_sz)
@@ -1168,6 +1243,7 @@ def preprocess_all_frames(video_dat_4d: da, p: PreprocessingSettings, which_chan
                  f"total_sz={total_sz}, chunk_sz={chunk_sz}")
     if p.final_dtype == np.uint8:
         raise DeprecationWarning("uint16 should be saved directly")
+    p.invalidate_if_overwriting_channel(out_fname)
     preprocessed_dat = zarr.zeros(total_sz, chunks=chunk_sz, dtype=p.initial_dtype,
                                   synchronizer=zarr.ThreadSynchronizer(),
                                   store=store, overwrite=True)

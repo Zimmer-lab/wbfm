@@ -1,6 +1,8 @@
 import os
 import zarr
+from wbfm.utils.general.preprocessing.utils_preprocessing import preprocessing_writer
 from wbfm.utils.projects.finished_project_data import ProjectData
+from wbfm.utils.projects.project_config_classes import ModularProjectConfig
 from wbfm.utils.external.utils_zarr import zip_raw_data_zarr, get_unzipped_zarr_path
 import dask.array as da
 import argparse
@@ -20,9 +22,14 @@ def unpack_nwb_to_project_structure(project_dir):
     nwb_path : str or Path
         Path to the .nwb file.
     """
-    # Load the project directory and try find the NWB file
-    project_data = ProjectData.load_final_project_data(project_dir, allow_hybrid_loading=True)
-    cfg = project_data.project_config
+    cfg = project_dir if isinstance(project_dir, ModularProjectConfig) else ModularProjectConfig(str(project_dir))
+    with preprocessing_writer(cfg):
+        _unpack_nwb(cfg)
+
+
+def _unpack_nwb(cfg):
+    cfg.get_preprocessing_class(do_background_subtraction=False, refresh=True)
+    project_data = ProjectData.load_final_project_data(cfg, allow_hybrid_loading=True)
     nwb_cfg = cfg.get_nwb_config()
     nwb_path = nwb_cfg.resolve_relative_path_from_config("nwb_filename")
     if nwb_path is None or not os.path.exists(nwb_path):
@@ -58,7 +65,8 @@ def unpack_nwb_to_project_structure(project_dir):
         # Update the config file with these paths; this is actually the main config
         preproc_cfg.config['preprocessed_red_fname'] = str(preproc_cfg.unresolve_absolute_path(red_zarr_zip_path))
         preproc_cfg.config['preprocessed_green_fname'] = str(preproc_cfg.unresolve_absolute_path(green_zarr_zip_path))
-        preproc_cfg.update_self_on_disk()
+        preproc_cfg.config['background_offsets'] = cfg.get_preprocessing_class().background_offsets
+        preproc_cfg.update_self_on_disk(raise_error_if_failed=True)
     else:
         project_data.logger.info("No preprocessed video data found in the NWB file.")
 
@@ -124,7 +132,7 @@ def unpack_nwb_to_project_structure(project_dir):
 
     # Reload the project data to ensure all paths are updated
     project_data.logger.info("NWB unpacking complete. See project structure below for details.")
-    project_data = ProjectData.load_final_project_data_from_config(project_dir)
+    project_data = ProjectData.load_final_project_data_from_config(cfg.absolute_self_path)
 
 
 if __name__ == "__main__":
