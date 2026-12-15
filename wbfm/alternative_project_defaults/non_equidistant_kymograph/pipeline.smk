@@ -26,12 +26,11 @@ project_config = ModularProjectConfig(project_cfg_fname)
 output_visualization_directory = project_config.get_visualization_config().absolute_subfolder
 
 try:
-    raw_data_dir, raw_data_subfolder, output_behavior_dir, background_img, background_video, behavior_btf = \
+    _, raw_data_subfolder, output_behavior_dir, background_img, background_video, behavior_btf = \
         project_config.get_folders_for_behavior_pipeline()
 except (NoBehaviorDataError, RawDataFormatError, FileNotFoundError) as e:
     # Note: these strings can't be empty, otherwise snakemake can have weird issues
     logging.warning(f"Raw behavior data unavailable. Finished behavior outputs can still be used. {e}")
-    raw_data_dir = "NOTFOUND_raw_data_dir"
     # The outputs are in the project, so they don't need the raw data: finished behavior outputs (e.g. after the raw
     # data was deleted) are kept, and a target that needs them doesn't fail just because the raw data is missing
     try:
@@ -68,27 +67,17 @@ if ventral not in ('left', 'right'):
     ventral = 'NOTFOUND'
 missing_ventral = ["NOTFOUND_ventral_in_raw_data_config"] if ventral == 'NOTFOUND' else []
 
-# A finished signed curvature that was made with the other ventral side must be re-made. If it can't be (no raw data,
-# and nothing to re-make it from), its producer can't run and Snakemake would silently keep it: then the behavior
-# targets fail instead, with this placeholder input (and a real run that uses it fails in onstart)
-from wbfm.utils.projects.utils_project import check_signed_curvature_ventral
+from wbfm.utils.projects.utils_project import StagePositionDirectory, signed_curvature_check
+raw_data_dir = StagePositionDirectory(project_config, output_behavior_dir)
 signed_curvature_fname = f"{output_behavior_dir}/skeleton_spline_K_signed.csv"
-signed_curvature_error = check_signed_curvature_ventral(
-    project_dir, signed_curvature_fname, ventral,
-    [[f"{output_behavior_dir}/skeleton_spline_K.csv"]],
-    os.path.isdir(raw_data_dir))
-if signed_curvature_error:
-    logging.error(signed_curvature_error)
-signed_curvature_check = (["NOTFOUND_raw_data_to_re_make_signed_curvature_with_current_ventral_side"]
-                          if signed_curvature_error else [])
+ventral_check = signed_curvature_check(workflow, project_dir, signed_curvature_fname, ventral)
 
 
 onstart:
     from wbfm.utils.projects.utils_project import check_behavior_raw_data
+    if ventral_check:
+        ventral_check()
     check_behavior_raw_data(raw_data_dir, workflow.persistence.dag.needrun_jobs())
-    if signed_curvature_error and any(os.path.normpath(str(f)) == os.path.normpath(signed_curvature_fname)
-                                      for job in workflow.persistence.dag.jobs for f in job.input):
-        raise ValueError(signed_curvature_error + ". No jobs were started.")
 
 
 # Additionally update the paths used for the behavior pipeline (note that this needs to be loaded even if behavior is not run)
@@ -174,7 +163,7 @@ rule traces_and_behavior:
         trace_summary=os.path.join(output_visualization_directory, "heatmap_with_behavior.mp4"),
         beh_figure=f"{output_behavior_dir}/behavioral_summary_figure.pdf",
         beh_hilbert=f"{output_behavior_dir}/hilbert_inst_amplitude.csv",
-        signed_curvature_check=signed_curvature_check
+        ventral_check=ventral_check
 
 # This is important for immobilized worms, which don't have behavior
 rule traces:
@@ -185,7 +174,7 @@ rule behavior:
     input:
         beh_figure= f"{output_behavior_dir}/behavioral_summary_figure.pdf",
         beh_hilbert=f"{output_behavior_dir}/hilbert_inst_amplitude.csv",
-        signed_curvature_check=signed_curvature_check
+        ventral_check=ventral_check
 
 #
 # Snakemake for traces
@@ -610,6 +599,7 @@ rule create_centerline:
 # Benjamin-style rule that directly reads the config file
 rule invert_curvature_sign:
     input:
+        ventral_check=ventral_check,
         spline_K = f"{output_behavior_dir}/skeleton_spline_K.csv",
         missing_ventral = missing_ventral
     params:
@@ -628,6 +618,7 @@ rule invert_curvature_sign:
 
 rule average_kymogram:
     input:
+        ventral_check=ventral_check,
         spline_K = f"{output_behavior_dir}/skeleton_spline_K_signed.csv"
     params:
         #rolling_mean_type =,
@@ -664,6 +655,7 @@ rule average_xy_coords:
 
 rule hilbert_transform_on_kymogram:
     input:
+        ventral_check=ventral_check,
         spline_K = f"{output_behavior_dir}/skeleton_spline_K_signed.csv",
         # ancient: the folder changes whenever any file is written to it, which would otherwise re-run this rule. Not
         # only a param, because that would change the recorded input set of finished projects, which also re-runs it
@@ -735,6 +727,7 @@ rule reformat_skeleton_files:
 
 rule annotate_behaviour:
     input:
+        ventral_check=ventral_check,
         curvature_file = f"{output_behavior_dir}/skeleton_spline_K_signed.csv"
 
     params:
@@ -760,6 +753,7 @@ rule annotate_behaviour:
 
 rule annotate_turns:
     input:
+        ventral_check=ventral_check,
         #principal_components = f"{output_behavior_dir}/principal_components.csv"
         spline_K  = f"{output_behavior_dir}/skeleton_spline_K_signed.csv"
     params:
@@ -800,6 +794,7 @@ rule self_touch:
 rule calculate_parameters:
     #So far it only calculates speed
     input:
+        ventral_check=ventral_check,
         curvature_file = f"{output_behavior_dir}/skeleton_spline_K_signed.csv" #This is used as a parameter because it is only used to find the main dir
     output:
         speed_file = f"{output_behavior_dir}/raw_worm_speed.csv" # This is never produced, so this will always run
@@ -816,6 +811,7 @@ rule calculate_parameters:
 
 rule save_signed_speed:
     input:
+        ventral_check=ventral_check,
         raw_speed_file = f"{output_behavior_dir}/raw_worm_speed.csv",
         behaviour_annotation= f"{output_behavior_dir}/beh_annotation.csv"
     output:
@@ -832,6 +828,7 @@ rule save_signed_speed:
 
 rule make_behaviour_figure:
     input:
+        ventral_check=ventral_check,
         curvature_file = f"{output_behavior_dir}/skeleton_spline_K_signed.csv",
         pc_file = f"{output_behavior_dir}/principal_components.csv",
         beh_annotation_file = f"{output_behavior_dir}/beh_annotation.csv",

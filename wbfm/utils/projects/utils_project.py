@@ -7,8 +7,10 @@ import shutil
 import typing
 from contextlib import contextmanager
 from datetime import datetime
+from functools import cached_property
 from os import path as osp
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from dataclasses import dataclass
 import dask.array as da
 
@@ -197,51 +199,119 @@ def update_snakemake_config_path(abs_dir_name):
     edit_config(snakemake_fname, snakemake_updates)
 
 
-# The stage positions that these behavior rules read from the raw data folder (as the scripts glob them)
+# Both external scripts take the first glob match in their -r directory.
 STAGE_POSITION_FILES = {'calculate_parameters': '*TablePosRecord.txt', 'make_behaviour_figure': '*-TablePosRecord.txt'}
 
 
-def check_behavior_raw_data(raw_data_dir, scheduled_jobs):
-    """
-    Raise in onstart, before Snakemake removes any outputs, if a scheduled job needs stage positions that are not there
+def _stage_position_files(folder, pattern):
+    matches = glob.glob(osp.join(folder, pattern))
+    return matches, [f for f in matches if osp.isfile(f) and os.access(f, os.R_OK)]
 
-    The raw data folder may be missing (e.g. deleted after the project was finished), or exist without the stage
-    positions. The jobs are not pruned with a missing input instead, because that would also prune the jobs before them,
-    so that e.g. a change of the ventral side would re-make only part of the behavior outputs; a dry run shows the full
-    plan
-    """
-    blocked = {}
+
+class StagePositionDirectory:
+    """The -r argument shared by the speed and figure scripts, independent of raw video availability."""
+
+    def __init__(self, project_config, behavior_dir):
+        self.project_config = project_config
+        self.behavior_dir = behavior_dir
+
+    def _folders(self):
+        yield self.behavior_dir
+        # Older projects may have only the recording copy, even after the video folders were deleted.
+        recording = self.project_config.get_folder_for_all_channels()
+        if recording is None:
+            recording = self.project_config.resolve_mounted_path_in_current_os('parent_data_folder')
+        if recording:
+            yield recording
+
+    @cached_property
+    def path(self):
+        """Resolve only for scheduled consumers, including in Snakemake subprocesses that skip onstart."""
+        searched = []
+        for folder in self._folders():
+            searched.append(str(folder))
+            escaped = glob.escape(str(folder))
+            matches, usable = _stage_position_files(escaped, '*TablePosRecord.txt')
+            if not usable:
+                continue
+            if len(usable) != 1:
+                raise ValueError(f"Multiple readable stage-position files in {folder}: {sorted(usable)}")
+
+            # The figure requires a dash and ignores its -stage argument.
+            # Isolate the chosen file if another entry could be picked or the name needs the dash.
+            if len(matches) == 1 and usable[0].endswith('-TablePosRecord.txt') and escaped == str(folder):
+                return str(folder)
+            self._temporary = TemporaryDirectory()
+            shutil.copyfile(usable[0], osp.join(self._temporary.name, 'stage-TablePosRecord.txt'))
+            return self._temporary.name
+        raise ValueError(f"No readable *TablePosRecord.txt in the project or raw behavior data. Searched {searched}")
+
+    def __str__(self):
+        # Keep str(raw_data_dir) in the run blocks. Changing their code reruns already finished projects.
+        return self.path
+
+
+def check_behavior_raw_data(raw_data_dir, scheduled_jobs):
+    """Check each scheduled script's glob against its actual -r argument before Snakemake removes outputs."""
+    required = {}
     for job in scheduled_jobs:
         pattern = STAGE_POSITION_FILES.get(job.rule.name)
-        if pattern and not glob.glob(os.path.join(str(raw_data_dir), pattern)):
-            blocked.update({str(path): pattern for path in job.output})
+        if pattern:
+            required.update((str(f), pattern) for f in job.output)
+    if not required:
+        return
+    try:
+        directory = str(raw_data_dir)
+        blocked = []
+        for output, pattern in required.items():
+            _, usable = _stage_position_files(directory, pattern)
+            if len(usable) != 1:
+                blocked.append(f"{output} (needs one readable {pattern})")
+    except (OSError, ValueError) as error:
+        raise ValueError(f"Cannot refresh {', '.join(sorted(required))}. {error}. No jobs were started.") from error
     if blocked:
-        details = ', '.join(f"{path} (needs {pattern})" for path, pattern in sorted(blocked.items()))
-        raise ValueError(f"Cannot refresh {details}: the stage positions were not found in the raw behavior data "
-                         f"folder {raw_data_dir}. Restore the raw data or undo the change that triggered the rerun. "
-                         f"No jobs were started.")
+        raise ValueError(f"Cannot refresh {', '.join(sorted(blocked))} in {directory}. No jobs were started.")
 
 
-def check_signed_curvature_ventral(project_dir, signed_fname, ventral, rebuild_inputs, raw_data_available):
-    """
-    Error message if the finished signed curvature was made with another ventral side than the current (valid) one, but
-    can't be re-made: without the raw data, and without the inputs to re-make it from (rebuild_inputs: any one complete
-    group of files is enough). Then Snakemake would silently keep it, because its producer can't run. Otherwise None
-
-    Snakemake records the params of the signed curvature as the sorted reprs, i.e. ["'left'"]
-    """
+def signed_curvature_check(workflow, project_dir, signed_fname, ventral):
+    """Return a deferred input check only when the recorded side has changed, even for a deleted output."""
     from wbfm.utils.projects.utils_snakemake_records import get_recorded_params
-    if ventral not in ('left', 'right') or raw_data_available or not os.path.exists(signed_fname):
-        return None
+    if ventral not in ('left', 'right'):
+        return []
     recorded = get_recorded_params(project_dir, signed_fname)
     if recorded is None or recorded == [repr(ventral)]:
-        return None
-    if any(all(os.path.exists(f) for f in group) for group in rebuild_inputs):
-        return None
-    return (f"The signed curvature {signed_fname} was made with the params {recorded}, but the ventral side is now "
-            f"'{ventral}'. It can't be re-made: the raw behavior data and the curvature to re-make it from "
-            f"({' or '.join(str(group) for group in rebuild_inputs)}) are missing. Restore the raw data, or the "
-            f"ventral setting in the raw data config")
+        return []
+
+    # Snakemake 7.32 defers groupid inputs until after job selection, including in dry runs (no onstart).
+    # Check the plan once before Snakemake starts replacing jobs to expand those inputs. Recheck in onstart.
+    checked = False
+
+    def check(wildcards=None, groupid=None):
+        nonlocal checked
+        if not checked or wildcards is None:
+            check_signed_curvature_ventral(workflow.persistence.dag, signed_fname, recorded, ventral)
+            checked = True
+        return []
+
+    return check
+
+
+def check_signed_curvature_ventral(dag, signed_fname, recorded, ventral):
+    """A changed side requires a scheduled inversion, even if only downstream results still exist."""
+    if any(job.rule.name == 'invert_curvature_sign' for job in dag.needrun_jobs()):
+        return
+    stale = set()
+    for job in dag.jobs:
+        if job.rule.name in ('behavior', 'traces_and_behavior'):
+            # Both producers may have been pruned when signed curvature itself is missing.
+            stale.update([job.input.beh_figure, job.input.beh_hilbert])
+        elif signed_fname in job.input or job.rule.name in ('invert_curvature_sign', 'save_signed_speed'):
+            stale.update(job.output)
+    if stale:
+        recorded_side = recorded[0] if len(recorded) == 1 else recorded
+        raise ValueError(f"Signed curvature {signed_fname} was recorded with ventral {recorded_side}, now {ventral!r}. "
+                         f"Snakemake did not schedule invert_curvature_sign. Stale outputs: {', '.join(sorted(stale))}. "
+                         "Restore the inputs for inversion or correct the ventral setting. No jobs were started.")
 
 
 def _get_backup_filename(fname: Path) -> Path:
