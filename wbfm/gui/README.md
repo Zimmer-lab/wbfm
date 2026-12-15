@@ -122,10 +122,16 @@ Rarely, it simply won't open; if it takes longer than 5 minutes, quit it and try
 Neurons can be identified using the additional excel-style table that opens with the trace_explorer GUI.
 The normal workflow is this:
 1. Identify a neuron (how to do this is outside the scope of this repo)
-2. Select the "colored_segmentation" layer on the napari GUI (shortcut: shift-s)
+2. Select the **Colored segmentation** layer in napari with **Shift+S**
 3. If the neuron was not tracked at the current time point, change time points to find it
 4. Middle-mouse click on the neuron, which will highlight the correct cell in excel-style table
 5. Type in the neuron name
+
+To mark a neuron invalid, select **Colored segmentation** or **Neuropal segmentation** and
+**Ctrl+middle-click** the neuron. This adds `Invalid` to **Notes** in that layer's table.
+It replaces a `Good` or `Custom` tag and keeps other notes and the neuron name intact.
+Repeating the shortcut leaves the neuron marked invalid. To undo, remove `Invalid` from **Notes**.
+Use **Save all to disk** to save changes during a session.
 
 At the end of a session, you can simply close the GUI. 
 This will save everything by default.
