@@ -3,9 +3,9 @@
 # For bounding boxes
 bounding_boxes_fname: dat/bounding_boxes.pickle
 
-# Removing planes, especially flyback (default: none)
+# NDTiff project creation fills the saved depth from the recording.
 raw_number_of_planes: 22
-starting_plane: 0
+starting_plane: 0  # Keep all saved planes. Change only to skip leading planes during preprocessing.
 
 # Replace with target number; our segmentation and tracking networks were trained on z=24-30 (1.5um spacing)
 rescale_to_target_z:

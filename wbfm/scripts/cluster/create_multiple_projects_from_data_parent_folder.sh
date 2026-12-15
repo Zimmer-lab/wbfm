@@ -23,7 +23,7 @@ function usage {
 
 # Get all user flags
 run_in_background="True"
-while getopts t:p:n:bh flag
+while getopts t:p:n:b:h flag
 do
     case "${flag}" in
         t) DATA_PARENT_FOLDER=${OPTARG};;
@@ -59,10 +59,15 @@ for f in "${folders[@]}"; do
             sleep 0.1 # Stagger the jobs slightly to avoid overwhelming the cluster scheduler
         else
             # shellcheck disable=SC2086
-            OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 python $COMMAND with $ARGS
+            OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 python $COMMAND with $ARGS || exit 1
         fi
     fi
 done
+
+if [ "$run_in_background" != "True" ] && [ -z "$is_dry_run" ]; then
+    echo "Created $num_jobs projects"
+    exit 0
+fi
 
 echo "===================================================================================="
 echo "Dispatched $num_jobs jobs in the background; they will finish in ~30 seconds if successful"

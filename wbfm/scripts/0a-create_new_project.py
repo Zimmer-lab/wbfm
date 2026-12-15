@@ -1,6 +1,5 @@
 import os
 
-import sacred
 from sacred import Experiment
 from sacred import SETTINGS
 import cgitb
@@ -22,7 +21,7 @@ def cfg(parent_data_folder):
 
 
 @ex.automain
-def main(_config, _run, _log):
+def main(_config, _log):
     """
     Example:
     python 0a-create_new_project.py with
@@ -39,6 +38,5 @@ def main(_config, _run, _log):
         dataset_params.single_channel=True
     See docs/single_channel_design.md
     """
-    sacred.commands.print_config(_run)
-
-    build_project_structure_from_config(_config, _log)
+    project_fname = build_project_structure_from_config(_config, _log)
+    _log.info(f"Created project at {project_fname}")

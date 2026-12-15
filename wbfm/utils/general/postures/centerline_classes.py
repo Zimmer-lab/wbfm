@@ -31,7 +31,7 @@ from wbfm.utils.external.utils_pandas import get_durations_from_column, get_cont
     force_same_indexing
 from wbfm.utils.external.custom_errors import NoManualBehaviorAnnotationsError, NoBehaviorAnnotationsError, \
     MissingAnalysisError, DataSynchronizationError
-from wbfm.utils.projects.physical_units import PhysicalUnitConversion
+from wbfm.utils.projects.physical_units import PhysicalUnitConversion, acquisition_plane_counts
 from wbfm.utils.projects.project_config_classes import ModularProjectConfig
 from wbfm.utils.general.utils_filenames import resolve_mounted_path_in_current_os, read_if_exists, \
     load_file_according_to_precedence
@@ -2378,17 +2378,8 @@ stimulus_annotation:        {self.has_stimulus_annotation}\n\
 
 
 def get_behavior_fluorescence_fps_conversion(project_config: ModularProjectConfig):
-    # Enhancement: In new config files, there should be a way to read this directly
-    preprocessing_cfg = project_config.get_preprocessing_config()
-    final_number_of_planes = project_config.get_num_slices_robust()
-    raw_number_of_planes = preprocessing_cfg.config.get('raw_number_of_planes', final_number_of_planes)
-    # True for older datasets, i.e. I had to remove it in postprocessing
-    was_flyback_saved = final_number_of_planes != raw_number_of_planes
-    if not was_flyback_saved:
-        # Example: 22 saved fluorescence planes correspond to 24 behavior frames
-        # UPDATE: as of September 2023, we remove 2 flyback planes
-        raw_number_of_planes += 2
-    return raw_number_of_planes
+    """Camera frames per fluorescence volume, using the same acquisition timing as physical units."""
+    return sum(acquisition_plane_counts(project_config))
 
 
 def get_manual_behavior_annotation_fname(cfg: ModularProjectConfig, make_absolute=True,

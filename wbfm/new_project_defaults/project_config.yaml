@@ -29,13 +29,13 @@ deprecated_dataset_params:
   bigtiff_start_volume: 0 # The video itself should be changed
   num_frames: null # Should be set in the metadata of the ndtiff file
   # In z
-  num_slices: 22 # Should be set in the metadata of the ndtiff file
+  num_slices: 22 # NDTiff project creation fills the saved depth before cropping or resampling
 
 physical_units:
   zimmer_fluroscence_um_per_pixel_xy: 0.325
   zimmer_behavior_um_per_pixel_xy: 2.4
   zimmer_um_per_pixel_z: 1.5  # in um; CHANGE ME
-  exposure_time: null # Matters for physical time calculations and visualizations; CHANGE ME
+  exposure_time: null # Milliseconds per plane, filled from the NDTiff acquisition config
 
 ###################
 # Project status and steps

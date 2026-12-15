@@ -741,7 +741,8 @@ rule invert_curvature_sign:
     input:
         spline_K = f"{output_behavior_dir}/skeleton_spline_K__equi_dist_segment_2D_smoothed.csv"
     params:
-        ventral = worm_config['ventral'],
+        # Fluorescence-only recordings can lack orientation. Require it when planning this behavior job.
+        ventral = lambda wildcards: worm_config['ventral'],
     output:
         spline_K_signed = f"{output_behavior_dir}/skeleton_spline_K__equi_dist_segment_2D_smoothed_signed.csv"
     run:
