@@ -3,6 +3,7 @@ import logging
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from functools import partial
+from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Optional
@@ -62,7 +63,12 @@ def open_raw_video(source):
 
             reader = Dataset(str(source))
             for axis, values in reader.axes.items():
-                if axis != 'time' and len(values) != 1:
+                if axis == 'time':
+                    for offset, t in enumerate(values):
+                        if not isinstance(t, (int, np.integer)) or t != values[0] + offset:
+                            raise ValueError(f"Expected consecutive NDTiff time coordinates, got {t} "
+                                             f"at offset {offset} from {values[0]}")
+                elif len(values) != 1:
                     raise ValueError(f"Expected a single {axis} in behavior NDTiff, got {len(values)}")
             frames = reader.as_array()
             if frames.ndim != len(reader.axes) + 2:
@@ -72,8 +78,9 @@ def open_raw_video(source):
             if len(reader.series) != 1 or not reader.series[0].axes.endswith('YX'):
                 raise ValueError("Expected one grayscale TIFF series")
             series = reader.series[0]
-            if any(axis in 'CS' and n > 1 for axis, n in zip(series.axes, series.shape)):
-                raise ValueError(f"Expected grayscale frames, got {series.axes} {series.shape}")
+            # Q and I are tifffile's generic page axes for unlabeled stacks.
+            if any(axis not in 'TQI' and n > 1 for axis, n in zip(series.axes[:-2], series.shape)):
+                raise ValueError(f"Expected grayscale frames over time, got {series.axes} {series.shape}")
             # Avoid building a 40,000-task Dask graph for each batch of a long stack.
             chunks = (CHUNK_FRAMES, -1, -1) if series.ndim == 3 else None
             frames = da.from_zarr(reader.aszarr(), chunks=chunks)
@@ -108,25 +115,53 @@ def _archive_array(store, verify_chunks=False):
     return video
 
 
-def validate_archive(path):
-    """Check a retained workflow input without keeping the ZIP open."""
+def _check_acquisition(archived, source):
+    expected = archived.attrs.get('raw_sha256')
+    if not expected:
+        raise ValueError(f"Missing original pixel checksum for comparison with acquisition {source}")
+    reader, video = open_raw_video(source)
+    with closing(reader):
+        if video.shape != archived.shape or video.dtype != archived.dtype:
+            raise ValueError(f"Shape or dtype differs from acquisition {source}")
+        digest = sha256()
+        for _, frames in _raw_chunks(_batch_reader(reader, video), len(video)):
+            digest.update(np.ascontiguousarray(frames))
+        if digest.hexdigest() != expected:
+            raise ValueError(f"Original pixels differ from acquisition {source}")
+
+
+def validate_archive(path, project_config=None):
+    """Verify a retained recording and compare the original pixels if the acquisition is online."""
     try:
         with zarr.ZipStore(str(path), mode='r') as store:
-            _archive_array(store, verify_chunks=True)
+            archived = _archive_array(store, verify_chunks=True)
+            if project_config is not None:
+                source = find_raw_video(project_config.get_behavior_raw_location())
+                if source is None:
+                    logging.warning("Raw behavior video unavailable. Verified only archive integrity for %s", path)
+                else:
+                    _check_acquisition(archived, source)
+    except RawDataFormatError:
+        raise
     except Exception as exc:
-        raise ValueError(f"Invalid behavior archive {path}: {exc}. Restore a known good copy or rebuild "
+        raise ValueError(f"Cannot verify behavior archive {path}: {exc}. Restore a known good copy or rebuild "
                          f"from raw data with python -m wbfm.scripts.archive_behavior_video "
                          f'"{Path(path).parent.parent}" --overwrite') from exc
 
 
 def open_archive(path) -> da.Array:
     """Open the project copy lazily when the acquisition is missing."""
+    return open_archive_with_metadata(path)[0]
+
+
+def open_archive_with_metadata(path):
+    """Read filter settings from the same open ZIP as the lazy pixels."""
     store = None
     try:
         store = zarr.ZipStore(str(path), mode='r')
         video = _archive_array(store)
         logging.warning("Raw behavior video unavailable. Using %s (filter=%s)", path, video.attrs.get('filter'))
-        return da.from_zarr(video)
+        return da.from_zarr(video), dict(video.attrs)
     except Exception as exc:
         if store is not None:
             store.close()
@@ -143,9 +178,21 @@ def _batch_reader(reader, video):
     times = list(reader.axes.get('time', [None]))
 
     def read_batch(chunk):
-        return np.stack([reader.read_image(time=t, **fixed) for t in times[chunk]])
+        frames = []
+        for t in times[chunk]:
+            frame = reader.read_image(time=t, **fixed)
+            if frame.dtype != video.dtype:
+                raise RawDataFormatError(f"NDTiff frame at time {t} has dtype {frame.dtype}, expected {video.dtype}")
+            frames.append(frame)
+        return np.stack(frames)
 
     return read_batch
+
+
+def _raw_chunks(read_batch, length):
+    for start in range(0, length, CHUNK_FRAMES):
+        chunk = slice(start, start + CHUNK_FRAMES)
+        yield chunk, read_batch(chunk)
 
 
 def _filter_parameters(video, name, read_batch):
@@ -174,6 +221,7 @@ def _filter_parameters(video, name, read_batch):
 
 
 def _write_chunks(read_batch, target, params, workers):
+    digest = sha256()
     denoise = None
     if params['filter'] == 'nlm':
         import cv2
@@ -184,15 +232,15 @@ def _write_chunks(read_batch, target, params, workers):
         cv2.setNumThreads(1)
     try:
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            for start in range(0, len(target), CHUNK_FRAMES):
-                chunk = slice(start, start + CHUNK_FRAMES)
-                frames = read_batch(chunk)
+            for chunk, frames in _raw_chunks(read_batch, len(target)):
+                digest.update(np.ascontiguousarray(frames))
                 if denoise:
                     frames = np.stack(list(pool.map(denoise, frames)))
                 target[chunk] = frames
     finally:
         if denoise:
             cv2.setNumThreads(previous_threads)
+    return digest.hexdigest()
 
 
 def archive_behavior_video(project_config, workers=None, overwrite=False) -> Path:
@@ -218,7 +266,7 @@ def archive_behavior_video(project_config, workers=None, overwrite=False) -> Pat
                 target = zarr.create(shape=video.shape, dtype=video.dtype, store=store,
                                      chunks=(CHUNK_FRAMES, *video.shape[1:]),
                                      compressor=Blosc(cname='zstd', clevel=5, shuffle=Blosc.NOSHUFFLE))
-                target.attrs.update(axes='TYX', **params)
-                _write_chunks(read_batch, target, params, workers)
+                raw_sha256 = _write_chunks(read_batch, target, params, workers)
+                target.attrs.update(axes='TYX', acquisition=source.name, raw_sha256=raw_sha256, **params)
             temporary.replace(output)
     return output

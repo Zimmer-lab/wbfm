@@ -36,10 +36,9 @@ try:
         project_config.get_folders_for_behavior_pipeline()
 except (NoBehaviorDataError, RawDataFormatError, FileNotFoundError) as e:
     # Note: these strings can't be empty, otherwise snakemake can have weird issues
-    logging.warning(f"No behavior data found, behavior will not run. Only 'traces' can be processed. "
-                    f"Error message: {e}")
+    logging.warning(f"Cannot regenerate pose data. Existing behavior results can still be used. {e}")
     raw_data_dir = "NOTFOUND_raw_data_dir"
-    output_behavior_dir = "NOTFOUND_output_behavior_dir"
+    output_behavior_dir = os.path.join(project_dir, "behavior")
     background_img = "NOTFOUND_background_img"
     background_video = "NOTFOUND_background_video"
     behavior_btf = "NOTFOUND_behavior_btf"
@@ -256,13 +255,23 @@ rule traces:
 
 # Many projects will also want to run behavior
 behavior_archive = os.path.join(project_dir, "behavior", ARCHIVE_NAME)
+behavior_marker = behavior_archive + ".done"
 
 
-def _behavior_archive_input(wildcards):
+def _behavior_archive_input(wildcards, creating=False):
     # Defer validation until a behavior target is requested, leaving traces independent.
     if os.path.exists(behavior_archive):
-        validate_archive(behavior_archive)
-    return behavior_archive
+        validate_archive(behavior_archive, project_config)
+        return behavior_archive
+    if os.path.exists(behavior_marker):
+        raise FileNotFoundError(f"Missing behavior archive {behavior_archive}. Restore it or remove the stale "
+                                f"marker {behavior_marker} to rebuild from the acquisition.")
+    if creating:
+        # Check availability now, but a concurrent CLI write may finish and the raw data go offline
+        # before job preparation. Only the settings file must remain available throughout.
+        require_raw_video(project_config)
+        return os.path.join(project_dir, "behavior", "behavior_config.yaml")
+    return behavior_marker
 
 
 rule traces_and_behavior:
@@ -513,23 +522,19 @@ if owns_traces:
 # Behavioral analysis (kymographs)
 #
 
-# A finished archive may be the only copy. Snakemake deletes outputs before rerunning
-# a job, so keep it as an input once written. Rebuild explicitly via the CLI.
-if os.path.exists(behavior_archive):
-    rule archive_behavior_video:
-        input:
-            _behavior_archive_input
-else:
-    rule archive_behavior_video:
-        input:
-            raw=lambda wildcards: str(require_raw_video(project_config)),
-            settings=os.path.join(project_dir, "behavior", "behavior_config.yaml")
-        output:
-            behavior_archive
-        threads: 10
-        run:
-            from wbfm.utils.general.postures.behavior_video import archive_behavior_video
+# Snakemake can delete outputs before the writer acquires its lock. Only expose a disposable marker.
+rule archive_behavior_video:
+    input:
+        lambda wildcards: _behavior_archive_input(wildcards, creating=True)
+    output:
+        temp(touch(behavior_marker))
+    threads: 10
+    run:
+        from wbfm.utils.general.postures.behavior_video import archive_behavior_video
+        if not os.path.exists(behavior_archive):
             archive_behavior_video(project_config, workers=threads)
+        elif behavior_archive not in input:
+            validate_archive(behavior_archive, project_config)
 
 rule z_project_background:
     input:

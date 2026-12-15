@@ -33,7 +33,8 @@ from wbfm.utils.external.custom_errors import NoManualBehaviorAnnotationsError, 
 from wbfm.utils.projects.physical_units import PhysicalUnitConversion
 from wbfm.utils.projects.project_config_classes import ModularProjectConfig
 from wbfm.utils.general.utils_filenames import resolve_mounted_path_in_current_os, read_if_exists
-from wbfm.utils.general.postures.behavior_video import ARCHIVE_NAME, find_raw_video, open_raw_video, open_archive
+from wbfm.utils.general.postures.behavior_video import (
+    ARCHIVE_NAME, find_raw_video, open_raw_video, open_archive_with_metadata)
 from wbfm.utils.traces.triggered_averages import TriggeredAverageIndices, \
     assign_id_based_on_closest_onset_in_split_lists, calc_time_series_from_starts_and_ends
 from wbfm.utils.general.high_performance_pandas import get_names_from_df
@@ -2300,24 +2301,30 @@ class WormFullVideoPosture:
     @property
     def raw_behavior_video(self) -> da.Array:
         """Prefer original camera pixels. Only a missing acquisition permits the possibly denoised project copy."""
+        return self.behavior_video_with_metadata()[0]
+
+    def behavior_video_with_metadata(self):
+        """Return the lazy video and provenance for the selected source together."""
         source = self._raw_video_source()
-        if source is not None:
-            return self._open_behavior_video(source)
-        folder = self.behavior_subfolder
-        if self.project_config is not None and self.project_config.project_dir is not None:
-            folder = Path(self.project_config.project_dir) / 'behavior'
-        archive = Path(folder) / ARCHIVE_NAME if folder is not None else None
-        if archive is None or not archive.is_file():
-            raise FileNotFoundError(f"No raw behavior BigTIFF or NDTiff and no project copy at "
-                                    f"{archive or 'behavior/' + ARCHIVE_NAME}")
-        return self._open_behavior_video(archive)
+        if source is None:
+            folder = self.behavior_subfolder
+            if self.project_config is not None and self.project_config.project_dir is not None:
+                folder = Path(self.project_config.project_dir) / 'behavior'
+            source = Path(folder) / ARCHIVE_NAME if folder is not None else None
+            if source is None or not source.is_file():
+                raise FileNotFoundError(f"No raw behavior BigTIFF or NDTiff and no project copy at "
+                                        f"{source or 'behavior/' + ARCHIVE_NAME}")
+        # An atomic --overwrite changes the file at the same path while a cached reader holds the old ZIP.
+        stat = source.stat()
+        return self._open_behavior_video(source, (stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_size))
 
     @lru_cache(maxsize=1)
-    def _open_behavior_video(self, source):
-        # Cache by path so removing raw data also switches already loaded projects.
+    def _open_behavior_video(self, source, identity):
         if source.name == ARCHIVE_NAME:
-            return open_archive(source)
-        return open_raw_video(source)[1]
+            video, metadata = open_archive_with_metadata(source)
+            return video, dict(metadata, source=source.name, source_type='project archive')
+        source_type = 'raw NDTiff' if source.is_dir() else 'raw BigTIFF'
+        return open_raw_video(source)[1], dict(source=source.name, source_type=source_type, filter='none')
 
     @property
     def use_physical_time(self) -> bool:

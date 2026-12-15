@@ -12,6 +12,7 @@ from dataclasses import dataclass
 import dask.array as da
 
 from wbfm.utils.external.utils_yaml import edit_config, load_config
+from wbfm.utils.general.postures.behavior_video import ARCHIVE_NAME
 from wbfm.utils.general.utils_filenames import get_location_of_new_project_defaults
 
 
@@ -116,7 +117,7 @@ def safe_cd(newdir: typing.Union[str, pathlib.Path]) -> None:
 
 
 def delete_all_analysis_files(project_path: str, dryrun=False, verbose=2):
-    """Deletes all files produced by analysis, reverting a project to only the files present in a raw default project"""
+    """Keep the default project files and any archived behavior recording."""
 
     assert project_path.endswith('.yaml'), "Must pass a valid config file"
 
@@ -132,6 +133,7 @@ def delete_all_analysis_files(project_path: str, dryrun=False, verbose=2):
 
     # Convert them to relative
     initial_fnames = {str(fname.relative_to(src)) for fname in initial_fnames}
+    initial_fnames.add(str(Path('behavior') / ARCHIVE_NAME))
     if verbose >= 3:
         print(f"Found initial files: {initial_fnames}")
 
