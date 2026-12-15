@@ -12,7 +12,7 @@ import snakemake
 from wbfm.utils.tracklets.utils_identity_tracklets import reference_tracking_outputs
 
 from wbfm.utils.general.utils_hardcoded import load_hardcoded_neural_network_paths
-from wbfm.utils.general.postures.behavior_video import ARCHIVE_NAME, require_raw_video
+from wbfm.utils.general.postures.behavior_video import ARCHIVE_NAME, require_raw_video, validate_archive
 
 
 configfile: "snakemake_config.yaml"
@@ -257,20 +257,28 @@ rule traces:
 # Many projects will also want to run behavior
 behavior_archive = os.path.join(project_dir, "behavior", ARCHIVE_NAME)
 
+
+def _behavior_archive_input(wildcards):
+    # Defer validation until a behavior target is requested, leaving traces independent.
+    if os.path.exists(behavior_archive):
+        validate_archive(behavior_archive)
+    return behavior_archive
+
+
 rule traces_and_behavior:
     input:
         traces=trace_inputs,
         #trace_summary=os.path.join(output_visualization_directory, "heatmap_with_behavior.mp4"),
         beh_figure=f"{output_behavior_dir}/behavioral_summary_figure.pdf",
         beh_hilbert=f"{output_behavior_dir}/hilbert_inst_amplitude.csv",
-        video=behavior_archive
+        video=_behavior_archive_input
 
 
 rule behavior:
     input:
         beh_figure= f"{output_behavior_dir}/behavioral_summary_figure.pdf",
         beh_hilbert=f"{output_behavior_dir}/hilbert_inst_amplitude.csv",
-        video=behavior_archive
+        video=_behavior_archive_input
 
 #
 # Snakemake for traces
@@ -507,10 +515,10 @@ if owns_traces:
 
 # A finished archive may be the only copy. Snakemake deletes outputs before rerunning
 # a job, so keep it as an input once written. Rebuild explicitly via the CLI.
-if os.path.isfile(behavior_archive):
+if os.path.exists(behavior_archive):
     rule archive_behavior_video:
         input:
-            behavior_archive
+            _behavior_archive_input
 else:
     rule archive_behavior_video:
         input:

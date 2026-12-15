@@ -157,6 +157,29 @@ def test_paper_trace_modes_per_channel():
     assert get_nwb_paper_trace_modes(True) == {'green': 'green', 'ratio': SINGLE_CHANNEL_DFF_TRACE_MODE}
 
 
+def test_image_export_keeps_kymograph_if_behavior_video_missing(tmp_path, full_export, monkeypatch, caplog):
+    from wbfm.utils.general.postures.centerline_classes import WormFullVideoPosture
+
+    project = _FakeProjectData(single_channel=True)
+    coords = tmp_path / 'coords.csv'
+    np.savetxt(coords, np.arange(T * 2).reshape(T, 2), delimiter=',')
+    project.worm_posture_class = WormFullVideoPosture(
+        filename_x=str(coords), filename_y=str(coords), filename_curvature=str(coords),
+        physical_unit_conversion=SimpleNamespace(zimmer_behavior_um_per_pixel_xy=1),
+        behavior_subfolder=tmp_path)
+    monkeypatch.setattr(nwb_export, '_calc_behavior_time_series_dict',
+                        lambda posture, **kwargs: {'kymograph': posture.raw_curvature})
+    fname = full_export(project, tmp_path)
+    assert 'raw_stack.zarr.zip' in caplog.text
+    with h5py.File(fname) as f:
+        assert 'processing/Behavior/kymograph' in f
+        assert 'processing/CalciumActivity/CalciumSeriesSegmentation' in f
+        assert 'processing/BF_NIR' not in f
+    (tmp_path / 'raw_stack.zarr.zip').write_bytes(b'broken')
+    with pytest.raises(ValueError, match='raw_stack.zarr.zip'):
+        full_export(project, tmp_path)
+
+
 def test_single_channel_export_structure(tmp_path, full_export):
     project = _FakeProjectData(single_channel=True)
     fname = full_export(project, tmp_path)

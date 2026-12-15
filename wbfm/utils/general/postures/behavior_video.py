@@ -4,13 +4,14 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from functools import partial
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Optional
 
 import dask.array as da
 import numpy as np
 import tifffile
 import zarr
-from imutils import MicroscopeDataReader
+from filelock import FileLock
 from numcodecs import Blosc
 
 from wbfm.utils.external.custom_errors import RawDataFormatError
@@ -20,19 +21,22 @@ ARCHIVE_NAME = 'raw_stack.zarr.zip'
 CHUNK_FRAMES = 10
 
 
+def _is_raw_bigtiff(path):
+    # Older projects may have background-subtracted stacks and SAM2 masks beside the camera data.
+    return path.suffix == '.btf' and 'AVG' not in path.name and not path.name.endswith('_mask.btf')
+
+
 def find_raw_video(location) -> Optional[Path]:
     """Resolve a configured file or a unique raw acquisition in a behavior folder."""
     if location is None or not Path(location).exists():
         return None
     location = Path(location)
     if location.is_file():
-        if location.suffix != '.btf' or 'AVG' in location.name:
+        if not _is_raw_bigtiff(location):
             raise RawDataFormatError(f"Expected a raw behavior BigTIFF or NDTiff folder, got {location}")
         return location
 
-    # Processed stacks and masks can live alongside the acquisition in old projects.
-    candidates = [p for p in location.iterdir() if p.is_file() and
-                  p.name.endswith(('raw_stack.btf', '-BH_bigtiff.btf', '-BHbigtiff.btf'))]
+    candidates = [p for p in location.iterdir() if _is_raw_bigtiff(p) and p.is_file()]
     if (location / 'NDTiff.index').is_file():
         candidates.append(location)
     if len(candidates) > 1:
@@ -54,8 +58,15 @@ def open_raw_video(source):
     reader = None
     try:
         if source.is_dir():
-            reader = MicroscopeDataReader(source)
-            frames = reader.dask_array
+            from ndstorage import Dataset
+
+            reader = Dataset(str(source))
+            for axis, values in reader.axes.items():
+                if axis != 'time' and len(values) != 1:
+                    raise ValueError(f"Expected a single {axis} in behavior NDTiff, got {len(values)}")
+            frames = reader.as_array()
+            if frames.ndim != len(reader.axes) + 2:
+                raise ValueError(f"Expected grayscale NDTiff images, got {frames.shape}")
         else:
             reader = tifffile.TiffFile(source)
             if len(reader.series) != 1 or not reader.series[0].axes.endswith('YX'):
@@ -79,15 +90,41 @@ def open_raw_video(source):
         raise RawDataFormatError(f"Cannot open raw behavior video {source}: {exc}") from exc
 
 
+def _archive_array(store, verify_chunks=False):
+    """Reject incomplete archives before Zarr can supply fill values."""
+    video = zarr.open_array(store, mode='r')
+    if video.ndim != 3 or min(video.shape) == 0 or video.nchunks_initialized != video.nchunks:
+        raise ValueError(f"Expected a complete (time, y, x) array, got {video.shape} "
+                         f"with {video.nchunks_initialized}/{video.nchunks} chunks")
+    if 'axes' in video.attrs and video.attrs['axes'] != 'TYX':
+        raise ValueError(f"Expected TYX axes, got {video.attrs['axes']}")
+    for index in np.ndindex(video.cdata_shape):
+        # A stray chunk can make the count right even when a required chunk is missing.
+        if video._chunk_key(index) not in store:
+            raise ValueError(f"Missing behavior video chunk {index}")
+        if verify_chunks:
+            # Check both ZIP integrity and decompression one chunk at a time.
+            _ = video.blocks[index]
+    return video
+
+
+def validate_archive(path):
+    """Check a retained workflow input without keeping the ZIP open."""
+    try:
+        with zarr.ZipStore(str(path), mode='r') as store:
+            _archive_array(store, verify_chunks=True)
+    except Exception as exc:
+        raise ValueError(f"Invalid behavior archive {path}: {exc}. Restore a known good copy or rebuild "
+                         f"from raw data with python -m wbfm.scripts.archive_behavior_video "
+                         f'"{Path(path).parent.parent}" --overwrite') from exc
+
+
 def open_archive(path) -> da.Array:
-    """Open lazily and reject incomplete archives before Zarr can supply fill values."""
+    """Open the project copy lazily when the acquisition is missing."""
     store = None
     try:
         store = zarr.ZipStore(str(path), mode='r')
-        video = zarr.open_array(store, mode='r')
-        if video.ndim != 3 or min(video.shape) == 0 or video.nchunks_initialized != video.nchunks:
-            raise ValueError(f"Expected a complete (time, y, x) array, got {video.shape} "
-                             f"with {video.nchunks_initialized}/{video.nchunks} chunks")
+        video = _archive_array(store)
         logging.warning("Raw behavior video unavailable. Using %s (filter=%s)", path, video.attrs.get('filter'))
         return da.from_zarr(video)
     except Exception as exc:
@@ -96,7 +133,22 @@ def open_archive(path) -> da.Array:
         raise ValueError(f"Cannot open project behavior video {path}: {exc}") from exc
 
 
-def _filter_parameters(video, name):
+def _batch_reader(reader, video):
+    if isinstance(reader, tifffile.TiffFile):
+        return lambda chunk: video[chunk].compute(scheduler='synchronous')
+
+    # ndstorage's array has a Dask task per frame. Read the actual acquisition
+    # coordinates directly to avoid optimizing that entire graph for every slice.
+    fixed = {axis: next(iter(values)) for axis, values in reader.axes.items() if axis != 'time'}
+    times = list(reader.axes.get('time', [None]))
+
+    def read_batch(chunk):
+        return np.stack([reader.read_image(time=t, **fixed) for t in times[chunk]])
+
+    return read_batch
+
+
+def _filter_parameters(video, name, read_batch):
     if name == 'none':
         return dict(filter=name)
     if name != 'nlm':
@@ -111,7 +163,7 @@ def _filter_parameters(video, name):
     starts = np.linspace(0, len(video) - 2, min(9, len(video) - 1), dtype=int).tolist()
     mads = []
     for i in starts:
-        pair = video[i:i + 2].compute(scheduler='synchronous')
+        pair = read_batch(slice(i, i + 2))
         diff = pair[1].astype(np.int16) - pair[0]
         mads.append(np.median(np.abs(diff - np.median(diff))))
     # Gaussian MAD = 0.67449 sigma. Independent frame differences double the variance.
@@ -121,7 +173,7 @@ def _filter_parameters(video, name):
                 opencv_version=cv2.__version__)
 
 
-def _write_chunks(video, target, params, workers):
+def _write_chunks(read_batch, target, params, workers):
     denoise = None
     if params['filter'] == 'nlm':
         import cv2
@@ -132,9 +184,9 @@ def _write_chunks(video, target, params, workers):
         cv2.setNumThreads(1)
     try:
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            for start in range(0, len(video), CHUNK_FRAMES):
+            for start in range(0, len(target), CHUNK_FRAMES):
                 chunk = slice(start, start + CHUNK_FRAMES)
-                frames = video[chunk].compute(scheduler='synchronous')
+                frames = read_batch(chunk)
                 if denoise:
                     frames = np.stack(list(pool.map(denoise, frames)))
                 target[chunk] = frames
@@ -148,26 +200,25 @@ def archive_behavior_video(project_config, workers=None, overwrite=False) -> Pat
     behavior = project_config.get_behavior_config()
     output = Path(behavior.absolute_subfolder) / ARCHIVE_NAME
     source = require_raw_video(project_config)
-    if output.exists() and not overwrite:
-        raise FileExistsError(f"Behavior archive already exists: {output}. Use --overwrite to replace it.")
     workers = min(CHUNK_FRAMES, usable_cpus(), workers if workers is not None else CHUNK_FRAMES)
     if workers < 1:
         raise ValueError("workers must be positive")
 
-    reader, video = open_raw_video(source)
-    with closing(reader):
-        params = _filter_parameters(video, behavior.config.get('behavior_video_filter', 'nlm'))
-        temporary = output.with_name(output.name + '.partial')
-        store = zarr.ZipStore(str(temporary), mode='x')
-        try:
-            with store:
+    # The OS releases the lock on process exit. A killed writer's staging area
+    # cannot collide with a retry, even when replacing a finished recording.
+    with FileLock(str(output) + '.lock', timeout=0):
+        if output.exists() and not overwrite:
+            raise FileExistsError(f"Behavior archive already exists: {output}. Use --overwrite to replace it.")
+        reader, video = open_raw_video(source)
+        with closing(reader), TemporaryDirectory(dir=output.parent, prefix='.behavior-video-') as staged:
+            read_batch = _batch_reader(reader, video)
+            params = _filter_parameters(video, behavior.config.get('behavior_video_filter', 'nlm'), read_batch)
+            temporary = Path(staged) / output.name
+            with zarr.ZipStore(str(temporary), mode='x') as store:
                 target = zarr.create(shape=video.shape, dtype=video.dtype, store=store,
                                      chunks=(CHUNK_FRAMES, *video.shape[1:]),
                                      compressor=Blosc(cname='zstd', clevel=5, shuffle=Blosc.NOSHUFFLE))
                 target.attrs.update(axes='TYX', **params)
-                _write_chunks(video, target, params, workers)
+                _write_chunks(read_batch, target, params, workers)
             temporary.replace(output)
-        except BaseException:
-            temporary.unlink(missing_ok=True)
-            raise
     return output

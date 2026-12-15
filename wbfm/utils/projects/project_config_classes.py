@@ -15,6 +15,7 @@ from imutils import MicroscopeDataReader
 
 from wbfm.utils.external.utils_pandas import ensure_dense_dataframe
 from wbfm.utils.external.custom_errors import NoBehaviorDataError, IncompleteConfigFileError
+from wbfm.utils.general.postures.behavior_video import find_raw_video
 from wbfm.utils.general.utils_logging import setup_logger_object, setup_root_logger
 from wbfm.utils.general.utils_filenames import check_exists, resolve_mounted_path_in_current_os, \
     get_sequential_filename, get_location_of_new_project_defaults, is_absolute_in_any_os, \
@@ -831,15 +832,19 @@ class ModularProjectConfig(ConfigFileWithProjectContext):
         -------
 
         """
-        # General folders
-        behavior_raw_folder, flag = self.get_behavior_raw_parent_folder_from_red_fname()
-        if not flag:
-            raise NoBehaviorDataError()
+        location = self.get_behavior_raw_location()
+        source = find_raw_video(location)
+        if source is None:
+            raise NoBehaviorDataError(f"No raw behavior BigTIFF or NDTiff found for {self.project_dir} "
+                                      f"(raw location: {location})")
+        # The workflow uses the acquisition folder when the BigTIFF path does not exist (NDTiff).
+        is_ndtiff = source.is_dir()
+        behavior_raw_folder = source if is_ndtiff else source.parent
+        btf_file = str(source / 'raw_stack.btf' if is_ndtiff else source)
         behavior_parent_folder = str(behavior_raw_folder.parent)
-        multiday_parent_folder = str(Path(behavior_parent_folder).parent)
+        multiday_parent_folder = str(behavior_raw_folder.parent.parent)
         behavior_raw_folder = str(behavior_raw_folder)
 
-        # Second
         try:
             beh_cfg = self.get_behavior_config()
         except FileNotFoundError:
@@ -849,22 +854,6 @@ class ModularProjectConfig(ConfigFileWithProjectContext):
 
         if not Path(behavior_output_folder).exists():
             update_path_to_behavior_in_config(self)
-
-        # See if the .btf file has already been produced... unfortunately this is a modification of the raw data folder
-        # Assume that any .btf file is the correct one, IF it doesn't have 'AVG' in the name (refers to background subtraction)
-        btf_file = [f for f in os.listdir(behavior_raw_folder) if f.endswith(".btf") and 'AVG' not in f and
-                    os.path.isfile(os.path.join(behavior_raw_folder, f))]
-        if len(btf_file) == 1:
-            btf_file = btf_file[0]
-            self.logger.info(f".btf file already produced: {btf_file}")
-            btf_file = os.path.join(behavior_raw_folder, btf_file)
-        elif len(btf_file) > 1:
-            raise RawDataFormatError(f"There is more than one .btf file in {behavior_raw_folder}")
-        else:
-            # Then it will need to be produced
-            btf_file = os.path.join(behavior_raw_folder, 'raw_stack.btf')
-            self.logger.warning(f"No .btf file found, will produce it in the raw data folder: {btf_file}, "
-                                f"UNLESS you have updated to NDTIFF. In that case, don't worry")
 
         # Look for background image
         background_parent_folder = self._get_background_parent_folder(multiday_parent_folder,

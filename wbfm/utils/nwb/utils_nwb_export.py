@@ -380,13 +380,15 @@ def nwb_using_project_data(project_data: ProjectData, include_image_data=True, o
         segmentation_video = None
         raw_segmentation_video = None
 
-    # Unpack behavior video and time seriesdata
+    # Unpack behavior video and time series
     video_class = project_data.worm_posture_class
     if video_class.has_full_kymograph:
+        behavior_video = None
         if include_image_data:
-            behavior_video = video_class.raw_behavior_video
-        else:
-            behavior_video = None
+            try:
+                behavior_video = video_class.raw_behavior_video
+            except FileNotFoundError as exc:
+                logging.warning("NWB export will omit the optional behavior video: %s", exc)
         # Index all behavior series in physical time (seconds), matching the traces (rate=volumes_per_second)
         original_use_physical_time = video_class.use_physical_time
         video_class.use_physical_time = True
