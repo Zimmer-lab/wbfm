@@ -368,3 +368,37 @@ def test_recorded_params_of_older_segmentation_rule(workflow_project):
     _record_first_run(sp, 'build_frame_objects', output, snakefile=snakefile)
     assert Persistence().params(str(sp.project_dir / '1-segmentation/masks.zarr.zip')) == ["'old_model'"]
     assert _planned_jobs([str(output)]) == ['alt_build_frame_objects']
+
+
+def test_recorded_duplicate_input_of_older_segmentation_rule(workflow_project):
+    """Snakemake compares the sorted list of inputs, so e.g. an input listed twice by an older rule is a change"""
+    pytest.importorskip('snakemake')
+    sp = workflow_project
+    output = sp.project_dir / '2-training_data/raw/frame_dat.pickle'
+    new_text = ('            cfg=project_cfg_fname,\n'
+                '            files=os.path.join(project_dir, "dat/bounding_boxes.pickle")\n')
+    snakefile = _old_snakefile(new_text.replace('files=', 'cfg_again=project_cfg_fname,\n            files='), new_text)
+    _record_first_run(sp, 'build_frame_objects', output, snakefile=snakefile)
+    assert _planned_jobs([str(output)]) == ['alt_build_frame_objects']
+
+
+@pytest.mark.parametrize('rule, alt_rule, output', [
+    ('build_frame_objects', 'alt_build_frame_objects', '2-training_data/raw/frame_dat.pickle'),
+    ('barlow_embedding', 'alt_barlow_embedding', '3-tracking/barlow_tracker/worm_tracker_barlow.pickle'),
+])
+def test_forced_alt_rule_of_kept_producer_is_refused(workflow_project, rule, alt_rule, output):
+    """
+    If the records keep e.g. build_frame_objects, the later steps use it: a forced restart from alt_build_frame_objects
+    (RUNME.sh -R) would not re-run them, so the run fails before anything is written
+    """
+    pytest.importorskip('snakemake')
+    import snakemake
+    sp = workflow_project
+    output = sp.project_dir / output
+    _record_first_run(sp, rule, output)
+    assert _planned_jobs([str(output)]) == []
+    messages = []
+    assert not snakemake.snakemake('pipeline.smk', targets=[str(output)], forcerun=[alt_rule], cores=1,
+                                   log_handler=[messages.append])
+    assert any(f'-R {rule}' in str(m) for m in messages)
+    assert output.read_bytes() == b'finished'

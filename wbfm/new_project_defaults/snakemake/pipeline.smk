@@ -203,6 +203,14 @@ onstart:
     # Snakemake 7.32 prepares jobs by deleting their declared outputs, before the run block.
     from wbfm.utils.projects.utils_project import check_behavior_raw_data
     check_behavior_raw_data(raw_data_dir, workflow.persistence.dag.needrun_jobs())
+    forced_alt_rules = {job.rule.name for job in workflow.persistence.dag.needrun_jobs()}.intersection(
+        kept_recorded_producers.values())
+    if forced_alt_rules:
+        preferred = {alt: kept for kept, alt in kept_recorded_producers.items()}
+        raise ValueError(f"{sorted(forced_alt_rules)} would re-run, but this project keeps the rules recorded by "
+                         f"Snakemake ({sorted(preferred[r] for r in forced_alt_rules)}), which the later steps use, so "
+                         f"they would not be re-run. Restart from the recorded rule instead, e.g. RUNME.sh -R "
+                         f"{preferred[sorted(forced_alt_rules)[0]]}. No jobs were started.")
     if signed_curvature_error and any(os.path.normpath(str(f)) == os.path.normpath(signed_curvature_fname)
                                       for job in workflow.persistence.dag.jobs for f in job.input):
         raise ValueError(signed_curvature_error + ". No jobs were started.")
@@ -510,6 +518,16 @@ else:
     keep_segmentation_rule = owns_segmentation and boxes_unchanged and _job_unchanged('segmentation')
     can_keep_frame_rules = keep_segmentation_rule or not owns_segmentation
 
+# The rules that the records keep where dev's logic would use the alt_ rule (preferred: alt_). A restart that forces the
+# alt_ rule (e.g. RUNME.sh -R alt_build_frame_objects) would not re-run the later steps, which use the preferred rule,
+# so it is refused in onstart
+kept_recorded_producers = {}
+if not reference_project:
+    if preprocessing_ready and keep_preprocessing_rule:
+        kept_recorded_producers['preprocessing'] = 'alt_preprocessing'
+    if keep_segmentation_rule:
+        kept_recorded_producers['segmentation'] = 'alt_segmentation'
+
 # After e.g. an edit of the project config, rebuild the bounding boxes without the raw data.
 if preprocessing_ready and not keep_preprocessing_rule:
     print("Detected completed preprocessing; allowing rules that skip preprocessing")
@@ -529,10 +547,14 @@ if segmentation_done and not (can_keep_frame_rules and _job_unchanged('build_fra
     ruleorder: alt_build_frame_objects > build_frame_objects
 else:
     ruleorder: build_frame_objects > alt_build_frame_objects
+    if segmentation_done:
+        kept_recorded_producers['build_frame_objects'] = 'alt_build_frame_objects'
 if segmentation_done and not (can_keep_frame_rules and _job_unchanged('barlow_embedding')):
     ruleorder: alt_barlow_embedding > barlow_embedding
 else:
     ruleorder: barlow_embedding > alt_barlow_embedding
+    if segmentation_done:
+        kept_recorded_producers['barlow_embedding'] = 'alt_barlow_embedding'
 
 #
 # Traces

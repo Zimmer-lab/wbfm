@@ -113,7 +113,8 @@ def is_recorded_job_unchanged(project_dir: str, rule_name: str, code: Optional[s
     """
     if code is None or not output_fnames:
         return False
-    input_set = {os.path.normpath(str(f)) for f in input_fnames}
+    # As snakemake.persistence.Persistence._input: the sorted list (duplicates and spelling count)
+    input_list = sorted(str(f) for f in input_fnames)
     try:
         oldest_output = min(_get_snakemake_mtime(str(f)) for f in output_fnames)
     except OSError:
@@ -123,8 +124,7 @@ def is_recorded_job_unchanged(project_dir: str, rule_name: str, code: Optional[s
         recorded_input = record.get('input')
         # An older version of the rule may have had params, which snakemake would compare with the current (none)
         if (record.get('rule') != rule_name or record.get('code') != code or record.get('params') not in (None, []) or
-                not isinstance(recorded_input, list) or
-                {os.path.normpath(str(f)) for f in recorded_input} != input_set):
+                recorded_input != input_list):
             return False
     for input_fname in input_fnames:
         try:
@@ -162,11 +162,7 @@ def is_recorded_input_unchanged(project_dir: str, output_fname: str, input_fname
 def get_recorded_params(project_dir: str, output_fname: str) -> Optional[list]:
     """The params (sorted reprs) with which output_fname was last made according to snakemake's record, or None (no or
     unreadable record)"""
-    try:
-        with open(_get_record_fname(project_dir, output_fname)) as f:
-            params = json.load(f).get('params')
-    except (OSError, ValueError, AttributeError):
-        return None
+    params = _get_record(project_dir, output_fname).get('params')
     return params if isinstance(params, list) else None
 
 
