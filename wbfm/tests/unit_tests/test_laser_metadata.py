@@ -518,3 +518,82 @@ def test_atomic_write_uses_a_unique_temp_file_and_cleans_up(tmp_path, monkeypatc
         write_laser_states_to_raw_data_config(fname, laser_states_to_config_entry(_lasers(dict(lbx5_on=True))))
     assert fname.read_text() == before
     assert sorted(os.listdir(tmp_path)) == ['raw_data_config.yaml', 'raw_data_config.yaml.tmp']
+
+
+# Third review
+
+
+@pytest.fixture
+def five_volume_ndtiff(tmp_path, monkeypatch):
+    """488 nm is on only at volume 1, missed by the default samples 0, 2, 4."""
+    import ndtiff
+
+    class FakeDataset:
+        axes = {'time': range(5), 'z': [0, 1]}
+
+        def read_metadata(self, time, **kwargs):
+            return {'UserData': _user_data(lbx5_on=time == 1)}
+
+    monkeypatch.setattr(ndtiff, 'Dataset', lambda folder: FakeDataset())
+    raw = tmp_path / 'worm_Ch0'
+    raw.mkdir()
+    return raw
+
+
+def test_explicit_sampling_reads_raw_data_if_available(tmp_path, five_volume_ndtiff, monkeypatch, caplog):
+    cfg = _FakeProjectConfig(tmp_path, raw_ndtiff=str(five_volume_ndtiff))
+    monkeypatch.setattr(laser_metadata, '_as_project_config', lambda c: c)
+    entry = store_excitation_lasers_in_project(cfg)
+    assert entry['sampled_volumes'] == [0, 2, 4] and entry['lasers_on_nm'] == [561]
+    for n_samples in (None, 2, 3):
+        assert excitation_lasers_of_project(cfg, n_samples=n_samples)['stored'] is True
+
+    out = excitation_lasers_of_project(cfg, n_samples=5)
+    assert out['stored'] is False and out['sampled_volumes'] == [0, 1, 2, 3, 4]
+    assert out['lasers_on'] == [488, 561]
+
+    # A denser read leaves the stored copy intact, including after raw data deletion.
+    cfg.raw_ndtiff = None
+    with caplog.at_level(logging.WARNING):
+        out = excitation_lasers_of_project(cfg, n_samples=5)
+    assert out['stored'] is True and out['sampled_volumes'] == [0, 2, 4]
+    assert '5 volumes' in caplog.text and 'Using the stored laser states from 3 sampled volumes' in caplog.text
+
+
+def test_relative_project_config_object_finds_stored_entry(tmp_path, monkeypatch, five_volume_ndtiff):
+    from wbfm.utils.projects.project_config_classes import ModularProjectConfig
+    project = _template_project(tmp_path)
+    raw_config = project / 'behavior' / 'raw_data_config.yaml'
+    raw_config.write_text(RAW_CONFIG_TEXT)
+    write_laser_states_to_raw_data_config(raw_config, ENTRY_561)
+    monkeypatch.chdir(tmp_path)
+    cfg = ModularProjectConfig('proj/project_config.yaml', log_to_file=False)
+    out = excitation_lasers_of_project(cfg)
+    assert out['stored'] is True and out['lasers_on'] == [561]
+    assert stored_excitation_lasers(cfg)['stored'] is True  # NWB uses this directly
+    cfg.config['red_fname'] = str(five_volume_ndtiff)  # Preserve in-memory changes
+    assert excitation_lasers_of_project(cfg, n_samples=5)['lasers_on'] == [488, 561]
+
+
+@pytest.mark.parametrize('entry', [
+    'not a mapping',
+    {'sampled_volumes': [0], 'sources': 'not a mapping'},
+    {'sampled_volumes': 5, 'sources': ENTRY_561['sources']},
+    {'sampled_volumes': ['a'], 'sources': ENTRY_561['sources']},
+    {'sampled_volumes': [], 'sources': ENTRY_561['sources']},
+    {'sampled_volumes': [0], 'sources': {}},  # No device states
+    {'sampled_volumes': [0, 1], 'sources': {'Obis laser source 3': {'emission': [None, None]}}},
+], ids=['entry', 'sources', 'scalar_volumes', 'string_volumes', 'empty_volumes', 'empty', 'all_unreported'])
+def test_malformed_stored_entry_falls_back_to_raw(tmp_path, fake_raw_reader, caplog, entry):
+    cfg = _FakeProjectConfig(tmp_path, raw_ndtiff=str(tmp_path))
+    cfg.get_raw_data_config = lambda: SimpleNamespace(config={RAW_DATA_CONFIG_KEY: entry})
+    with pytest.raises(ValueError):
+        stored_excitation_lasers(cfg)
+    with caplog.at_level(logging.WARNING):
+        assert excitation_lasers_of_project(cfg)['stored'] is False
+    assert fake_raw_reader == [str(tmp_path)] and 'malformed' in caplog.text
+
+
+def test_read_laser_states_with_a_one_shot_iterable(five_volume_ndtiff):
+    states, times = laser_metadata.read_laser_states(five_volume_ndtiff, times=iter([0, 2]), return_times=True)
+    assert times == [0, 2] and sorted(states.time.unique()) == [0, 2]

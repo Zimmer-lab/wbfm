@@ -3,6 +3,7 @@ NWB export of the excitation lasers stored with a project (behavior/raw_data_con
 
 Uses the synthetic stand-in project of test_single_channel_nwb; no cluster data.
 """
+import logging
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
@@ -260,3 +261,37 @@ def test_note_counts_volumes_without_laser_states():
     lasers['sampled_volumes'] = [0, 100, 200]  # Only volume 0 had laser states
     note = zimmer_excitation_optics(['red', 'green'], lasers)[1]
     assert 'at 3 volumes sampled' in note
+
+
+# Third review
+
+
+def test_laser_reported_off_in_only_some_volumes_is_not_taken_as_off(tmp_path, full_export):
+    entry = _entry(lbx5_on=False)
+    entry['sources']['LBX laser source 5']['emission'] = [False, None, None]
+    entry['sources']['LBX laser source 5']['power_set_point'] = [5.6, None, None]
+    fname = full_export(_project(entry=entry), tmp_path)
+    session, volume, order, channels, comments = _optics(fname)
+    assert order == DEFAULT_ORDER and channels == _default_channels()
+    for text in (session, volume):
+        assert 'The state of the 488 nm laser is incomplete' in text
+        assert 'was off' not in text and 'was not excited' not in text
+    assert 'was off' not in comments
+
+
+def test_off_observations_from_distinct_sources_do_not_fill_each_others_gaps():
+    entry = _entry(lbx5_on=False)
+    entry['sources']['LBX laser source 5']['emission'] = [False, None, None]
+    entry['sources']['second source'] = {'wavelength_nm': 488, 'emission': [None, False, False]}
+    lasers = nwb_export._stored_excitation_lasers_or_none(_project(entry=entry))
+    channel_metadata, note, off = zimmer_excitation_optics(['red', 'green'], lasers)
+    assert channel_metadata is None and off == []
+    assert '488 nm laser is incomplete' in note
+
+
+def test_single_channel_with_laser_off_still_warns(tmp_path, full_export, caplog):
+    with caplog.at_level(logging.WARNING):
+        fname = full_export(_project(single_channel=True, entry=_entry(lbx5_on=False)), tmp_path)
+    assert _optics(fname)[3]['GFP-GCaMP'][0] == 561.0
+    assert 'Single-channel NWB export assumes GFP-GCaMP and its emission filter' in caplog.text
+    assert '488 nm excitation' not in caplog.text

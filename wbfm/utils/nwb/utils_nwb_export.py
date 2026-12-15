@@ -833,8 +833,8 @@ def zimmer_excitation_optics(video_keys: list, lasers: dict = None):
     (as from utils_laser_metadata.stored_excitation_lasers; None if they are not recorded).
 
     The optical channels keep the default Zimmer optics (laser_properties) when the laser of each channel's
-    fluorophore was on, or when the laser states are not recorded. A channel whose fluorophore's laser was reported
-    off (e.g. the green channel of a 561 nm only recording) gets the excitation that actually reached the sample: the
+    fluorophore was on, or when its state is missing in any sampled volume. A channel whose fluorophore's laser was
+    off in every sampled volume (e.g. green in a 561 nm only recording) gets the excitation that reached the sample: the
     one known laser that was on, or NaN if that is not a single known wavelength (also if a source of unknown
     wavelength was on). Its description says that its fluorophore was not excited. A laser whose source is not in the
     metadata at all is not taken to be off: its channel keeps the default optics, and the note says its state is
@@ -863,15 +863,16 @@ def zimmer_excitation_optics(video_keys: list, lasers: dict = None):
     lasers_on = [float(w) for w in lasers['lasers_on']]
     unknown_on = list(lasers.get('unknown_sources_on') or [])
     states = lasers.get('states')
+    # Check each source separately, even if several sources share a wavelength. A missing emission has no row.
+    sampled_volumes = set(lasers.get('sampled_volumes') or [])
+    observed = {}
     if states is not None and len(states):
-        # Wavelengths whose source is in the metadata (on or off)
-        reported = {float(laser_sources[s]) for s in states.source.unique() if s in laser_sources}
-    else:
-        reported = set(lasers_on)
-    if lasers.get('sampled_volumes'):
-        n_volumes = len(lasers['sampled_volumes'])  # Also volumes without laser states in their metadata
-    else:
-        n_volumes = states.time.nunique() if states is not None and 'time' in states else None
+        if 'time' in states:
+            sampled_volumes = sampled_volumes or set(states.time)
+            observed = {s: set(rows.time) for s, rows in states.groupby('source')}
+        else:
+            observed = {s: {0} for s in states.source}  # Single image
+    n_volumes = len(sampled_volumes)  # Includes volumes without laser states in their metadata
     sampled = f", at {n_volumes} volumes sampled over the recording" if n_volumes else ""
     on_str = _format_wavelengths(lasers_on) if lasers_on else "none of the known lasers"
     note = f"Excitation lasers on (Micro-Manager device states in the raw NDTiff metadata{sampled}): {on_str}."
@@ -891,10 +892,16 @@ def zimmer_excitation_optics(video_keys: list, lasers: dict = None):
     channel_metadata, off_channels = [], []
     for key in video_keys:
         fluorophore, excitation, emission, width = ZIMMER_CHANNEL_OPTICS[key]
+        observations = [observed.get(s, set()) for s, w in laser_sources.items() if float(w) == excitation]
+        if any(observations) and not all(sampled_volumes <= times for times in observations):
+            channel_metadata.append(laser_properties(key)[-1])
+            note += (f" The state of the {excitation:g} nm laser is incomplete because some sampled volumes lack "
+                     f"source data. The {fluorophore} channel gives the standard {excitation:g} nm excitation.")
+            continue
         if excitation in lasers_on:
             channel_metadata.append(laser_properties(key)[-1])
             continue
-        if excitation not in reported:
+        if not any(observations):
             # Not in the metadata: unknown, not off
             channel_metadata.append(laser_properties(key)[-1])
             note += (f" The state of the {excitation:g} nm laser is not in the metadata; the {fluorophore} channel "
@@ -912,6 +919,10 @@ def zimmer_excitation_optics(video_keys: list, lasers: dict = None):
                  f"(the {fluorophore} channel has excitation {actual_str}).")
     if not off_channels:
         channel_metadata = None
+    elif len(video_keys) == 1:
+        # Custom excitation bypasses the default warning in build_optical_channel_objects.
+        logging.warning(f"Single-channel NWB export assumes {channel_metadata[0][0]} and its emission filter. "
+                        "Verify the fluorophore and wavelengths against the acquisition metadata.")
     return channel_metadata, note, off_channels
 
 

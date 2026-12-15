@@ -18,7 +18,7 @@ Example:
 
 The raw data may be deleted once a project is finished, so project creation also stores the laser states in the
 project's behavior/raw_data_config.yaml, under RAW_DATA_CONFIG_KEY (format: laser_states_to_config_entry).
-excitation_lasers_of_project reads that stored copy first, and the raw NDTiff only if there is none. For projects
+excitation_lasers_of_project prefers that stored copy unless denser sampling is requested. For projects
 created before this was stored: store_excitation_lasers_in_project (needs the raw data).
 """
 import contextlib
@@ -120,6 +120,8 @@ def read_laser_states(ndtiff_folder: Union[str, Path], times: Optional[Iterable[
     if times is None:
         idx = np.unique(np.linspace(0, len(all_times) - 1, max(n_samples, 1)).round().astype(int))
         times = [all_times[i] for i in idx]
+    else:
+        times = list(times)  # Also needed after reading the metadata when return_times is set
     other = {k: min(v) for k, v in axes.items() if k != 'time' and len(v)}
     out = []
     for t in times:
@@ -215,13 +217,21 @@ def laser_states_from_config_entry(entry: dict) -> pd.DataFrame:
     The 'states' table (as from read_laser_states) of an entry written by laser_states_to_config_entry. Volumes where
     a source was not reported have no row for it.
 
-    Raises ValueError for a malformed entry (e.g. edited by hand): a list without one value per sampled volume, an
-    emission that is not true / false / null (a string such as "false" or OFF is not accepted, since it would read as
-    on), or a power set point that is not a number.
+    Raises ValueError for malformed entries or entries without any device states. Each list must have one value
+    per sampled volume. Emission must be true / false / null (strings such as "false" would read as on), and
+    a saved power set point must be a number.
     """
-    times = list(entry.get('sampled_volumes') or [0])
+    if not isinstance(entry, dict):
+        raise ValueError(f"Stored laser states: expected a mapping, got {entry!r}")
+    times = entry.get('sampled_volumes', [0])
+    if not isinstance(times, (list, tuple)) or not times or any(
+            isinstance(t, bool) or not isinstance(t, int) for t in times):
+        raise ValueError(f"Stored laser states: sampled_volumes must be a nonempty list of integers, got {times!r}")
+    sources = entry.get('sources')
+    if not isinstance(sources, dict):
+        raise ValueError(f"Stored laser states: sources must be a mapping, got {sources!r}")
     rows = []
-    for source, d in (entry.get('sources') or {}).items():
+    for source, d in sources.items():
         if not isinstance(d, dict):
             raise ValueError(f"Stored laser states of {source}: expected a mapping, got {d!r}")
         values = {}
@@ -243,6 +253,8 @@ def laser_states_from_config_entry(entry: dict) -> pd.DataFrame:
                 raise ValueError(f"Stored laser states of {source}: power_set_point must be a number, got {power!r}")
             rows.append(dict(time=int(t), source=str(source), emission=bool(emission),
                              power_set_point=np.nan if power is None else float(power)))
+    if not rows:
+        raise ValueError("Stored laser metadata contains no device states")
     return pd.DataFrame(rows, columns=['time', 'source', 'emission', 'power_set_point'])
 
 
@@ -257,7 +269,8 @@ def stored_excitation_lasers(project_config, laser_sources: Dict[str, int] = Non
     excitation_lasers as stored in the project's raw data config (see laser_states_to_config_entry), or None if they
     are not stored (or there is no raw data config). The wavelengths are recomputed from the stored states with
     laser_sources, by default the mapping stored with them (wavelength_nm). The result also has 'stored': True and
-    'read_from' (the raw folder the states were read from). Raises ValueError for a malformed entry.
+    'read_from' (the raw folder the states were read from). Raises ValueError for a malformed entry, including one
+    without any device states.
     """
     from wbfm.utils.external.custom_errors import IncompleteConfigFileError
     try:
@@ -267,7 +280,7 @@ def stored_excitation_lasers(project_config, laser_sources: Dict[str, int] = Non
         # No local or raw-folder config file: the project config falls back to defaults without a file
         return None
     entry = config.get(RAW_DATA_CONFIG_KEY)
-    if not isinstance(entry, dict) or not entry.get('sources'):
+    if entry is None:
         return None
     states = laser_states_from_config_entry(entry)
     if laser_sources is None:
@@ -296,23 +309,35 @@ def raw_ndtiff_folder_of_project(cfg) -> str:
     return str(fname)
 
 
-def excitation_lasers_of_project(project_config, laser_sources: Dict[str, int] = None, n_samples: int = 3) -> dict:
+def excitation_lasers_of_project(project_config, laser_sources: Dict[str, int] = None,
+                                 n_samples: Optional[int] = None) -> dict:
     """
     excitation_lasers of a project; project_config: path or ModularProjectConfig.
 
     Uses the copy stored in the project's raw data config (written at project creation, see stored_excitation_lasers)
     if there is one, otherwise reads the raw (red channel) NDTiff; also if the stored copy is malformed (with a
     warning). The result has 'stored' True or False to say which. Raises FileNotFoundError if neither exists.
+
+    n_samples: volumes to sample from the raw data (default 3). An explicit request for more volumes than stored
+    reads the raw data again. If it is unavailable, the stored copy is returned with a warning.
     """
     cfg = _as_project_config(project_config)
     try:
-        out = stored_excitation_lasers(cfg, laser_sources=laser_sources)
+        stored = stored_excitation_lasers(cfg, laser_sources=laser_sources)
     except ValueError as e:
         logging.warning(f"Stored laser states of {cfg.project_dir} are malformed ({e}); reading the raw data instead")
-        out = None
-    if out is not None:
-        return out
-    out = excitation_lasers(raw_ndtiff_folder_of_project(cfg), laser_sources=laser_sources, n_samples=n_samples)
+        stored = None
+    if stored is not None and (n_samples is None or n_samples <= len(stored['sampled_volumes'])):
+        return stored
+    try:
+        out = excitation_lasers(raw_ndtiff_folder_of_project(cfg), laser_sources=laser_sources,
+                                n_samples=3 if n_samples is None else n_samples)
+    except Exception as e:  # NDTiff can raise a plain Exception for an unreadable index
+        if stored is None:
+            raise
+        logging.warning(f"Could not sample {n_samples} volumes from the raw data of {cfg.project_dir} ({e}). "
+                        f"Using the stored laser states from {len(stored['sampled_volumes'])} sampled volumes.")
+        return stored
     out['stored'] = False
     return out
 
