@@ -357,14 +357,27 @@ def deferred_ventral_inputs(check):
     return [validate, lambda wildcards, groupid: []]
 
 
-def _check_retained_signed_outputs(persistence, retained, scheduled):
+def _check_retained_signed_outputs(persistence, retained, live_inputs, signed_fname):
     """Compare records along retained signed branches, including intermediates deleted since the run."""
+    from snakemake.io import IOFile
+
     records = {f: persistence.metadata(f) for rule in retained for f in rule.output}
-    scheduled_inputs = {f for rule in scheduled for f in rule.input}
+    # A template switch can change the signed CSV name without changing any of its
+    # consumers' output names. Follow the actual inputs even after the CSV was deleted.
+    inputs = {f: record.get('input', []) for f, record in records.items()}
+    curvatures = {signed_fname}
+    for rule in retained:
+        if signed_fname not in rule.input:
+            continue
+        for path in {p for f in rule.output for p in inputs[f]} - curvatures:
+            if Path(path).match('skeleton_spline_K*_signed.csv'):
+                curvatures.add(path)
+                records[IOFile(path, rule=rule)] = persistence.metadata(path)
+
     for source, record in records.items():
         # E.g. the figure and Hilbert files must agree on signed curvature, while
         # signed speed depends on the annotation, not directly on curvature.
-        consumers = {f for rule in retained if source in rule.input for f in rule.output}
+        consumers = {f for f in inputs if source in inputs[f]}
         checksums = {f: records[f]['input_checksums'][source] for f in consumers
                      if source in records[f].get('input_checksums', {})}
         if len(set(checksums.values())) > 1:
@@ -374,13 +387,21 @@ def _check_retained_signed_outputs(persistence, retained, scheduled):
         # A run from another working directory can replace a file without updating this
         # store's completion time. Check what the scheduled job will actually read.
         finished = record.get('endtime')
+        reading = source in live_inputs
+        if reading:
+            if not osp.isfile(source):
+                raise ValueError(f"Cannot verify signed input {source}. Expected a regular file. No jobs were started.")
+            mtime = osp.getmtime(source)
+            # Snakemake 7.32 records the output mtime as endtime. A newer input
+            # can invalidate consumers even if its producer's record is missing.
+            finished = mtime if finished is None else max(finished, mtime)
         older = {f for f in consumers if finished is not None and records[f].get('endtime') is not None
                  and records[f]['endtime'] < finished}
-        compare_current = source in scheduled_inputs and bool(checksums)
-        if not older and not compare_current:
+        if not older and not reading:
             continue
-        current = source.checksum()
-        if compare_current and current is not None and current not in checksums.values():
+        # A replacement can exceed Snakemake's automatic checksum size limit.
+        current = source.checksum(force=True) if checksums and osp.isfile(source) else None
+        if reading and checksums and current not in checksums.values():
             raise ValueError(f"Checksum of {source} disagrees with the records of {', '.join(sorted(checksums))}. "
                              "Check ventral and rebuild the affected outputs. No jobs were started.")
 
@@ -394,12 +415,29 @@ def _check_retained_signed_outputs(persistence, retained, scheduled):
             raise ValueError(f"Cannot verify ventral consistency for {', '.join(stale)}. These outputs predate "
                              f"their input {source}. Restore the inputs and rebuild the affected outputs. "
                              "No jobs were started.")
+    return curvatures
+
+
+def _check_inversion_file(persistence, signed, required):
+    """Only trust a replaced CSV if an earlier consumer confirms it is byte-identical."""
+    finished = persistence.metadata(signed).get('endtime')
+    mtime = osp.getmtime(signed)
+    if finished is None or mtime == finished:
+        return
+    # Even when every consumer will rerun, its old checksum can identify the
+    # inversion made by this run directory, before the file was replaced.
+    records = (persistence.metadata(f) for rule in required if signed in rule.input for f in rule.output)
+    previous = {r['input_checksums'][signed] for r in records if signed in r.get('input_checksums', {})
+                and finished <= r.get('endtime', 0) < mtime}
+    if not previous or previous != {signed.checksum(force=True)}:
+        raise ValueError(f"Cannot verify ventral side for {signed}. Its modification time differs from the "
+                         "invert_curvature_sign record. Rerun invert_curvature_sign and its dependents. "
+                         "No jobs were started.")
 
 
 def check_signed_curvature_ventral(dag, signed_fname, ventral):
     """Reject partial curvature refreshes and stale outputs made with a different side."""
     import networkx as nx
-    from wbfm.utils.projects.utils_snakemake_records import get_recorded_params
 
     # The behavior rules have fixed filenames. Use their declarations because missing inputs
     # and --allowed-rules can remove whole branches from the DAG, even for a requested target.
@@ -423,17 +461,18 @@ def check_signed_curvature_ventral(dag, signed_fname, ventral):
         required.update(signed & nx.ancestors(graph, target))
     scheduled = {job.rule for job in dag.needrun_jobs()}
     upstream = nx.ancestors(graph, inversion)
-    restarted = scheduled & (upstream | {inversion})
+    relevant = upstream | required
+    restarted = scheduled & relevant
     if restarted:
         names = ', '.join(sorted(rule.name for rule in restarted))
-        if ventral not in ('left', 'right'):
+        if ventral not in ('left', 'right') and restarted & (upstream | {inversion}):
             raise ValueError(f"Cannot refresh behavior with {names} without invert_curvature_sign. "
                              "Set ventral to left or right in raw_data_config.yaml. No jobs were started.")
-        # -R can schedule independent targets. Require every affected path to inversion
-        # (DLC feeds both the centerline and its mask), then every requested signed branch.
-        affected_rules = restarted | required
+        # -R can schedule independent targets. Require every affected path, including
+        # annotation -> signed speed -> figure when inversion itself is retained.
+        affected_rules = restarted.copy()
         for rule in restarted:
-            affected_rules.update(upstream & nx.descendants(graph, rule))
+            affected_rules.update(relevant & nx.descendants(graph, rule))
         planned = {(parent.rule, job.rule) for job in dag.needrun_jobs()
                    for parent in dag.dependencies[job] if parent.rule in scheduled}
         missing_edges = set(graph.subgraph(affected_rules).edges) - planned
@@ -448,11 +487,22 @@ def check_signed_curvature_ventral(dag, signed_fname, ventral):
     retained = {rule for rule in required - scheduled if rule.output}
     if not retained:
         return
-    _check_retained_signed_outputs(dag.workflow.persistence, retained, required & scheduled)
-    if ventral not in ('left', 'right'):
-        return
+    persistence = dag.workflow.persistence
+    live_inputs = {f for rule in required & scheduled for f in rule.input}
+    if inversion in targets:
+        live_inputs.add(signed_fname)
+    curvatures = _check_retained_signed_outputs(persistence, retained, live_inputs, signed_fname)
+    if signed_fname in live_inputs:
+        _check_inversion_file(persistence, inversion.output[0], required)
+    if ventral in ('left', 'right'):
+        for path in sorted(curvatures):
+            _check_recorded_ventral(persistence, path, ventral, retained, targets)
 
-    recorded = get_recorded_params(dag.workflow.persistence, signed_fname)
+
+def _check_recorded_ventral(persistence, signed_fname, ventral, retained, targets):
+    from wbfm.utils.projects.utils_snakemake_records import get_recorded_params
+
+    recorded = get_recorded_params(persistence, signed_fname)
     if recorded is None or recorded == [repr(ventral)]:
         return
     if not any(param in ("'left'", "'right'") for param in recorded):

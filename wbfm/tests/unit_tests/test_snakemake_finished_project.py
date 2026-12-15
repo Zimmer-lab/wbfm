@@ -187,7 +187,7 @@ def _assert_blocked_before_start(*expected, **options):
         messages = []
         assert not snakemake.snakemake('pipeline.smk', cores=1, dryrun=dryrun, log_handler=[messages.append],
                                        **options)
-        assert any(all(part in str(m) for part in expected) for m in messages)
+        assert any(all(part in m.get('msg', '') for part in expected) for m in messages)
         assert not any(m['level'] == 'job_info' for m in messages)
 
 
@@ -212,6 +212,18 @@ def test_forced_hilbert_must_depend_on_scheduled_inversion(finished_behavior):
     _assert_blocked_before_start(inversion, hilbert, targets=[hilbert], allowed_rules=[hilbert],
                                  forcetargets=True, forcerun=[inversion])
     assert finished_behavior.read_text() == 'finished'
+
+
+def test_forced_figure_must_follow_restarted_annotations(finished_behavior):
+    """Even a direct dependency is insufficient if the figure would reuse the old signed speed."""
+    import snakemake
+    (finished_behavior.parent / 'stage-TablePosRecord.txt').write_text(STAGE_POSITIONS)
+    figure, annotation = 'make_behaviour_figure', 'annotate_behaviour'
+    options = dict(targets=[figure], forcetargets=True, forcerun=[annotation])
+    for allowed in [[figure], [figure, annotation]]:
+        _assert_blocked_before_start(annotation, 'save_signed_speed', figure, allowed_rules=allowed, **options)
+    assert snakemake.snakemake('pipeline.smk', **options, cores=1, dryrun=True,
+                               allowed_rules=[figure, annotation, 'save_signed_speed'])
 
 
 def test_dlc_restart_must_also_refresh_coil_mask(finished_behavior):
@@ -505,6 +517,23 @@ def test_changed_ventral_with_deleted_signed_curvature(finished_behavior):
     assert snakemake.snakemake('pipeline.smk', targets=['traces'], cores=1, allowed_rules=['traces'])
 
 
+def test_template_change_checks_archived_curvature(finished_behavior):
+    """After a template switch only the retained consumers identify the old inversion record."""
+    behavior_dir = finished_behavior.parent
+    defaults = Path(__file__).parents[2]
+    if finished_behavior.name == 'skeleton_spline_K_signed.csv':
+        template = defaults / 'new_project_defaults/snakemake/pipeline.smk'
+    else:
+        template = defaults / 'alternative_project_defaults/non_equidistant_kymograph/pipeline.smk'
+    Path('pipeline.smk').write_text(template.read_text())
+    _remove_curvature_inputs(behavior_dir)
+    for curvature in behavior_dir.glob('skeleton_spline_K*_signed.csv'):
+        curvature.unlink()
+    assert _planned_jobs(['behavior']) == []
+    _write_raw_data_config(behavior_dir, ventral='right')
+    _assert_blocked_before_start(str(finished_behavior), "ventral 'left'", targets=['behavior'])
+
+
 def test_ventral_change_requires_scheduled_inversion(finished_behavior):
     """Available inputs alone are insufficient when rerun triggers suppress the parameter change."""
     import snakemake
@@ -559,7 +588,7 @@ def test_identical_reinversion_keeps_finished_outputs(finished_behavior):
     assert _planned_jobs(['behavior']) == []
 
 
-def test_forced_figure_checks_current_curvature_against_retained_annotations(finished_behavior, monkeypatch):
+def _replace_curvature_from_project_root(finished_behavior, monkeypatch):
     """A project-root inversion leaves the older inversion record in snakemake/ untouched."""
     import snakemake
     from snakemake.persistence import Persistence
@@ -572,8 +601,53 @@ def test_forced_figure_checks_current_curvature_against_retained_annotations(fin
                                    targets=['invert_curvature_sign'], cores=1, forcetargets=True, touch=True)
         assert Persistence().params(str(finished_behavior)) == ["'right'"]
     assert Persistence().params(str(finished_behavior)) == ["'left'"]
+    (behavior_dir / 'stage-TablePosRecord.txt').write_text(STAGE_POSITIONS)
+
+
+def test_replaced_inversion_cannot_refresh_consumers(finished_behavior, monkeypatch):
+    """Every consumer would rerun, leaving only the stale inversion record in snakemake/."""
+    import snakemake
+    _replace_curvature_from_project_root(finished_behavior, monkeypatch)
+    _write_raw_data_config(finished_behavior.parent, ventral='left')
+    _assert_blocked_before_start(str(finished_behavior), 'invert_curvature_sign', targets=['behavior'])
+    _assert_blocked_before_start(str(finished_behavior), 'invert_curvature_sign', targets=['invert_curvature_sign'])
+    assert snakemake.snakemake('pipeline.smk', targets=['behavior'], forcerun=['invert_curvature_sign'],
+                               cores=1, dryrun=True)
+    # A previous consumer's checksum can verify a restored copy even if it is scheduled again.
+    finished_behavior.write_text('finished')
+    assert snakemake.snakemake('pipeline.smk', targets=['hilbert_transform_on_kymogram'], forcetargets=True,
+                               cores=1, dryrun=True)
+
+
+@pytest.mark.parametrize('previously_large', [False, True])
+def test_large_replacement_cannot_bypass_retained_annotations(finished_behavior, previously_large):
+    """Without producer metadata, use the historical checksum or the consumer's completion time."""
+    import snakemake
+    from snakemake.persistence import Persistence
+    behavior_dir = finished_behavior.parent
+    if previously_large:
+        finished_behavior.write_text('1,2,3\n' * 20000)
+        assert snakemake.snakemake('pipeline.smk', targets=['behavior'], cores=1, touch=True, no_hooks=True)
+    annotation = str(behavior_dir / 'beh_annotation.csv')
+    assert (str(finished_behavior) not in Persistence().metadata(annotation)['input_checksums']) == previously_large
+    Persistence().cleanup_metadata(str(finished_behavior))
     (behavior_dir / 'raw_data_config.yaml').unlink()
     (behavior_dir / 'stage-TablePosRecord.txt').write_text(STAGE_POSITIONS)
+    finished_behavior.write_text('4,5,6\n' * 20000)
+    if not previously_large:
+        # A backdated replacement is detectable only by forcing the checksum.
+        os.utime(finished_behavior, (1, 1))
+    figure = 'make_behaviour_figure'
+    _assert_blocked_before_start(str(finished_behavior), annotation, targets=[figure], allowed_rules=[figure],
+                                 forcetargets=True)
+
+
+def test_forced_figure_checks_current_curvature_against_retained_annotations(finished_behavior, monkeypatch):
+    import snakemake
+    from snakemake.persistence import Persistence
+    _replace_curvature_from_project_root(finished_behavior, monkeypatch)
+    behavior_dir = finished_behavior.parent
+    (behavior_dir / 'raw_data_config.yaml').unlink()
     figure = 'make_behaviour_figure'
     options = dict(targets=[figure], allowed_rules=[figure], forcetargets=True)
     _assert_blocked_before_start(str(finished_behavior), 'beh_annotation.csv', **options)
