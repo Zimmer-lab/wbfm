@@ -318,10 +318,10 @@ def check_behavior_raw_data(raw_data_dir, scheduled_jobs):
 
 
 def signed_curvature_check(workflow, project_dir, signed_fname, ventral):
-    """Check the plan when the side is missing or differs from the recorded side, even for a deleted output."""
+    """Check scheduled and retained signed results, even for a deleted curvature file."""
     # Keep project_dir for existing template copies. Snakemake creates the active persistence
     # store after parsing the Snakefile, relative to the working directory of this invocation.
-    # Check once before Snakemake replaces jobs to expand deferred inputs. Recheck in onstart.
+    # Check once during dry-run input expansion or in onstart for a real run.
     # Older template copies use check directly as a groupid input.
     checked = False
 
@@ -336,8 +336,12 @@ def signed_curvature_check(workflow, project_dir, signed_fname, ventral):
 
 
 def deferred_ventral_inputs(check):
-    """Run the guard on the second input expansion of each wildcard-free behavior rule."""
-    if not check:
+    """Dry runs skip onstart, so check their plan on the second input expansion."""
+    from snakemake.logging import logger
+
+    # Snakemake 7.32 sets logger.dryrun before parsing the Snakefile. In real runs a
+    # groupid input marks the job as updated and drops --allowed-rules from its subprocess.
+    if not check or not logger.dryrun:
         return []
     expanded = False
 
@@ -351,6 +355,38 @@ def deferred_ventral_inputs(check):
     # In 7.32 a groupid input requests a second pass after job selection. Ungrouped cluster jobs
     # never get a groupid, but Snakemake still re-evaluates the ordinary input on that pass.
     return [validate, lambda wildcards, groupid: []]
+
+
+def _check_retained_signed_outputs(persistence, retained):
+    """Compare records along retained signed branches, including intermediates deleted since the run."""
+    records = {f: persistence.metadata(f) for rule in retained for f in rule.output}
+    for source, record in records.items():
+        # E.g. the figure and Hilbert files must agree on signed curvature, while
+        # signed speed depends on the annotation, not directly on curvature.
+        consumers = {f for rule in retained if source in rule.input for f in rule.output}
+        checksums = {f: records[f]['input_checksums'][source] for f in consumers
+                     if source in records[f].get('input_checksums', {})}
+        if len(set(checksums.values())) > 1:
+            raise ValueError(f"Conflicting checksums for {source} in the records of {', '.join(sorted(checksums))}. "
+                             "Check ventral and rebuild the affected outputs. No jobs were started.")
+
+        # Snakemake 7.32 omits checksums for inputs >= 100 kB. Use recorded completion
+        # times, but allow a rerun with demonstrably identical input.
+        finished = record.get('endtime')
+        if finished is None:
+            continue
+        older = {f for f in consumers if records[f].get('endtime') is not None and records[f]['endtime'] < finished}
+        if not older:
+            continue
+        current = source.checksum()
+        if current is None:
+            # A later consumer's record can still identify a deleted input.
+            current = next((v for f, v in checksums.items() if records[f].get('endtime', 0) >= finished), None)
+        stale = sorted(f for f in older if current is None or checksums.get(f) != current)
+        if stale:
+            raise ValueError(f"Cannot verify ventral consistency for {', '.join(stale)}. These outputs predate "
+                             f"their input {source}. Restore the inputs and rebuild the affected outputs. "
+                             "No jobs were started.")
 
 
 def check_signed_curvature_ventral(dag, signed_fname, ventral):
@@ -375,13 +411,30 @@ def check_signed_curvature_ventral(dag, signed_fname, ventral):
     targets = signed.intersection(job.rule for job in dag.targetjobs)
     if not targets:
         return
+    required = targets.copy()
+    for target in targets:
+        required.update(signed & nx.ancestors(graph, target))
     scheduled = {job.rule for job in dag.needrun_jobs()}
-    if ventral not in ('left', 'right'):
-        restarted = scheduled & nx.ancestors(graph, inversion)
-        if restarted:
-            names = ', '.join(sorted(rule.name for rule in restarted))
+    restarted = scheduled & nx.ancestors(graph, inversion)
+    if restarted:
+        names = ', '.join(sorted(rule.name for rule in restarted))
+        if ventral not in ('left', 'right'):
             raise ValueError(f"Cannot refresh behavior with {names} without invert_curvature_sign. "
                              "Set ventral to left or right in raw_data_config.yaml. No jobs were started.")
+        # -R adds an independent target. Even a scheduled inversion might still read old
+        # curvature if Snakemake pruned the intervening jobs (e.g. a missing coil mask).
+        planned = nx.DiGraph()
+        planned.add_nodes_from(scheduled)
+        planned.add_edges_from((parent.rule, job.rule) for job in dag.needrun_jobs()
+                               for parent in dag.dependencies[job] if parent.rule in scheduled)
+        if (inversion not in scheduled or not restarted <= nx.ancestors(planned, inversion)
+                or not all(planned.has_edge(a, b) for a, b in graph.subgraph(required).edges)):
+            requested = ', '.join(sorted(rule.name for rule in targets))
+            raise ValueError(f"Cannot restart {names}: no complete scheduled path through invert_curvature_sign "
+                             f"to {requested}. Restore the missing inputs and allow all required rules. "
+                             "No jobs were started.")
+    _check_retained_signed_outputs(dag.workflow.persistence, required - scheduled)
+    if ventral not in ('left', 'right'):
         return
 
     recorded = get_recorded_params(dag.workflow.persistence, signed_fname)
@@ -396,9 +449,6 @@ def check_signed_curvature_ventral(dag, signed_fname, ventral):
         raise ValueError(f"Ambiguous ventral parameters for {signed_fname}: {recorded}. "
                          "Check the record for invert_curvature_sign. No jobs were started.")
 
-    required = targets.copy()
-    for target in targets:
-        required.update(signed & nx.ancestors(graph, target))
     missing = {rule for rule in required - scheduled if rule.output}
     if missing:
         names = ', '.join(sorted(rule.name for rule in missing))

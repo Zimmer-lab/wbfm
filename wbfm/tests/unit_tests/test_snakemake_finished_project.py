@@ -181,6 +181,25 @@ def test_missing_ventral_blocks_restarts_at_curvature_ancestors(finished_behavio
     assert snakemake.snakemake('pipeline.smk', targets=[upstream], forcerun=[upstream], dryrun=True, cores=1)
 
 
+@pytest.mark.parametrize('also_force_inversion', [False, True])
+def test_disconnected_behavior_restart_with_unchanged_ventral(finished_behavior, also_force_inversion):
+    """A retained AVI allows restarting DLC, but without the mask its results cannot reach inversion."""
+    import snakemake
+    (finished_behavior.parent / 'raw_stack.avi').touch()
+    restart = ['dlc_analyze_videos']
+    if also_force_inversion:
+        # Inversion can run independently from the old unsigned curvature.
+        restart.append('invert_curvature_sign')
+    for dryrun in [True, False]:
+        messages = []
+        assert not snakemake.snakemake('pipeline.smk', targets=['behavior'], forcerun=restart, cores=1,
+                                       dryrun=dryrun, log_handler=[messages.append])
+        assert any('dlc_analyze_videos' in str(m) and 'invert_curvature_sign' in str(m) for m in messages)
+        assert not any(m['level'] == 'job_info' for m in messages)
+    assert (finished_behavior.parent / 'raw_stack_dlc.csv').read_text() == 'finished'
+    assert _planned_jobs(['dlc_analyze_videos']) == ['dlc_analyze_videos']
+
+
 def test_missing_behavior_output_without_raw_data_config_fails(workflow_project):
     """Without its config, a missing signed curvature can't be made: Snakemake fails instead of using a placeholder"""
     pytest.importorskip('snakemake')
@@ -460,6 +479,46 @@ def test_ventral_change_requires_scheduled_inversion(finished_behavior):
         assert hilbert.read_text() == 'finished'
 
 
+@pytest.mark.parametrize('large_curvature', [False, True])
+def test_partial_ventral_refresh_cannot_reuse_stale_figure(finished_behavior, large_curvature):
+    """A Hilbert-only refresh replaces the inversion record but leaves the old figure branch."""
+    import snakemake
+    from snakemake.persistence import Persistence
+    behavior_dir = finished_behavior.parent
+    _write_raw_data_config(behavior_dir, ventral='right')
+    hilbert = 'hilbert_transform_on_kymogram'
+    # Simulate the new inversion's content, recording both jobs with Snakemake.
+    finished_behavior.write_text('1,2,3\n' * (20000 if large_curvature else 1))
+    assert snakemake.snakemake('pipeline.smk', targets=[hilbert], cores=1, touch=True)
+    records = Persistence()
+    assert records.params(str(finished_behavior)) == ["'right'"]
+    figure = behavior_dir / 'behavioral_summary_figure.pdf'
+    amplitude = behavior_dir / 'hilbert_inst_amplitude.csv'
+    old = records.metadata(str(figure))['input_checksums'][str(finished_behavior)]
+    new = records.metadata(str(amplitude))['input_checksums'].get(str(finished_behavior))
+    assert new != old and (new is None) == large_curvature
+    # With curvature still available, the figure branch can be repaired.
+    assert _planned_jobs([hilbert]) == []
+    assert 'make_behaviour_figure' in _planned_jobs(['behavior'])
+    _remove_curvature_inputs(behavior_dir)
+    finished_behavior.unlink()
+    for dryrun in [True, False]:
+        messages = []
+        assert not snakemake.snakemake('pipeline.smk', targets=['behavior'], cores=1, dryrun=dryrun,
+                                       log_handler=[messages.append])
+        assert any('ventral' in str(m) and str(figure) in str(m) for m in messages)
+        assert not any(m['level'] == 'job_info' for m in messages)
+    assert figure.read_text() == 'finished'
+
+
+def test_identical_reinversion_keeps_finished_outputs(finished_behavior):
+    """Rewriting the same curvature does not invalidate downstream checksums."""
+    import snakemake
+    assert snakemake.snakemake('pipeline.smk', targets=['invert_curvature_sign'], cores=1,
+                               forcetargets=True, touch=True)
+    assert _planned_jobs(['behavior']) == []
+
+
 def test_ventral_change_requires_all_signed_figure_inputs(finished_behavior):
     """Even a scheduled inversion cannot fix stale figure inputs excluded by --allowed-rules."""
     import snakemake
@@ -526,6 +585,29 @@ def test_ventral_change_allows_standalone_raw_speed(finished_behavior, monkeypat
     assert not snakemake.snakemake('pipeline.smk', targets=[rule], allowed_rules=[rule], forcetargets=True,
                                    cores=1, dryrun=True, log_handler=[messages.append])
     assert any('ventral' in str(m) and 'signed_worm_speed.csv' in str(m) for m in messages)
+
+
+def test_signed_speed_subprocess_respects_allowed_rules(finished_behavior, monkeypatch, tmp_path):
+    """RUNME.sh -s save_signed_speed -f must not recalculate raw speed in the child process."""
+    import snakemake
+    # The subprocess does not inherit the fixture's patched config loader.
+    monkeypatch.setenv('HOME', str(tmp_path))
+    monkeypatch.setenv('WBFM_CONFIG_PATH', str(Path(__file__).parents[2] / 'utils/projects/wbfm_config.yaml'))
+    behavior_dir = finished_behavior.parent
+    raw = behavior_dir / 'raw_worm_speed.csv'
+    raw.write_text('Raw Speed (mm/s)\n1\n2\n')
+    os.utime(raw, (1, 1))
+    finished_behavior.write_text('1,2,3\n2,3,4\n')
+    (behavior_dir / 'beh_annotation.csv').write_text('0\n1\n-1\n')
+    (behavior_dir / 'principal_components.csv').touch()
+    rule = 'save_signed_speed'
+    options = dict(targets=[rule], allowed_rules=[rule], forcetargets=True, cores=1)
+    messages = []
+    assert snakemake.snakemake('pipeline.smk', **options, dryrun=True, log_handler=[messages.append])
+    assert [m['name'] for m in messages if m['level'] == 'job_info'] == [rule]
+    assert snakemake.snakemake('pipeline.smk', **options)
+    assert raw.read_text() == 'Raw Speed (mm/s)\n1\n2\n'
+    assert (behavior_dir / 'signed_worm_speed.csv').read_text().splitlines()[1:] == ['0,-1', '1,2']
 
 
 def test_changed_ventral_rebuilds_from_retained_mask(finished_behavior):
