@@ -181,23 +181,47 @@ def test_missing_ventral_blocks_restarts_at_curvature_ancestors(finished_behavio
     assert snakemake.snakemake('pipeline.smk', targets=[upstream], forcerun=[upstream], dryrun=True, cores=1)
 
 
+def _assert_blocked_before_start(*expected, **options):
+    import snakemake
+    for dryrun in [True, False]:
+        messages = []
+        assert not snakemake.snakemake('pipeline.smk', cores=1, dryrun=dryrun, log_handler=[messages.append],
+                                       **options)
+        assert any(all(part in str(m) for part in expected) for m in messages)
+        assert not any(m['level'] == 'job_info' for m in messages)
+
+
 @pytest.mark.parametrize('also_force_inversion', [False, True])
 def test_disconnected_behavior_restart_with_unchanged_ventral(finished_behavior, also_force_inversion):
     """A retained AVI allows restarting DLC, but without the mask its results cannot reach inversion."""
-    import snakemake
     (finished_behavior.parent / 'raw_stack.avi').touch()
     restart = ['dlc_analyze_videos']
     if also_force_inversion:
         # Inversion can run independently from the old unsigned curvature.
         restart.append('invert_curvature_sign')
-    for dryrun in [True, False]:
-        messages = []
-        assert not snakemake.snakemake('pipeline.smk', targets=['behavior'], forcerun=restart, cores=1,
-                                       dryrun=dryrun, log_handler=[messages.append])
-        assert any('dlc_analyze_videos' in str(m) and 'invert_curvature_sign' in str(m) for m in messages)
-        assert not any(m['level'] == 'job_info' for m in messages)
+    _assert_blocked_before_start('dlc_analyze_videos', 'invert_curvature_sign', targets=['behavior'], forcerun=restart)
     assert (finished_behavior.parent / 'raw_stack_dlc.csv').read_text() == 'finished'
     assert _planned_jobs(['dlc_analyze_videos']) == ['dlc_analyze_videos']
+
+
+def test_forced_hilbert_must_depend_on_scheduled_inversion(finished_behavior):
+    """RUNME.sh -s hilbert_transform_on_kymogram -f -R invert_curvature_sign schedules independent jobs."""
+    _write_raw_data_config(finished_behavior.parent, ventral='right')
+    hilbert = 'hilbert_transform_on_kymogram'
+    inversion = 'invert_curvature_sign'
+    _assert_blocked_before_start(inversion, hilbert, targets=[hilbert], allowed_rules=[hilbert],
+                                 forcetargets=True, forcerun=[inversion])
+    assert finished_behavior.read_text() == 'finished'
+
+
+def test_dlc_restart_must_also_refresh_coil_mask(finished_behavior):
+    """The direct DLC-to-centerline edge cannot replace the path via SAM2 and the coil mask."""
+    behavior_dir = finished_behavior.parent
+    (behavior_dir / 'raw_stack.avi').touch()
+    (behavior_dir / COIL_MASK).touch()
+    _assert_blocked_before_start('dlc_analyze_videos', 'binarize_coil', targets=['behavior'],
+                                 forcerun=['dlc_analyze_videos'])
+    assert (behavior_dir / 'raw_stack_dlc.csv').read_text() == 'finished'
 
 
 def test_missing_behavior_output_without_raw_data_config_fails(workflow_project):
@@ -400,6 +424,22 @@ def test_ambiguous_inversion_parameters_fail(finished_behavior, monkeypatch):
     assert any('Ambiguous ventral' in str(m) and str(finished_behavior) in str(m) for m in messages)
 
 
+@pytest.mark.parametrize('target', ['invert_curvature_sign', 'behavior'])
+def test_rebuild_replaces_ambiguous_inversion_record(finished_behavior, target):
+    import snakemake
+    from snakemake.persistence import Persistence
+    behavior_dir = finished_behavior.parent
+    old = _old_snakefile('output_path = f"{output_behavior_dir}/", ventral = ventral,', 'ventral = ventral,')
+    inversion = 'invert_curvature_sign'
+    assert snakemake.snakemake(old, targets=[inversion], cores=1, forcetargets=True, touch=True, no_hooks=True)
+    assert len(Persistence().params(str(finished_behavior))) == 2
+    (behavior_dir / 'stage-TablePosRecord.txt').write_text(STAGE_POSITIONS)
+    options = dict(targets=[target], cores=1, forcerun=[inversion])
+    assert snakemake.snakemake('pipeline.smk', **options, dryrun=True)
+    assert snakemake.snakemake('pipeline.smk', **options, touch=True)
+    assert Persistence().params(str(finished_behavior)) == ["'left'"]
+
+
 def test_cluster_dryrun_checks_direct_hilbert_target(finished_behavior):
     import snakemake
     _write_raw_data_config(finished_behavior.parent, ventral='right')
@@ -517,6 +557,31 @@ def test_identical_reinversion_keeps_finished_outputs(finished_behavior):
     assert snakemake.snakemake('pipeline.smk', targets=['invert_curvature_sign'], cores=1,
                                forcetargets=True, touch=True)
     assert _planned_jobs(['behavior']) == []
+
+
+def test_forced_figure_checks_current_curvature_against_retained_annotations(finished_behavior, monkeypatch):
+    """A project-root inversion leaves the older inversion record in snakemake/ untouched."""
+    import snakemake
+    from snakemake.persistence import Persistence
+    behavior_dir = finished_behavior.parent
+    _write_raw_data_config(behavior_dir, ventral='right')
+    finished_behavior.write_text('new curvature')
+    with monkeypatch.context() as root:
+        root.chdir('..')
+        assert snakemake.snakemake('snakemake/pipeline.smk', configfiles=['snakemake/snakemake_config.yaml'],
+                                   targets=['invert_curvature_sign'], cores=1, forcetargets=True, touch=True)
+        assert Persistence().params(str(finished_behavior)) == ["'right'"]
+    assert Persistence().params(str(finished_behavior)) == ["'left'"]
+    (behavior_dir / 'raw_data_config.yaml').unlink()
+    (behavior_dir / 'stage-TablePosRecord.txt').write_text(STAGE_POSITIONS)
+    figure = 'make_behaviour_figure'
+    options = dict(targets=[figure], allowed_rules=[figure], forcetargets=True)
+    _assert_blocked_before_start(str(finished_behavior), 'beh_annotation.csv', **options)
+    Persistence().cleanup_metadata(str(finished_behavior))
+    _assert_blocked_before_start(str(finished_behavior), 'beh_annotation.csv', **options)
+    assert (behavior_dir / 'behavioral_summary_figure.pdf').read_text() == 'finished'
+    finished_behavior.write_text('finished')
+    assert snakemake.snakemake('pipeline.smk', **options, cores=1, dryrun=True)
 
 
 def test_ventral_change_requires_all_signed_figure_inputs(finished_behavior):
