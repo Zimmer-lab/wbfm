@@ -39,7 +39,18 @@ fi
 # Define relevant subfolders
 # immobilized_reference: the immobilized test data with reference segmentation (segmentation_type reference_propagation)
 # immobilized_reference_seed: the same, with seed traces in step 4 (traces config seed_traces)
-SUBFOLDERS=("freely_moving" "immobilized" "immobilized_reference" "immobilized_reference_seed" "barlow" "nwb")
+# immobilized_single_channel: green only, 14 planes, production reference preset and seed traces (#1211)
+SUBFOLDERS=("freely_moving" "immobilized" "immobilized_reference" "immobilized_reference_seed" "immobilized_single_channel" "barlow" "nwb")
+
+# Check the single-channel fixture before removing any existing projects.
+SINGLE_RAW="$PARENT_DATA_DIR/immobilized_single_channel/worm3"
+CHANNELS=("$SINGLE_RAW"/*_Ch[01])
+CHANNEL=${CHANNELS[0]}
+if [[ ${#CHANNELS[@]} -ne 1 || "$CHANNEL" != *_g_Ch0 || ! -s "$SINGLE_RAW/config.yaml" ||
+      ! -s "$CHANNEL/NDTiff.index" || ! -s "$CHANNEL/${CHANNEL##*/}_NDTiffStack.tif" ]]; then
+    echo "Missing single-channel test recording or acquisition config in $SINGLE_RAW" >&2
+    exit 1
+fi
 
 # For each subfolder, remove any project folders
 for f in "${SUBFOLDERS[@]}"; do
@@ -74,6 +85,25 @@ for f in "${SUBFOLDERS[@]}"; do
         bash $COMMAND -t "$DATA_DIR" -p "$PROJECT_PATH" -b False
     fi
 done
+
+# Check the acquisition settings before preprocessing. A job can finish with the wrong timestamps.
+python - "$PARENT_PROJECT_DIR/immobilized_single_channel" <<'PY'
+import math
+import sys
+from pathlib import Path
+
+from wbfm.utils.projects.physical_units import PhysicalUnitConversion
+from wbfm.utils.projects.project_config_classes import ModularProjectConfig
+
+path, = Path(sys.argv[1]).glob('*/project_config.yaml')
+project = ModularProjectConfig(str(path), log_to_file=False)
+prep = project.get_preprocessing_config().config
+units = PhysicalUnitConversion.load_from_config(project)
+assert project.is_single_channel and project.config['red_fname'] == project.config['green_fname'], path
+assert project.get_num_slices_robust() == prep['raw_number_of_planes'] == 14 and prep['starting_plane'] == 0, path
+assert units.exposure_time == 20 and units.frames_per_volume == 15, units
+assert math.isclose(units.time_delta_volume, 0.3), units
+PY
 
 # Sleep, waiting for the projects to be created
 echo "Projects should have been created... starting to run the integration test"
@@ -112,20 +142,28 @@ bash $COMMAND -t "$PROJECT_PATH" -s traces $RUNME_ARGS
 # green_seed_traces.h5. The project's own traces config is switched on (not replaced, so it keeps the current defaults).
 # 150 fit iterations instead of 800: the step-4 jobs may have no GPU (~1 s per iteration on the CPU); this checks that
 # the path runs, not the fit quality.
-PROJECT_PATH=$PARENT_PROJECT_DIR/"immobilized_reference_seed"
-bash $SLURM_UPDATE_COMMAND -t "$PROJECT_PATH" -c "$NEW_CONFIG"
-bash $SLURM_UPDATE_COMMAND -t "$PROJECT_PATH" -c "$REFERENCE_SEGMENT_CONFIG"
-SEED_TRACES_CONFIGS=$(find "$PROJECT_PATH" -path '*/4-traces/traces_config.yaml')
-if [ -z "$SEED_TRACES_CONFIGS" ] || ! grep -q '^seed_traces: {}$' $SEED_TRACES_CONFIGS; then
-    echo "Error: no 'seed_traces: {}' line to switch on in $PROJECT_PATH/*/4-traces/traces_config.yaml"
-    exit 1
-fi
-sed -i 's/^seed_traces: {}$/seed_traces: {enabled: true, tracking: {iterations: 150}}/' $SEED_TRACES_CONFIGS
-bash $COMMAND -t "$PROJECT_PATH" -s traces $RUNME_ARGS
-# Step 4 only logs a seed-trace failure (the mask and paper traces are kept), so a finished job does not mean they ran
-echo "After the jobs finish, check the seed traces (both must hold):"
-echo "  ls $PROJECT_PATH/*/4-traces/red_seed_traces.h5 $PROJECT_PATH/*/4-traces/green_seed_traces.h5"
-echo "  ! grep -rl 'seed traces FAILED' $PROJECT_PATH/*/log"
+for f in immobilized_reference_seed immobilized_single_channel; do
+    PROJECT_PATH="$PARENT_PROJECT_DIR/$f"
+    SEGMENT_CONFIG="$REFERENCE_SEGMENT_CONFIG"
+    if [ "$f" = "immobilized_single_channel" ]; then
+        # Exercise the documented preset directly on the short green-only recording.
+        SEGMENT_CONFIG="$CODE_DIR/alternative_project_defaults/immobilized_reference/segment_config.yaml"
+    fi
+    bash "$SLURM_UPDATE_COMMAND" -t "$PROJECT_PATH" -c "$NEW_CONFIG"
+    bash "$SLURM_UPDATE_COMMAND" -t "$PROJECT_PATH" -c "$SEGMENT_CONFIG"
+    for config in "$PROJECT_PATH"/*/4-traces/traces_config.yaml; do
+        if ! grep -q '^seed_traces: {}$' "$config"; then
+            echo "Error: no 'seed_traces: {}' line to switch on in $config" >&2
+            exit 1
+        fi
+        sed -i 's/^seed_traces: {}$/seed_traces: {enabled: true, tracking: {iterations: 150}}/' "$config"
+    done
+    bash "$COMMAND" -t "$PROJECT_PATH" -s traces $RUNME_ARGS
+    # Step 4 only logs a seed-trace failure, so a finished job does not mean they ran.
+    echo "After the jobs finish, check the seed traces (both must hold):"
+    echo "  ls $PROJECT_PATH/*/4-traces/red_seed_traces.h5 $PROJECT_PATH/*/4-traces/green_seed_traces.h5"
+    echo "  ! grep -rl 'seed traces FAILED' $PROJECT_PATH/*/log"
+done
 
 # Barlow, which needs the original and an additional config change (behavior can't be run without cluster)
 NEW_BARLOW_CONFIG=$CODE_DIR/"alternative_project_defaults/barlow/snakemake_config.yaml"
