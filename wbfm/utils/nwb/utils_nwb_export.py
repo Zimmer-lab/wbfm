@@ -40,7 +40,7 @@ from wbfm.utils.nwb.nwb_names import UNTRACKED_SEGMENTATION_NAME, SEGMENTATION_U
 
 
 # Paper-trace mode exported as the dF/F (SignalDFoF) traces.
-# Two channels: ratiometric dR/R50. Single channel (dataset_params.single_channel): dF/F50 of the one channel, because
+# Two channels: ratiometric dR/R50. Single channel (ModularProjectConfig.is_single_channel): dF/F50 of the one channel, because
 # two-channel modes are meaningless (and raise) on such projects. Kept in one place so the name can follow the trace
 # code (see docs/single_channel_design.md).
 TWO_CHANNEL_DFF_TRACE_MODE = 'dr_over_r_50'

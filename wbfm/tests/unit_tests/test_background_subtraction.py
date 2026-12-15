@@ -324,6 +324,16 @@ def test_single_channel_ignores_stale_green_background(tmp_path, fake_raw_data, 
     assert fake_ndtiff_backgrounds == [red]
 
 
+def test_single_channel_rejects_both_background_formats_in_one_folder(tmp_path, fake_raw_data):
+    cfg = _create_project_with_background(tmp_path, (1,))
+    folder = cfg.get_folder_with_background() / '2026-01-01_background_Ch1'
+    (folder / 'NDTiff.index').touch()
+    with pytest.raises(BackgroundSubtractionError, match=r'NDTiff.*Ch1.*\.btf'):
+        run_preprocessing(cfg, zip_zarr=False)
+    assert cfg.get_preprocessing_config().config['background_fname_red'] is None
+    assert not list((Path(cfg.project_dir) / 'dat').glob('*.zarr*'))
+
+
 def test_explicit_missing_recording_is_not_replaced_by_discovery(tmp_path, fake_raw_data):
     cfg = _create_project_with_background(tmp_path, (0, 1))
     pre = cfg.get_preprocessing_config()
@@ -362,9 +372,22 @@ def test_loading_the_settings_does_not_search_for_the_background(tmp_path, fake_
     assert np.all(p.background_green == BACKGROUND_VALUE + 10 - p.reset_background_per_pixel)
 
 
+@pytest.mark.parametrize('prefix', ['background_Ch', 'background-channel-'])
+def test_two_channel_background_requires_complete_index(tmp_path, prefix):
+    wrong = tmp_path / f'{prefix}10'
+    wrong.mkdir()
+    (wrong / 'NDTiff.index').touch()
+    with pytest.raises(BackgroundSubtractionError, match='no Ch1 background folder'):
+        find_background_for_channel(tmp_path, 1)
+
+    correct = tmp_path / f'{prefix}1'
+    correct.mkdir()
+    (correct / 'NDTiff.index').touch()
+    assert find_background_for_channel(tmp_path, 1) == str(correct)
+
+
 def test_find_background_for_channel_layouts(tmp_path):
-    """btf files and NDTiff folders; behavior (BH) folders and other channels are skipped; a .btf file in the channel
-    folder is preferred"""
+    """Find a BigTIFF or NDTiff recording, skipping behavior (BH) folders and other channels."""
     btf = _make_background_folder(tmp_path / 'btf_day', (0, 1), 'btf', with_behavior=True)
     assert find_background_for_channel(btf, 0) == str(btf / '2026-01-01_background_Ch0' /
                                                      '2026-01-01_background_Ch0bigtiff.btf')

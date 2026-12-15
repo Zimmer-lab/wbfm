@@ -4,6 +4,7 @@ import dataclasses
 import hashlib
 import logging
 import pickle
+import re
 from pathlib import Path
 import threading
 from dataclasses import dataclass, field
@@ -32,7 +33,8 @@ from wbfm.utils.external.utils_rigid_alignment import align_stack_to_middle_slic
     cumulative_alignment_of_stack, apply_alignment_matrix_to_stack, calculate_alignment_matrix_two_stacks, \
     estimate_camera_alignment_tiles, check_camera_alignment, CameraAlignmentFitError
 from wbfm.utils.projects.project_config_classes import ModularProjectConfig, ConfigFileWithProjectContext
-from wbfm.utils.general.utils_filenames import add_name_suffix, is_folder_ndtiff_format
+from wbfm.utils.general.utils_filenames import add_name_suffix, find_background_in_channel_folder, \
+    get_single_channel_background_fname, raw_channel_index_from_fname
 from wbfm.utils.external.utils_yaml import edit_config
 from wbfm.utils.general.video_and_data_conversion.import_video_as_array import get_single_volume
 from wbfm.utils.projects.utils_project import RawFluorescenceData
@@ -111,25 +113,10 @@ def is_background_channel_folder(name: str, channel_index: int) -> bool:
     Examples: 2022-11-27_17-55_background_Ch0 (.btf inside), 2025-06-18_16-06_background_Ch0 (NDTiff),
     background-channel-0
     """
-    if 'BH' in name:
+    if 'BH' in name or 'background' not in name:
         return False
-    return ('background' in name and f'_Ch{channel_index}' in name) or (f'background-channel-{channel_index}' in name)
-
-
-def find_background_in_channel_folder(subfolder) -> Optional[str]:
-    """The background in a background channel folder: the .btf file with 'background' in its name, or else the folder
-    itself if it is an NDTiff recording; None if there is neither. Raises BackgroundSubtractionError if there are
-    several .btf files"""
-    subfolder = Path(subfolder)
-    btf = [str(f) for f in sorted(subfolder.iterdir())
-           if f.is_file() and 'background' in f.name and f.name.endswith('.btf')]
-    if len(btf) > 1:
-        raise BackgroundSubtractionError(f"several background .btf files in {subfolder}: {btf}")
-    if btf:
-        return btf[0]
-    if is_folder_ndtiff_format(subfolder):
-        return str(subfolder)
-    return None
+    # Two-channel projects also allow _Ch<i> before 'background'. Require the complete index in either layout.
+    return re.search(rf'(?:_Ch|background-channel-){channel_index}(?!\d)', name) is not None
 
 
 def find_background_for_channel(folder_for_background, channel_index: int) -> str:
@@ -503,8 +490,9 @@ class PreprocessingSettings(RawFluorescenceData):
             try:
                 folder = self.cfg_project.get_folder_with_background()
                 if self.is_single_channel:
-                    index = self._single_channel_raw_index()
-                names[channel] = find_background_for_channel(folder, index)
+                    names[channel] = get_single_channel_background_fname(folder, self._single_channel_raw_index())
+                else:
+                    names[channel] = find_background_for_channel(folder, index)
             except OSError as e:
                 raise BackgroundSubtractionError(f"no background folder or unreadable {channel} background ({e})") from e
         self.background_fname_red = names['red']
@@ -519,17 +507,16 @@ class PreprocessingSettings(RawFluorescenceData):
             self.cfg_preprocessing.update_self_on_disk()
 
     def _single_channel_raw_index(self) -> int:
-        """Which raw channel (0 or 1) a single-channel project uses; read from the raw data name (default 0)"""
+        """
+        Which raw channel (Ch<i>) a single-channel project uses, i.e. whose background to use: read from the end of the
+        raw channel folder (or bigtiff) name. Raises BackgroundSubtractionError if the index is unknown.
+        """
         fname, is_btf = self.cfg_project.get_raw_data_fname(red_not_green=True)
-        if fname is None:
-            return 0
-        fname = Path(fname)
-        # ndtiff: the raw 'filename' is the channel folder; btf: the file is inside the channel folder
-        names = [fname.name, fname.parent.name] if is_btf else [fname.name]
-        for n in names:
-            if n.endswith('_Ch1') or '_Ch1bigtiff' in n or '_Ch1_bigtiff' in n:
-                return 1
-        return 0
+        index = raw_channel_index_from_fname(fname, is_btf) if fname is not None else None
+        if index is None:
+            raise BackgroundSubtractionError(f"cannot identify the background for raw channel {fname} of this "
+                                             f"single-channel project because its name does not end in _Ch<i>")
+        return index
 
     def load_background(self, background_fname):
         """

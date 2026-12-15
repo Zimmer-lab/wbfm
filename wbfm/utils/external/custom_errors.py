@@ -151,8 +151,9 @@ class BackgroundSubtractionError(Exception):
     Background subtraction is requested (preprocessing config do_background_subtraction: true), but the background
     recording is missing, ambiguous, unreadable or does not match the data
     """
-    HOW_TO_PROCEED = ("Record a background for this day (<day>/background/<...>background<...>_Ch0 and _Ch1, .btf or "
-                      "NDTiff; or set background_fname_red / background_fname_green in dat/preprocessing_config.yaml), "
+    HOW_TO_PROCEED = ("Provide one .btf or NDTiff background per raw channel in <day>/background/<...>background<...>_Ch<i>, "
+                      "set background_fname_red / background_fname_green in dat/preprocessing_config.yaml "
+                      "(the same recording for a single channel), "
                       "or set do_background_subtraction: false in dat/preprocessing_config.yaml to preprocess without "
                       "background subtraction")
 

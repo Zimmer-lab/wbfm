@@ -16,13 +16,12 @@ Status (2026-11-30): implemented on branch `immobilized-reference-segmentation`:
 - Two-channel step-4 output was verified byte-identical on a synthetic project, and the two-channel NWB structure
   identical, before vs after.
 
-Usage: `0a-create_new_project.py` detects a raw folder with a single `*_Ch0` or `*_Ch1` automatically; to treat a
-two-channel folder (e.g. Ch1 a copy of Ch0) as single-channel pass `dataset_params.single_channel=True`.
+Usage: `0a-create_new_project.py` detects a raw folder with a single `*_Ch0` or `*_Ch1` automatically; to use one
+channel of a two-channel folder (e.g. Ch1 a copy of Ch0) pass `dataset_params.single_channel_folder=Ch1` (see
+"Choosing the channel" below; the old bool `dataset_params.single_channel` is only read in existing projects).
 
-Known pre-existing issues found on the way (not fixed, they would change two-channel outputs): background
-subtraction is switched off after the first volume (`perform_preprocessing`'s `finally:`; fixed 2026-12, see
-`PreprocessingSettings.prepare_background_subtraction`). Interpolated paper traces require a fixed `np.random` seed for
-reproducibility (PPCA).
+Since 2026-12, step 0b validates the background before writing and applies subtraction to every volume when enabled.
+Interpolated paper traces still require a fixed `np.random` seed for reproducibility (PPCA).
 
 ## Why
 
@@ -33,11 +32,15 @@ meaningless). Two channels should not be required.
 
 ## Design: one channel, aliased to both names
 
-- **Flag**: `dataset_params.single_channel: true` in `project_config.yaml`, read via
-  `ModularProjectConfig.is_single_channel` (the only accessor; do not read the key directly elsewhere).
-- **Creation (0a)**: a raw folder with only one channel folder (`*_Ch0` or `*_Ch1`) is accepted; the flag is set
-  automatically and both `red_fname` and `green_fname` point to that one raw channel. If the flag is set explicitly
-  while both raw channels exist (e.g. Ch1 is a copy of Ch0), Ch0 is used.
+- **Flag**: `dataset_params.single_channel_folder` in `project_config.yaml`: a string contained in the name of the
+  one raw channel folder used (null / absent: two channels). Old projects instead have the bool
+  `dataset_params.single_channel`, which is still read (and is written for projects created from an NWB file, which
+  have no raw channel folder). Read only via `ModularProjectConfig.is_single_channel` (always a bool) and
+  `ModularProjectConfig.single_channel_folder`; do not read the keys directly elsewhere
+  (`is_single_channel_from_dataset_params` in `utils/general/utils_filenames.py` interprets them). Wrong types raise.
+- **Creation (0a)**: a raw folder with only one channel folder (`*_Ch0` or `*_Ch1`) is accepted; both `red_fname`
+  and `green_fname` point to that one raw channel and `single_channel_folder` is set to its folder name. With both
+  channels, `single_channel_folder` chooses one (below); there is no default channel.
 - **Preprocessing (0b)**: the one channel is preprocessed once (rigid alignment as usual, no camera alignment,
   no mirroring) and both `preprocessed_red_fname` and `preprocessed_green_fname` point to the same zarr. Nothing is
   stored twice. Background / alpha lookups only need the one channel.
@@ -53,6 +56,39 @@ meaningless). Two channels should not be required.
   `ProjectData.nwb_dff_traces` holds the exported `SignalDFoF` series, including files that only contain
   normalized traces. For a single-channel acquisition the fluorescence is accessible under both channel names.
 - **Snakemake**: targets unchanged (both trace files still exist).
+
+## Choosing the channel
+
+Set `dataset_params.single_channel_folder` to a string contained in the name of exactly one raw channel folder, e.g.
+on the command line:
+
+    python 0a-create_new_project.py with parent_data_folder=... project_dir=... dataset_params.single_channel_folder=Ch1
+
+| `single_channel_folder` | Result |
+|---|---|
+| null / absent (default) | two channels; single channel only if the raw folder has just one channel folder |
+| a string, e.g. `Ch1` | single channel using the one raw channel folder whose name contains the string |
+| anything else (a bool, a number, `''`) | error listing the accepted values |
+
+- **Candidates**: the fluorescence channel folders directly inside `parent_data_folder`: NDTiff folders and folders
+  containing `<folder name>bigtiff.btf` / `<folder name>_bigtiff.btf`. Behavior folders (`BH` in the name, e.g.
+  `..._Ch0-BH`, or a name ending in `behaviour` / `behavior`; `is_behavior_folder_name`) are never candidates. Any
+  distinguishing substring works, not only `Ch0` / `Ch1`.
+- **Errors** (listing the folder names): the string matches no candidate, more than one candidate, or there are no
+  candidates at all. If raw filenames are passed directly (`red_bigtiff_fname` / `green_bigtiff_fname`, absolute
+  paths) instead of `parent_data_folder`, the string must match exactly one of their channel folder names. Passing
+  both `parent_data_folder` and raw filenames is an error.
+- **Old key**: `dataset_params.single_channel` is rejected at creation with a message pointing to
+  `single_channel_folder` (`True` used to choose Ch0 silently when both channels exist).
+- **Recorded**: the string stays in `project_config.yaml`; `red_fname` and `green_fname` both point to the chosen
+  folder. Everything downstream reads the chosen channel through `red_fname`: preprocessing, the raw data config and
+  laser metadata.
+- **Background subtraction** is on by default. Automatic discovery uses the complete `_Ch<i>` suffix of the chosen
+  folder or BigTIFF name. For example, `_Ch2` never matches `_Ch20`. Step 0b requires one matching folder with one
+  BigTIFF or NDTiff recording, which it loads once for both channel names. If the suffix is missing, creation logs a
+  warning. Missing, ambiguous or invalid backgrounds raise `BackgroundSubtractionError` before step 0b writes output.
+  To specify the recording explicitly, set `background_fname_red` and `background_fname_green` to the same path in
+  `dat/preprocessing_config.yaml`. To skip subtraction, set `do_background_subtraction: false` there.
 
 ## Where two channels are assumed (survey, 2026-11-30; file:line at that time)
 
