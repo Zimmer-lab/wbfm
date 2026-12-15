@@ -157,6 +157,30 @@ def test_missing_ventral_blocks_partial_curvature_refresh(finished_behavior):
     assert snakemake.snakemake('pipeline.smk', targets=[upstream], forcerun=[upstream], dryrun=True, cores=1)
 
 
+@pytest.mark.parametrize('target', ['hilbert_transform_on_kymogram', 'behavior'])
+def test_missing_ventral_blocks_restarts_at_curvature_ancestors(finished_behavior, target):
+    """-R can schedule an ancestor even when the missing ventral input prunes the path to the target."""
+    import snakemake
+    behavior_dir = finished_behavior.parent
+    (behavior_dir / 'raw_data_config.yaml').unlink()
+    if target == 'behavior':
+        upstream = 'dlc_analyze_videos'
+        (behavior_dir / 'raw_stack.avi').touch()
+    elif finished_behavior.name == 'skeleton_spline_K_signed.csv':
+        upstream = 'create_centerline'
+        (behavior_dir / COIL_MASK).touch()
+    else:
+        upstream = 'process_skeleton_curvature'
+    for dryrun in [True, False]:
+        messages = []
+        assert not snakemake.snakemake('pipeline.smk', targets=[target], forcerun=[upstream], cores=1,
+                                       dryrun=dryrun, log_handler=[messages.append])
+        assert any('ventral' in str(m) and upstream in str(m) and 'invert_curvature_sign' in str(m)
+                   for m in messages)
+        assert not any(m['level'] == 'job_info' for m in messages)
+    assert snakemake.snakemake('pipeline.smk', targets=[upstream], forcerun=[upstream], dryrun=True, cores=1)
+
+
 def test_missing_behavior_output_without_raw_data_config_fails(workflow_project):
     """Without its config, a missing signed curvature can't be made: Snakemake fails instead of using a placeholder"""
     pytest.importorskip('snakemake')
@@ -434,6 +458,74 @@ def test_ventral_change_requires_scheduled_inversion(finished_behavior):
                                        log_handler=[messages.append])
         assert any('invert_curvature_sign' in str(m) and str(hilbert) in str(m) for m in messages)
         assert hilbert.read_text() == 'finished'
+
+
+def test_ventral_change_requires_all_signed_figure_inputs(finished_behavior):
+    """Even a scheduled inversion cannot fix stale figure inputs excluded by --allowed-rules."""
+    import snakemake
+    _write_raw_data_config(finished_behavior.parent, ventral='right')
+    (finished_behavior.parent / 'stage-TablePosRecord.txt').write_text(STAGE_POSITIONS)
+    allowed = ['behavior', 'invert_curvature_sign', 'hilbert_transform_on_kymogram', 'make_behaviour_figure']
+    for dryrun in [True, False]:
+        messages = []
+        assert not snakemake.snakemake('pipeline.smk', targets=['behavior'], allowed_rules=allowed, cores=1,
+                                       dryrun=dryrun, log_handler=[messages.append])
+        assert any('ventral' in str(m) and 'principal_components.csv' in str(m) and 'beh_annotation.csv' in str(m)
+                   and 'turns_annotation.csv' in str(m) and 'signed_worm_speed.csv' in str(m) for m in messages)
+        assert not any(m['level'] == 'job_info' for m in messages)
+    assert finished_behavior.read_text() == 'finished'
+    # The raw speed itself can be reused with the new side.
+    assert snakemake.snakemake('pipeline.smk', targets=['behavior'], dryrun=True, cores=1,
+                               allowed_rules=allowed + ['annotate_behaviour', 'annotate_turns', 'save_signed_speed'])
+
+
+def test_ventral_change_uses_working_directory_metadata(finished_behavior, monkeypatch):
+    """Running from the project root uses a separate record from runs in snakemake/."""
+    import snakemake
+    from snakemake.persistence import Persistence
+    monkeypatch.chdir('..')
+    snakefile = 'snakemake/pipeline.smk'
+    options = dict(configfiles=['snakemake/snakemake_config.yaml'], cores=1, targets=['behavior'])
+    _write_raw_data_config(finished_behavior.parent, ventral='right')
+    assert snakemake.snakemake(snakefile, **options, forcerun=BEHAVIOR_RULES_AFTER_CURVATURE,
+                               touch=True, no_hooks=True)
+    assert Persistence().params(str(finished_behavior)) == ["'right'"]
+    _remove_curvature_inputs(finished_behavior.parent)
+    messages = []
+    assert snakemake.snakemake(snakefile, **options, dryrun=True, log_handler=[messages.append])
+    assert not any(m['level'] == 'job_info' for m in messages)
+    _write_raw_data_config(finished_behavior.parent, ventral='left')
+    for dryrun in [True, False]:
+        messages = []
+        assert not snakemake.snakemake(snakefile, **options, dryrun=dryrun, log_handler=[messages.append])
+        assert any("ventral 'right'" in m.get('msg', '') and 'invert_curvature_sign' in m['msg'] for m in messages)
+        assert not any(m['level'] == 'job_info' for m in messages)
+
+
+def test_ventral_change_allows_standalone_raw_speed(finished_behavior, monkeypatch):
+    """RUNME.sh -s calculate_parameters -f only reads stage positions, even with stale signed curvature."""
+    import sys
+    import snakemake
+    behavior_dir = finished_behavior.parent
+    _write_raw_data_config(behavior_dir, ventral='right')
+    (behavior_dir / 'stage-TablePosRecord.txt').write_text(STAGE_POSITIONS)
+
+    def calculate(args):
+        assert Path(args[args.index('-r') + 1]) == behavior_dir
+        (behavior_dir / 'raw_worm_speed.csv').write_text('refreshed')
+
+    scripts = SimpleNamespace(calculate_parameters=SimpleNamespace(main=calculate))
+    monkeypatch.setitem(sys.modules, 'centerline_behavior_annotation.behavior_analysis.src', scripts)
+    rule = 'calculate_parameters'
+    assert snakemake.snakemake('pipeline.smk', targets=[rule], allowed_rules=[rule], forcetargets=True,
+                               cores=1, force_use_threads=True)
+    assert (behavior_dir / 'raw_worm_speed.csv').read_text() == 'refreshed'
+    assert finished_behavior.read_text() == 'finished'
+    rule = 'save_signed_speed'
+    messages = []
+    assert not snakemake.snakemake('pipeline.smk', targets=[rule], allowed_rules=[rule], forcetargets=True,
+                                   cores=1, dryrun=True, log_handler=[messages.append])
+    assert any('ventral' in str(m) and 'signed_worm_speed.csv' in str(m) for m in messages)
 
 
 def test_changed_ventral_rebuilds_from_retained_mask(finished_behavior):

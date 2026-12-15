@@ -319,18 +319,8 @@ def check_behavior_raw_data(raw_data_dir, scheduled_jobs):
 
 def signed_curvature_check(workflow, project_dir, signed_fname, ventral):
     """Check the plan when the side is missing or differs from the recorded side, even for a deleted output."""
-    from wbfm.utils.projects.utils_snakemake_records import get_recorded_params
-    recorded = None
-    if ventral in ('left', 'right'):
-        recorded = get_recorded_params(project_dir, signed_fname)
-        if recorded is None or recorded == [repr(ventral)]:
-            return []
-        if not any(param in ("'left'", "'right'") for param in recorded):
-            # Legacy inversion rules recorded output_path alone. It says nothing about the side.
-            logging.warning("Cannot verify ventral side for %s from legacy inversion parameters %r",
-                            signed_fname, recorded)
-            return []
-
+    # Keep project_dir for existing template copies. Snakemake creates the active persistence
+    # store after parsing the Snakefile, relative to the working directory of this invocation.
     # Check once before Snakemake replaces jobs to expand deferred inputs. Recheck in onstart.
     # Older template copies use check directly as a groupid input.
     checked = False
@@ -338,7 +328,7 @@ def signed_curvature_check(workflow, project_dir, signed_fname, ventral):
     def check(wildcards=None, groupid=None):
         nonlocal checked
         if not checked or wildcards is None:
-            check_signed_curvature_ventral(workflow.persistence.dag, signed_fname, recorded, ventral)
+            check_signed_curvature_ventral(workflow.persistence.dag, signed_fname, ventral)
             checked = True
         return []
 
@@ -363,34 +353,60 @@ def deferred_ventral_inputs(check):
     return [validate, lambda wildcards, groupid: []]
 
 
-def check_signed_curvature_ventral(dag, signed_fname, recorded, ventral):
+def check_signed_curvature_ventral(dag, signed_fname, ventral):
     """Reject partial curvature refreshes and stale outputs made with a different side."""
-    if any(job.rule.name == 'invert_curvature_sign' for job in dag.needrun_jobs()):
+    import networkx as nx
+    from wbfm.utils.projects.utils_snakemake_records import get_recorded_params
+
+    # The behavior rules have fixed filenames. Use their declarations because missing inputs
+    # and --allowed-rules can remove whole branches from the DAG, even for a requested target.
+    graph = nx.DiGraph()
+    graph.add_nodes_from(dag.workflow.rules)
+    for rule in dag.workflow.rules:
+        if rule.name == 'calculate_parameters':
+            # Raw speed reads only stage positions. Keep its historical input in the Snakefile.
+            continue
+        inputs = set(rule.input)
+        graph.add_edges_from((producer, rule) for producer in dag.workflow.rules
+                             if not inputs.isdisjoint(producer.output))
+
+    inversion = dag.workflow.get_rule('invert_curvature_sign')
+    signed = nx.descendants(graph, inversion) | {inversion}
+    targets = signed.intersection(job.rule for job in dag.targetjobs)
+    if not targets:
         return
-    aggregates = ('behavior', 'traces_and_behavior')
+    scheduled = {job.rule for job in dag.needrun_jobs()}
     if ventral not in ('left', 'right'):
-        if any(job.rule.name in aggregates for job in dag.jobs):
-            # The placeholder prunes inversion, but an explicitly targeted upstream job can still run.
-            unsigned = dag.workflow.get_rule('invert_curvature_sign').input.spline_K
-            for job in dag.needrun_jobs():
-                if unsigned in job.output or job.rule.name == 'create_centerline':
-                    raise ValueError(f"Cannot refresh behavior with {job.rule.name} without invert_curvature_sign. "
-                                     "Set ventral to left or right in raw_data_config.yaml. No jobs were started.")
+        restarted = scheduled & nx.ancestors(graph, inversion)
+        if restarted:
+            names = ', '.join(sorted(rule.name for rule in restarted))
+            raise ValueError(f"Cannot refresh behavior with {names} without invert_curvature_sign. "
+                             "Set ventral to left or right in raw_data_config.yaml. No jobs were started.")
         return
-    stale = set()
-    for job in dag.jobs:
-        if job.rule.name in aggregates:
-            # Both producers may have been pruned when signed curvature itself is missing.
-            stale.update([job.input.beh_figure, job.input.beh_hilbert])
-        elif signed_fname in job.input or job.rule.name in ('invert_curvature_sign', 'save_signed_speed'):
-            stale.update(job.output)
-    if stale:
-        if len(recorded) != 1:
-            raise ValueError(f"Ambiguous ventral parameters for {signed_fname}: {recorded}. "
-                             "Restore the inputs for invert_curvature_sign. No jobs were started.")
+
+    recorded = get_recorded_params(dag.workflow.persistence, signed_fname)
+    if recorded is None or recorded == [repr(ventral)]:
+        return
+    if not any(param in ("'left'", "'right'") for param in recorded):
+        # Legacy inversion rules recorded output_path alone. It says nothing about the side.
+        logging.warning("Cannot verify ventral side for %s from legacy inversion parameters %r",
+                        signed_fname, recorded)
+        return
+    if len(recorded) != 1:
+        raise ValueError(f"Ambiguous ventral parameters for {signed_fname}: {recorded}. "
+                         "Check the record for invert_curvature_sign. No jobs were started.")
+
+    required = targets.copy()
+    for target in targets:
+        required.update(signed & nx.ancestors(graph, target))
+    missing = {rule for rule in required - scheduled if rule.output}
+    if missing:
+        names = ', '.join(sorted(rule.name for rule in missing))
+        affected = sorted(f for rule in missing | targets for f in rule.output)
         raise ValueError(f"Signed curvature {signed_fname} was recorded with ventral {recorded[0]}, now {ventral!r}. "
-                         f"Snakemake did not schedule invert_curvature_sign. Stale outputs: {', '.join(sorted(stale))}. "
-                         "Restore the inputs for inversion or correct the ventral setting. No jobs were started.")
+                         f"Snakemake did not schedule {names}. Affected outputs: {', '.join(affected)}. "
+                         "Restore the inputs and allow all required rules or correct the ventral setting. "
+                         "No jobs were started.")
 
 
 def _get_backup_filename(fname: Path) -> Path:
