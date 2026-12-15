@@ -995,6 +995,14 @@ class ProjectData:
                         nwb_value = getattr(project_data_nwb, field, None)
                         if nwb_value is not None:
                             setattr(project_data, field, nwb_value)
+                            if field in ('red_data', 'green_data') and nwb_preprocessing_class.background_offsets is not None:
+                                # Hybrid projects can supply just one video locally. Keep its own calibration.
+                                channel = field.split('_')[0]
+                                offsets = preprocessing_class.background_offsets
+                                if offsets is None:
+                                    offsets = dict.fromkeys(('red', 'green'), preprocessing_class.reset_background_per_pixel)
+                                preprocessing_class.background_offsets = {
+                                    **offsets, channel: nwb_preprocessing_class.background_offsets[channel]}
                             if field == 'raw_segmentation':
                                 project_data.raw_segmentation_is_tracked = project_data_nwb.raw_segmentation_is_tracked
                             if update_handles:
@@ -1101,11 +1109,12 @@ class ProjectData:
         # Fluorescence data
         preprocessing_settings = PreprocessingSettings()
         obj.project_config._preprocessing_class = preprocessing_settings
-        from wbfm.utils.nwb.utils_nwb_export import nwb_calcium_data_to_red_green, nwb_channel_count
+        from wbfm.utils.nwb.utils_nwb_export import nwb_background_offsets, nwb_calcium_data_to_red_green, nwb_channel_count
         count = nwb_channel_count(nwb_obj)
         if count is not None:
             obj._is_single_channel = count == 1
         if 'CalciumImageSeries' in nwb_obj.acquisition:
+            preprocessing_settings.background_offsets = nwb_background_offsets(nwb_obj)
             # Transpose data from TXYZC (or TXYZ) to TZXY, splitting the channels; one channel is used for both
             red, green, n_channels = nwb_calcium_data_to_red_green(nwb_obj.acquisition['CalciumImageSeries'].data)
             obj.red_data, obj.green_data = red, green

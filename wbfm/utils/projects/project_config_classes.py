@@ -331,20 +331,28 @@ class ModularProjectConfig(ConfigFileWithProjectContext):
         Note: NOT a subfolder
         """
         fname = Path(self.get_preprocessing_config_filename())
+        if fname.parent == Path(self.project_dir):
+            # Legacy root-level YAML. Absolute subconfig paths normally identify a project two levels up.
+            fname = Path(fname.name)
         return SubfolderConfigFile(**self._check_path_and_load_config(fname))
 
-    def get_preprocessing_class(self, do_background_subtraction=None):
+    def get_preprocessing_class(self, do_background_subtraction=None, *, refresh=False):
         # Note: this can't be pickled!
         # https://github.com/cloudpipe/cloudpickle/issues/178
 
-        if self._preprocessing_class is not None:
+        if self._preprocessing_class is not None and not refresh:
             return self._preprocessing_class
 
-        fname = self.get_preprocessing_config_filename()
         from wbfm.utils.general.preprocessing.utils_preprocessing import PreprocessingSettings
-        preprocessing_settings = PreprocessingSettings.load_from_yaml(fname, do_background_subtraction)
-        preprocessing_settings.cfg_preprocessing = self.get_preprocessing_config()
+        # Read the paths and calibration from one snapshot of the preprocessing config.
+        prep = self.get_preprocessing_config()
+        if not prep.config:
+            raise ValueError(f"Empty or invalid preprocessing config at {prep.absolute_self_path}")
+        preprocessing_settings = PreprocessingSettings(**prep.config)
+        preprocessing_settings.cfg_preprocessing = prep
         preprocessing_settings.cfg_project = self
+        if do_background_subtraction is not None:
+            preprocessing_settings.do_background_subtraction = do_background_subtraction
         # Note: the backgrounds are not searched for or loaded here (only preprocessing needs them, and a project must
         # load without its raw data). The preprocessing step calls prepare_background_subtraction(), which also resets
         # do_background_subtraction to the config value: the object is cached, and the first caller may have turned

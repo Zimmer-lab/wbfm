@@ -320,6 +320,34 @@ def test_documented_background_transfer_reproduces_borrowed_traces(completed_pro
     pd.testing.assert_frame_equal(pd.read_hdf(dest / 'paper_traces.h5'), pd.read_hdf(src / 'paper_traces.h5'))
 
 
+@pytest.mark.parametrize('direct', [True, False])
+def test_extraction_refreshes_video_paths_and_calibration(tmp_path, direct):
+    import zarr
+    sp = make_synthetic_project(tmp_path, num_frames=12, shape_xy=(24, 24))
+    cfg = ModularProjectConfig(str(sp.project_config_fname))
+    if direct:
+        traces.full_step_4_make_traces_from_config(cfg, allow_only_global_tracker=True, make_paper_traces=False)
+    cached = ProjectData.load_final_project_data(cfg)
+    assert cached.background_per_pixel == 75
+    pre = ModularProjectConfig(str(sp.project_config_fname)).get_preprocessing_config()
+    offsets = {'red': 0, 'green': 60}
+    for channel, offset in offsets.items():
+        path = f'dat/new_{channel}.zarr'
+        zarr.save_array(str(sp.project_dir / path), np.full(cached.red_data.shape, offset + 11, dtype='uint16'))
+        pre.config[f'preprocessed_{channel}_fname'] = path
+    pre.config.update(background_subtraction_applied=True, background_offsets=offsets)
+    pre.update_self_on_disk()
+    if direct:
+        traces.extract_traces_using_config(cached)
+    else:
+        traces.full_step_4_make_traces_from_config(cfg, allow_only_global_tracker=True, make_paper_traces=False)
+    project = ProjectData.load_final_project_data(str(sp.project_config_fname))
+    assert project.background_per_pixel == offsets
+    for channel in offsets:
+        _, y = project.calculate_traces(channel, 'integration', sp.neuron_names[0], bleach_correct=False)
+        np.testing.assert_allclose(y, 11 * getattr(project, f'{channel}_traces')[sp.neuron_names[0]].area)
+
+
 def test_extracted_offsets_follow_hdfs_across_reruns_and_borrowing(tmp_path, monkeypatch):
     sp = make_synthetic_project(tmp_path, num_frames=12, shape_xy=(24, 24))
     owner = ModularProjectConfig(str(sp.project_config_fname))
