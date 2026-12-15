@@ -587,10 +587,8 @@ class ModularProjectConfig(ConfigFileWithProjectContext):
             if verbose >= 1:
                 print("Could not find red_bigtiff_fname, aborting")
             return None
-        if is_btf:
-            folder_for_all_channels = Path(red_fname).parents[1]
-        else:
-            folder_for_all_channels = Path(red_fname).parents[0]
+        red_path = Path(self.resolve_relative_path(red_fname))
+        folder_for_all_channels = red_path.parents[1] if is_btf else red_path.parent
 
         if not folder_for_all_channels.exists():
             if verbose >= 1:

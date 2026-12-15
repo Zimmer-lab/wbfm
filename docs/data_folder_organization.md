@@ -10,7 +10,8 @@ Keep one BigTIFF per red or green channel folder.
 
 For behavior, set either `behavior_fname` (acquisition folder) or `behavior_bigtiff_fname` (file)
 in `project_config.yaml` to override discovery beside the red channel. Pose analysis and archiving
-use the same source. A folder must contain one raw `*.btf` or one NDTiff acquisition. Discovery
+use the same source and resolve relative behavior and red channel paths from the project directory.
+A folder must contain one raw `*.btf` or one NDTiff acquisition. Discovery
 ignores generated `AVG` stacks and `*_mask.btf` files and rejects ambiguous inputs.
 Use grayscale frames with a single pixel type. BigTIFFs can use a time axis or unlabeled
 pages. NDTiff time coordinates must be consecutive. Only the time or page axis may vary
@@ -21,8 +22,13 @@ outside the two image dimensions.
 Before removing the acquisition folder, run `python -m wbfm.scripts.archive_behavior_video /path/to/project`
 and verify that `behavior/raw_stack.zarr.zip` opens. The command accepts a project directory or
 `project_config.yaml`. Use `--workers N` to limit the worker pool or `--overwrite` to rebuild from raw data.
+To recalculate speed or regenerate the summary figure offline, also copy the recording's
+`*TablePosRecord.txt` file into `behavior/`. Snakemake looks there first and rejects multiple matches.
+
 The default Snakemake template includes `archive_behavior_video` in `behavior` and `traces_and_behavior`.
 These targets validate an existing archive one chunk at a time, even if the filter setting changes.
+For unfiltered video they compare the decoded pixels with the stored SHA-256 checksum when present,
+even if the acquisition is offline.
 When the acquisition is available, they also read it to compare the shape, pixel type and SHA-256
 checksum of the original pixels before denoising. A mismatch or missing checksum stops the workflow
 and leaves the ZIP intact. Check the configured source before rebuilding with `--overwrite`.

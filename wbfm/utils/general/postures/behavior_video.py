@@ -54,6 +54,11 @@ def require_raw_video(project_config) -> Path:
     return source
 
 
+def _ndtiff_coordinates(reader):
+    fixed = {axis: next(iter(values)) for axis, values in reader.axes.items() if axis != 'time'}
+    return fixed, list(reader.axes.get('time', [None]))
+
+
 def open_raw_video(source):
     """Return the backing reader and a lazy (time, y, x) array. Keep the time axis even for one frame."""
     reader = None
@@ -70,6 +75,14 @@ def open_raw_video(source):
                                              f"at offset {offset} from {values[0]}")
                 elif len(values) != 1:
                     raise ValueError(f"Expected a single {axis} in behavior NDTiff, got {len(values)}")
+            # The union of axis values hides images with omitted coordinates.
+            fixed, times = _ndtiff_coordinates(reader)
+            if len(reader.index) != len(times):
+                raise ValueError(f"Expected one NDTiff image per time point at coordinates {fixed}, "
+                                 f"got {len(reader.index)} images for {len(times)} times")
+            for t in times:
+                if not reader.has_image(time=t, **fixed):
+                    raise ValueError(f"Missing NDTiff image at time {t} with coordinates {fixed}")
             frames = reader.as_array()
             if frames.ndim != len(reader.axes) + 2:
                 raise ValueError(f"Expected grayscale NDTiff images, got {frames.shape}")
@@ -81,6 +94,10 @@ def open_raw_video(source):
             # Q and I are tifffile's generic page axes for unlabeled stacks.
             if any(axis not in 'TQI' and n > 1 for axis, n in zip(series.axes[:-2], series.shape)):
                 raise ValueError(f"Expected grayscale frames over time, got {series.axes} {series.shape}")
+            # tifffile would expose missing OME planes as all-zero frames via aszarr().
+            for i, page in enumerate(series):
+                if page is None:
+                    raise ValueError(f"Missing TIFF page {i} in behavior series")
             # Avoid building a 40,000-task Dask graph for each batch of a long stack.
             chunks = (CHUNK_FRAMES, -1, -1) if series.ndim == 3 else None
             frames = da.from_zarr(reader.aszarr(), chunks=chunks)
@@ -97,7 +114,7 @@ def open_raw_video(source):
         raise RawDataFormatError(f"Cannot open raw behavior video {source}: {exc}") from exc
 
 
-def _archive_array(store, verify_chunks=False):
+def _archive_array(store):
     """Reject incomplete archives before Zarr can supply fill values."""
     video = zarr.open_array(store, mode='r')
     if video.ndim != 3 or min(video.shape) == 0 or video.nchunks_initialized != video.nchunks:
@@ -109,10 +126,18 @@ def _archive_array(store, verify_chunks=False):
         # A stray chunk can make the count right even when a required chunk is missing.
         if video._chunk_key(index) not in store:
             raise ValueError(f"Missing behavior video chunk {index}")
-        if verify_chunks:
-            # Check both ZIP integrity and decompression one chunk at a time.
-            _ = video.blocks[index]
     return video
+
+
+def _verify_archive_pixels(video):
+    # Decode in TYX order even for spatially tiled archives, excluding padding in the last chunk.
+    expected = video.attrs.get('raw_sha256') if video.attrs.get('filter') == 'none' else None
+    digest = sha256()
+    for _, frames in _raw_chunks(video.__getitem__, len(video)):
+        if expected is not None:
+            digest.update(np.ascontiguousarray(frames))
+    if expected is not None and digest.hexdigest() != expected:
+        raise ValueError("Unfiltered archive pixels differ from the original pixel checksum")
 
 
 def _check_acquisition(archived, source):
@@ -134,7 +159,8 @@ def validate_archive(path, project_config=None):
     """Verify a retained recording and compare the original pixels if the acquisition is online."""
     try:
         with zarr.ZipStore(str(path), mode='r') as store:
-            archived = _archive_array(store, verify_chunks=True)
+            archived = _archive_array(store)
+            _verify_archive_pixels(archived)
             if project_config is not None:
                 source = find_raw_video(project_config.get_behavior_raw_location())
                 if source is None:
@@ -174,8 +200,7 @@ def _batch_reader(reader, video):
 
     # ndstorage's array has a Dask task per frame. Read the actual acquisition
     # coordinates directly to avoid optimizing that entire graph for every slice.
-    fixed = {axis: next(iter(values)) for axis, values in reader.axes.items() if axis != 'time'}
-    times = list(reader.axes.get('time', [None]))
+    fixed, times = _ndtiff_coordinates(reader)
 
     def read_batch(chunk):
         frames = []

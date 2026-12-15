@@ -1,4 +1,5 @@
 """Full-resolution behavior video archiving and access without the raw data mount."""
+import os
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -172,6 +173,26 @@ def test_ndtiff_rejects_missing_time_points(project, frames):
         _ = WormFullVideoPosture(project_config=cfg).raw_behavior_video
 
 
+@pytest.mark.parametrize('extra', [False, True])
+def test_ndtiff_rejects_inconsistent_image_coordinates(project, frames, extra):
+    from ndstorage import NDTiffDataset
+
+    cfg, raw = project
+    (raw / 'raw_stack.btf').unlink()
+    coordinates = [{'time': 0}, {'time': 1, 'channel': 0}]
+    if extra:
+        coordinates.insert(1, {'time': 0, 'channel': 0})
+    with NDTiffDataset(str(raw), writable=True) as dataset:
+        dataset.initialize({})
+        for coords, frame in zip(coordinates, frames):
+            dataset.put_image(coords, frame, {})
+        dataset.finish()
+    with pytest.raises(RawDataFormatError, match='NDTiff.*coordinates'):
+        _ = WormFullVideoPosture(project_config=cfg).raw_behavior_video
+    with pytest.raises(RawDataFormatError, match='NDTiff.*coordinates'):
+        archive_behavior_video(cfg)
+
+
 @pytest.mark.parametrize('first_dtype,second_dtype', [('uint8', 'uint16'), ('uint16', 'uint8')])
 def test_ndtiff_rejects_mixed_pixel_types_before_stacking(project, frames, first_dtype, second_dtype):
     cfg, raw = project
@@ -190,6 +211,24 @@ def test_bigtiff_z_planes_cannot_become_time(project, frames, axes):
     with pytest.raises(RawDataFormatError, match='Z'):
         archive_behavior_video(cfg)
     with pytest.raises(RawDataFormatError, match='Z'):
+        _ = WormFullVideoPosture(project_config=cfg).raw_behavior_video
+
+
+def test_bigtiff_rejects_missing_ome_page(project, frames):
+    cfg, raw = project
+    # OME declares three times but maps only the first and last to real pages.
+    description = """<OME xmlns="http://www.openmicroscopy.org/Schemas/OME/2016-06">
+      <Image ID="Image:0"><Pixels ID="Pixels:0" DimensionOrder="XYCZT" Type="uint8"
+          SizeX="56" SizeY="48" SizeC="1" SizeZ="1" SizeT="3">
+        <Channel ID="Channel:0:0" SamplesPerPixel="1"/>
+        <TiffData IFD="0" FirstT="0" PlaneCount="1"/>
+        <TiffData IFD="1" FirstT="2" PlaneCount="1"/>
+      </Pixels></Image></OME>"""
+    tifffile.imwrite(raw / 'raw_stack.btf', frames[[0, 2]], bigtiff=True, photometric='minisblack',
+                     metadata=None, description=description)
+    with pytest.raises(RawDataFormatError, match='Missing TIFF page 1'):
+        archive_behavior_video(cfg)
+    with pytest.raises(RawDataFormatError, match='Missing TIFF page 1'):
         _ = WormFullVideoPosture(project_config=cfg).raw_behavior_video
 
 
@@ -267,6 +306,21 @@ def test_pipeline_resolves_existing_bigtiff_relative_to_acquisition(project, mon
     *_, btf = cfg.get_folders_for_behavior_pipeline(crash_if_no_background=False)
     assert Path(btf) == legacy
     assert WormFullVideoPosture(project_config=cfg).behavior_video_btf_fname(raw=True) == legacy
+
+
+@pytest.mark.parametrize('key,red', [('red_fname', 'acq/Ch0'), ('red_bigtiff_fname', 'acq/Ch0/red.btf')])
+def test_inferred_video_relative_to_project_not_launch_directory(project, frames, monkeypatch, key, red):
+    cfg, raw = project
+    folder = Path(cfg.project_dir)
+    (folder / 'project_config.yaml').write_text(f'{key}: {red}\n')
+    raw.parent.rename(folder / 'acq')
+    other = folder.parent / 'acq' / 'other-BH'
+    other.mkdir(parents=True)
+    tifffile.imwrite(other / 'raw_stack.btf', frames[::-1], bigtiff=True, photometric='minisblack')
+    monkeypatch.chdir(folder.parent)
+    main([str(folder)])
+    with zarr.ZipStore(str(folder / 'behavior/raw_stack.zarr.zip'), mode='r') as store:
+        np.testing.assert_array_equal(zarr.open_array(store, mode='r')[:], frames)
 
 
 @pytest.mark.parametrize('key', ['behavior_bigtiff_fname', 'behavior_fname', 'red_bigtiff_fname'])
@@ -408,6 +462,21 @@ def test_archive_without_checksum_is_only_reusable_offline(project, frames):
     validate_archive(output, cfg)
 
 
+def test_unfiltered_archive_checks_decoded_pixels_online_and_offline(project, frames):
+    cfg, raw = project
+    output = archive_behavior_video(cfg)
+    with zarr.ZipStore(str(output), mode='r') as store:
+        attrs = dict(zarr.open_array(store, mode='r').attrs)
+    with zarr.ZipStore(str(output), mode='w') as store:
+        video = zarr.array(np.zeros_like(frames), chunks=(10, *frames.shape[1:]), store=store)
+        video.attrs.update(attrs)
+    with pytest.raises(ValueError, match='checksum.*--overwrite'):
+        validate_archive(output, cfg)
+    raw.rename(raw.with_name('offline'))
+    with pytest.raises(ValueError, match='checksum.*--overwrite'):
+        validate_archive(output, cfg)
+
+
 def test_conflicting_config_and_unavailable_drive(project, frames, monkeypatch):
     cfg, raw = project
     cfg.config.update(behavior_fname=str(raw), behavior_bigtiff_fname=str(raw / 'raw_stack.btf'))
@@ -521,6 +590,80 @@ def test_completed_behavior_targets_without_raw_video(workflow_project):
     for target in ('behavior', 'traces_and_behavior'):
         assert snakemake('pipeline.smk', targets=[target], cores=1, dryrun=True)
     assert not snakemake('pipeline.smk', targets=['tiff2avi'], cores=1, dryrun=True)
+
+
+@pytest.fixture
+def completed_behavior(workflow_project):
+    cfg, raw = workflow_project
+    folder = Path(cfg.project_dir) / 'behavior'
+    for name in ('skeleton_spline_K__equi_dist_segment_2D_smoothed_signed.csv', 'principal_components.csv',
+                 'beh_annotation.csv', 'raw_worm_speed.csv', 'signed_worm_speed.csv', 'turns_annotation.csv',
+                 'behavioral_summary_figure.pdf', 'hilbert_regenerated_carrier.csv', 'hilbert_inst_freq.csv',
+                 'hilbert_inst_phase.csv', 'hilbert_inst_amplitude.csv'):
+        path = folder / name
+        path.write_text('existing')
+        os.utime(path, (1, 1))
+    archive_behavior_video(cfg)
+    raw.rename(raw.with_name('offline'))
+    return folder
+
+
+def test_archiving_does_not_invalidate_hilbert_results(completed_behavior):
+    from snakemake import snakemake
+
+    messages = []
+    assert snakemake('pipeline.smk', targets=['behavior'], cores=1, dryrun=True, log_handler=[messages.append])
+    assert not [m for m in messages if m['level'] == 'job_info']
+
+
+@pytest.mark.parametrize('local_copy', [True, False])
+def test_stage_is_an_input_to_speed_and_figure_offline(completed_behavior, tmp_path, local_copy):
+    from snakemake import snakemake
+
+    stage = tmp_path / 'worm-TablePosRecord.txt'
+    stage.touch()
+    if local_copy:
+        stage = completed_behavior / stage.name
+        stage.touch()
+    messages = []
+    assert snakemake('pipeline.smk', targets=['behavior'], cores=1, dryrun=True, log_handler=[messages.append])
+    jobs = {m['name']: m['input'] for m in messages if m['level'] == 'job_info'}
+    for name in ('calculate_parameters', 'make_behaviour_figure'):
+        assert str(stage) in jobs[name]
+
+
+@pytest.mark.parametrize('target,count', [('behavior', 0), ('behavior', 2), ('calculate_parameters', 0)])
+def test_offline_rerun_protects_results_without_unique_stage_file(completed_behavior, target, count):
+    from snakemake import snakemake
+
+    for i in range(count):
+        (completed_behavior / f'{i}-TablePosRecord.txt').touch()
+    (completed_behavior / 'turns_annotation.csv').touch()
+    messages = []
+    assert not snakemake('pipeline.smk', targets=[target], cores=1, force_use_threads=True,
+                         forcetargets=target == 'calculate_parameters', log_handler=[messages.append])
+    assert (completed_behavior / 'behavioral_summary_figure.pdf').read_text() == 'existing'
+    assert (completed_behavior / 'raw_worm_speed.csv').read_text() == 'existing'
+    assert 'TablePosRecord.txt' in str(messages)
+
+
+def test_inaccessible_behavior_folder_only_blocks_behavior_targets(workflow_project, monkeypatch):
+    from snakemake import snakemake
+
+    _, raw = workflow_project
+    iterdir = Path.iterdir
+
+    def deny_raw(path):
+        if path == raw:
+            raise PermissionError(f'Permission denied: {path}')
+        return iterdir(path)
+
+    monkeypatch.setattr(Path, 'iterdir', deny_raw)
+    assert snakemake('pipeline.smk', targets=['traces'], cores=1, dryrun=True)
+    for target in ('archive_behavior_video', 'behavior', 'tiff2avi'):
+        messages = []
+        assert not snakemake('pipeline.smk', targets=[target], cores=1, dryrun=True, log_handler=[messages.append])
+        assert 'Permission denied' in str(messages) and str(raw) in str(messages)
 
 
 def test_workflow_rejects_broken_archive_only_for_behavior_targets(tmp_path, monkeypatch):
