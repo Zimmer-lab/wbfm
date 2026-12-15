@@ -2,6 +2,7 @@
 import os
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from ruamel.yaml import YAML
@@ -19,6 +20,9 @@ FINISHED_BEHAVIOR_OUTPUTS = [
     'skeleton_spline_X_coords.csv', 'skeleton_spline_X_coords_equi_dist_segment.csv', 'skeleton_spline_Y_coords.csv',
     'skeleton_spline_Y_coords_equi_dist_segment.csv', 'turns_annotation.csv',
 ]
+
+STAGE_POSITIONS = 'time,X,Y\n2026-01-01 00:00:00,1,2\n2026-01-01 00:00:01,3,4\n'
+COIL_MASK = 'raw_stack_AVG_background_subtracted_normalised_worm_segmented_mask_coil_segmented_mask.btf'
 
 
 @pytest.fixture
@@ -128,6 +132,31 @@ def test_invalid_ventral_keeps_finished_curvature(finished_behavior, ventral):
     assert _planned_jobs(['behavior']) == []
 
 
+def test_missing_ventral_blocks_partial_curvature_refresh(finished_behavior):
+    """A forced upstream job can survive pruning of the inversion rule."""
+    import snakemake
+    behavior_dir = finished_behavior.parent
+    (behavior_dir / 'raw_data_config.yaml').unlink()
+    upstream = 'process_skeleton_curvature'
+    if finished_behavior.name == 'skeleton_spline_K_signed.csv':
+        upstream = 'create_centerline'
+        (behavior_dir / COIL_MASK).touch()
+    (behavior_dir.parent / '4-traces/green_traces.h5').touch()
+    (behavior_dir.parent / 'visualization/heatmap_with_behavior.mp4').touch()
+    for target in ['behavior', 'traces_and_behavior']:
+        for dryrun in [True, False]:
+            messages = []
+            assert not snakemake.snakemake('pipeline.smk', targets=[target], cores=1, dryrun=dryrun,
+                                           allowed_rules=BEHAVIOR_RULES_AFTER_CURVATURE + [target, upstream],
+                                           forcerun=[upstream], log_handler=[messages.append])
+            assert any('ventral' in str(m) and upstream in str(m) and 'invert_curvature_sign' in str(m)
+                       for m in messages)
+            assert not any(m['level'] == 'job_info' for m in messages)
+    assert finished_behavior.with_name(finished_behavior.name.replace('_signed.csv', '.csv')).read_text() == 'finished'
+    # Requesting only the unsigned output is still allowed.
+    assert snakemake.snakemake('pipeline.smk', targets=[upstream], forcerun=[upstream], dryrun=True, cores=1)
+
+
 def test_missing_behavior_output_without_raw_data_config_fails(workflow_project):
     """Without its config, a missing signed curvature can't be made: Snakemake fails instead of using a placeholder"""
     pytest.importorskip('snakemake')
@@ -185,12 +214,11 @@ def test_changed_ventral_without_raw_data_fails_before_deleting(finished_behavio
 @pytest.mark.parametrize('stage_positions', [None, 'recording-TablePosRecord.txt', 'recordingTablePosRecord.txt'])
 def test_behavior_raw_data_check_needs_stage_positions(tmp_path, stage_positions):
     """The raw data folder can exist without the stage positions, which the speed and the figure read"""
-    from types import SimpleNamespace
     from wbfm.utils.projects.utils_project import check_behavior_raw_data
     raw_dir = tmp_path / 'raw'
     raw_dir.mkdir()
     if stage_positions:
-        (raw_dir / stage_positions).write_text('positions')
+        (raw_dir / stage_positions).write_text(STAGE_POSITIONS)
     jobs = [SimpleNamespace(rule=SimpleNamespace(name=name), output=[f'{name}.out'])
             for name in ['calculate_parameters', 'make_behaviour_figure', 'annotate_turns']]
     if stage_positions == 'recording-TablePosRecord.txt':
@@ -205,10 +233,33 @@ def test_behavior_raw_data_check_needs_stage_positions(tmp_path, stage_positions
     check_behavior_raw_data(str(tmp_path / 'missing'), jobs[2:])
 
 
+@pytest.mark.parametrize('data', [
+    'time,X,Y\n0,1,2\n', 'time,X,Y\n0,1,2\n1000000,3', 'time,X\n0,1\n1000000,3\n', 'X,Y\n1,2\n3,4\n',
+    'time,X,Y\n0,1,2\n1000000,bad,4\n', 'time,X,Y\nbad,1,2\nworse,3,4\n', 'time,X,Y\n0,1,2\n0,3,4\n',
+    'time,X,Y,X\n0,1,2,3\n1000000,4,5,6\n', 'time,X,Y\n0,0,1,2\n1,1000000,3,4\n',
+])
+def test_speed_rejects_unusable_stage_samples(tmp_path, data):
+    from wbfm.utils.projects.utils_project import check_behavior_raw_data
+    (tmp_path / 'stage-TablePosRecord.txt').write_text(data)
+    speed = SimpleNamespace(rule=SimpleNamespace(name='calculate_parameters'), output=['raw_worm_speed.csv'])
+    with pytest.raises(ValueError, match='raw_worm_speed.csv.*TablePosRecord.txt'):
+        check_behavior_raw_data(tmp_path, [speed])
+
+
+def test_figure_can_use_legacy_stage_coordinates_without_timestamps(tmp_path):
+    from wbfm.utils.projects.utils_project import check_behavior_raw_data
+    stage = tmp_path / 'stage-TablePosRecord.txt'
+    figure = SimpleNamespace(rule=SimpleNamespace(name='make_behaviour_figure'), output=['figure.pdf'])
+    stage.write_text('x,y\n1,2\n')
+    check_behavior_raw_data(tmp_path, [figure])
+    stage.write_text('x,z\n1,2\n')
+    with pytest.raises(ValueError, match='figure.pdf.*TablePosRecord.txt'):
+        check_behavior_raw_data(tmp_path, [figure])
+
+
 def test_stage_positions_without_raw_video(finished_behavior, monkeypatch, tmp_path):
     """Both -r arguments must select exactly the same file, even for the figure's stricter glob."""
     import sys
-    from types import SimpleNamespace
     import snakemake
     from wbfm.utils.projects.project_config_classes import ModularProjectConfig
     behavior_dir = finished_behavior.parent
@@ -217,9 +268,10 @@ def test_stage_positions_without_raw_video(finished_behavior, monkeypatch, tmp_p
     cfg = ModularProjectConfig(str(behavior_dir.parent / 'project_config.yaml'))
     cfg.config['red_fname'] = str(recording / 'red')
     cfg.update_self_on_disk()
-    (recording / 'raw-TablePosRecord.txt').write_text('recording')
+    recording_data = STAGE_POSITIONS.replace('3,4', '5,6')
+    (recording / 'raw-TablePosRecord.txt').write_text(recording_data)
     local = behavior_dir / 'localTablePosRecord.txt'
-    local.write_text('project')
+    local.touch()
     (behavior_dir / 'broken-TablePosRecord.txt').symlink_to(tmp_path / 'missing')
     (behavior_dir / 'directory-TablePosRecord.txt').mkdir()
 
@@ -239,29 +291,37 @@ def test_stage_positions_without_raw_video(finished_behavior, monkeypatch, tmp_p
                               make_figure_2=consumer('*-TablePosRecord.txt', figure))
     monkeypatch.setitem(sys.modules, 'centerline_behavior_annotation.behavior_analysis.src', scripts)
     rules = ['calculate_parameters', 'make_behaviour_figure']
-    for expected in ['project', 'recording']:
+    # A bad project copy must not silently switch to the recording or report only the temporary copy.
+    messages = []
+    assert not snakemake.snakemake('pipeline.smk', targets=rules, allowed_rules=rules, forcerun=rules,
+                                   cores=1, force_use_threads=True, log_handler=[messages.append])
+    assert not seen and any(str(local) in str(m) for m in messages)
+    local.write_text(STAGE_POSITIONS)
+    for expected in [STAGE_POSITIONS, recording_data]:
         seen.clear()
         assert snakemake.snakemake('pipeline.smk', targets=rules, allowed_rules=rules, forcerun=rules,
                                    cores=1, force_use_threads=True)
         assert seen == {speed: expected, figure: expected}
-        if expected == 'project':
+        if expected == STAGE_POSITIONS:
             local.unlink()
             (recording / 'recording-BH').mkdir()  # Video directory present, background missing
 
 
-@pytest.mark.parametrize('ambiguous', [False, True])
-def test_unusable_or_ambiguous_stage_positions_preserve_outputs(finished_behavior, ambiguous):
+@pytest.mark.parametrize('problem', ['missing', 'ambiguous', 'empty'])
+def test_unusable_or_ambiguous_stage_positions_preserve_outputs(finished_behavior, problem):
     import snakemake
     behavior_dir = finished_behavior.parent
     (behavior_dir / 'dangling-TablePosRecord.txt').symlink_to(behavior_dir / 'missing')
     (behavior_dir / 'directory-TablePosRecord.txt').mkdir()
-    if ambiguous:
+    if problem == 'ambiguous':
         for name in ['one', 'two']:
-            (behavior_dir / f'{name}-TablePosRecord.txt').write_text('positions')
+            (behavior_dir / f'{name}-TablePosRecord.txt').write_text(STAGE_POSITIONS)
+    elif problem == 'empty':
+        (behavior_dir / 'empty-TablePosRecord.txt').touch()
     assert _planned_jobs(['behavior']) == []  # No consumers scheduled
     messages = []
     assert not snakemake.snakemake('pipeline.smk', targets=['behavior'], forcerun=['calculate_parameters'],
-                                   cores=1, log_handler=[messages.append])
+                                   cores=1, force_use_threads=True, log_handler=[messages.append])
     assert not any(m['level'] == 'job_info' for m in messages)
     assert any('raw_worm_speed.csv' in str(m) and 'behavioral_summary_figure.pdf' in str(m)
                and 'TablePosRecord.txt' in str(m) for m in messages)
@@ -273,6 +333,45 @@ def _remove_curvature_inputs(behavior_dir):
     for fname in ['skeleton_spline_K__equi_dist_segment_2D_smoothed.csv', 'skeleton_spline_X_coords.csv',
                   'skeleton_spline_K.csv']:
         (behavior_dir / fname).unlink(missing_ok=True)
+
+
+def test_legacy_inversion_output_path_is_not_a_ventral_side(finished_behavior, caplog):
+    """The old inversion rule recorded only its output directory."""
+    from snakemake.persistence import Persistence
+    old_snakefile = _old_snakefile('output_path = f"{output_behavior_dir}/",', 'ventral = ventral,')
+    _record_behavior(finished_behavior.parent, BEHAVIOR_RULES_AFTER_CURVATURE, time.time() - 3600, old_snakefile)
+    assert Persistence().params(str(finished_behavior)) == [repr(f'{finished_behavior.parent}/')]
+    _remove_curvature_inputs(finished_behavior.parent)
+    assert _planned_jobs(['behavior']) == []
+    assert 'Cannot verify ventral side' in caplog.text
+
+
+def test_ambiguous_inversion_parameters_fail(finished_behavior, monkeypatch):
+    import snakemake
+    from wbfm.utils.projects import utils_snakemake_records
+    _remove_curvature_inputs(finished_behavior.parent)
+    monkeypatch.setattr(utils_snakemake_records, 'get_recorded_params', lambda *_: ["'left'", "'right'"])
+    messages = []
+    assert not snakemake.snakemake('pipeline.smk', targets=['behavior'], cores=1, dryrun=True,
+                                   log_handler=[messages.append])
+    assert any('Ambiguous ventral' in str(m) and str(finished_behavior) in str(m) for m in messages)
+
+
+def test_cluster_dryrun_checks_direct_hilbert_target(finished_behavior):
+    import snakemake
+    _write_raw_data_config(finished_behavior.parent, ventral='right')
+    hilbert = str(finished_behavior.parent / 'hilbert_inst_amplitude.csv')
+    options = dict(targets=[hilbert], dryrun=True, cores=1, cluster='unused', nodes=1)
+    messages = []
+    assert snakemake.snakemake('pipeline.smk', **options, log_handler=[messages.append])
+    assert {m['name'] for m in messages if m['level'] == 'job_info'} == {
+        'invert_curvature_sign', 'hilbert_transform_on_kymogram'}
+    _remove_curvature_inputs(finished_behavior.parent)
+    for forced in [[], ['hilbert_transform_on_kymogram']]:
+        messages = []
+        assert not snakemake.snakemake('pipeline.smk', **options, forcerun=forced, log_handler=[messages.append])
+        assert any('invert_curvature_sign' in str(m) and hilbert in str(m) for m in messages)
+        assert not any(m['level'] == 'job_info' for m in messages)
 
 
 @pytest.mark.parametrize('ventral', ['left', 'right'])
@@ -343,7 +442,7 @@ def test_changed_ventral_rebuilds_from_retained_mask(finished_behavior):
     behavior_dir = finished_behavior.parent
     _remove_curvature_inputs(behavior_dir)
     _write_raw_data_config(behavior_dir, ventral='right')
-    (behavior_dir / 'raw_stack_AVG_background_subtracted_normalised_worm_segmented_mask_coil_segmented_mask.btf').touch()
+    (behavior_dir / COIL_MASK).touch()
     upstream = ['create_centerline']
     if finished_behavior.name != 'skeleton_spline_K_signed.csv':
         upstream.append('process_skeleton_curvature')

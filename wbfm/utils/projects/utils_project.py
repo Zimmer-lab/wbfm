@@ -1,3 +1,4 @@
+import csv
 import glob
 import logging
 import os
@@ -236,13 +237,14 @@ class StagePositionDirectory:
                 continue
             if len(usable) != 1:
                 raise ValueError(f"Multiple readable stage-position files in {folder}: {sorted(usable)}")
+            self.source = usable[0]
 
             # The figure requires a dash and ignores its -stage argument.
             # Isolate the chosen file if another entry could be picked or the name needs the dash.
-            if len(matches) == 1 and usable[0].endswith('-TablePosRecord.txt') and escaped == str(folder):
+            if len(matches) == 1 and self.source.endswith('-TablePosRecord.txt') and escaped == str(folder):
                 return str(folder)
             self._temporary = TemporaryDirectory()
-            shutil.copyfile(usable[0], osp.join(self._temporary.name, 'stage-TablePosRecord.txt'))
+            shutil.copyfile(self.source, osp.join(self._temporary.name, 'stage-TablePosRecord.txt'))
             return self._temporary.name
         raise ValueError(f"No readable *TablePosRecord.txt in the project or raw behavior data. Searched {searched}")
 
@@ -251,22 +253,64 @@ class StagePositionDirectory:
         return self.path
 
 
+def _validate_stage_positions(fname, rule):
+    """Match calculate_parameters.worm_speed and make_figure_2's plot_tracks."""
+    import numpy as np
+    import pandas as pd
+
+    speed = rule == 'calculate_parameters'
+    # Check the original header before pandas silently renames duplicate columns.
+    with open(fname, encoding='utf-8-sig', newline='') as stream:
+        columns = next((row for row in csv.reader(stream) if row), [])
+        if not columns:
+            raise ValueError("Empty stage-position file")
+        # Only plot_tracks accepts old lowercase coordinates and doesn't use timestamps.
+        aliases = {} if speed else {'x': 'X', 'y': 'Y'}
+        columns = [aliases.get(name, name) for name in columns]
+        required = ('X', 'Y', 'time') if speed else ('X', 'Y')
+        for name in required:
+            if columns.count(name) != 1:
+                raise ValueError(f"Expected exactly one {name} column")
+        stream.seek(0)
+        try:
+            data = pd.read_csv(stream, index_col='time' if speed else None).rename(columns=aliases)
+        except KeyError as error:
+            raise ValueError(f"Cannot read column {error} with this CSV header") from error
+    if data.empty:
+        raise ValueError("No stage samples")
+    for axis in ('X', 'Y'):
+        values = data[axis]
+        if values.dtype.kind not in 'iuf' or not np.isfinite(values).all():
+            raise ValueError(f"Expected finite numeric {axis} coordinates in every row")
+    if speed:
+        # np.gradient needs two positions. Speed is divided by the mean time interval.
+        if len(data) < 2:
+            raise ValueError("Speed requires at least two stage samples")
+        times = pd.DatetimeIndex(data.index)
+        if times.hasnans or pd.Series(times).diff().mean().total_seconds() <= 0:
+            raise ValueError("Speed requires valid timestamps with a positive mean interval")
+
+
 def check_behavior_raw_data(raw_data_dir, scheduled_jobs):
-    """Check each scheduled script's glob against its actual -r argument before Snakemake removes outputs."""
-    required = {}
-    for job in scheduled_jobs:
-        pattern = STAGE_POSITION_FILES.get(job.rule.name)
-        if pattern:
-            required.update((str(f), pattern) for f in job.output)
+    """Validate the stage file each scheduled script will read before Snakemake removes outputs."""
+    required = {str(f): job.rule.name for job in scheduled_jobs if job.rule.name in STAGE_POSITION_FILES
+                for f in job.output}
     if not required:
         return
     try:
         directory = str(raw_data_dir)
         blocked = []
-        for output, pattern in required.items():
+        for output, rule in required.items():
+            pattern = STAGE_POSITION_FILES[rule]
             _, usable = _stage_position_files(directory, pattern)
             if len(usable) != 1:
                 blocked.append(f"{output} (needs one readable {pattern})")
+                continue
+            try:
+                _validate_stage_positions(usable[0], rule)
+            except (csv.Error, OSError, ValueError, TypeError, OverflowError) as error:
+                source = raw_data_dir.source if isinstance(raw_data_dir, StagePositionDirectory) else usable[0]
+                blocked.append(f"{output} (invalid {source}: {error})")
     except (OSError, ValueError) as error:
         raise ValueError(f"Cannot refresh {', '.join(sorted(required))}. {error}. No jobs were started.") from error
     if blocked:
@@ -274,16 +318,21 @@ def check_behavior_raw_data(raw_data_dir, scheduled_jobs):
 
 
 def signed_curvature_check(workflow, project_dir, signed_fname, ventral):
-    """Return a deferred input check only when the recorded side has changed, even for a deleted output."""
+    """Check the plan when the side is missing or differs from the recorded side, even for a deleted output."""
     from wbfm.utils.projects.utils_snakemake_records import get_recorded_params
-    if ventral not in ('left', 'right'):
-        return []
-    recorded = get_recorded_params(project_dir, signed_fname)
-    if recorded is None or recorded == [repr(ventral)]:
-        return []
+    recorded = None
+    if ventral in ('left', 'right'):
+        recorded = get_recorded_params(project_dir, signed_fname)
+        if recorded is None or recorded == [repr(ventral)]:
+            return []
+        if not any(param in ("'left'", "'right'") for param in recorded):
+            # Legacy inversion rules recorded output_path alone. It says nothing about the side.
+            logging.warning("Cannot verify ventral side for %s from legacy inversion parameters %r",
+                            signed_fname, recorded)
+            return []
 
-    # Snakemake 7.32 defers groupid inputs until after job selection, including in dry runs (no onstart).
-    # Check the plan once before Snakemake starts replacing jobs to expand those inputs. Recheck in onstart.
+    # Check once before Snakemake replaces jobs to expand deferred inputs. Recheck in onstart.
+    # Older template copies use check directly as a groupid input.
     checked = False
 
     def check(wildcards=None, groupid=None):
@@ -296,20 +345,50 @@ def signed_curvature_check(workflow, project_dir, signed_fname, ventral):
     return check
 
 
+def deferred_ventral_inputs(check):
+    """Run the guard on the second input expansion of each wildcard-free behavior rule."""
+    if not check:
+        return []
+    expanded = False
+
+    def validate(wildcards):
+        nonlocal expanded
+        if expanded:
+            check(wildcards)
+        expanded = True
+        return []
+
+    # In 7.32 a groupid input requests a second pass after job selection. Ungrouped cluster jobs
+    # never get a groupid, but Snakemake still re-evaluates the ordinary input on that pass.
+    return [validate, lambda wildcards, groupid: []]
+
+
 def check_signed_curvature_ventral(dag, signed_fname, recorded, ventral):
-    """A changed side requires a scheduled inversion, even if only downstream results still exist."""
+    """Reject partial curvature refreshes and stale outputs made with a different side."""
     if any(job.rule.name == 'invert_curvature_sign' for job in dag.needrun_jobs()):
+        return
+    aggregates = ('behavior', 'traces_and_behavior')
+    if ventral not in ('left', 'right'):
+        if any(job.rule.name in aggregates for job in dag.jobs):
+            # The placeholder prunes inversion, but an explicitly targeted upstream job can still run.
+            unsigned = dag.workflow.get_rule('invert_curvature_sign').input.spline_K
+            for job in dag.needrun_jobs():
+                if unsigned in job.output or job.rule.name == 'create_centerline':
+                    raise ValueError(f"Cannot refresh behavior with {job.rule.name} without invert_curvature_sign. "
+                                     "Set ventral to left or right in raw_data_config.yaml. No jobs were started.")
         return
     stale = set()
     for job in dag.jobs:
-        if job.rule.name in ('behavior', 'traces_and_behavior'):
+        if job.rule.name in aggregates:
             # Both producers may have been pruned when signed curvature itself is missing.
             stale.update([job.input.beh_figure, job.input.beh_hilbert])
         elif signed_fname in job.input or job.rule.name in ('invert_curvature_sign', 'save_signed_speed'):
             stale.update(job.output)
     if stale:
-        recorded_side = recorded[0] if len(recorded) == 1 else recorded
-        raise ValueError(f"Signed curvature {signed_fname} was recorded with ventral {recorded_side}, now {ventral!r}. "
+        if len(recorded) != 1:
+            raise ValueError(f"Ambiguous ventral parameters for {signed_fname}: {recorded}. "
+                             "Restore the inputs for invert_curvature_sign. No jobs were started.")
+        raise ValueError(f"Signed curvature {signed_fname} was recorded with ventral {recorded[0]}, now {ventral!r}. "
                          f"Snakemake did not schedule invert_curvature_sign. Stale outputs: {', '.join(sorted(stale))}. "
                          "Restore the inputs for inversion or correct the ventral setting. No jobs were started.")
 

@@ -67,7 +67,7 @@ if ventral not in ('left', 'right'):
     ventral = 'NOTFOUND'
 missing_ventral = ["NOTFOUND_ventral_in_raw_data_config"] if ventral == 'NOTFOUND' else []
 
-from wbfm.utils.projects.utils_project import StagePositionDirectory, signed_curvature_check
+from wbfm.utils.projects.utils_project import StagePositionDirectory, deferred_ventral_inputs, signed_curvature_check
 raw_data_dir = StagePositionDirectory(project_config, output_behavior_dir)
 signed_curvature_fname = f"{output_behavior_dir}/skeleton_spline_K__equi_dist_segment_2D_smoothed_signed.csv"
 ventral_check = signed_curvature_check(workflow, project_dir, signed_curvature_fname, ventral)
@@ -159,11 +159,11 @@ def _choose_tracker():
 # By default, wbfm projects will run everything
 rule traces_and_behavior:
     input:
+        deferred_ventral_inputs(ventral_check),
         traces=os.path.join(project_dir, "4-traces/green_traces.h5"),
         trace_summary=os.path.join(output_visualization_directory, "heatmap_with_behavior.mp4"),
         beh_figure=f"{output_behavior_dir}/behavioral_summary_figure.pdf",
-        beh_hilbert=f"{output_behavior_dir}/hilbert_inst_amplitude.csv",
-        ventral_check=ventral_check
+        beh_hilbert=f"{output_behavior_dir}/hilbert_inst_amplitude.csv"
 
 # This is important for immobilized worms, which don't have behavior
 rule traces:
@@ -172,9 +172,9 @@ rule traces:
 
 rule behavior:
     input:
+        deferred_ventral_inputs(ventral_check),
         beh_figure= f"{output_behavior_dir}/behavioral_summary_figure.pdf",
-        beh_hilbert=f"{output_behavior_dir}/hilbert_inst_amplitude.csv",
-        ventral_check=ventral_check
+        beh_hilbert=f"{output_behavior_dir}/hilbert_inst_amplitude.csv"
 
 #
 # Snakemake for traces
@@ -603,7 +603,7 @@ rule create_centerline:
 # Benjamin-style rule that directly reads the config file
 rule invert_curvature_sign:
     input:
-        ventral_check=ventral_check,
+        deferred_ventral_inputs(ventral_check),
         spline_K = f"{output_behavior_dir}/skeleton_spline_K__equi_dist_segment_2D_smoothed.csv",
         missing_ventral = missing_ventral
     params:
@@ -658,7 +658,7 @@ rule average_xy_coords:
 
 rule hilbert_transform_on_kymogram:
     input:
-        ventral_check=ventral_check,
+        deferred_ventral_inputs(ventral_check),
         spline_K = f"{output_behavior_dir}/skeleton_spline_K__equi_dist_segment_2D_smoothed_signed.csv",
         # ancient: the folder changes whenever any file is written to it, which would otherwise re-run this rule. Not
         # only a param, because that would change the recorded input set of finished projects, which also re-runs it
@@ -730,7 +730,7 @@ rule reformat_skeleton_files:
 
 rule annotate_behaviour:
     input:
-        ventral_check=ventral_check,
+        deferred_ventral_inputs(ventral_check),
         curvature_file = f"{output_behavior_dir}/skeleton_spline_K__equi_dist_segment_2D_smoothed_signed.csv"
 
     params:
@@ -756,7 +756,7 @@ rule annotate_behaviour:
 
 rule annotate_turns:
     input:
-        ventral_check=ventral_check,
+        deferred_ventral_inputs(ventral_check),
         #principal_components = f"{output_behavior_dir}/principal_components.csv"
         spline_K  = f"{output_behavior_dir}/skeleton_spline_K__equi_dist_segment_2D_smoothed_signed.csv"
     params:
@@ -797,7 +797,7 @@ rule self_touch:
 rule calculate_parameters:
     #So far it only calculates speed
     input:
-        ventral_check=ventral_check,
+        deferred_ventral_inputs(ventral_check),
         curvature_file = f"{output_behavior_dir}/skeleton_spline_K__equi_dist_segment_2D_smoothed_signed.csv" #This is used as a parameter because it is only used to find the main dir
     output:
         speed_file = f"{output_behavior_dir}/raw_worm_speed.csv" # This is never produced, so this will always run
@@ -814,7 +814,7 @@ rule calculate_parameters:
 
 rule save_signed_speed:
     input:
-        ventral_check=ventral_check,
+        deferred_ventral_inputs(ventral_check),
         raw_speed_file = f"{output_behavior_dir}/raw_worm_speed.csv",
         behaviour_annotation= f"{output_behavior_dir}/beh_annotation.csv"
     output:
@@ -831,7 +831,7 @@ rule save_signed_speed:
 
 rule make_behaviour_figure:
     input:
-        ventral_check=ventral_check,
+        deferred_ventral_inputs(ventral_check),
         curvature_file = f"{output_behavior_dir}/skeleton_spline_K__equi_dist_segment_2D_smoothed_signed.csv",
         pc_file = f"{output_behavior_dir}/principal_components.csv",
         beh_annotation_file = f"{output_behavior_dir}/beh_annotation.csv",
