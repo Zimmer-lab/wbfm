@@ -327,14 +327,36 @@ class PreprocessingSettings(RawFluorescenceData):
                            image_sha256=hashlib.sha256(self.background_red.tobytes()).hexdigest() if offsets else None)
         return offsets, fingerprint
 
+    @property
+    def incomplete_marker(self):
+        # A separate marker is also visible to readers that cached the config before an overwrite.
+        return Path(self.cfg_preprocessing.absolute_self_path).with_suffix('.incomplete')
+
     def record_background_subtraction(self, applied, offsets=None, fingerprint=None):
         """Keep reader-cached settings and the on-disk record of the saved volumes in sync."""
+        if applied is None:
+            self.incomplete_marker.touch()
         self.background_subtraction_applied = applied
         self.background_offsets = offsets
         self.red_background_fingerprint = fingerprint
         self.cfg_preprocessing.config.update(background_subtraction_applied=applied, background_offsets=offsets,
                                              red_background_fingerprint=fingerprint)
         self.cfg_preprocessing.update_self_on_disk(raise_error_if_failed=True)
+        if applied is not None:
+            # Only a complete preprocessing run can publish the pair and its calibration.
+            self.incomplete_marker.unlink()
+
+    def invalidate_if_overwriting_channel(self, out_fname):
+        """A direct write cannot certify the background or alignment of the pair."""
+        if self.cfg_project is None or self.incomplete_marker.exists():
+            return
+        target = Path(out_fname).resolve()
+        for red in (True, False):
+            published = self.get_path_to_preprocessed_data(red_not_green=red)
+            if published and Path(published).resolve() == target:
+                self.record_background_subtraction(None)
+                logging.warning(f"Overwriting {target}. Rerun preprocessing to publish both channels together.")
+                return
 
     def validate_backgrounds_against_data(self, num_volumes: int = 3):
         """
@@ -366,7 +388,8 @@ class PreprocessingSettings(RawFluorescenceData):
             ts = np.unique(np.linspace(0, video.shape[0] - 1, num_volumes + 2).astype(int)[1:-1])
             levels = []
             for t in ts:
-                vol = np.asarray(video[t])
+                # perform_preprocessing discards flyback planes before subtracting the background.
+                vol = np.asarray(video[t, self.starting_plane:])
                 if not np.any(vol):
                     continue  # Empty (dropped) volume
                 levels.append(np.percentile(vol[:, ::4, ::4].astype(float) - background[::4, ::4].astype(float), 5))
@@ -515,18 +538,19 @@ class PreprocessingSettings(RawFluorescenceData):
         subtracted data. Raises BackgroundSubtractionError (with the path) if it can not be read
         """
         num_frames = 10
-        background_video_list = read_background(background_fname, num_frames, self.raw_number_of_planes)
-        # Add a new truly constant background value, to keep anything from going negative
-        new_background = self.reset_background_per_pixel
+        # Keep the configured name portable, resolving it only for the read (including mounted paths).
+        path = background_fname
+        if self.cfg_preprocessing is not None:
+            path = self.cfg_preprocessing.resolve_relative_path(background_fname)
+        background_video_list = read_background(path, num_frames, self.raw_number_of_planes)
         # Get a single image, because that's the physical camera
         background_video_mean = np.mean(np.mean(background_video_list, axis=0), axis=0)
         if self.reset_background:
-            min_background_val = np.min(background_video_mean)
-            if new_background > min_background_val:
-                logging.warning(f"Can't set new background value to requested {new_background}, "
-                                f"because some values would be negative. Using {min_background_val} instead")
-                new_background = min_background_val
-
+            # Use whole counts for both the correction image and the level retained in the uint16 video.
+            new_background = np.floor(min(self.reset_background_per_pixel, np.min(background_video_mean)))
+            if new_background < self.reset_background_per_pixel:
+                logging.warning(f"Requested background of {self.reset_background_per_pixel} counts exceeds the "
+                                f"available whole counts. Keeping {new_background} instead.")
             background_video_mean -= new_background
         else:
             new_background = 0
@@ -953,6 +977,10 @@ class PreprocessingSettings(RawFluorescenceData):
         -------
 
         """
+        if self.incomplete_marker.exists():
+            logging.warning(f"Preprocessing is incomplete ({self.incomplete_marker}). Rerun preprocessing before "
+                            "using the videos.")
+            return None
         if red_not_green:
             fname = self.cfg_preprocessing.resolve_relative_path_from_config('preprocessed_red_fname')
         else:
@@ -1181,6 +1209,7 @@ def preprocess_all_frames(video_dat_4d: da, p: PreprocessingSettings, which_chan
                  f"total_sz={total_sz}, chunk_sz={chunk_sz}")
     if p.final_dtype == np.uint8:
         raise DeprecationWarning("uint16 should be saved directly")
+    p.invalidate_if_overwriting_channel(out_fname)
     preprocessed_dat = zarr.zeros(total_sz, chunks=chunk_sz, dtype=p.initial_dtype,
                                   synchronizer=zarr.ThreadSynchronizer(),
                                   store=store, overwrite=True)

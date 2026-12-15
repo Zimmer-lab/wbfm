@@ -281,7 +281,15 @@ def extract_traces_using_config(project_data: ProjectData,
         traces_cfg.config['traces'].pop('subtracted_offsets', None)
     final_neuron_names = get_names_from_df(df_red)
 
-    _save_traces_as_hdf_and_update_configs(final_neuron_names, df_green, df_red, traces_cfg, green_output)
+    # Calibrate the new measurements from the videos, even when project_data also loaded older trace tables.
+    prep = project_cfg.get_preprocessing_class()
+    retained = prep.background_offsets
+    if retained is None:
+        retained = dict.fromkeys(('red', 'green'), prep.reset_background_per_pixel)
+    background = {channel: 0.0 if channel in offsets else retained[channel] for channel in ('red', 'green')}
+    if single_channel:
+        background['green'] = background['red']  # Both tables measure red, even on a two-channel acquisition.
+    _save_traces_as_hdf_and_update_configs(final_neuron_names, df_green, df_red, traces_cfg, background, green_output)
     level_qc_file = Path(traces_cfg.absolute_subfolder) / 'qc_level_match.csv'
     if level_qc:
         # per neuron x boundary: a large factor can also mean the runs followed different cells; check those neurons

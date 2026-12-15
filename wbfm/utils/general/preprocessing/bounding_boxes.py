@@ -74,6 +74,10 @@ def calculate_bounding_boxes_from_cfg_and_save(cfg, bbox_fname, red_not_green=Tr
     video_4d = project_data.red_data if red_not_green else project_data.green_data
     if video_4d is None:
         video_4d = cfg.get_preprocessing_class().open_raw_data_as_4d_dask(red_not_green=red_not_green)
+    return calculate_bounding_boxes_and_save(video_4d, bbox_fname)
+
+
+def calculate_bounding_boxes_and_save(video_4d, bbox_fname):
     all_bboxes = calculate_bounding_boxes_full_video(video_4d)
 
     try:

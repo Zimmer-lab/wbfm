@@ -10,8 +10,7 @@ import tifffile
 import zarr
 from PIL import Image, UnidentifiedImageError
 from wbfm.utils.external.utils_zarr import zip_raw_data_zarr
-from wbfm.utils.general.preprocessing.bounding_boxes import generate_legacy_bbox_fname, \
-    calculate_bounding_boxes_from_cfg_and_save
+from wbfm.utils.general.preprocessing.bounding_boxes import generate_legacy_bbox_fname, calculate_bounding_boxes_and_save
 from wbfm.utils.general.preprocessing.utils_preprocessing import PreprocessingSettings, \
     preprocess_all_frames_using_config
 from wbfm.utils.projects.project_config_classes import ModularProjectConfig
@@ -425,6 +424,8 @@ def write_data_subset_using_config(cfg: ModularProjectConfig,
 
     # Save this name in the config file itself
     if save_fname_in_red_not_green is not None:
+        if preprocessing_settings is None:
+            preprocessing_settings = cfg.get_preprocessing_class()
         if save_fname_in_red_not_green:
             edits = {'preprocessed_red_fname': out_fname}
         else:
@@ -437,15 +438,11 @@ def _unpack_config_for_data_subset(cfg, out_fname, preprocessing_settings, save_
                                    use_preprocessed_data):
     verbose = cfg.config['verbose']
     project_dir = cfg.project_dir
-    # preprocessing_fname = os.path.join('1-segmentation', 'preprocessing_config.yaml')
+    # Leave implicit settings as None so preprocess_all_frames_using_config refreshes the cached reader settings.
     if use_preprocessed_data:
         preprocessing_settings = None
         if verbose >= 1:
             print("Reusing already preprocessed data")
-    elif preprocessing_settings is None:
-        preprocessing_settings = cfg.get_preprocessing_class()
-        # preprocessing_fname = cfg.config['preprocessing_config']
-        # preprocessing_settings = PreprocessingSettings.load_from_yaml(preprocessing_fname)
     if out_fname is None:
         if tiff_not_zarr:
             out_fname = os.path.join(project_dir, "data_subset.tiff")
@@ -509,17 +506,22 @@ def crop_zarr_using_config(cfg: ModularProjectConfig):
 def zip_zarr_using_config(preprocessing_class: PreprocessingSettings):
     red_fname = preprocessing_class.get_path_to_preprocessed_data(red_not_green=True)
     green_fname = preprocessing_class.get_path_to_preprocessed_data(red_not_green=False)
+    if not red_fname or not green_fname:
+        raise FileNotFoundError("Cannot zip missing or incomplete videos. Finish preprocessing first.")
+    _zip_preprocessed_data(preprocessing_class.cfg_preprocessing, red_fname, green_fname)
+
+
+def _zip_preprocessed_data(cfg, red_fname, green_fname):
     if red_fname == green_fname:
         # Single-channel projects: both channels are the same file, so only zip once
-        preprocessing_class.cfg_preprocessing.logger.info("Zipping zarr data (single channel)")
+        cfg.logger.info("Zipping zarr data (single channel)")
         out_fname_red_7z = zip_raw_data_zarr(red_fname, verbose=1)
         out_fname_green_7z = out_fname_red_7z
     else:
-        preprocessing_class.cfg_preprocessing.logger.info("Zipping zarr data (both channels)")
+        cfg.logger.info("Zipping zarr data (both channels)")
         out_fname_red_7z = zip_raw_data_zarr(red_fname, verbose=1)
         out_fname_green_7z = zip_raw_data_zarr(green_fname, verbose=1)
 
-    cfg = preprocessing_class.cfg_preprocessing
     cfg.config['preprocessed_red_fname'] = str(cfg.unresolve_absolute_path(out_fname_red_7z))
     cfg.config['preprocessed_green_fname'] = str(cfg.unresolve_absolute_path(out_fname_green_7z))
     cfg.update_self_on_disk()
@@ -623,6 +625,7 @@ def preprocess_fluorescence_data(cfg, to_zip_zarr_using_7z, DEBUG=False):
         preprocessing_settings.path_to_previous_warp_matrices = fname
 
         reuse_red = (Path(red_output_fname).exists() and fname.exists()
+                     and preprocessing_settings.get_path_to_preprocessed_data() == red_output_fname
                      and preprocessing_settings.background_subtraction_applied is do_subtraction
                      and preprocessing_settings.red_background_fingerprint == fingerprint)
         # Green is overwritten even when red is reused. A failed run must leave the result unknown.
@@ -659,12 +662,13 @@ def preprocess_fluorescence_data(cfg, to_zip_zarr_using_7z, DEBUG=False):
 
         # Also saving bounding boxes for future segmentation (speeds up and dramatically reduces false positives)
         Path(bbox_fname).parent.mkdir(parents=True, exist_ok=True)
-        calculate_bounding_boxes_from_cfg_and_save(cfg, bbox_fname, red_not_green=True)
+        # These outputs stay hidden from project readers until both videos and their calibration are complete.
+        calculate_bounding_boxes_and_save(zarr.open(red_output_fname, mode='r'), bbox_fname)
 
         bbox_fname = preprocessing_cfg.unresolve_absolute_path(bbox_fname)
         preprocessing_cfg.config['bounding_boxes_fname'] = bbox_fname
         if to_zip_zarr_using_7z:
-            zip_zarr_using_config(preprocessing_settings)
+            _zip_preprocessed_data(preprocessing_cfg, red_output_fname, green_output_fname)
         # Record whether the saved preprocessed data (both channels) is background subtracted: background subtraction
         # either ran on every volume of both channels with validated backgrounds, or was off
         preprocessing_settings.record_background_subtraction(do_subtraction, offsets, fingerprint)

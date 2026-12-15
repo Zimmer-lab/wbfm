@@ -184,7 +184,7 @@ Step 4 raises an error if every sampled percentile is nonfinite. The muscle-bead
 reference_traces: {offset: null}
 ```
 
-The offset applies to every reference recording: single-reference projects, `crossfade: false` and the label-video fallback (carried masks) have it subtracted from their stitched sums. For traces extracted before this change, downstream processing subtracts the preprocessing config’s `reset_background_per_pixel` (default 75). Before comparing ΔR/R sizes across recordings, check this value whenever `traces.subtracted_offsets` is absent from `4-traces/traces_config.yaml`.
+The offset applies to every reference recording. Single-reference projects, `crossfade: false` and the label-video fallback (carried masks) have it subtracted from their stitched sums. Each new step-4 HDF table stores the remaining correction in its `background_per_pixel` attribute. This is zero for already corrected sums. For raw sums it is the channel's retained offset, or `reset_background_per_pixel` (default 75) for videos without a recorded offset.
 
 ### Level matching (opt-in)
 
@@ -259,9 +259,9 @@ python "$repo/wbfm/scripts/postprocessing/4+export_paper_traces.py" with project
 
 Point the receiving project's `traces.red` and `traces.green` at the owner's completed step-4 HDFs. Match the extraction channel mode and volume calibration. If you copy the raw completion marker, use the marker from those same HDFs.
 
-Step 4 applies the `reference_traces` settings when it measures the masks. Placement, voxel selection, crossfading, level matching and `offset` are already reflected in the saved sums. To change those measurements, rerun raw extraction. For a paper-only rebuild, copy the owner's `traces.subtracted_offsets` entry if present. It tells the reader that step 4 already subtracted an offset. For raw sums with no recorded offsets, clear any inherited entry and copy `reset_background_per_pixel` from the owner's preprocessing config. The reader subtracts this background per voxel.
+Step 4 applies the `reference_traces` settings when it measures the masks. Placement, voxel selection, crossfading, level matching and `offset` are already reflected in the saved sums. To change those measurements, rerun raw extraction. Readers and paper-only rebuilds use each HDF table's `background_per_pixel` automatically, even if preprocessing has run again.
 
-With the HDF paths selected, the following example transfers the background settings between two `ModularProjectConfig` objects.
+**Only for legacy HDFs without that attribute**, transfer the owner's `traces.subtracted_offsets` if present. For uncorrected legacy sums, copy the owner's original `reset_background_per_pixel` instead. With the HDF paths selected, the following example transfers these settings between two `ModularProjectConfig` objects.
 
 ```python
 offsets = owner.get_traces_config().config['traces'].get('subtracted_offsets')

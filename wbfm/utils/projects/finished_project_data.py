@@ -121,10 +121,29 @@ def resolve_trace_channel_mode(cfg, *, for_extraction=False):
     return bool(path and Path(path).is_file() and _nwb_paper_channel_count(path) == 1)
 
 
+def _read_trace_hdf(path):
+    """Read the measurements and their per-voxel correction from the same table."""
+    with pd.HDFStore(path, mode='r') as store:
+        table = pd.read_hdf(store)
+        attrs = store.get_storer(store.keys()[0]).attrs
+        if 'background_per_pixel' in attrs:
+            offset = attrs.background_per_pixel
+            if not isinstance(offset, (float, int, np.floating, np.integer)) or not np.isfinite(offset) or offset < 0:
+                raise ValueError(f"Invalid background_per_pixel {offset!r} in {path}")
+            table.attrs['background_per_pixel'] = float(offset)
+    return table
+
+
+def _read_optional_traces(path):
+    if path and Path(path).suffix == '.h5':
+        return read_if_exists(path, _read_trace_hdf)
+    return read_if_exists(path)
+
+
 def read_step4_traces(path, channel):
     """Read the configured raw measurements before any single-channel or NWB fallback."""
     try:
-        table = pd.read_hdf(path)
+        table = _read_trace_hdf(path)
         if not isinstance(table, pd.DataFrame):
             raise ValueError("expected a DataFrame")
         if len(table.columns):
@@ -778,8 +797,8 @@ class ProjectData:
                 else:
                     red_data = ex.submit(read_if_exists, red_dat_fname, zarr_reader_folder_or_zipstore).result()
                     green_data = ex.submit(read_if_exists, green_dat_fname, zarr_reader_folder_or_zipstore).result()
-                    red_traces = ex.submit(read_if_exists, red_traces_fname).result()
-                    green_traces = ex.submit(read_if_exists, green_traces_fname).result()
+                    red_traces = ex.submit(_read_optional_traces, red_traces_fname).result()
+                    green_traces = ex.submit(_read_optional_traces, green_traces_fname).result()
                 raw_segmentation = ex.submit(read_if_exists, seg_fname_raw, zarr_reader_folder_or_zipstore).result()
                 segmentation = ex.submit(read_if_exists, seg_fname, zarr_reader_folder_or_zipstore).result()
 
@@ -811,15 +830,19 @@ class ProjectData:
                                     seg_fname_raw, seg_fname])
         cfg.logger.debug(f"Read all data from files: {obj.all_used_fnames}")
 
-        offsets = preprocessing_settings.background_offsets
-        if traces_cfg.config['traces'].get('subtracted_offsets'):
-            background_per_pixel = 0.0
-        elif offsets is not None:
-            # Keep the scalar interface whenever both channels retained the same offset.
-            background_per_pixel = offsets['red'] if offsets['red'] == offsets['green'] else offsets
-        else:
-            # Legacy projects and unsubtracted recordings lack a measured retained offset.
-            background_per_pixel = preprocessing_settings.reset_background_per_pixel
+        def trace_offset(channel, table):
+            if table is not None and 'background_per_pixel' in table.attrs:
+                return table.attrs['background_per_pixel']
+            if traces_cfg.config['traces'].get('subtracted_offsets'):
+                return 0.0
+            if table is None and preprocessing_settings.background_offsets is not None:
+                return preprocessing_settings.background_offsets[channel]
+            # Legacy tables predate recorded offsets. A later preprocessing run cannot recalibrate them.
+            return preprocessing_settings.reset_background_per_pixel
+
+        offsets = dict(red=trace_offset('red', red_traces), green=trace_offset('green', green_traces))
+        # Keep the scalar interface whenever both channels retained the same offset.
+        background_per_pixel = offsets['red'] if offsets['red'] == offsets['green'] else offsets
         likelihood_thresh = traces_cfg.config['visualization']['likelihood_thresh']
 
         # Return a full object
@@ -965,6 +988,9 @@ class ProjectData:
                 ]
 
                 for field, update_handles in fields_to_load:
+                    if field in ('red_data', 'green_data') and preprocessing_class.incomplete_marker.exists():
+                        # Do not let a hybrid load make interrupted local preprocessing appear complete.
+                        continue
                     if getattr(project_data, field, None) is None:
                         nwb_value = getattr(project_data_nwb, field, None)
                         if nwb_value is not None:
@@ -2718,6 +2744,9 @@ class ProjectData:
     
     # Functions for the current status of a project (and which steps have been completed)
     def check_preprocessed_data(self):
+        if self.project_config is not None and self.project_config.has_valid_self_path:
+            if self.project_config.get_preprocessing_class().incomplete_marker.exists():
+                return False
         return (self.red_data is not None) and (self.green_data is not None)
     
     def check_segmentation(self):
