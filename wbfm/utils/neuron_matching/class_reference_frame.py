@@ -240,33 +240,34 @@ class ReferenceFrame:
 
         return kp2n_map
 
-    def encode_neurons_using_3d_network(self, model, gpu, dataset, use_projection_space=True) -> None:
-        """
-        Build a feature vector for each neuron using a 3d CNN. 
-        Note that this function doesn't know the neuron locations, but rather uses pre-built crops from the dataset class
-
-        Designed to be used with a trained BarlowTrack network; see also embed_using_barlow in the BarlowTrack repo
-
-        Note: network_path is needed as an arg for compatibility with the yaml file
-        """
+    def encode_neurons_using_3d_network(self, model, gpu, dataset=None, use_projection_space=True,
+                                       target_sz=None) -> None:
+        """Embed a whole volume in raw neuron row order, including the checkpoint's position branch."""
         import torch
-        batch, ids = dataset[self.frame_ind]
-        batch = batch.to(gpu)
-        all_embeddings = []
+        import torchio as tio
+        from barlow_track.utils.descriptors import trained_stage_embeddings
+        from barlow_track.utils.volume_data import VolumeCoordsDataset, extract_crops
 
-        def _embed_single_neuron(name):
-            idx = ids.index(name)
-            crop = torch.unsqueeze(batch[:, idx, ...], 0)
-            embeddings = model.embed(crop) if use_projection_space else model.backbone(crop)
-            all_embeddings.append(embeddings.cpu().detach().numpy())
-
+        if target_sz is None:  # older callers passed NeuronImageWithGTDataset
+            target_sz = dataset.target_sz
+        volume = self.get_raw_data()
+        zxy = np.asarray(self.neuron_locs)
+        if zxy.ndim == 3:  # multiple centroid channels
+            zxy = zxy.mean(axis=-1)
+        if not np.isfinite(zxy).all():
+            raise ValueError(f"Non-finite centroid in frame {self.frame_ind}")
+        # Match the Barlow project loader's truncated crop centres and sliding
+        # windows. Sorting by neuron name would permute rows on a project rerun.
+        data = extract_crops(volume, np.trunc(zxy), target_sz)
+        crops = tio.RescaleIntensity(percentiles=(5, 99.5))(torch.from_numpy(data.astype(np.float32)))
+        kpts = VolumeCoordsDataset._normalize(torch.as_tensor(zxy, dtype=torch.float32), volume.shape)
+        stage = 'projected' if use_projection_space else 'auto'
         with torch.no_grad():
-            for n in ids:
-                _embed_single_neuron(n)
-        
-        # Convert to expected format (numpy array, neurons x features)
-        self.all_features = np.vstack(all_embeddings).squeeze()
-        self.keypoints = list()
+            features = trained_stage_embeddings(model, crops.unsqueeze(1), kpts, stage, gpu)
+        if features.ndim != 2 or len(features) != len(zxy) or not np.isfinite(features).all():
+            raise ValueError(f"Invalid Barlow descriptors in frame {self.frame_ind}: {features.shape}")
+        self.all_features = features
+        self.keypoints = []
         
     def encode_neurons_using_2d_network(self, base_2d_encoder=None,
                                         use_keypoint_locs=True,
