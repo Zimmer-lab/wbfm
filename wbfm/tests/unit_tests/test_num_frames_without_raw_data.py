@@ -10,10 +10,12 @@ import shutil
 from pathlib import Path
 
 import dask.array as da
+import pandas as pd
 import pytest
+import zarr
 
 from wbfm.utils.external.utils_zarr import zarr_reader_folder_or_zipstore
-from wbfm.utils.general.preprocessing.utils_preprocessing import PreprocessingSettings
+from wbfm.utils.general.preprocessing.utils_preprocessing import PREPROCESSED_ATTR_REMOVED_VOLUMES, PreprocessingSettings
 from wbfm.utils.projects.finished_project_data import ProjectData
 from wbfm.utils.projects.project_config_classes import ModularProjectConfig
 # Fixtures and helpers (use_local_project_defaults is autouse)
@@ -44,18 +46,21 @@ def stored_num_frames(cfg):
     return cfg.config['dataset_params'].get('num_frames'), cfg.config['deprecated_dataset_params'].get('num_frames')
 
 
-def preprocessed_red_length(cfg):
-    red = cfg.get_preprocessing_class().get_path_to_preprocessed_data(red_not_green=True)
-    return zarr_reader_folder_or_zipstore(red).shape[0]
+def preprocessed_red(cfg):
+    return cfg.get_preprocessing_class().get_path_to_preprocessed_data(red_not_green=True)
 
 
-def preprocessed_project_without_num_frames(tmp_path, raw_data, zip_zarr=True, config_edits=()):
+def preprocessed_project_without_num_frames(tmp_path, raw_data, zip_zarr=True, config_edits=(), padded=False):
     """A preprocessed project whose raw data was then deleted; num_frames and num_slices are not in the config"""
     cfg = create_project(tmp_path, channels=(0, 1))
     for section, key, value in config_edits:
         cfg.config[section][key] = value
     cfg.config['deprecated_dataset_params']['num_slices'] = None
     cfg.update_self_on_disk()
+    if padded:
+        prep = cfg.get_preprocessing_config()
+        prep.config['pad_to_align_with_original'] = True
+        prep.update_self_on_disk()
     cfg = run_preprocessing(reload(cfg), zip_zarr)
     # Preprocessing does not write num_frames; only users set it
     assert stored_num_frames(cfg) == (None, None)
@@ -94,7 +99,9 @@ def test_fallback_matches_raw_data_with_start_volumes(tmp_path, raw_data, warp_m
     # Preprocessing does not write the first bigtiff_start_volume volumes, but the raw data has them; start_volume
     # changes neither length
     cfg = preprocessed_project_without_num_frames(tmp_path, raw_data, config_edits=config_edits)
-    assert preprocessed_red_length(cfg) == preprocessed_length
+    red = zarr_reader_folder_or_zipstore(preprocessed_red(cfg))
+    assert red.shape[0] == preprocessed_length
+    assert red.attrs[PREPROCESSED_ATTR_REMOVED_VOLUMES] == NUM_VOLUMES - preprocessed_length
     raw_data['deleted'] = False
     from_raw_data = reload(cfg).get_num_frames_robust()
     assert from_raw_data == NUM_VOLUMES
@@ -103,6 +110,66 @@ def test_fallback_matches_raw_data_with_start_volumes(tmp_path, raw_data, warp_m
     cfg = reload(cfg)
     assert cfg.get_num_frames_robust() == from_raw_data
     assert cfg.get_num_slices_robust() == NUM_PLANES
+
+
+def test_fallback_with_padded_preprocessed_data(tmp_path, raw_data, warp_mat_spy):
+    config_edits = [('deprecated_dataset_params', 'bigtiff_start_volume', 2)]
+    cfg = preprocessed_project_without_num_frames(tmp_path, raw_data, config_edits=config_edits, padded=True)
+    red = zarr_reader_folder_or_zipstore(preprocessed_red(cfg))
+    assert red.shape[0] == NUM_VOLUMES
+    assert red.attrs[PREPROCESSED_ATTR_REMOVED_VOLUMES] == 0
+    raw_data['deleted'] = False
+    from_raw = reload(cfg).get_num_frames_robust()
+    raw_data['deleted'] = True
+    assert cfg.get_num_frames_robust() == from_raw == NUM_VOLUMES
+
+    # A recorded zero takes precedence even if the current settings would trim the video.
+    cfg.get_preprocessing_class().pad_to_align_with_original = False
+    assert cfg.get_num_frames_robust() == NUM_VOLUMES
+
+
+@pytest.mark.parametrize('padded, offset', [(False, 2), (True, 2), (False, -1)])
+def test_fallback_for_older_store_without_attribute(tmp_path, raw_data, warp_mat_spy, padded, offset):
+    edits = [('deprecated_dataset_params', 'bigtiff_start_volume', offset)]
+    cfg = preprocessed_project_without_num_frames(tmp_path, raw_data, zip_zarr=False, config_edits=edits, padded=padded)
+    red = zarr.open(preprocessed_red(cfg), mode='r+')
+    del red.attrs[PREPROCESSED_ATTR_REMOVED_VOLUMES]
+
+    assert cfg.get_num_frames_robust() == NUM_VOLUMES
+    assert PREPROCESSED_ATTR_REMOVED_VOLUMES not in zarr.open(preprocessed_red(cfg), mode='r').attrs
+
+
+@pytest.mark.parametrize('broken', ['empty_zip', 'empty_folder', 'bad_attrs'])
+def test_unreadable_preprocessed_data_counts_as_missing(tmp_path, raw_data, warp_mat_spy, broken):
+    cfg = preprocessed_project_without_num_frames(tmp_path, raw_data, zip_zarr=(broken == 'empty_zip'),
+                                                 config_edits=[('physical_units', 'volumes_per_second', 3.5)])
+    red = Path(preprocessed_red(cfg))
+    if broken == 'empty_zip':
+        red.write_bytes(b'')  # BadZipFile
+    elif broken == 'empty_folder':
+        red.rename(red.with_suffix('.original'))
+        red.mkdir()  # PathNotFoundError
+    else:
+        (red / '.zattrs').write_bytes(b'{')  # Only the frame count needs the attributes
+
+    with pytest.raises(FileNotFoundError):
+        cfg.get_num_frames_robust()
+    if broken == 'bad_attrs':
+        assert cfg.get_num_slices_robust() == NUM_PLANES
+    else:
+        with pytest.raises(FileNotFoundError):
+            cfg.get_num_slices_robust()
+
+    traces = pd.DataFrame({('neuron_1', 'intensity_image'): range(24)})
+    traces_cfg = cfg.get_traces_config()
+    for channel in ('red', 'green'):
+        path = tmp_path / f'{channel}_traces.h5'
+        traces.to_hdf(path, key='df')
+        traces_cfg.config['traces'][channel] = str(path)
+    traces_cfg.update_self_on_disk()
+    project_data = ProjectData.load_final_project_data(reload(cfg), require_step4_traces=True)
+    assert project_data.red_data is None
+    assert project_data.num_frames == len(traces)
 
 
 def test_robust_num_slices_ignores_rescaled_preprocessed_data(tmp_path, raw_data, warp_mat_spy):
