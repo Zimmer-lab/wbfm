@@ -45,7 +45,8 @@ path_to_previous_warp_matrices: null  # This file may not exist, and will be wri
 
 # For background subtraction: the mean image of a background recording (the 'background' folder of the recording day,
 # next to the raw data folder; .btf or NDTiff, Ch0 red and Ch1 green; or the files named in background_fname_red /
-# background_fname_green) minus reset_background_per_pixel is subtracted from every volume of the preprocessed data.
+# background_fname_green) is subtracted from every volume. With reset_background enabled, each channel retains
+# reset_background_per_pixel or the minimum of its mean image, whichever is smaller.
 # Preprocessing stops with an error if the background is missing, ambiguous, unreadable or brighter than the data; set
 # do_background_subtraction: false to preprocess without it.
 # background_subtraction_applied is written by preprocessing: whether the saved data is background subtracted
@@ -53,6 +54,10 @@ do_background_subtraction: true
 background_fname_red: null
 background_fname_green: null
 background_subtraction_applied: null
+# Written on success. Traces use the actual retained counts per voxel for each channel.
+background_offsets: null
+# Only reuse red and its alignment when the saved settings and background image still match.
+red_background_fingerprint: null
 
 reset_background: true
 reset_background_per_pixel: 75

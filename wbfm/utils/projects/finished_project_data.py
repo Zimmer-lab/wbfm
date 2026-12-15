@@ -214,7 +214,7 @@ class ProjectData:
     green_traces: pd.DataFrame = None
 
     # For plotting and visualization
-    background_per_pixel: float = None  # Simple version of background correction
+    background_per_pixel: Union[float, Dict[str, float]] = None  # Shared or per-channel trace correction
     likelihood_thresh: float = None  # When plotting, plot gaps for low-confidence time points
 
     all_used_fnames: list = None  # Save a list of all paths to raw data
@@ -811,8 +811,15 @@ class ProjectData:
                                     seg_fname_raw, seg_fname])
         cfg.logger.debug(f"Read all data from files: {obj.all_used_fnames}")
 
-        background_per_pixel = (0.0 if traces_cfg.config['traces'].get('subtracted_offsets')
-                                else preprocessing_settings.reset_background_per_pixel)
+        offsets = preprocessing_settings.background_offsets
+        if traces_cfg.config['traces'].get('subtracted_offsets'):
+            background_per_pixel = 0.0
+        elif offsets is not None:
+            # Keep the scalar interface whenever both channels retained the same offset.
+            background_per_pixel = offsets['red'] if offsets['red'] == offsets['green'] else offsets
+        else:
+            # Legacy projects and unsubtracted recordings lack a measured retained offset.
+            background_per_pixel = preprocessing_settings.reset_background_per_pixel
         likelihood_thresh = traces_cfg.config['visualization']['likelihood_thresh']
 
         # Return a full object

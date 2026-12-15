@@ -1,6 +1,7 @@
 import concurrent
 import concurrent.futures
 import dataclasses
+import hashlib
 import logging
 import pickle
 from pathlib import Path
@@ -42,9 +43,9 @@ def read_background(background_fname, num_frames, num_slices) -> List[np.ndarray
     The first num_frames volumes (z, y, x) of a background recording: a .btf file (num_slices planes per volume) or an
     NDTiff folder. Raises BackgroundSubtractionError (with the path) if it is missing, unreadable or empty
     """
-    if background_fname is None or not Path(background_fname).exists():
-        raise BackgroundSubtractionError(f"the background {background_fname} does not exist")
     try:
+        if background_fname is None or not Path(background_fname).exists():
+            raise BackgroundSubtractionError(f"the background {background_fname} does not exist")
         if Path(background_fname).is_dir():
             background_video_list = _read_ndtiff_background_volumes(background_fname, num_frames)
         else:
@@ -69,18 +70,38 @@ def read_background(background_fname, num_frames, num_slices) -> List[np.ndarray
 
 
 def _read_ndtiff_background_volumes(background_folder, num_frames) -> List[np.ndarray]:
-    """The first num_frames volumes (z, y, x) of an NDTiff background recording, read with the raw data reader"""
-    dat = MicroscopeDataReader(str(background_folder), as_raw_tiff=False, verbose=0).dask_array
-    if dat.ndim == 6:
-        # (position, time, channel, z, y, x): keep the time and z axes, even if they are singletons
-        if dat.shape[0] != 1 or dat.shape[2] != 1:
-            raise BackgroundSubtractionError(f"the NDTiff background {background_folder} has {dat.shape[0]} positions "
-                                             f"and {dat.shape[2]} channels; expected one of each")
-        dat = dat[0, :, 0]
-    elif dat.ndim != 4:
-        raise BackgroundSubtractionError(f"expected a 6d (position, time, channel, z, y, x) NDTiff background in "
-                                         f"{background_folder}, got shape {dat.shape}")
-    return [np.asarray(dat[i], dtype='uint16') for i in range(min(num_frames, dat.shape[0]))]
+    """Read by indexed coordinates. ndstorage's as_array() fills missing images with zeros."""
+    from ndstorage import Dataset
+
+    with Dataset(str(background_folder)) as dataset:
+        axes = dataset.axes
+        unknown = set(axes) - {'time', 'z', 'position', 'channel'}
+        if unknown:
+            raise BackgroundSubtractionError(f"unsupported axes {sorted(unknown)} in NDTiff background "
+                                             f"{background_folder}")
+        fixed = {}
+        for axis in ('position', 'channel'):
+            if axis in axes:
+                if len(axes[axis]) != 1:
+                    raise BackgroundSubtractionError(f"expected one {axis} in NDTiff background {background_folder}, "
+                                                     f"got {len(axes[axis])}")
+                fixed[axis] = next(iter(axes[axis]))
+
+        # An omitted time or z axis means one volume or one plane. None omits the coordinate in ndstorage.
+        times = sorted(axes.get('time', [None]))
+        planes = sorted(axes.get('z', [None]))
+        volumes = []
+        for i, t in enumerate(times):
+            images = []
+            for z in planes:
+                if not dataset.has_image(time=t, z=z, **fixed):
+                    raise BackgroundSubtractionError(f"incomplete NDTiff background {background_folder}: "
+                                                     f"missing image at time={t}, z={z}")
+                if i < num_frames:
+                    images.append(dataset.read_image(time=t, z=z, **fixed))
+            if images:
+                volumes.append(np.asarray(images, dtype='uint16'))
+        return volumes
 
 
 def is_background_channel_folder(name: str, channel_index: int) -> bool:
@@ -160,6 +181,8 @@ class PreprocessingSettings(RawFluorescenceData):
     background_fname_red: str = None
     background_fname_green: str = None
     background_subtraction_applied: bool = None
+    background_offsets: dict = None
+    red_background_fingerprint: dict = None
     # Set by prepare_background_subtraction for the current run; the offset each loaded background keeps
     _backgrounds_validated: bool = False
     _background_offset_kept: dict = field(default_factory=dict)
@@ -242,7 +265,7 @@ class PreprocessingSettings(RawFluorescenceData):
             return False
         return self.cfg_project.is_single_channel
 
-    def prepare_background_subtraction(self, do_background_subtraction: bool = None):
+    def prepare_background_subtraction(self, do_background_subtraction: bool = None, *, cfg_preprocessing=None):
         """
         Before preprocessing: sets do_background_subtraction (None: the value in the preprocessing config, default
         True) and, if it is on, finds, loads and validates the backgrounds of both channels against the raw data.
@@ -251,38 +274,67 @@ class PreprocessingSettings(RawFluorescenceData):
         than the data. Nothing is turned off silently: only do_background_subtraction: false preprocesses without
         background subtraction.
 
-        Backgrounds already named in the config (background_fname_red / _green) are used if they exist; otherwise they
-        are searched for in the day's background folder (find_background_files_from_raw_data_path).
+        Search the day's background folder only for channels without a configured recording.
 
         Note: the settings object cached by ModularProjectConfig.get_preprocessing_class may have been created by a
-        reader with background subtraction off (e.g. ProjectData.load_final_project_data), so this resets it
+        reader with background subtraction off (e.g. ProjectData.load_final_project_data). Config-driven runs pass
+        the current preprocessing config so edits since the reader was opened are also respected.
         """
+        if cfg_preprocessing is not None:
+            self.cfg_preprocessing = cfg_preprocessing
+            for key in ('background_fname_red', 'background_fname_green', 'reset_background',
+                        'reset_background_per_pixel', 'background_subtraction_applied', 'background_offsets',
+                        'red_background_fingerprint'):
+                setattr(self, key, cfg_preprocessing.config.get(key, getattr(PreprocessingSettings, key)))
         if do_background_subtraction is None:
             config = self.cfg_preprocessing.config if self.cfg_preprocessing is not None else {}
-            do_background_subtraction = bool(config.get('do_background_subtraction', True))
+            do_background_subtraction = config.get('do_background_subtraction', True)
+        if not isinstance(do_background_subtraction, bool):
+            raise BackgroundSubtractionError("do_background_subtraction must be true or false")
         self.do_background_subtraction = do_background_subtraction
         self._backgrounds_validated = False
         self._clear_cached_backgrounds()
         if not do_background_subtraction:
             logging.info("Background subtraction is off (do_background_subtraction: false)")
             return
-        saved = [self.background_fname_red] + ([] if self.is_single_channel else [self.background_fname_green])
-        if not all(f is not None and Path(f).exists() for f in saved):
-            if self.cfg_project is None:
-                raise BackgroundSubtractionError(f"the backgrounds {saved} do not exist, and there is no project to "
-                                                 f"search for them")
-            if any(f is not None for f in saved):
-                logging.warning(f"The backgrounds in the preprocessing config ({saved}) do not all exist; searching "
-                                f"the raw data folder")
-            self.find_background_files_from_raw_data_path(force_search=True)
-        # Loading raises BackgroundSubtractionError (with the path) if a background can not be read
-        self._clear_cached_backgrounds()
-        _ = self.background_red, self.background_green
-        self.validate_backgrounds_against_data()
+        try:
+            self._resolve_background_files()
+            self.validate_backgrounds_against_data()
+        except BackgroundSubtractionError:
+            raise
+        except Exception as e:
+            # Raw reader errors can also surface lazily while sampling volumes for the brightness check.
+            raise BackgroundSubtractionError(f"could not validate backgrounds {self.background_fname_red}, "
+                                             f"{self.background_fname_green} against the raw data ({e!r})") from e
+        self._save_background_filenames()
         self._backgrounds_validated = True
 
     def _channels(self):
         return [('red', True)] if self.is_single_channel else [('red', True), ('green', False)]
+
+    def background_settings_for_run(self):
+        """Snapshot the validated offsets and the exact red correction independently of editable config keys."""
+        offsets = None
+        if self.do_background_subtraction:
+            offsets = {channel: self._background_offset_kept[self.get_background_fname(channel)]
+                       for channel in ('red', 'green')}
+        fingerprint = dict(applied=self.do_background_subtraction,
+                           filename=self.background_fname_red,
+                           reset_background=self.reset_background,
+                           reset_background_per_pixel=self.reset_background_per_pixel,
+                           retained_offset=offsets['red'] if offsets else None,
+                           # A recording can also be replaced in place.
+                           image_sha256=hashlib.sha256(self.background_red.tobytes()).hexdigest() if offsets else None)
+        return offsets, fingerprint
+
+    def record_background_subtraction(self, applied, offsets=None, fingerprint=None):
+        """Keep reader-cached settings and the on-disk record of the saved volumes in sync."""
+        self.background_subtraction_applied = applied
+        self.background_offsets = offsets
+        self.red_background_fingerprint = fingerprint
+        self.cfg_preprocessing.config.update(background_subtraction_applied=applied, background_offsets=offsets,
+                                             red_background_fingerprint=fingerprint)
+        self.cfg_preprocessing.update_self_on_disk(raise_error_if_failed=True)
 
     def validate_backgrounds_against_data(self, num_volumes: int = 3):
         """
@@ -322,7 +374,7 @@ class PreprocessingSettings(RawFluorescenceData):
                 raise BackgroundSubtractionError(f"the sampled {which_channel} raw volumes {ts.tolist()} are empty; "
                                                  f"can not check the background {fname} against them")
             level = float(np.median(levels))
-            kept = self._background_offset_kept.get(fname, self.reset_background_per_pixel)
+            kept = self._background_offset_kept[fname]
             min_level = kept - max(kept / 2, 10)
             if level < min_level:
                 raise BackgroundSubtractionError(
@@ -340,6 +392,7 @@ class PreprocessingSettings(RawFluorescenceData):
         # A background read before its filename was set is cached as None
         self.__dict__.pop('background_red', None)
         self.__dict__.pop('background_green', None)
+        self._background_offset_kept.clear()
 
     def get_background(self, which_channel: str):
         """The background image (2d, already reduced by reset_background_per_pixel) for this channel, or None if
@@ -374,7 +427,7 @@ class PreprocessingSettings(RawFluorescenceData):
             raise BackgroundSubtractionError(f"the {which_channel} background has shape {background.shape}, which "
                                              f"does not match the volumes {tuple(volume_shape)}")
         logging.info(f"Subtracting the {which_channel} background (mean {np.mean(background):.1f}, min "
-                     f"{np.min(background)}, after keeping reset_background_per_pixel) from every volume")
+                     f"{np.min(background)}) from every volume")
         return True
 
     @cached_property
@@ -393,6 +446,8 @@ class PreprocessingSettings(RawFluorescenceData):
 
     @cached_property
     def background_green(self):
+        if self.is_single_channel:
+            return self.background_red
         if self.background_fname_green is None:
             return None
         return self.load_background(self.background_fname_green)
@@ -408,34 +463,37 @@ class PreprocessingSettings(RawFluorescenceData):
 
         Raises BackgroundSubtractionError if a background is missing or ambiguous
         """
-        if self.background_fname_red is not None:
-            logging.info(f"Already has background at {self.background_fname_red}")
-            if not force_search:
-                return
-
-        try:
-            folder_for_background = self.cfg_project.get_folder_with_background()
-        except FileNotFoundError as e:
-            raise BackgroundSubtractionError(f"no background folder for this recording ({e})") from e
-        logging.info(f"Attempting to find new background files in parent folder {folder_for_background}")
-        if self.is_single_channel:
-            channel_index = self._single_channel_raw_index()
-            background_fname_red = find_background_for_channel(folder_for_background, channel_index)
-            background_fname_green = background_fname_red
-            logging.info(f"Found single-channel (Ch{channel_index}) background at: {background_fname_red}")
-        else:
-            background_fname_red = find_background_for_channel(folder_for_background, 0)
-            background_fname_green = find_background_for_channel(folder_for_background, 1)
-            logging.info(f"Found red (Ch0) background at: {background_fname_red}")
-            logging.info(f"Found green (Ch1) background at: {background_fname_green}")
-
-        # Also update the preprocessing file on disk
-        self.background_fname_red = background_fname_red
-        self.background_fname_green = background_fname_green
-        self.cfg_preprocessing.config['background_fname_red'] = background_fname_red
-        self.cfg_preprocessing.config['background_fname_green'] = background_fname_green
-        self.cfg_preprocessing.update_self_on_disk()
+        self._resolve_background_files(force_search)
         self._clear_cached_backgrounds()
+        self._save_background_filenames()
+
+    def _resolve_background_files(self, force_search=False):
+        names = {}
+        for index, (channel, _) in enumerate(self._channels()):
+            saved = self.get_background_fname(channel)
+            if saved is not None and not force_search:
+                # read_background reports a bad explicit path instead of substituting a different recording.
+                names[channel] = saved
+                continue
+            if self.cfg_project is None:
+                raise BackgroundSubtractionError(f"no {channel} background and no project to search for it")
+            try:
+                folder = self.cfg_project.get_folder_with_background()
+                if self.is_single_channel:
+                    index = self._single_channel_raw_index()
+                names[channel] = find_background_for_channel(folder, index)
+            except OSError as e:
+                raise BackgroundSubtractionError(f"no background folder or unreadable {channel} background ({e})") from e
+        self.background_fname_red = names['red']
+        self.background_fname_green = names.get('green', names['red'])
+
+    def _save_background_filenames(self):
+        if self.cfg_preprocessing is None:
+            return
+        names = dict(background_fname_red=self.background_fname_red, background_fname_green=self.background_fname_green)
+        if any(self.cfg_preprocessing.config.get(k) != v for k, v in names.items()):
+            self.cfg_preprocessing.config.update(names)
+            self.cfg_preprocessing.update_self_on_disk()
 
     def _single_channel_raw_index(self) -> int:
         """Which raw channel (0 or 1) a single-channel project uses; read from the raw data name (default 0)"""
@@ -975,12 +1033,11 @@ def perform_preprocessing(single_volume_raw: np.ndarray,
         single_volume_raw = single_volume_raw[s.starting_plane:, ...]
 
     if s.do_background_subtraction:
-        # Note: this must not change the settings object, which is shared by the threads and both channels; the
-        # background is validated once before all volumes (check_background_for_volumes, which raises if it is
-        # missing). Only callers outside preprocess_all_frames that never loaded a background get here without one
+        # Legacy single-volume callers can bypass the batch validation. Never skip a requested subtraction.
         background = s.get_background(which_channel)
-        if background is not None:
-            single_volume_raw = uint_safe_subtraction(single_volume_raw, background)
+        if background is None:
+            raise BackgroundSubtractionError(f"no {which_channel} background")
+        single_volume_raw = uint_safe_subtraction(single_volume_raw, background)
 
     if s.do_filtering:
         raise NotImplementedError
@@ -1077,6 +1134,9 @@ def preprocess_all_frames_using_config(config: ModularProjectConfig,
     """
     if preprocessing_settings is None:
         p = config.get_preprocessing_class()
+        # A project reader may have cached settings with subtraction disabled. Standalone NWB handles have no YAML.
+        if p.cfg_project is not None:
+            p.prepare_background_subtraction(cfg_preprocessing=config.get_preprocessing_config())
     else:
         p = preprocessing_settings
 
