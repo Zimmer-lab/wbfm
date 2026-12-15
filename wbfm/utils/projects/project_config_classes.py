@@ -370,7 +370,7 @@ class ModularProjectConfig(ConfigFileWithProjectContext):
             raise FileNotFoundError
         fname = Path(self.project_dir).joinpath('behavior', 'behavior_config.yaml')
         if not fname.exists():
-            raise FileNotFoundError
+            raise FileNotFoundError(f"Missing behavior config: {fname}")
         return SubfolderConfigFile(**self._check_path_and_load_config(fname))
 
     def get_traces_config(self) -> SubfolderConfigFile:
@@ -794,22 +794,28 @@ class ModularProjectConfig(ConfigFileWithProjectContext):
         folder_for_all_channels = self.get_folder_for_all_channels(verbose=verbose)
         if folder_for_all_channels is None:
             return None, False
-        # First, get the subfolder
-        for content in folder_for_all_channels.iterdir():
-            if content.is_dir():
-                # Ulises uses UK spelling
-                if content.name.endswith('behaviour') or content.name.endswith('BH'):
-                    behavior_subfolder = folder_for_all_channels.joinpath(content)
-                    flag = True
-                    break
-        else:
-            if verbose >= 1:
-                print(f"Found no behavior subfolder in {folder_for_all_channels}, aborting")
-            flag = False
-            behavior_subfolder = None
+        folders = [p for p in folder_for_all_channels.iterdir()
+                   if p.is_dir() and p.name.endswith(('behaviour', 'BH'))]
+        if len(folders) > 1:
+            raise RawDataFormatError(f"Multiple raw behavior folders in {folder_for_all_channels}: {folders}")
+        behavior_subfolder = folders[0] if folders else None
         if verbose >= 1:
             print(f"Found behavior subfolder: {behavior_subfolder}")
-        return behavior_subfolder, flag
+        return behavior_subfolder, bool(folders)
+
+    def get_behavior_raw_location(self) -> Optional[Path]:
+        """Configured BigTIFF or acquisition folder, otherwise a sibling of the red channel."""
+        keys = [key for key in ('behavior_bigtiff_fname', 'behavior_fname') if self.config.get(key)]
+        if len(keys) > 1:
+            raise RawDataFormatError("Both behavior_bigtiff_fname and behavior_fname are set. Specify only one.")
+        try:
+            if keys:
+                return Path(self.resolve_relative_path_from_config(keys[0]))
+            return self.get_behavior_raw_parent_folder_from_red_fname()[0]
+        except FileNotFoundError as exc:
+            # A local acquisition drive may be inaccessible from another workstation.
+            self.logger.warning(f"Raw behavior location unavailable: {exc}")
+            return None
 
     def get_folders_for_behavior_pipeline(self, crash_if_no_background=True):
         """
@@ -847,7 +853,7 @@ class ModularProjectConfig(ConfigFileWithProjectContext):
         # See if the .btf file has already been produced... unfortunately this is a modification of the raw data folder
         # Assume that any .btf file is the correct one, IF it doesn't have 'AVG' in the name (refers to background subtraction)
         btf_file = [f for f in os.listdir(behavior_raw_folder) if f.endswith(".btf") and 'AVG' not in f and
-                    os.path.isfile(f)]
+                    os.path.isfile(os.path.join(behavior_raw_folder, f))]
         if len(btf_file) == 1:
             btf_file = btf_file[0]
             self.logger.info(f".btf file already produced: {btf_file}")

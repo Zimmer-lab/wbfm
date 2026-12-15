@@ -11,7 +11,6 @@ import pandas as pd
 from dataclasses import dataclass
 from ruamel.yaml import YAML
 
-from imutils import MicroscopeDataReader
 from matplotlib import pyplot as plt
 from methodtools import lru_cache
 from scipy.ndimage import gaussian_filter1d
@@ -33,8 +32,8 @@ from wbfm.utils.external.custom_errors import NoManualBehaviorAnnotationsError, 
     MissingAnalysisError, DataSynchronizationError
 from wbfm.utils.projects.physical_units import PhysicalUnitConversion
 from wbfm.utils.projects.project_config_classes import ModularProjectConfig
-from wbfm.utils.general.utils_filenames import resolve_mounted_path_in_current_os, read_if_exists, \
-    load_file_according_to_precedence
+from wbfm.utils.general.utils_filenames import resolve_mounted_path_in_current_os, read_if_exists
+from wbfm.utils.general.postures.behavior_video import ARCHIVE_NAME, find_raw_video, open_raw_video, open_archive
 from wbfm.utils.traces.triggered_averages import TriggeredAverageIndices, \
     assign_id_based_on_closest_onset_in_split_lists, calc_time_series_from_starts_and_ends
 from wbfm.utils.general.high_performance_pandas import get_names_from_df
@@ -1959,42 +1958,19 @@ class WormFullVideoPosture:
         opt = dict(bigtiff_start_volume=bigtiff_start_volume,
                    project_config=project_config)
 
-        # Get the folder that contains all behavior information
-        # Try 1: read from config file
-        behavior_fname = project_config.config.get('behavior_bigtiff_fname', None)
-        if behavior_fname is None:
-            # Try 2: look in the parent folder of the red raw data
-            project_config.logger.debug("behavior_fname not found; searching")
-            raw_behavior_subfolder, flag = project_config.get_behavior_raw_parent_folder_from_red_fname()
-            if not flag:
-                raw_behavior_subfolder = None
-        else:
-            raw_behavior_subfolder = Path(behavior_fname).parent
-
-        # Check if it is ndtiff, meaning the folder was saved directly
-        if behavior_fname is None and raw_behavior_subfolder is None:
-            raw_behavior_subfolder = project_config.config.get('behavior_fname', None)
-
-        # Try to read files from the behavior subfolder
-        if raw_behavior_subfolder is not None:
+        # Older acquisitions keep the posture files with the raw video. A configured
+        # path may still refer to that folder after the acquisition has been removed.
+        location = project_config.get_behavior_raw_location()
+        raw_behavior_subfolder = location.parent if location and location.suffix == '.btf' else location
+        behavior_subfolder = raw_behavior_subfolder
+        all_files = {}
+        if raw_behavior_subfolder is not None and raw_behavior_subfolder.is_dir():
             all_files = WormFullVideoPosture._check_ulises_pipeline_files_in_subfolder(raw_behavior_subfolder)
-        else:
-            all_files = dict()
 
-        # In newer projects, the behavior output files will be local, not mixed with the raw data
-        # If it didn't find any files, even if it found in subfolder, then check the local behavior subfolder
-        if all_files.get('filename_curvature', None) is None:
-            try:
-                if project_config.has_valid_self_path:
-                    behavior_subfolder = Path(project_config.get_behavior_config().absolute_subfolder)
-                    all_files = WormFullVideoPosture._check_ulises_pipeline_files_in_subfolder(behavior_subfolder)
-                else:
-                    behavior_subfolder = raw_behavior_subfolder
-            except FileNotFoundError:
-                behavior_subfolder = raw_behavior_subfolder
-        else:
-            # Then the files and the raw are the same (old style)
-            behavior_subfolder = raw_behavior_subfolder
+        beh_path = Path(project_config.project_dir) / 'behavior'
+        if all_files.get('filename_curvature') is None and beh_path.is_dir():
+            behavior_subfolder = beh_path
+            all_files = WormFullVideoPosture._check_ulises_pipeline_files_in_subfolder(behavior_subfolder)
 
         # File that is always with the raw data: stage_position
         # Should always exist IF you have access to the raw data folder (which probably means a mounted drive)
@@ -2002,8 +1978,7 @@ class WormFullVideoPosture:
         filename_table_position = None
 
         # First search for a version copied to the local project
-        beh_path = project_config.get_behavior_config().absolute_subfolder
-        if beh_path is not None:
+        if beh_path.is_dir():
             filename_table_position = WormFullVideoPosture.find_stage_position_in_folder(beh_path)
             if DEBUG:
                 print(f"Searching for stage position in local behavior folder: {beh_path}, found: {filename_table_position}")
@@ -2300,54 +2275,49 @@ class WormFullVideoPosture:
 
         See behavior_video_avi_fname
         """
-        this_path = self.raw_behavior_subfolder if raw else self.behavior_subfolder
-        if this_path is None:
+        if raw:
+            source = self._raw_video_source()
+            return source if source is not None and source.is_file() else None
+        if self.behavior_subfolder is None:
             return None
-        for file in Path(this_path).iterdir():
-            if file.is_dir():
-                continue
-            if raw and file.name.endswith('raw_stack.btf'):
-                return file
-            elif file.name.endswith('Ch0-BHbigtiff_AVG_background_subtracted.btf'):
-                return file
-            elif file.name.endswith('raw_stack_AVG_background_subtracted.btf'):
-                # Newer naming convention
+        for file in Path(self.behavior_subfolder).iterdir():
+            if file.is_file() and file.name.endswith(('Ch0-BHbigtiff_AVG_background_subtracted.btf',
+                                                       'raw_stack_AVG_background_subtracted.btf')):
                 return file
         return None
+
+    def _raw_video_source(self):
+        location = self.raw_behavior_subfolder
+        if self.project_config is not None and self.project_config.has_valid_self_path:
+            location = self.project_config.get_behavior_raw_location()
+        return find_raw_video(location)
 
     def behavior_video_ndtiff_fname(self):
-        """
-        This is actually a folder, not a file
+        """Return the raw NDTiff folder, if present."""
+        source = self._raw_video_source()
+        return source if source is not None and source.is_dir() else None
 
-        See behavior_video_avi_fname
-        """
-        if self.raw_behavior_subfolder is None:
-            return None
-        for file in Path(self.raw_behavior_subfolder).iterdir():
-            if file.is_dir():
-                continue
-            if file.name.endswith('NDTiff.index'):
-                return self.raw_behavior_subfolder  # Return folder, not this file
-        return None
+    @property
+    def raw_behavior_video(self) -> da.Array:
+        """Prefer original camera pixels. Only a missing acquisition permits the possibly denoised project copy."""
+        source = self._raw_video_source()
+        if source is not None:
+            return self._open_behavior_video(source)
+        folder = self.behavior_subfolder
+        if self.project_config is not None and self.project_config.project_dir is not None:
+            folder = Path(self.project_config.project_dir) / 'behavior'
+        archive = Path(folder) / ARCHIVE_NAME if folder is not None else None
+        if archive is None or not archive.is_file():
+            raise FileNotFoundError(f"No raw behavior BigTIFF or NDTiff and no project copy at "
+                                    f"{archive or 'behavior/' + ARCHIVE_NAME}")
+        return self._open_behavior_video(archive)
 
-    @cached_property
-    def raw_behavior_video(self) -> Optional[da.Array]:
-        """
-        Returns the raw behavior video, if it exists
-
-        Returns
-        -------
-
-        """
-        possible_fnames = dict(btf=self.behavior_video_btf_fname(True),
-                               ndtiff=self.behavior_video_ndtiff_fname())
-        fname_precedence = ['ndtiff', 'btf']
-        reader = MicroscopeDataReader
-        video, fname = load_file_according_to_precedence(fname_precedence, possible_fnames, reader=reader)
-
-        if video is None:
-            return None
-        return da.squeeze(video.dask_array)
+    @lru_cache(maxsize=1)
+    def _open_behavior_video(self, source):
+        # Cache by path so removing raw data also switches already loaded projects.
+        if source.name == ARCHIVE_NAME:
+            return open_archive(source)
+        return open_raw_video(source)[1]
 
     @property
     def use_physical_time(self) -> bool:
@@ -2360,11 +2330,15 @@ class WormFullVideoPosture:
         self._use_physical_time = value
 
     def __repr__(self):
+        try:
+            has_video = self.raw_behavior_video is not None
+        except FileNotFoundError:
+            has_video = False
         return \
             f"=========================================\n\
 Posture class with the following files:\n\
 =========Raw Behavior Videos==============\n\
-raw_behavior_video:         {self.raw_behavior_video is not None}\n\
+raw_behavior_video:         {has_video}\n\
 ============Stage Position================\n\
 table_position:             {self.filename_table_position is not None}\n\
 ============Centerline=====================\n\

@@ -12,6 +12,7 @@ import snakemake
 from wbfm.utils.tracklets.utils_identity_tracklets import reference_tracking_outputs
 
 from wbfm.utils.general.utils_hardcoded import load_hardcoded_neural_network_paths
+from wbfm.utils.general.postures.behavior_video import ARCHIVE_NAME, require_raw_video
 
 
 configfile: "snakemake_config.yaml"
@@ -254,18 +255,22 @@ rule traces:
         traces=trace_inputs
 
 # Many projects will also want to run behavior
+behavior_archive = os.path.join(project_dir, "behavior", ARCHIVE_NAME)
+
 rule traces_and_behavior:
     input:
         traces=trace_inputs,
         #trace_summary=os.path.join(output_visualization_directory, "heatmap_with_behavior.mp4"),
         beh_figure=f"{output_behavior_dir}/behavioral_summary_figure.pdf",
-        beh_hilbert=f"{output_behavior_dir}/hilbert_inst_amplitude.csv"
+        beh_hilbert=f"{output_behavior_dir}/hilbert_inst_amplitude.csv",
+        video=behavior_archive
 
 
 rule behavior:
     input:
         beh_figure= f"{output_behavior_dir}/behavioral_summary_figure.pdf",
-        beh_hilbert=f"{output_behavior_dir}/hilbert_inst_amplitude.csv"
+        beh_hilbert=f"{output_behavior_dir}/hilbert_inst_amplitude.csv",
+        video=behavior_archive
 
 #
 # Snakemake for traces
@@ -499,6 +504,24 @@ if owns_traces:
 #
 # Behavioral analysis (kymographs)
 #
+
+# A finished archive may be the only copy. Snakemake deletes outputs before rerunning
+# a job, so keep it as an input once written. Rebuild explicitly via the CLI.
+if os.path.isfile(behavior_archive):
+    rule archive_behavior_video:
+        input:
+            behavior_archive
+else:
+    rule archive_behavior_video:
+        input:
+            raw=lambda wildcards: str(require_raw_video(project_config)),
+            settings=os.path.join(project_dir, "behavior", "behavior_config.yaml")
+        output:
+            behavior_archive
+        threads: 10
+        run:
+            from wbfm.utils.general.postures.behavior_video import archive_behavior_video
+            archive_behavior_video(project_config, workers=threads)
 
 rule z_project_background:
     input:

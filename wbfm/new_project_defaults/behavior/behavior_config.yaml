@@ -1,2 +1,5 @@
 manual_behavior_annotation: manual_behavior_annotation.xlsx
 # Also put the curvature and centerline filenames here? Or assume they are all in the same folder?
+
+# Full-resolution project copy. Use 'none' to retain the original camera pixels.
+behavior_video_filter: nlm
