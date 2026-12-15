@@ -3,7 +3,6 @@ import numpy as np
 from wbfm.utils.segmentation.util.utils_metadata import DetectedNeurons
 from tqdm.auto import tqdm
 
-from barlow_track.utils.utils_tracking import get_target_size_from_args
 from wbfm.utils.neuron_matching.class_frame_pair import FramePair, calc_FramePair_from_FeatureSpaceTemplates, calc_FramePair_from_Frames, \
     FramePairOptions
 from wbfm.utils.neuron_matching.class_reference_frame import ReferenceFrame, \
@@ -42,6 +41,7 @@ def calculate_frame_objects_full_video(video_data, frame_range, video_fname,
     if use_barlow_network:
         # Load the network
         from barlow_track.utils.barlow import load_barlow_model
+        from barlow_track.utils.utils_tracking import get_target_size_from_args
         encoder_opt = dict(encoder_opt)
         gpu, model, args = load_barlow_model(encoder_opt.pop('network_path'))
         if getattr(model, 'partial_load', None):

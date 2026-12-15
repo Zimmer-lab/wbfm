@@ -3,6 +3,9 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+
+pytest.importorskip('barlow_track')
+
 import torch
 
 from wbfm.utils.neuron_matching.feature_pipeline import calculate_frame_objects_full_video

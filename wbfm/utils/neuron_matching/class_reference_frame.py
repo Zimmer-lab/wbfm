@@ -245,7 +245,7 @@ class ReferenceFrame:
         """Embed a whole volume in raw neuron row order, including the checkpoint's position branch."""
         import torch
         import torchio as tio
-        from barlow_track.scripts.eval_accuracy import _trained_stage_emb
+        from barlow_track.utils.descriptors import trained_stage_embeddings
         from barlow_track.utils.volume_data import VolumeCoordsDataset, extract_crops
 
         if target_sz is None:  # older callers passed NeuronImageWithGTDataset
@@ -263,7 +263,7 @@ class ReferenceFrame:
         kpts = VolumeCoordsDataset._normalize(torch.as_tensor(zxy, dtype=torch.float32), volume.shape)
         stage = 'projected' if use_projection_space else 'auto'
         with torch.no_grad():
-            features = _trained_stage_emb(model, crops.unsqueeze(1), kpts, stage, gpu)
+            features = trained_stage_embeddings(model, crops.unsqueeze(1), kpts, stage, gpu)
         if features.ndim != 2 or len(features) != len(zxy) or not np.isfinite(features).all():
             raise ValueError(f"Invalid Barlow descriptors in frame {self.frame_ind}: {features.shape}")
         self.all_features = features
