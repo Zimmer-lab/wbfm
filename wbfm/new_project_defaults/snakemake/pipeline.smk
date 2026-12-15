@@ -35,8 +35,7 @@ try:
         project_config.get_folders_for_behavior_pipeline()
 except (NoBehaviorDataError, RawDataFormatError, FileNotFoundError) as e:
     # Note: these strings can't be empty, otherwise snakemake can have weird issues
-    logging.warning(f"No behavior data found, behavior will not run. Only 'traces' can be processed. "
-                    f"Error message: {e}")
+    logging.warning(f"Raw behavior data unavailable. Finished behavior outputs can still be used. {e}")
     raw_data_dir = "NOTFOUND_raw_data_dir"
     # The outputs are in the project, so they don't need the raw data: finished behavior outputs (e.g. after the raw
     # data was deleted) are kept, and a target that needs them doesn't fail just because the raw data is missing
@@ -73,16 +72,14 @@ try:
         worm_config = YAML().load(f)
 except FileNotFoundError:
     raw_data_config_fname = "NOTFOUND_raw_data_config_fname"
-    worm_config = dict(ventral='NOTFOUND')
+    worm_config = {}
 
-# A placeholder (NOTFOUND_...) for missing raw data or a missing setting of its config is also an input of the rules
-# that use it: Snakemake can't run these rules then, so it keeps their finished outputs as they are (e.g. after the raw
-# data was deleted), instead of re-making them with the placeholder. Nothing is added if the raw data is there, which
-# keeps the recorded input sets
-worm_config = worm_config or dict()
-ventral = worm_config.get('ventral', 'NOTFOUND')
+# Only add a missing input for an invalid setting (including a blank "ventral:"). This keeps finished
+# signed curvature without changing the recorded input set for projects with a valid setting.
+ventral = (worm_config or {}).get('ventral')
+if ventral not in ('left', 'right'):
+    ventral = 'NOTFOUND'
 missing_ventral = ["NOTFOUND_ventral_in_raw_data_config"] if ventral == 'NOTFOUND' else []
-missing_raw_data_dir = [] if os.path.isdir(raw_data_dir) else [raw_data_dir]
 
 # Additionally update the paths used for the behavior pipeline (note that this needs to be loaded even if behavior is not run)
 hardcoded_paths = load_hardcoded_neural_network_paths()
@@ -189,6 +186,8 @@ reference_outputs, local_reference_outputs = reference_tracking_outputs(project_
 
 onstart:
     # Snakemake 7.32 prepares jobs by deleting their declared outputs, before the run block.
+    from wbfm.utils.projects.utils_project import check_behavior_raw_data
+    check_behavior_raw_data(raw_data_dir, workflow.persistence.dag.needrun_jobs())
     if reference_project:
         scheduled = {job.rule.name for job in workflow.persistence.dag.needrun_jobs()}
         if 'restore_reference_tracks' in scheduled:
@@ -450,6 +449,7 @@ rule alt_barlow_embedding:
 # preprocessing), so only keep them if Snakemake would re-run none of these: otherwise, e.g. a changed rule code (from
 # an updated pipeline.smk) or an edited project config would re-run segmentation, which first deletes the finished masks
 # (and needs the raw data). Then the alt_ rules are used, which re-run steps 2-4 but keep the segmentation
+# Reference projects keep their own rules for this, below
 from wbfm.utils.projects.utils_snakemake_records import is_recorded_job_unchanged
 
 
@@ -473,17 +473,30 @@ segmentation_done = project_data.check_segmentation()
 if segmentation_done:
     print("Detected completed segmentation; allowing rules that skip segmentation")
 
-# (After e.g. an edit of the project config, rebuild the bounding boxes without the raw data, as for any project)
-if preprocessing_ready and not _job_unchanged('preprocessing'):
+if reference_project:
+    # Preserve the original reference workflow. Switching the masks' producer would also replace the
+    # automatic tracks used for curation, even when only the bounding boxes lack a Snakemake record.
+    from wbfm.utils.projects.utils_snakemake_records import get_recorded_rule
+    bounding_boxes = os.path.join(project_dir, "dat/bounding_boxes.pickle")
+    keep_preprocessing_rule = (preprocessing_ready and get_recorded_rule(project_dir, bounding_boxes) == 'preprocessing'
+                               and os.path.exists(bounding_boxes)
+                               and os.path.getmtime(bounding_boxes) >= os.path.getmtime(project_cfg_fname))
+    keep_segmentation_rule = (owns_segmentation and get_recorded_rule(project_dir, raw_masks_zip) == 'segmentation'
+                              and os.path.exists(bounding_boxes))
+    can_keep_frame_rules = False
+else:
+    keep_preprocessing_rule = _job_unchanged('preprocessing')
+    boxes_unchanged = keep_preprocessing_rule or (preprocessing_ready and _job_unchanged('alt_preprocessing'))
+    keep_segmentation_rule = owns_segmentation and boxes_unchanged and _job_unchanged('segmentation')
+    can_keep_frame_rules = keep_segmentation_rule or not owns_segmentation
+
+# After e.g. an edit of the project config, rebuild the bounding boxes without the raw data.
+if preprocessing_ready and not keep_preprocessing_rule:
     print("Detected completed preprocessing; allowing rules that skip preprocessing")
     ruleorder: alt_preprocessing > preprocessing
-    bounding_boxes_rule = 'alt_preprocessing'
 else:
     ruleorder: preprocessing > alt_preprocessing
-    bounding_boxes_rule = 'preprocessing'
 
-# alt_segmentation has no bounding boxes in its input set
-keep_segmentation_rule = owns_segmentation and _job_unchanged(bounding_boxes_rule) and _job_unchanged('segmentation')
 if owns_segmentation:
     if keep_segmentation_rule:
         ruleorder: segmentation > alt_segmentation
@@ -492,12 +505,11 @@ if owns_segmentation:
     else:
         ruleorder: segmentation > alt_segmentation
 
-segmentation_inputs_kept = keep_segmentation_rule or not owns_segmentation
-if segmentation_done and not (segmentation_inputs_kept and _job_unchanged('build_frame_objects')):
+if segmentation_done and not (can_keep_frame_rules and _job_unchanged('build_frame_objects')):
     ruleorder: alt_build_frame_objects > build_frame_objects
 else:
     ruleorder: build_frame_objects > alt_build_frame_objects
-if segmentation_done and not (segmentation_inputs_kept and _job_unchanged('barlow_embedding')):
+if segmentation_done and not (can_keep_frame_rules and _job_unchanged('barlow_embedding')):
     ruleorder: alt_barlow_embedding > barlow_embedding
 else:
     ruleorder: barlow_embedding > alt_barlow_embedding
@@ -974,8 +986,7 @@ rule self_touch:
 rule calculate_parameters:
     #So far it only calculates speed
     input:
-        curvature_file = f"{output_behavior_dir}/skeleton_spline_K__equi_dist_segment_2D_smoothed_signed.csv", #This is used as a parameter because it is only used to find the main dir
-        missing_raw_data_dir = missing_raw_data_dir
+        curvature_file = f"{output_behavior_dir}/skeleton_spline_K__equi_dist_segment_2D_smoothed_signed.csv" #This is used as a parameter because it is only used to find the main dir
     output:
         speed_file = f"{output_behavior_dir}/raw_worm_speed.csv" # This is never produced, so this will always run
     params:
@@ -1011,8 +1022,7 @@ rule make_behaviour_figure:
         pc_file = f"{output_behavior_dir}/principal_components.csv",
         beh_annotation_file = f"{output_behavior_dir}/beh_annotation.csv",
         speed_file = f"{output_behavior_dir}/signed_worm_speed.csv",
-        turns_annotation = f"{output_behavior_dir}/turns_annotation.csv",
-        missing_raw_data_dir = missing_raw_data_dir
+        turns_annotation = f"{output_behavior_dir}/turns_annotation.csv"
     output:
         figure = f"{output_behavior_dir}/behavioral_summary_figure.pdf" #This is never produced, so it will always run
     params:

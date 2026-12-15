@@ -164,42 +164,60 @@ def _write_raw_data_config(behavior_dir, ventral='left'):
     YAML().dump(dict(default_raw_data_config(), ventral=ventral), behavior_dir / 'raw_data_config.yaml')
 
 
+# The rules that make the behavior outputs from the (smoothed) curvature
+BEHAVIOR_RULES_AFTER_CURVATURE = ['invert_curvature_sign', 'annotate_behaviour', 'annotate_turns',
+                                  'calculate_parameters', 'save_signed_speed', 'make_behaviour_figure',
+                                  'hilbert_transform_on_kymogram']
+
+
 def _record_behavior(behavior_dir, rules, finished, snakefile='pipeline.smk'):
     """Writes the finished behavior outputs, and records the given rules as Snakemake would (touch mode)"""
     import snakemake
     for fname in FINISHED_BEHAVIOR_OUTPUTS:
         (behavior_dir / fname).write_text('finished')
         os.utime(behavior_dir / fname, (finished, finished))
-    outputs = {'invert_curvature_sign': 'skeleton_spline_K__equi_dist_segment_2D_smoothed_signed.csv',
-               'hilbert_transform_on_kymogram': 'hilbert_inst_amplitude.csv'}
-    targets = [str(behavior_dir / outputs[r]) for r in rules]
-    assert snakemake.snakemake(snakefile, targets=targets, allowed_rules=rules, forcerun=rules, cores=1, touch=True,
+    assert snakemake.snakemake(snakefile, targets=rules, allowed_rules=rules, forcerun=rules, cores=1, touch=True,
                                no_hooks=True)
 
 
-@pytest.mark.parametrize('upstream_changed', [False, True])
-def test_finished_behavior_without_raw_data_config(workflow_project, upstream_changed):
-    """
-    Older projects only had the raw data config (e.g. ventral: left) next to the raw data, so it can be deleted with it.
-    Then the finished signed curvature must not be re-made with the placeholder ventral: NOTFOUND (and neither the steps
-    after it), even if its input is newer
-    """
+@pytest.fixture(params=['default', 'barlow_tracklets', 'non_equidistant_kymograph'])
+def finished_behavior(workflow_project, request):
+    """Record a complete run with a known ventral side, including the figure's dependencies."""
     pytest.importorskip('snakemake')
     from snakemake.persistence import Persistence
     from wbfm.utils.projects.project_config_classes import ModularProjectConfig
     sp = workflow_project
+    if request.param != 'default':
+        template = Path(__file__).parents[2] / 'alternative_project_defaults' / request.param / 'pipeline.smk'
+        Path('pipeline.smk').write_text(template.read_text())
     behavior_dir = Path(ModularProjectConfig(str(sp.project_config_fname)).get_behavior_config().absolute_subfolder)
     finished = time.time() - 3600
     os.utime(sp.project_config_fname, (finished - 60, finished - 60))
     _write_raw_data_config(behavior_dir)
-    _record_behavior(behavior_dir, ['invert_curvature_sign', 'hilbert_transform_on_kymogram'], finished)
     signed = behavior_dir / 'skeleton_spline_K__equi_dist_segment_2D_smoothed_signed.csv'
+    if request.param == 'non_equidistant_kymograph':
+        signed = behavior_dir / 'skeleton_spline_K_signed.csv'
+        signed.write_text('finished')
+    _record_behavior(behavior_dir, BEHAVIOR_RULES_AFTER_CURVATURE, finished)
     assert Persistence().params(str(signed)) == ["'left'"]
     assert _planned_jobs(['behavior']) == []
+    return signed
 
-    (behavior_dir / 'raw_data_config.yaml').unlink()
+
+@pytest.mark.parametrize('upstream_changed', [False, True])
+def test_finished_behavior_without_raw_data_config(finished_behavior, upstream_changed):
+    """A missing config must preserve finished signed curvature, even if its input is newer."""
+    signed = finished_behavior
+    (signed.parent / 'raw_data_config.yaml').unlink()
     if upstream_changed:
-        (behavior_dir / 'skeleton_spline_K__equi_dist_segment_2D_smoothed.csv').write_text('changed')
+        signed.with_name(signed.name.replace('_signed.csv', '.csv')).write_text('changed')
+    assert _planned_jobs(['behavior']) == []
+
+
+@pytest.mark.parametrize('ventral', [None, 'invalid'])
+def test_invalid_ventral_keeps_finished_curvature(finished_behavior, ventral):
+    """A blank YAML value loads as None. Neither it nor an unknown side may trigger inversion."""
+    _write_raw_data_config(finished_behavior.parent, ventral)
     assert _planned_jobs(['behavior']) == []
 
 
@@ -239,3 +257,65 @@ def test_finished_hilbert_keeps_recorded_input_set(workflow_project):
     assert os.path.normpath(str(behavior_dir)) in recorded
     (behavior_dir / 'notes.txt').write_text('written after the behavior pipeline')
     assert _planned_jobs([str(behavior_dir / 'hilbert_inst_amplitude.csv')]) == []
+
+
+def test_changed_ventral_without_raw_data_fails_before_deleting(finished_behavior):
+    """Plan all dependents, then reject the run before changing any output when stage positions are missing."""
+    import snakemake
+    behavior_dir = finished_behavior.parent
+    _write_raw_data_config(behavior_dir, ventral='right')
+    assert set(_planned_jobs(['behavior'])) == set(BEHAVIOR_RULES_AFTER_CURVATURE + ['behavior'])
+
+    messages = []
+    assert not snakemake.snakemake('pipeline.smk', targets=['behavior'], cores=1, log_handler=[messages.append])
+    assert any('raw behavior data' in str(m) and 'raw_worm_speed.csv' in str(m)
+               and 'behavioral_summary_figure.pdf' in str(m) for m in messages)
+    assert finished_behavior.read_text() == 'finished'
+    for fname in FINISHED_BEHAVIOR_OUTPUTS:
+        assert (behavior_dir / fname).read_text() == 'finished', fname
+
+
+def test_reference_segmentation_kept_without_bounding_box_record(workflow_project):
+    """
+    Reference projects keep the recorded segmentation rule as before, even if the bounding boxes have no record (e.g.
+    made outside Snakemake): a switch to alt_segmentation would delete the masks and the automatic tracks
+    """
+    import pickle
+    import pandas as pd
+    snakemake = pytest.importorskip('snakemake')
+    from snakemake.persistence import Persistence
+    from wbfm.utils.external.utils_zarr import zip_raw_data_zarr
+    from wbfm.utils.projects.project_config_classes import ModularProjectConfig
+    sp = workflow_project
+    cfg = ModularProjectConfig(str(sp.project_config_fname))
+    seg = cfg.get_segmentation_config()
+    seg.config.update(segmentation_type='reference_propagation',
+                      reference_segmentation_params=dict(segment_volumes=None, write_identity_tracks=True))
+    seg.update_self_on_disk()
+    archive = str(zip_raw_data_zarr(seg.resolve_relative_path_from_config('output_masks'), verbose=0))
+    boxes = sp.project_dir / 'dat/bounding_boxes.pickle'
+    boxes.write_bytes(pickle.dumps(None))
+    # The synthetic project already has the automatic tracks. Supply the other two identity outputs.
+    pd.DataFrame().to_pickle(sp.project_dir / '2-training_data/all_tracklets.pickle')
+    (sp.project_dir / '3-tracking/global2tracklet.pickle').write_bytes(pickle.dumps({}))
+    assert snakemake.snakemake('pipeline.smk', targets=[archive], allowed_rules=['segmentation'],
+                               forcerun=['segmentation'], cores=1, touch=True, no_hooks=True)
+    tracks = cfg.get_tracking_config().resolve_relative_path_from_config('final_3d_tracks_df')
+    records = Persistence()
+    assert records.rule(archive) == records.rule(tracks) == 'segmentation'
+    assert str(boxes) in records.input(archive) and records.rule(str(boxes)) is None
+    assert _planned_jobs([archive]) == []
+    assert _planned_jobs(['traces']) == ['extract_full_traces', 'traces']
+
+
+def test_recorded_params_of_older_segmentation_rule(workflow_project):
+    """An older segmentation rule may have had params: Snakemake would re-run it, so the frames use the alt_ rule"""
+    pytest.importorskip('snakemake')
+    from snakemake.persistence import Persistence
+    sp = workflow_project
+    output = sp.project_dir / '2-training_data/raw/frame_dat.pickle'
+    snakefile = _old_snakefile('    rule segmentation:\n        params: model="old_model"\n',
+                               '    rule segmentation:\n')
+    _record_first_run(sp, 'build_frame_objects', output, snakefile=snakefile)
+    assert Persistence().params(str(sp.project_dir / '1-segmentation/masks.zarr.zip')) == ["'old_model'"]
+    assert _planned_jobs([str(output)]) == ['alt_build_frame_objects']

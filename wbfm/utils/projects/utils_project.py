@@ -196,6 +196,22 @@ def update_snakemake_config_path(abs_dir_name):
     edit_config(snakemake_fname, snakemake_updates)
 
 
+def check_behavior_raw_data(raw_data_dir, scheduled_jobs):
+    """Check for stage positions in onstart, before Snakemake removes any outputs.
+
+    A missing input on the summary figure would prune its whole dependency branch, so a change of
+    ventral side could update signed curvature and Hilbert alone. Keep the full plan visible in dry runs.
+    """
+    if os.path.isdir(raw_data_dir):
+        return
+    blocked = sorted(str(path) for job in scheduled_jobs
+                     if job.rule.name in ('calculate_parameters', 'make_behaviour_figure')
+                     for path in job.output)
+    if blocked:
+        raise ValueError(f"Cannot refresh {', '.join(blocked)} without the raw behavior data (stage positions). "
+                         "Restore the raw data or undo the change that triggered the rerun. No jobs were started.")
+
+
 def _get_backup_filename(fname: Path) -> Path:
     """fname.bak, or fname.bak1, fname.bak2, ... so that earlier backups are never overwritten"""
     bak = fname.with_name(fname.name + '.bak')

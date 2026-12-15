@@ -104,8 +104,9 @@ def is_recorded_job_unchanged(project_dir: str, rule_name: str, code: Optional[s
     """
     True if snakemake (7.32, default --rerun-triggers) would not re-run this job of a rule without params, judging only
     by its own record (not by the jobs that make its inputs): all outputs exist, and the record of each says that
-    rule_name made it with this code (as snakemake.persistence.Persistence._code) from exactly these input files, none
-    of which is newer than the oldest output, unless its content is unchanged (recorded checksum of a small file)
+    rule_name made it with this code (as snakemake.persistence.Persistence._code) and no params from exactly these input
+    files, none of which is newer than the oldest output, unless its content is unchanged (recorded checksum of a small
+    file)
 
     Use code=None if it is unknown: then the job counts as changed. Stricter than snakemake, which only compares what
     is recorded (e.g. no record at all is no change), so that an unknown or incomplete record also counts as changed
@@ -120,7 +121,9 @@ def is_recorded_job_unchanged(project_dir: str, rule_name: str, code: Optional[s
     for output_fname in output_fnames:
         record = _get_record(project_dir, str(output_fname))
         recorded_input = record.get('input')
-        if (record.get('rule') != rule_name or record.get('code') != code or not isinstance(recorded_input, list) or
+        # An older version of the rule may have had params, which snakemake would compare with the current (none)
+        if (record.get('rule') != rule_name or record.get('code') != code or record.get('params') not in (None, []) or
+                not isinstance(recorded_input, list) or
                 {os.path.normpath(str(f)) for f in recorded_input} != input_set):
             return False
     for input_fname in input_fnames:

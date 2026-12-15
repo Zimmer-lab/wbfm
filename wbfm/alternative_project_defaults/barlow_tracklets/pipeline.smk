@@ -30,8 +30,7 @@ try:
         project_config.get_folders_for_behavior_pipeline()
 except (NoBehaviorDataError, RawDataFormatError, FileNotFoundError) as e:
     # Note: these strings can't be empty, otherwise snakemake can have weird issues
-    logging.warning(f"No behavior data found, behavior will not run. Only 'traces' can be processed. "
-                    f"Error message: {e}")
+    logging.warning(f"Raw behavior data unavailable. Finished behavior outputs can still be used. {e}")
     raw_data_dir = "NOTFOUND_raw_data_dir"
     # The outputs are in the project, so they don't need the raw data: finished behavior outputs (e.g. after the raw
     # data was deleted) are kept, and a target that needs them doesn't fail just because the raw data is missing
@@ -60,16 +59,20 @@ try:
         worm_config = YAML().load(f)
 except FileNotFoundError:
     raw_data_config_fname = "NOTFOUND_raw_data_config_fname"
-    worm_config = dict(ventral='NOTFOUND')
+    worm_config = {}
 
-# A placeholder (NOTFOUND_...) for missing raw data or a missing setting of its config is also an input of the rules
-# that use it: Snakemake can't run these rules then, so it keeps their finished outputs as they are (e.g. after the raw
-# data was deleted), instead of re-making them with the placeholder. Nothing is added if the raw data is there, which
-# keeps the recorded input sets
-worm_config = worm_config or dict()
-ventral = worm_config.get('ventral', 'NOTFOUND')
+# Only add a missing input for an invalid setting (including a blank "ventral:"). This keeps finished
+# signed curvature without changing the recorded input set for projects with a valid setting.
+ventral = (worm_config or {}).get('ventral')
+if ventral not in ('left', 'right'):
+    ventral = 'NOTFOUND'
 missing_ventral = ["NOTFOUND_ventral_in_raw_data_config"] if ventral == 'NOTFOUND' else []
-missing_raw_data_dir = [] if os.path.isdir(raw_data_dir) else [raw_data_dir]
+
+
+onstart:
+    from wbfm.utils.projects.utils_project import check_behavior_raw_data
+    check_behavior_raw_data(raw_data_dir, workflow.persistence.dag.needrun_jobs())
+
 
 # Additionally update the paths used for the behavior pipeline (note that this needs to be loaded even if behavior is not run)
 hardcoded_paths = load_hardcoded_neural_network_paths()
@@ -782,8 +785,7 @@ rule self_touch:
 rule calculate_parameters:
     #So far it only calculates speed
     input:
-        curvature_file = f"{output_behavior_dir}/skeleton_spline_K__equi_dist_segment_2D_smoothed_signed.csv", #This is used as a parameter because it is only used to find the main dir
-        missing_raw_data_dir = missing_raw_data_dir
+        curvature_file = f"{output_behavior_dir}/skeleton_spline_K__equi_dist_segment_2D_smoothed_signed.csv" #This is used as a parameter because it is only used to find the main dir
     output:
         speed_file = f"{output_behavior_dir}/raw_worm_speed.csv" # This is never produced, so this will always run
     params:
@@ -819,8 +821,7 @@ rule make_behaviour_figure:
         pc_file = f"{output_behavior_dir}/principal_components.csv",
         beh_annotation_file = f"{output_behavior_dir}/beh_annotation.csv",
         speed_file = f"{output_behavior_dir}/signed_worm_speed.csv",
-        turns_annotation = f"{output_behavior_dir}/turns_annotation.csv",
-        missing_raw_data_dir = missing_raw_data_dir
+        turns_annotation = f"{output_behavior_dir}/turns_annotation.csv"
     output:
         figure = f"{output_behavior_dir}/behavioral_summary_figure.pdf" #This is never produced, so it will always run
     params:
