@@ -360,6 +360,35 @@ def test_raw_read_failure_during_background_check_raises(tmp_path, monkeypatch):
     assert cfg.get_preprocessing_config().config['background_fname_red'] is None
 
 
+@pytest.mark.parametrize('method', ['prepare_background_subtraction', 'find_background_files_from_raw_data_path'])
+def test_stale_discovery_preserves_published_preprocessing(tmp_path, fake_raw_data, warp_mat_spy, method):
+    cfg = _create_project_with_background(tmp_path, (0, 1))
+    cached = cfg.get_preprocessing_class()
+    published = run_preprocessing(ModularProjectConfig(cfg.absolute_self_path), zip_zarr=False)
+    pre = published.get_preprocessing_config()
+    expected = dict(pre.config)
+    pre.config['background_fname_red'] = None
+    pre.update_self_on_disk()
+
+    with utils_preprocessing.preprocessing_writer(published):
+        with pytest.raises(RuntimeError, match='preprocessing.*in progress'):
+            getattr(cached, method)()
+    getattr(cached, method)()
+    assert cfg.get_preprocessing_config().config == expected
+    assert cached.cfg_preprocessing.config == expected
+
+
+def test_stale_discovery_rejects_conflicting_background_selection(tmp_path):
+    cfg = _create_project_with_background(tmp_path, (0, 1))
+    cached = cfg.get_preprocessing_class()
+    pre = cfg.get_preprocessing_config()
+    pre.config['background_fname_green'] = str(tmp_path / 'selected.btf')
+    pre.update_self_on_disk()
+    with pytest.raises(BackgroundSubtractionError, match='background_fname_green changed'):
+        cached.find_background_files_from_raw_data_path()
+    assert cfg.get_preprocessing_config().config == pre.config
+
+
 @pytest.mark.parametrize('channel, index', [('red', 0), ('green', 1)])
 def test_discovery_preserves_explicit_channel(tmp_path, fake_raw_data, channel, index):
     cfg = _create_project_with_background(tmp_path, (0, 1))

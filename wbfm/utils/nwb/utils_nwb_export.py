@@ -32,7 +32,8 @@ from wbfm.utils.external.utils_pandas import convert_binary_columns_to_one_hot, 
 
 import itertools
 from wbfm.utils.nwb.utils_nwb_read import iter_plane_segmentation_tables
-from wbfm.utils.projects.finished_project_data import ProjectData, video_background_offsets
+from wbfm.utils.general.preprocessing.utils_preprocessing import preprocessing_lock
+from wbfm.utils.projects.finished_project_data import ProjectData, current_video_source, video_background_offsets
 from wbfm.utils.external.utils_neuron_names import int2name_neuron
 from wbfm.utils.projects.utils_project_status import check_all_needed_data_for_step, trace_tables_share_neuron_ids
 from wbfm.utils.general.utils_filenames import get_sequential_filename
@@ -367,22 +368,6 @@ def nwb_using_project_data(project_data: ProjectData, include_image_data=True, o
     # Then drop any other columns that are not in the kept columns
     gce_quant_dict = {k: v.loc[:, (slice(None), kept_columns)] for k, v in gce_quant_dict.items()}
 
-    # Unpack videos. Single channel: only one video (the signal), instead of the same data twice
-    video_channels = [k for k in gce_quant_dict if k != 'ratio']
-    background_offsets = None
-    if include_image_data:
-        all_videos = {'red': lambda: project_data.red_data, 'green': lambda: project_data.green_data}
-        calcium_video_dict = {k: all_videos[k]() for k in video_channels}
-        # Paper traces have already been corrected. The unchanged videos retain their own per-voxel offsets.
-        background_offsets = video_background_offsets(project_data)
-        segmentation_video = project_data.segmentation
-        # NeuronSegmentationID holds raw (pre-tracking) mask IDs, so the raw segmentation is written as well
-        raw_segmentation_video = untracked_segmentation_or_none(project_data)
-    else:
-        calcium_video_dict = {k: None for k in video_channels}
-        segmentation_video = None
-        raw_segmentation_video = None
-
     # Unpack behavior video and time seriesdata
     video_class = project_data.worm_posture_class
     if video_class.has_full_kymograph:
@@ -413,14 +398,28 @@ def nwb_using_project_data(project_data: ProjectData, include_image_data=True, o
     # Unpack centroids and segmentation-to-final-id mapping
     df_tracking = project_data.final_tracks
 
-    nwb_file, fname = nwb_with_traces_from_components(calcium_video_dict, segmentation_video, gce_quant_dict,
-                                                      session_start_time, subject_id, strain, physical_units_class,
-                                                      behavior_video, behavior_time_series_dict, df_tracking,
-                                                      output_fname, include_image_data,
-                                                      behavior_high_res_time_series_dict=behavior_high_res_time_series_dict,
-                                                      project_neuron_names=project_neuron_names,
-                                                      raw_segmentation_video=raw_segmentation_video,
-                                                      experimenter=experimenter, background_offsets=background_offsets)
+    # NWBHDF5IO streams the images lazily. Hold the read lock through the last chunk.
+    cfg = project_data.project_config if include_image_data and hasattr(project_data, '_video_config') else None
+    with preprocessing_lock(cfg):
+        video_channels = [k for k in gce_quant_dict if k != 'ratio']
+        calcium_video_dict = dict.fromkeys(video_channels)
+        background_offsets = segmentation_video = raw_segmentation_video = None
+        if include_image_data:
+            source = current_video_source(project_data)
+            calcium_video_dict = {k: getattr(source, f'{k}_data') for k in video_channels}
+            for channel, video in calcium_video_dict.items():
+                if video is None:
+                    raise FileNotFoundError(f"Cannot export NWB images because the {channel} video is missing")
+            background_offsets = video_background_offsets(source)
+            segmentation_video = project_data.segmentation
+            raw_segmentation_video = untracked_segmentation_or_none(project_data)
+
+        nwb_file, fname = nwb_with_traces_from_components(
+            calcium_video_dict, segmentation_video, gce_quant_dict, session_start_time, subject_id, strain,
+            physical_units_class, behavior_video, behavior_time_series_dict, df_tracking, output_fname,
+            include_image_data, behavior_high_res_time_series_dict=behavior_high_res_time_series_dict,
+            project_neuron_names=project_neuron_names, raw_segmentation_video=raw_segmentation_video,
+            experimenter=experimenter, background_offsets=background_offsets)
     # Update in the project config. The export itself is already saved at this
     # point, so a failure here (e.g. read-only filesystem) is only a warning.
     if cfg_nwb is not None:

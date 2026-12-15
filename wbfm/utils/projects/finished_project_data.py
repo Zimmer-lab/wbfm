@@ -160,6 +160,34 @@ def read_step4_traces(path, channel):
 _NWB_READER_OPTIONS = ('load_traces', 'lazy_segmentation', 'full_pynwb_read')
 
 
+def _video_store_identity(path):
+    """A ZipStore can keep reading the old inode after a replacement at the same path."""
+    if path is None:
+        return None
+    try:
+        info = Path(path).stat()
+    except FileNotFoundError:
+        return None
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+
+def current_video_source(project_data):
+    """Under the preprocessing lock, reopen stale videos and their calibration together."""
+    if not hasattr(project_data, '_video_config'):
+        return project_data  # Standalone NWB and in-memory inputs.
+    cfg = project_data.project_config
+    prep = cfg.get_preprocessing_class()
+    if prep.incomplete_marker.exists():
+        raise RuntimeError("Preprocessing is incomplete. Finish step 0b before using the videos.")
+    if (project_data._video_config == cfg.get_preprocessing_config().config
+            and project_data._video_stores == tuple(_video_store_identity(prep.get_path_to_preprocessed_data(red))
+                                                     for red in (True, False))):
+        return project_data  # Preserve in-memory overrides while the source files are unchanged.
+    return ProjectData.load_final_project_data(cfg.absolute_self_path,
+                                               allow_hybrid_loading=hasattr(project_data, '_nwb_io'),
+                                               skip_nwb_traces=True)
+
+
 def video_background_offsets(project_data):
     """Correction for the open videos, independent of any already corrected trace tables."""
     offsets = getattr(project_data, '_video_offsets', None)
@@ -770,6 +798,8 @@ class ProjectData:
             obj._video_offsets = dict.fromkeys(('red', 'green'), preprocessing_settings.reset_background_per_pixel)
         red_dat_fname = preprocessing_settings.get_path_to_preprocessed_data(red_not_green=True)
         green_dat_fname = preprocessing_settings.get_path_to_preprocessed_data(red_not_green=False)
+        obj._video_stores = None if require_step4_traces else (
+            _video_store_identity(red_dat_fname), _video_store_identity(green_dat_fname))
         red_traces_fname = traces_cfg.resolve_relative_path(traces_cfg.config['traces'].get('red'))
         green_traces_fname = traces_cfg.resolve_relative_path(traces_cfg.config['traces'].get('green'))
 
@@ -835,10 +865,12 @@ class ProjectData:
         if have_local_fluorescence and obj.is_single_channel:
             # One channel, aliased to both names (docs/single_channel_design.md); normally both config keys already
             # point to the same files, but be robust if only one of them is set or written
-            if green_data is None:
+            if green_data is None and red_data is not None:
                 green_data = red_data
-            elif red_data is None:
+                obj._video_offsets = dict.fromkeys(('red', 'green'), obj._video_offsets['red'])
+            elif red_data is None and green_data is not None:
                 red_data = green_data
+                obj._video_offsets = dict.fromkeys(('red', 'green'), obj._video_offsets['green'])
             if green_traces is None and red_traces is not None:
                 green_traces = red_traces.copy()
             elif red_traces is None and green_traces is not None:

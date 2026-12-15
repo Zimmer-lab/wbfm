@@ -5,6 +5,7 @@ Everything is built in memory (a few neurons, a handful of tiny volumes) and wri
 The ProjectData attributes used by nwb_using_project_data are provided by a small stand-in object, following the
 single-channel convention: red and green are the same data and two-channel trace modes raise ValueError.
 """
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -473,8 +474,8 @@ def test_retained_video_offsets_survive_nwb_reextraction(tmp_path, full_export, 
         np.testing.assert_allclose(y, 11.)  # One voxel per mask
 
 
-@pytest.mark.parametrize('has_raw', [False, True])
-def test_preprocessing_keeps_only_source_video_offsets(tmp_path, full_export, monkeypatch, has_raw):
+@pytest.mark.parametrize('has_raw,legacy', [(False, False), (True, False), (False, True)])
+def test_preprocessing_keeps_only_source_video_offsets(tmp_path, full_export, monkeypatch, has_raw, legacy):
     from wbfm.pipeline import project_initialization
     from wbfm.tests.unit_tests.test_single_channel_creation import WORKTREE_DEFAULTS, make_config
     from wbfm.utils.projects.project_config_classes import ModularProjectConfig
@@ -497,11 +498,59 @@ def test_preprocessing_keeps_only_source_video_offsets(tmp_path, full_export, mo
     cfg = ModularProjectConfig(str(path))
     pre = cfg.get_preprocessing_config()
     pre.config['do_rigid_alignment'] = False
+    if legacy:
+        pre.config.update(do_background_subtraction=True, background_offsets=None)
     pre.update_self_on_disk()
-    project_initialization.preprocess_fluorescence_data(cfg, to_zip_zarr_using_7z=False)
+    with pytest.warns(RuntimeWarning, match='NWB input') if legacy else nullcontext():
+        project_initialization.preprocess_fluorescence_data(cfg, to_zip_zarr_using_7z=False)
     loaded = ProjectData.load_final_project_data(str(path))
     np.testing.assert_array_equal(loaded.red_data[:], project.red_data + (75 if has_raw else 0))
     assert loaded.project_config.get_preprocessing_class().background_offsets == (None if has_raw else offsets)
+    if legacy:
+        saved = cfg.get_preprocessing_config().config
+        assert saved['do_background_subtraction'] is True
+        assert saved['background_subtraction_applied'] is False
+
+
+def test_export_reads_current_video_and_offsets_under_lock(tmp_path, full_export, monkeypatch):
+    import zarr
+    from wbfm.pipeline import traces
+    from wbfm.tests.fixtures.synthetic_project import make_synthetic_project
+    from wbfm.utils.general.preprocessing.utils_preprocessing import preprocessing_writer
+    from wbfm.utils.projects.project_config_classes import ModularProjectConfig
+
+    sp = make_synthetic_project(tmp_path, num_frames=12, shape_xy=(24, 24), project_name='2026-01-01_12-00_synthetic')
+    cfg = ModularProjectConfig(str(sp.project_config_fname))
+    traces.full_step_4_make_traces_from_config(cfg, allow_only_global_tracker=True, make_paper_traces=False)
+    cached = ProjectData.load_final_project_data(cfg)
+    monkeypatch.setattr(cached, 'calc_paper_traces', lambda **kwargs: sp.activity.copy())
+    other = ModularProjectConfig(str(sp.project_config_fname))
+    pre = other.get_preprocessing_config()
+    pre.config.update(background_offsets={'red': 40, 'green': 60})
+    for channel, offset in pre.config['background_offsets'].items():
+        zarr.open(str(sp.project_dir / f'dat/{channel}.zarr'), mode='r+')[:] = offset + 11
+    pre.update_self_on_disk()
+
+    write = nwb_export.NWBHDF5IO.write
+
+    def write_while_locked(*args, **kwargs):
+        with pytest.raises(RuntimeError, match='preprocessing.*in progress'):
+            with preprocessing_writer(other):
+                pass
+        return write(*args, **kwargs)
+
+    monkeypatch.setattr(nwb_export.NWBHDF5IO, 'write', write_while_locked)
+    fname = full_export(cached, tmp_path)
+    with h5py.File(fname, 'r') as f:
+        np.testing.assert_array_equal(f['scratch/wbfm_background_offsets'][:], [40, 60])
+        video = f['acquisition/CalciumImageSeries/data'][:]
+        np.testing.assert_array_equal(video - [40, 60], 11)
+
+    # Losing a channel must not cause the export to reuse the previously open handle.
+    pre.config['preprocessed_green_fname'] = None
+    pre.update_self_on_disk()
+    with pytest.raises(FileNotFoundError, match='green video is missing'):
+        full_export(cached, tmp_path)
 
 
 def test_hybrid_legacy_video_uses_local_fallback_only_for_imported_channel(tmp_path, full_export):

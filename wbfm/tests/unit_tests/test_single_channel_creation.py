@@ -556,8 +556,11 @@ def test_optional_direct_bigtiffs_on_command_line(tmp_path, direct_bigtiffs):
 
 
 @pytest.mark.parametrize('is_directory', [False, True])
-def test_selected_direct_bigtiff_must_be_a_file(tmp_path, is_directory):
-    config, _, btf = direct_btf_config(tmp_path, 'Ch1')
+@pytest.mark.parametrize('selector,sole', [('Ch1', False), (None, True), (None, False)])
+def test_selected_direct_bigtiff_must_be_a_file(tmp_path, is_directory, selector, sole):
+    config, _, btf = direct_btf_config(tmp_path, selector)
+    if sole:
+        config.pop('red_bigtiff_fname')
     selected = Path(btf[1]).with_name('missing_Ch1bigtiff.btf')
     if is_directory:
         selected.mkdir()

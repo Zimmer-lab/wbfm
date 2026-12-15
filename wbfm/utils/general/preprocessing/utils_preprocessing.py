@@ -4,9 +4,10 @@ import copy
 import dataclasses
 import hashlib
 import logging
+import os
 import pickle
 import re
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 import threading
 from dataclasses import dataclass, field
@@ -14,7 +15,6 @@ from typing import List, Optional
 from skimage.transform import resize
 
 from imutils import MicroscopeDataReader
-from filelock import FileLock, Timeout
 from methodtools import lru_cache
 
 import dask.array as da
@@ -43,27 +43,32 @@ from wbfm.utils.projects.utils_project import RawFluorescenceData
 
 
 @contextmanager
-def preprocessing_lock(cfg):
-    """Prevent preprocessing writes and trace measurements from overlapping on the same videos."""
+def preprocessing_lock(cfg, *, write=False):
+    """Lock the existing YAML, which edit_config updates in place. Borrowers need only read access."""
     if cfg is None or not cfg.has_valid_self_path:
         yield  # Standalone arrays and NWB handles have no project outputs.
         return
     path = Path(cfg.get_preprocessing_config_filename()).resolve()
-    lock = FileLock(str(path.with_suffix('.lock')))
-    try:
-        lock.acquire(timeout=0)
-    except Timeout as error:
-        raise RuntimeError(f"Another preprocessing write or trace extraction is in progress for {path}") from error
-    try:
+    with path.open('r+b' if write else 'rb') as stream:
+        try:
+            if os.name == 'nt':
+                import msvcrt
+                # Windows byte locks are mandatory. Serialize access well past the end of the YAML.
+                stream.seek(1 << 30)
+                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                mode = fcntl.LOCK_EX if write else fcntl.LOCK_SH
+                fcntl.flock(stream, mode | fcntl.LOCK_NB)
+        except (BlockingIOError, PermissionError) as error:
+            raise RuntimeError(f"Another preprocessing write or video read is in progress for {path}") from error
         yield path
-    finally:
-        lock.release()
 
 
 @contextmanager
 def preprocessing_writer(cfg, settings=None):
     """Keep the same exclusive lock from reading the project settings through publishing the videos."""
-    with preprocessing_lock(cfg) as path:
+    with preprocessing_lock(cfg, write=True) as path:
         if settings is None or path is None:
             yield
             return
@@ -300,7 +305,8 @@ class PreprocessingSettings(RawFluorescenceData):
             return False
         return self.cfg_project.is_single_channel
 
-    def prepare_background_subtraction(self, do_background_subtraction: bool = None, *, cfg_preprocessing=None):
+    def prepare_background_subtraction(self, do_background_subtraction: bool = None, *, cfg_preprocessing=None,
+                                       _writer_locked=False):
         """
         Before preprocessing: sets do_background_subtraction (None: the value in the preprocessing config, default
         True) and, if it is on, finds, loads and validates the backgrounds of both channels against the raw data.
@@ -338,7 +344,7 @@ class PreprocessingSettings(RawFluorescenceData):
             # Raw reader errors can also surface lazily while sampling volumes for the brightness check.
             raise BackgroundSubtractionError(f"could not validate backgrounds {self.background_fname_red}, "
                                              f"{self.background_fname_green} against the raw data ({e!r})") from e
-        self._save_background_filenames()
+        self._save_background_filenames(writer_locked=_writer_locked)
         self._backgrounds_validated = True
 
     def _channels(self):
@@ -464,7 +470,7 @@ class PreprocessingSettings(RawFluorescenceData):
             return self.background_green
         raise NotImplementedError(f"Unrecognized channel: {which_channel}")
 
-    def check_background_for_volumes(self, which_channel: str, volume_shape) -> bool:
+    def check_background_for_volumes(self, which_channel: str, volume_shape, *, _writer_locked=False) -> bool:
         """
         Before preprocessing all volumes of a channel (before any output is written, and before the threads): if
         background subtraction is on, makes sure the backgrounds were validated for this run (for a project:
@@ -474,7 +480,7 @@ class PreprocessingSettings(RawFluorescenceData):
         Returns whether the background will be subtracted
         """
         if self.do_background_subtraction and not self._backgrounds_validated and self.cfg_project is not None:
-            self.prepare_background_subtraction(True)
+            self.prepare_background_subtraction(True, _writer_locked=_writer_locked)
         if not self.do_background_subtraction:
             logging.info(f"Background subtraction is off for channel {which_channel}")
             return False
@@ -560,6 +566,8 @@ class PreprocessingSettings(RawFluorescenceData):
         if self.cfg_project is None:
             return [f"no {channel} background configured and no project to search for it"
                     for channel, path in names.items() if path is None]
+        if self._raw_red_data is not None and self.cfg_project.get_raw_data_fname(True)[0] is None:
+            return ["The NWB input has no raw channel folder to search for a background recording."]
         # An unknown channel is an error even when the day's background folder is absent.
         raw_index = self._single_channel_raw_index() if self.is_single_channel else None
         try:
@@ -575,7 +583,7 @@ class PreprocessingSettings(RawFluorescenceData):
                     names[channel] = find_background_for_channel(folder, index, on_missing=missing.append)
         return missing
 
-    def _save_background_filenames(self):
+    def _save_background_filenames(self, *, writer_locked=False):
         if self.cfg_preprocessing is None:
             return
         names = dict(background_fname_red=self.background_fname_red)
@@ -584,9 +592,21 @@ class PreprocessingSettings(RawFluorescenceData):
                 self.cfg_preprocessing.config.get('background_fname_green') is None
                 and self.cfg_project.get_raw_data_fname(True) == self.cfg_project.get_raw_data_fname(False)):
             names['background_fname_green'] = self.background_fname_green
-        if any(self.cfg_preprocessing.config.get(k) != v for k, v in names.items()):
-            self.cfg_preprocessing.config.update(names)
-            self.cfg_preprocessing.update_self_on_disk(raise_error_if_failed=True)
+        cached = self.cfg_preprocessing.config
+        changes = {k: v for k, v in names.items() if cached.get(k) != v}
+        if not changes:
+            return
+        # Discovery can run on a settings object cached before another step 0b published its outputs.
+        with nullcontext() if writer_locked else preprocessing_lock(self.cfg_project, write=True):
+            current = self.cfg_project.get_preprocessing_config()
+            for key, value in changes.items():
+                if current.config.get(key) not in (cached.get(key), value):
+                    raise BackgroundSubtractionError(f"{key} changed during discovery. Reload preprocessing settings "
+                                                     "before selecting backgrounds again")
+            if any(current.config.get(k) != v for k, v in changes.items()):
+                edit_config(current.absolute_self_path, changes, allow_new_creation=False)
+                current.config.update(changes)
+            cached.update(current.config)
 
     def _single_channel_raw_index(self) -> int:
         """
@@ -1244,7 +1264,7 @@ def _preprocess_channel_from_config(config, preprocessing_settings, which_channe
         p = config.get_preprocessing_class()
         # A project reader may have cached settings with subtraction disabled. Standalone NWB handles have no YAML.
         if p.cfg_project is not None:
-            p.prepare_background_subtraction(cfg_preprocessing=config.get_preprocessing_config())
+            p.prepare_background_subtraction(cfg_preprocessing=config.get_preprocessing_config(), _writer_locked=True)
     else:
         p = preprocessing_settings
 
@@ -1283,7 +1303,7 @@ def _preprocess_all_frames(video_dat_4d, p, which_channel, out_fname):
 
     # Validate (and load) the background once, before the output is created (overwrite=True would destroy an existing
     # output) and before the threads. A missing recording produces one warning for the batch.
-    subtract = p.check_background_for_volumes(which_channel, video_dat_4d.shape)
+    subtract = p.check_background_for_volumes(which_channel, video_dat_4d.shape, _writer_locked=True)
 
     try:
         store = zarr.DirectoryStore(path=out_fname)

@@ -350,7 +350,27 @@ def test_extraction_refreshes_video_paths_and_calibration(tmp_path, mode):
         np.testing.assert_allclose(y, 11 * getattr(project, f'{channel}_traces')[sp.neuron_names[0]].area)
 
 
-def test_direct_extraction_reopens_replaced_archives_with_shared_config(tmp_path):
+def test_single_channel_extraction_uses_green_offset_when_red_is_missing(tmp_path):
+    import zarr
+    sp = make_synthetic_project(tmp_path, num_frames=12, shape_xy=(24, 24))
+    cfg = ModularProjectConfig(str(sp.project_config_fname))
+    cfg.config['dataset_params']['single_channel'] = True
+    cfg.update_self_on_disk()
+    pre = cfg.get_preprocessing_config()
+    pre.config.update(preprocessed_red_fname=None, background_offsets={'red': 0, 'green': 60})
+    pre.update_self_on_disk()
+    zarr.open(str(sp.project_dir / 'dat/green.zarr'), mode='r+')[:] = 71
+    traces.full_step_4_make_traces_from_config(cfg, allow_only_global_tracker=True, make_paper_traces=False)
+    project = ProjectData.load_final_project_data(str(sp.project_config_fname))
+    for channel in ('red', 'green'):
+        table = getattr(project, f'{channel}_traces')
+        assert table.attrs['background_per_pixel'] == 60
+        _, y = project.calculate_traces(channel, 'integration', sp.neuron_names[0], bleach_correct=False)
+        np.testing.assert_allclose(y, 11 * table[sp.neuron_names[0]].area)
+
+
+@pytest.mark.parametrize('same_config', [False, True])
+def test_direct_extraction_reopens_replaced_archives_with_shared_config(tmp_path, same_config):
     import zarr
     from wbfm.utils.external.utils_zarr import zip_raw_data_zarr
 
@@ -365,14 +385,37 @@ def test_direct_extraction_reopens_replaced_archives_with_shared_config(tmp_path
     traces.full_step_4_make_traces_from_config(cfg, allow_only_global_tracker=True, make_paper_traces=False)
     cached = ProjectData.load_final_project_data(cfg)
     prep = cfg.get_preprocessing_class()
-    prep.record_background_subtraction(None)
-    zarr.save_array(str(path), np.full(shape, 54, dtype='uint16'))
+    if not same_config:
+        prep.record_background_subtraction(None)
+    offset = 75 if same_config else 43
+    zarr.save_array(str(path), np.full(shape, offset + 11, dtype='uint16'))
     zip_raw_data_zarr(path)
-    prep.record_background_subtraction(True, {'red': 43, 'green': 43})
+    if not same_config:
+        prep.record_background_subtraction(True, {'red': offset, 'green': offset})
     traces.extract_traces_using_config(cached)
     project = ProjectData.load_final_project_data(str(sp.project_config_fname))
     _, y = project.calculate_traces('red', 'integration', sp.neuron_names[0], bleach_correct=False)
     np.testing.assert_allclose(y, 11 * project.red_traces[sp.neuron_names[0]].area)
+
+
+def test_extract_from_read_only_borrowed_preprocessing(tmp_path):
+    owner = make_synthetic_project(tmp_path, num_frames=12, shape_xy=(24, 24), background_per_pixel=51)
+    local = make_synthetic_project(tmp_path, project_name='borrower', num_frames=12, shape_xy=(24, 24))
+    prep = owner.project_dir / 'dat/preprocessing_config.yaml'
+    cfg = ModularProjectConfig(str(local.project_config_fname))
+    cfg.config['subfolder_configs']['preprocessing'] = str(prep)
+    cfg.update_self_on_disk()
+    prep.chmod(0o444)
+    prep.parent.chmod(0o555)
+    try:
+        traces.full_step_4_make_traces_from_config(cfg, allow_only_global_tracker=True, make_paper_traces=False)
+        traces.extract_traces_using_config(ProjectData.load_final_project_data(cfg))
+        assert ProjectData.load_final_project_data(str(local.project_config_fname)).background_per_pixel == 51
+        assert (local.project_dir / '4-traces/green_traces.h5').is_file()
+        assert not prep.with_suffix('.lock').exists()
+    finally:
+        prep.parent.chmod(0o755)
+        prep.chmod(0o644)
 
 
 @pytest.mark.parametrize('direct', [False, True])
@@ -391,6 +434,8 @@ def test_measurement_excludes_concurrent_preprocessing(tmp_path, monkeypatch, di
         with pytest.raises(RuntimeError, match='preprocessing.*in progress'):
             with preprocessing_writer(other):
                 pass
+        with pytest.raises(TimeoutError, match='paper-traces'):
+            traces.extract_traces_using_config(ProjectData.load_final_project_data(other))
         calls.append(True)
         return measure(**kwargs)
 

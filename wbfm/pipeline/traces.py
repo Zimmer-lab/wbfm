@@ -16,8 +16,8 @@ from wbfm.utils.general.postprocessing.utils_metadata import region_props_all_vo
     _convert_nested_dict_to_dataframe
 from wbfm.utils.general.preprocessing.utils_preprocessing import preprocessing_lock
 from wbfm.utils.general.utils_filenames import atomic_output_path
-from wbfm.utils.projects.finished_project_data import PAPER_TRACE_FILENAMES, ProjectData, resolve_trace_channel_mode, \
-    video_background_offsets
+from wbfm.utils.projects.finished_project_data import PAPER_TRACE_FILENAMES, ProjectData, current_video_source, \
+    resolve_trace_channel_mode, video_background_offsets
 from wbfm.utils.projects.utils_project import safe_cd
 from wbfm.utils.segmentation.util.utils_paths import owns_trace_outputs
 from wbfm.utils.traces.traces_pipeline import _unpack_configs_for_traces, match_segmentation_and_tracks_using_centroids, \
@@ -237,6 +237,10 @@ def _check_reference_step1(project_data, published_gaps=None):
         validate_segment_manifest(refdir, project_data.num_frames, from_shifts=from_shifts)
 
 
+def _trace_output_lock(project_cfg, timeout=-1):
+    return FileLock(str(Path(project_cfg.project_dir) / '.paper-traces.lock'), timeout=timeout)
+
+
 def extract_traces_using_config(project_data: ProjectData,
                                 name_mode='neuron',
                                 DEBUG=False, green_output=None, published_gaps=None):
@@ -246,22 +250,16 @@ def extract_traces_using_config(project_data: ProjectData,
     Single-channel projects: the one channel (red_data, which is the same as green_data) is read once, and identical
     red and green trace files are written (both are expected by later steps)
     """
-    with preprocessing_lock(project_data.project_config):
+    # Multiple projects can read the same videos, but only one extraction can stage this project's HDFs.
+    cfg = project_data.project_config
+    with _trace_output_lock(cfg, timeout=0), preprocessing_lock(cfg):
         _extract_traces(project_data, name_mode, green_output, published_gaps)
 
 
 def _extract_traces(project_data, name_mode, green_output, published_gaps):
     """Measure and write both channels while holding the preprocessing lock."""
+    project_data = current_video_source(project_data)
     project_cfg = project_data.project_config
-    if project_cfg.get_preprocessing_class().incomplete_marker.exists():
-        raise RuntimeError("Preprocessing is incomplete. Finish step 0b before extracting traces.")
-    # Step 4c can also be called directly with a project opened before preprocessing ran again.
-    # Keep in-memory video overrides if the underlying config is unchanged.
-    if getattr(project_data, '_video_config', None) != project_cfg.get_preprocessing_config().config:
-        project_data = ProjectData.load_final_project_data(project_cfg.absolute_self_path,
-                                                           allow_hybrid_loading=hasattr(project_data, '_nwb_io'),
-                                                           skip_nwb_traces=True)
-        project_cfg = project_data.project_config
     _check_reference_step1(project_data, published_gaps)
     traces_cfg = project_cfg.get_traces_config()
     coords, reindexed_masks, frame_list, params_start_volume = \
@@ -526,7 +524,7 @@ def _locked_trace_outputs(project_cfg, paper_only=False):
     traces_cfg = project_cfg.get_traces_config()
     _require_owned_traces(project_cfg, traces_cfg, paper_only=paper_only)
     folder = Path(traces_cfg.absolute_subfolder)
-    with FileLock(str(Path(project_cfg.project_dir) / '.paper-traces.lock')), safe_cd(project_cfg.project_dir):
+    with _trace_output_lock(project_cfg), safe_cd(project_cfg.project_dir):
         # The managed filenames include both modes. Recovery must work even with unreadable inputs.
         project = ProjectData(project_cfg.project_dir, project_cfg, _is_single_channel=project_cfg.is_single_channel)
         cached = [Path(path) for path in project.data_cacher.disk_cache_filenames()]

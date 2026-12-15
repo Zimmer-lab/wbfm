@@ -212,6 +212,10 @@ def build_project_structure_from_config(config: dict, logger: logging.Logger = N
             red_fname = osp.join(parent_data_folder, red_fname)
 
         if is_btf:
+            if parent_data_folder is None and channel_name_pattern is None:
+                for fname in (red_fname, green_fname):
+                    if not Path(fname).is_file():
+                        raise FileNotFoundError(f"Selected BigTIFF is missing or not a file: {fname}")
             if not single_channel and Path(red_fname).stem == Path(green_fname).stem:
                 raise ValueError(f"Both BigTIFFs would write the same preprocessed video: {red_fname}, {green_fname}. "
                                  "Use distinct file stems or select one channel with dataset_params.single_channel_folder.")
@@ -711,7 +715,7 @@ def _preprocess_fluorescence_data(cfg, to_zip_zarr_using_7z):
         preprocessing_settings = cfg.get_preprocessing_class()
         # Loading the project above cached the settings with background subtraction off (readers do not need the
         # background). Use the requested setting, then capture whether subtraction will actually run.
-        preprocessing_settings.prepare_background_subtraction(cfg_preprocessing=preprocessing_cfg)
+        preprocessing_settings.prepare_background_subtraction(cfg_preprocessing=preprocessing_cfg, _writer_locked=True)
         do_subtraction = preprocessing_settings.do_background_subtraction
         offsets, fingerprint = preprocessing_settings.background_settings_for_run()
 
