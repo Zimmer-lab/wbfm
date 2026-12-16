@@ -44,6 +44,25 @@ from wbfm.utils.visualization.filtering_traces import remove_outliers_via_rollin
 from wbfm.utils.general.utils_hardcoded import forward_distribution_statistics, reverse_distribution_statistics
 
 
+# A behavior vector added to the main annotation may end this fraction of frames early (e.g. a centerline that stops a
+# few frames before the behavior video); the missing frames at the end count as not annotated.
+MAX_SHORT_ANNOTATION_FRACTION = 0.01
+
+
+def _pad_short_annotation(this_beh: pd.Series, correct_index: pd.Index, name: str) -> pd.Series:
+    """Pad a behavior vector that is a slightly short prefix of correct_index with NOT_ANNOTATED, else raise.
+
+    NOT_ANNOTATED is the identity of BehaviorCodes addition, so the padded frames keep the main annotation.
+    """
+    n_missing = len(correct_index) - len(this_beh)
+    is_prefix = this_beh.index.equals(correct_index[:len(this_beh)])
+    if not (is_prefix and 0 < n_missing <= MAX_SHORT_ANNOTATION_FRACTION * len(correct_index)):
+        raise DataSynchronizationError(correct_index, this_beh.index, "fixing the indices")
+    logging.warning(f"{name} has {len(this_beh)} frames, {n_missing} fewer than the behavior annotation "
+                    f"({len(correct_index)}); the missing frames at the end count as not annotated")
+    return this_beh.reindex(correct_index, fill_value=BehaviorCodes.NOT_ANNOTATED)
+
+
 @dataclass
 class WormFullVideoPosture:
     """
@@ -1102,7 +1121,7 @@ class WormFullVideoPosture:
                 if this_beh is None:
                     continue
                 if not this_beh.index[:len(correct_index)].equals(correct_index):
-                    raise DataSynchronizationError(correct_index, this_beh.index, "fixing the indices")
+                    this_beh = _pad_short_annotation(this_beh, correct_index, beh_func.__name__)
                 beh = beh + this_beh
                 if DEBUG:
                     print("Added behavior: ", beh_func.__name__)
@@ -2088,7 +2107,8 @@ class WormFullVideoPosture:
                          filename_hilbert_frequency=None, filename_hilbert_carrier=None)
         curvature_filename = "skeleton_spline_K_signed_avg.csv"
 
-        for file in Path(behavior_subfolder).iterdir():
+        # Sorted, so that the choice between duplicate exports does not depend on the filesystem's listing order
+        for file in sorted(Path(behavior_subfolder).iterdir()):
             if not file.is_file() or file.name.startswith('.'):
                 # Skip hidden files and directories
                 continue
@@ -2120,6 +2140,18 @@ class WormFullVideoPosture:
                 all_files['filename_head_cast'] = str(file)
             elif file.name.endswith('beh_annotation.csv'):
                 all_files['filename_beh_annotation'] = str(file)
+
+        # X and Y must come from the same export. A folder can hold several (for example a copy prefixed with the
+        # recording name next to an unprefixed one, with different column counts), and X and Y are matched above
+        # independently, so take the Y file that belongs to the chosen X file when it exists.
+        filename_x = all_files['filename_x']
+        if filename_x is not None:
+            partner = Path(filename_x).with_name(
+                Path(filename_x).name.replace('skeleton_spline_X_coords', 'skeleton_spline_Y_coords'))
+            if partner.is_file():
+                all_files['filename_y'] = str(partner)
+            elif all_files['filename_y'] is not None:
+                logging.warning(f"No Y centerline file matches {filename_x}; using {all_files['filename_y']}")
 
         return all_files
 
