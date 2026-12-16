@@ -1947,7 +1947,8 @@ def annotate_turns_from_reversal_ends(rev_ends, y_curvature: pd.Series, pad_up_t
     dorsal_ends = []
     sign_flips = np.where(np.diff(np.sign(y_curvature)))[0]
     for e in rev_ends:
-        if e == len(y_curvature):
+        if e >= len(y_curvature):
+            # The reversal ends at or after the end of the curvature (which can stop a few frames before the video)
             break
         # Determines ventral or dorsal turn
         y_initial = y_curvature.iat[e]  # Should I change this if there is a collision?

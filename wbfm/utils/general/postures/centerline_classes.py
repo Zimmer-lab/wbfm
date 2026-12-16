@@ -44,23 +44,69 @@ from wbfm.utils.visualization.filtering_traces import remove_outliers_via_rollin
 from wbfm.utils.general.utils_hardcoded import forward_distribution_statistics, reverse_distribution_statistics
 
 
-# A behavior vector added to the main annotation may end this fraction of frames early (e.g. a centerline that stops a
-# few frames before the behavior video); the missing frames at the end count as not annotated.
+# Behavior vectors computed from the centerline files, which start at the first behavior frame but may stop a few frames
+# before the behavior video ends. Only these may be shorter than the main annotation: their missing frames are at the
+# end and count as not annotated. Other sources (and longer shortfalls) are a synchronization error.
+PADDABLE_CENTERLINE_ANNOTATIONS = ('self_collision', 'turn_annotation')
 MAX_SHORT_ANNOTATION_FRACTION = 0.01
+MAX_SHORT_ANNOTATION_FRAMES = 100
+_warned_short_annotations = set()
 
 
 def _pad_short_annotation(this_beh: pd.Series, correct_index: pd.Index, name: str) -> pd.Series:
-    """Pad a behavior vector that is a slightly short prefix of correct_index with NOT_ANNOTATED, else raise.
+    """Pad a centerline-derived behavior vector that ends a few frames early with NOT_ANNOTATED, else raise.
 
-    NOT_ANNOTATED is the identity of BehaviorCodes addition, so the padded frames keep the main annotation.
+    Both indices have already been reset, so only lengths can be compared; the vector is assumed to start at the first
+    frame, which holds for the centerline-derived sources in PADDABLE_CENTERLINE_ANNOTATIONS. NOT_ANNOTATED is the
+    identity of BehaviorCodes addition, so the padded frames keep the main annotation.
     """
     n_missing = len(correct_index) - len(this_beh)
+    max_missing = min(MAX_SHORT_ANNOTATION_FRAMES, MAX_SHORT_ANNOTATION_FRACTION * len(correct_index))
     is_prefix = this_beh.index.equals(correct_index[:len(this_beh)])
-    if not (is_prefix and 0 < n_missing <= MAX_SHORT_ANNOTATION_FRACTION * len(correct_index)):
+    if not (name in PADDABLE_CENTERLINE_ANNOTATIONS and is_prefix and 0 < n_missing <= max_missing):
         raise DataSynchronizationError(correct_index, this_beh.index, "fixing the indices")
-    logging.warning(f"{name} has {len(this_beh)} frames, {n_missing} fewer than the behavior annotation "
-                    f"({len(correct_index)}); the missing frames at the end count as not annotated")
+    key = (name, len(this_beh), len(correct_index))
+    if key not in _warned_short_annotations:
+        _warned_short_annotations.add(key)
+        logging.warning(f"{name} has {len(this_beh)} frames, {n_missing} fewer than the behavior annotation "
+                        f"({len(correct_index)}); the missing frames at the end count as not annotated")
     return this_beh.reindex(correct_index, fill_value=BehaviorCodes.NOT_ANNOTATED)
+
+
+_CENTERLINE_SUFFIXES = ('skeleton_spline_{}_coords_avg.csv', 'skeleton_spline_{}_coords.csv')  # preferred first
+
+
+def _choose_centerline_pair(x_files, y_files):
+    """Choose the X and Y centerline files from the same export; returns (filename_x, filename_y) as str or None.
+
+    A behavior folder can hold several exports of the centerline (for example one prefixed with the recording name
+    next to an unprefixed one, with different column counts). X and Y must come from the same one: a complete pair is
+    an X file whose Y partner (same name, X -> Y in the suffix) exists. Averaged pairs are preferred over raw ones;
+    among several complete pairs the last in sorted order is used, so the choice does not depend on listing order.
+    Without any complete pair, each axis falls back to its own preferred file, with a warning.
+    """
+    y_names = {Path(f).name: Path(f) for f in y_files}
+    for suffix in _CENTERLINE_SUFFIXES:
+        sx, sy = suffix.format('X'), suffix.format('Y')
+        pairs = [(Path(x), y_names[Path(x).name[:-len(sx)] + sy]) for x in sorted(x_files, key=lambda f: Path(f).name)
+                 if Path(x).name.endswith(sx) and Path(x).name[:-len(sx)] + sy in y_names]
+        if pairs:
+            if len(pairs) > 1:
+                logging.warning(f"Found {len(pairs)} complete centerline exports ({[x.name for x, _ in pairs]}); "
+                                f"using {pairs[-1][0].name} and its Y partner")
+            return str(pairs[-1][0]), str(pairs[-1][1])
+
+    def preferred(files, axis):
+        for suffix in _CENTERLINE_SUFFIXES:
+            matches = sorted((Path(f) for f in files if Path(f).name.endswith(suffix.format(axis))), key=lambda f: f.name)
+            if matches:
+                return str(matches[-1])
+        return None
+    x, y = preferred(x_files, 'X'), preferred(y_files, 'Y')
+    if x is not None and y is not None:
+        logging.warning(f"No centerline Y file matches an X file; using {x} and {y}, which may come from different "
+                        f"exports")
+    return x, y
 
 
 @dataclass
@@ -2107,8 +2153,8 @@ class WormFullVideoPosture:
                          filename_hilbert_frequency=None, filename_hilbert_carrier=None)
         curvature_filename = "skeleton_spline_K_signed_avg.csv"
 
-        # Sorted, so that the choice between duplicate exports does not depend on the filesystem's listing order
-        for file in sorted(Path(behavior_subfolder).iterdir()):
+        centerline_candidates = {'X': [], 'Y': []}
+        for file in Path(behavior_subfolder).iterdir():
             if not file.is_file() or file.name.startswith('.'):
                 # Skip hidden files and directories
                 continue
@@ -2118,12 +2164,10 @@ class WormFullVideoPosture:
                 all_files['filename_curvature_backup'] = str(file)
             elif file.name.endswith('equi_dist_segment_2D_smoothed_signed.csv'):
                 all_files['filename_curvature_equidistant'] = str(file)
-            elif file.name.endswith('skeleton_spline_X_coords_avg.csv') or \
-                    (file.name.endswith('skeleton_spline_X_coords.csv') and all_files['filename_x'] is None):
-                all_files['filename_x'] = str(file)
-            elif file.name.endswith('skeleton_spline_Y_coords_avg.csv') or \
-                    (file.name.endswith('skeleton_spline_Y_coords.csv') and all_files['filename_y'] is None):
-                all_files['filename_y'] = str(file)
+            elif file.name.endswith(('skeleton_spline_X_coords_avg.csv', 'skeleton_spline_X_coords.csv')):
+                centerline_candidates['X'].append(file)
+            elif file.name.endswith(('skeleton_spline_Y_coords_avg.csv', 'skeleton_spline_Y_coords.csv')):
+                centerline_candidates['Y'].append(file)
             elif file.name.endswith('hilbert_inst_amplitude.csv'):
                 all_files['filename_hilbert_amplitude'] = str(file)
             elif file.name.endswith('hilbert_inst_freq.csv'):
@@ -2141,18 +2185,8 @@ class WormFullVideoPosture:
             elif file.name.endswith('beh_annotation.csv'):
                 all_files['filename_beh_annotation'] = str(file)
 
-        # X and Y must come from the same export. A folder can hold several (for example a copy prefixed with the
-        # recording name next to an unprefixed one, with different column counts), and X and Y are matched above
-        # independently, so take the Y file that belongs to the chosen X file when it exists.
-        filename_x = all_files['filename_x']
-        if filename_x is not None:
-            partner = Path(filename_x).with_name(
-                Path(filename_x).name.replace('skeleton_spline_X_coords', 'skeleton_spline_Y_coords'))
-            if partner.is_file():
-                all_files['filename_y'] = str(partner)
-            elif all_files['filename_y'] is not None:
-                logging.warning(f"No Y centerline file matches {filename_x}; using {all_files['filename_y']}")
-
+        all_files['filename_x'], all_files['filename_y'] = _choose_centerline_pair(
+            centerline_candidates['X'], centerline_candidates['Y'])
         return all_files
 
     def shade_using_behavior(self, use_manual_annotation=False, **kwargs):
