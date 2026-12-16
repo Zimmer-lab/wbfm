@@ -2394,6 +2394,9 @@ def napari_behavior_explorer_from_config(project_path, fluorescence_fps=True, DE
         print("Failed to open video as tiff; trying zarr format")
         print(video_fname)
         return
+    if video_zarr is None:
+        print("No behavior video found (raw data or project copy); see the log for the searched locations")
+        return
     # Subset video to be the same fps as the fluorescence
     if fluorescence_fps:
         video_zarr = video_zarr[::project_data.physical_unit_conversion.frames_per_volume, :, :]
