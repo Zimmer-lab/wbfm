@@ -432,7 +432,9 @@ def build_tracklets_dfs(pairwise_matches_dict: dict,
 
     min_pair = min([k[0] for k in pairwise_matches_dict.keys()])
     max_pair = max([k[0] for k in pairwise_matches_dict.keys()])
-    tracklet_starting_indices = list(range(min_pair, max_pair))
+    # max_pair is the start of the final adjacent pair (T-2). Include it
+    # both when starting a tracklet and when extending one to frame T-1.
+    tracklet_starting_indices = list(range(min_pair, max_pair + 1))
 
     def get_start_match(match_dicts):
         # Note: match_dicts will progressively have entries deleted

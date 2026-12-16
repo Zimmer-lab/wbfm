@@ -11,8 +11,9 @@ from PIL import Image, UnidentifiedImageError
 from wbfm.utils.external.utils_zarr import zip_raw_data_zarr
 from wbfm.utils.general.preprocessing.bounding_boxes import generate_legacy_bbox_fname, \
     calculate_bounding_boxes_from_cfg_and_save
-from wbfm.utils.general.preprocessing.utils_preprocessing import PreprocessingSettings, \
-    preprocess_all_frames_using_config
+from wbfm.utils.general.preprocessing.utils_preprocessing import (
+    PREPROCESSED_ATTR_REMOVED_VOLUMES, PreprocessingSettings, preprocess_all_frames_using_config,
+)
 from wbfm.utils.projects.project_config_classes import ModularProjectConfig
 from wbfm.utils.general.utils_filenames import error_if_dot_in_name
 
@@ -501,6 +502,7 @@ def write_data_subset_using_config(cfg: ModularProjectConfig,
         preprocessed_dat = preprocess_all_frames_using_config(cfg, preprocessing_settings, None,
                                                               which_channel, out_fname, verbose, DEBUG)
 
+    original_length = preprocessed_dat.shape[0]
     if not pad_to_align_with_original and bigtiff_start_volume > 0:
         # i.e. remove the unpreprocessed data, creating an offset between the bigtiff and the zarr
         preprocessed_dat = preprocessed_dat[bigtiff_start_volume:, ...]
@@ -508,6 +510,10 @@ def write_data_subset_using_config(cfg: ModularProjectConfig,
         chunks = (1, ) + preprocessed_dat.shape[1:]
         zarr.save_array(out_fname, preprocessed_dat, chunks=chunks)
         cfg.logger.info(f"Removing {bigtiff_start_volume} unprocessed volumes")
+    if not tiff_not_zarr:
+        # Record the actual trim, including zero for padded videos, before the store is zipped.
+        removed = original_length - preprocessed_dat.shape[0]
+        zarr.open(out_fname, mode='r+').attrs[PREPROCESSED_ATTR_REMOVED_VOLUMES] = int(removed)
     cfg.logger.info(f"Writing array of size: {preprocessed_dat.shape}")
 
     if tiff_not_zarr:
@@ -672,7 +678,6 @@ def preprocess_fluorescence_data(cfg, to_zip_zarr_using_7z, DEBUG=False):
         cfg.update_self_on_disk()
 
     options = {'tiff_not_zarr': False,
-               'pad_to_align_with_original': False,
                'use_preprocessed_data': False,
                'DEBUG': DEBUG}
     logger = cfg.logger
@@ -690,6 +695,7 @@ def preprocess_fluorescence_data(cfg, to_zip_zarr_using_7z, DEBUG=False):
     single_channel = cfg.is_single_channel
     with safe_cd(project_dir):
         preprocessing_settings = cfg.get_preprocessing_class()
+        options['pad_to_align_with_original'] = preprocessing_settings.pad_to_align_with_original
         # Loading the project above cached the settings with background subtraction off (readers do not need the
         # background): use the value in the preprocessing config, and find and check the backgrounds
         preprocessing_settings.prepare_background_subtraction()
