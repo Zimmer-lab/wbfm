@@ -20,8 +20,8 @@ Usage: `0a-create_new_project.py` detects a raw folder with a single `*_Ch0` or 
 channel of a two-channel folder (e.g. Ch1 a copy of Ch0) pass `dataset_params.single_channel_folder=Ch1` (see
 "Choosing the channel" below; the old bool `dataset_params.single_channel` is only read in existing projects).
 
-Since 2026-12, step 0b validates available backgrounds before writing and applies subtraction to every volume
-when enabled and a matching recording is available.
+Since 2026-12, step 0b validates the backgrounds before writing and subtracts them from every volume (if a
+background is missing, it warns and continues without subtraction).
 Interpolated paper traces still require a fixed `np.random` seed for reproducibility (PPCA).
 
 ## Why
@@ -53,8 +53,7 @@ meaningless). Two channels should not be required.
   - any two-channel mode (`ratio`, `dr_over_r_*`, `*_over_*`, `linear_model*`, `*ransac`, `tmac`, ...) raises a
     clear `ValueError` on a single-channel project instead of returning ~1.
 - **NWB export and import.** Export assumes GFP-GCaMP optics with 488 nm excitation and issues a warning so the
-  acquisition metadata can be checked. If both videos exist, single-channel export uses the red video and its
-  offset, matching step 4. On import, `SignalFluorescence` supplies the channel intensities.
+  acquisition metadata can be checked. On import, `SignalFluorescence` supplies the channel intensities.
   `ProjectData.nwb_dff_traces` holds the exported `SignalDFoF` series, including files that only contain
   normalized traces. For a single-channel acquisition the fluorescence is accessible under both channel names.
 - **Snakemake**: targets unchanged (both trace files still exist).
@@ -79,10 +78,7 @@ on the command line:
 - **Errors** (listing the folder names): the string matches no candidate, more than one candidate, or there are no
   candidates at all. If raw filenames are passed directly (`red_bigtiff_fname` / `green_bigtiff_fname`, absolute
   paths) instead of `parent_data_folder`, the string must match exactly one of their channel folder names. Passing
-  both `parent_data_folder` and raw filenames is an error. The selected folder must contain exactly one recording.
-  Two direct BigTIFF inputs need distinct filename stems because step 0b uses them to name the output videos.
-  Automatic background discovery follows each BigTIFF's camera index, even when Ch1 is assigned to red.
-  The file and folder indices must agree when both are present. A sole direct BigTIFF supplies both channel names.
+  both `parent_data_folder` and raw filenames is an error.
 - **Old key**: `dataset_params.single_channel` is rejected at creation with a message pointing to
   `single_channel_folder` (`True` used to choose Ch0 silently when both channels exist).
 - **Recorded**: the string stays in `project_config.yaml`; `red_fname` and `green_fname` both point to the chosen
@@ -91,11 +87,12 @@ on the command line:
 - **Background subtraction** is on by default. Automatic discovery uses the complete `_Ch<i>` suffix of the chosen
   folder or BigTIFF name. For example, `_Ch2` never matches `_Ch20`. Step 0b loads one matching BigTIFF or NDTiff
   recording for both channel names. If the day's background folder or the selected channel's recording is absent,
-  step 0b warns, continues without subtraction and records `background_subtraction_applied: false`. Uncorrected
-  trace sums still use `reset_background_per_pixel`. A missing raw channel suffix, ambiguous or invalid recording,
-  or missing explicitly configured file raises `BackgroundSubtractionError` before step 0b writes output.
-  To specify the recording explicitly, set `background_fname_red` and `background_fname_green` to the same path in
-  `dat/preprocessing_config.yaml`. To skip subtraction and silence the warning, set `do_background_subtraction: false`.
+  step 0b warns, continues without subtraction and records `background_subtraction_applied: false`. A missing raw
+  channel suffix, an ambiguous or invalid recording, or a missing explicitly configured file raises
+  `BackgroundSubtractionError` before step 0b writes output (if the suffix is missing, creation already logs a
+  warning). To specify the recording explicitly, set `background_fname_red` and `background_fname_green` to the same
+  path in `dat/preprocessing_config.yaml`. To skip subtraction and silence the warning, set
+  `do_background_subtraction: false`.
 
 ## Where two channels are assumed (survey, 2026-11-30; file:line at that time)
 

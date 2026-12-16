@@ -32,8 +32,7 @@ from wbfm.utils.external.utils_pandas import convert_binary_columns_to_one_hot, 
 
 import itertools
 from wbfm.utils.nwb.utils_nwb_read import iter_plane_segmentation_tables
-from wbfm.utils.general.preprocessing.utils_preprocessing import preprocessing_lock
-from wbfm.utils.projects.finished_project_data import ProjectData, current_video_source, video_background_offsets
+from wbfm.utils.projects.finished_project_data import ProjectData
 from wbfm.utils.external.utils_neuron_names import int2name_neuron
 from wbfm.utils.projects.utils_project_status import check_all_needed_data_for_step, trace_tables_share_neuron_ids
 from wbfm.utils.general.utils_filenames import get_sequential_filename
@@ -292,7 +291,7 @@ def nwb_using_project_data(project_data: ProjectData, include_image_data=True, o
     single_channel = project_data.is_single_channel
     # Which paper-trace mode fills each exported channel. The 'ratio' entry is the dF/F-like trace saved as
     # SignalDFoF; the other keys are the background-subtracted channel traces.
-    # Single channel: both tables measure red, so the channel is exported once, as the Signal (no Reference),
+    # Single channel: red and green are the same data, so the channel is exported once, as the Signal (no Reference),
     # and the dF/F comes from the single-channel trace mode instead of the (meaningless) ratio.
     paper_trace_modes = get_nwb_paper_trace_modes(single_channel)
     # The tracking dataframes provide positions and labels; 'ratio' reuses those of the base channel
@@ -368,6 +367,19 @@ def nwb_using_project_data(project_data: ProjectData, include_image_data=True, o
     # Then drop any other columns that are not in the kept columns
     gce_quant_dict = {k: v.loc[:, (slice(None), kept_columns)] for k, v in gce_quant_dict.items()}
 
+    # Unpack videos. Single channel: only one video (the signal), instead of the same data twice
+    video_channels = [k for k in gce_quant_dict if k != 'ratio']
+    if include_image_data:
+        all_videos = {'red': lambda: project_data.red_data, 'green': lambda: project_data.green_data}
+        calcium_video_dict = {k: all_videos[k]() for k in video_channels}
+        segmentation_video = project_data.segmentation
+        # NeuronSegmentationID holds raw (pre-tracking) mask IDs, so the raw segmentation is written as well
+        raw_segmentation_video = untracked_segmentation_or_none(project_data)
+    else:
+        calcium_video_dict = {k: None for k in video_channels}
+        segmentation_video = None
+        raw_segmentation_video = None
+
     # Unpack behavior video and time seriesdata
     video_class = project_data.worm_posture_class
     if video_class.has_full_kymograph:
@@ -398,33 +410,14 @@ def nwb_using_project_data(project_data: ProjectData, include_image_data=True, o
     # Unpack centroids and segmentation-to-final-id mapping
     df_tracking = project_data.final_tracks
 
-    # NWBHDF5IO streams the images lazily. Hold the read lock through the last chunk.
-    cfg = project_data.project_config if include_image_data and hasattr(project_data, '_video_config') else None
-    with preprocessing_lock(cfg):
-        video_channels = [k for k in gce_quant_dict if k != 'ratio']
-        calcium_video_dict = dict.fromkeys(video_channels)
-        background_offsets = segmentation_video = raw_segmentation_video = None
-        if include_image_data:
-            source = current_video_source(project_data)
-            # Step 4 measures red in single-channel mode, even when a distinct green video exists.
-            offsets = video_background_offsets(source)
-            background_offsets = {}
-            for key in video_channels:
-                channel = 'red' if single_channel else key
-                video = getattr(source, f'{channel}_data')
-                if video is None:
-                    raise FileNotFoundError(f"Cannot export NWB images because the {channel} video is missing")
-                calcium_video_dict[key] = video
-                background_offsets[key] = offsets.get(channel)
-            segmentation_video = project_data.segmentation
-            raw_segmentation_video = untracked_segmentation_or_none(project_data)
-
-        nwb_file, fname = nwb_with_traces_from_components(
-            calcium_video_dict, segmentation_video, gce_quant_dict, session_start_time, subject_id, strain,
-            physical_units_class, behavior_video, behavior_time_series_dict, df_tracking, output_fname,
-            include_image_data, behavior_high_res_time_series_dict=behavior_high_res_time_series_dict,
-            project_neuron_names=project_neuron_names, raw_segmentation_video=raw_segmentation_video,
-            experimenter=experimenter, background_offsets=background_offsets)
+    nwb_file, fname = nwb_with_traces_from_components(calcium_video_dict, segmentation_video, gce_quant_dict,
+                                                      session_start_time, subject_id, strain, physical_units_class,
+                                                      behavior_video, behavior_time_series_dict, df_tracking,
+                                                      output_fname, include_image_data,
+                                                      behavior_high_res_time_series_dict=behavior_high_res_time_series_dict,
+                                                      project_neuron_names=project_neuron_names,
+                                                      raw_segmentation_video=raw_segmentation_video,
+                                                      experimenter=experimenter)
     # Update in the project config. The export itself is already saved at this
     # point, so a failure here (e.g. read-only filesystem) is only a warning.
     if cfg_nwb is not None:
@@ -583,8 +576,7 @@ def nwb_from_matlab_tracker(matlab_fname, output_folder=None):
 def nwb_with_traces_from_components(calcium_video_dict, segmentation_video, gce_quant_dict, session_start_time, subject_id, strain,
                                     physical_units_class, behavior_video, behavior_time_series_dict, df_tracking,
                                     output_fname, include_image_data, behavior_high_res_time_series_dict=None,
-                                    project_neuron_names=None, raw_segmentation_video=None, experimenter=None,
-                                    background_offsets=None):
+                                    project_neuron_names=None, raw_segmentation_video=None, experimenter=None):
     """
     segmentation_video: tracked segmentation (TZXY), written as CalciumSeriesSegmentation
     raw_segmentation_video: raw segmentation before tracking (TZXY), written as CalciumSeriesSegmentationUntracked.
@@ -617,8 +609,7 @@ def nwb_with_traces_from_components(calcium_video_dict, segmentation_video, gce_
 
     # Add the video data (optional)
     if include_image_data:
-        convert_calcium_videos_to_nwb(nwbfile, calcium_video_dict, device, CalcImagingVolume, rate,
-                                      background_offsets=background_offsets)
+        convert_calcium_videos_to_nwb(nwbfile, calcium_video_dict, device, CalcImagingVolume, rate)
         CalciumSegSeries = convert_segmentation_video_to_nwb(CalcImagingVolume, device, segmentation_video, physical_units_class=physical_units_class)
         nwbfile.processing['CalciumActivity'].add(CalciumSegSeries)
         if raw_segmentation_video is not None and raw_segmentation_video is segmentation_video:
@@ -791,29 +782,7 @@ def laser_properties(channel_str='red'):
     return emission_lambda, emission_delta, excitation_lambda, laser_description, laser_tuple
 
 
-_BACKGROUND_OFFSETS = 'wbfm_background_offsets'
-
-
-def _validate_video_offsets(values, count):
-    # PyNWB returns a single-element scratch dataset as a scalar.
-    offsets = np.atleast_1d(values)
-    if (count not in (1, 2) or offsets.shape != (count,) or offsets.dtype.kind not in 'iuf'
-            or not np.isfinite(offsets).all() or (offsets < 0).any()):
-        raise ValueError(f"Invalid {_BACKGROUND_OFFSETS}: expected one finite nonnegative offset per "
-                         f"CalciumImageSeries channel ({count}), got {offsets!r}")
-    return offsets.astype(float)
-
-
-def nwb_background_offsets(nwbfile):
-    """Offsets in CalciumImageSeries channel order. Older exports have no such metadata."""
-    if _BACKGROUND_OFFSETS not in nwbfile.scratch:
-        return None
-    offsets = _validate_video_offsets(nwbfile.scratch[_BACKGROUND_OFFSETS].data, nwb_channel_count(nwbfile))
-    return {'red': float(offsets[0]), 'green': float(offsets[-1])}
-
-
-def convert_calcium_videos_to_nwb(nwbfile, video_dict: dict, device, CalcImagingVolume, rate, raw_videos=False,
-                                  background_offsets=None):
+def convert_calcium_videos_to_nwb(nwbfile, video_dict: dict, device, CalcImagingVolume, rate, raw_videos=False):
     print("Initializing imaging channels...")
     # Convert a dictionary of video data into a single multi-channel numpy array
     # With proper metadata
@@ -861,10 +830,6 @@ def convert_calcium_videos_to_nwb(nwbfile, video_dict: dict, device, CalcImaging
     )
 
     nwbfile.add_acquisition(calcium_image_series)
-    if not raw_videos and background_offsets is not None:
-        offsets = _validate_video_offsets([background_offsets.get(key) for key in video_dict], len(video_dict))
-        nwbfile.add_scratch(offsets, name=_BACKGROUND_OFFSETS,
-                            description="Background correction in counts per voxel, in CalciumImageSeries channel order")
 
 
 def unrecorded_optics_channel_metadata(red_description, green_description):

@@ -14,10 +14,8 @@ from wbfm.utils.external.utils_neuron_names import int2name_using_mode, name2int
 from wbfm.utils.external.utils_zarr import zip_raw_data_zarr
 from wbfm.utils.general.postprocessing.utils_metadata import region_props_all_volumes, \
     _convert_nested_dict_to_dataframe
-from wbfm.utils.general.preprocessing.utils_preprocessing import preprocessing_lock
 from wbfm.utils.general.utils_filenames import atomic_output_path
-from wbfm.utils.projects.finished_project_data import PAPER_TRACE_FILENAMES, ProjectData, current_video_source, \
-    resolve_trace_channel_mode, video_background_offsets
+from wbfm.utils.projects.finished_project_data import PAPER_TRACE_FILENAMES, ProjectData, resolve_trace_channel_mode
 from wbfm.utils.projects.utils_project import safe_cd
 from wbfm.utils.segmentation.util.utils_paths import owns_trace_outputs
 from wbfm.utils.traces.traces_pipeline import _unpack_configs_for_traces, match_segmentation_and_tracks_using_centroids, \
@@ -237,38 +235,22 @@ def _check_reference_step1(project_data, published_gaps=None):
         validate_segment_manifest(refdir, project_data.num_frames, from_shifts=from_shifts)
 
 
-def _trace_output_lock(project_cfg, timeout=-1):
-    return FileLock(str(Path(project_cfg.project_dir) / '.paper-traces.lock'), timeout=timeout)
-
-
 def extract_traces_using_config(project_data: ProjectData,
                                 name_mode='neuron',
                                 DEBUG=False, green_output=None, published_gaps=None):
     """
     Final step that loops through original data and extracts traces using labeled masks
 
-    Single-channel projects: the measured channel (red_data) is read once, and identical
+    Single-channel projects: the one channel (red_data, which is the same as green_data) is read once, and identical
     red and green trace files are written (both are expected by later steps)
     """
-    # Multiple projects can read the same videos, but only one extraction can stage this project's HDFs.
-    cfg = project_data.project_config
-    with _trace_output_lock(cfg, timeout=0), preprocessing_lock(cfg):
-        _extract_traces(project_data, name_mode, green_output, published_gaps)
-
-
-def _extract_traces(project_data, name_mode, green_output, published_gaps):
-    """Measure and write both channels while holding the preprocessing lock."""
-    project_data = current_video_source(project_data)
     project_cfg = project_data.project_config
-    traces_cfg = project_cfg.get_traces_config()
-    _require_owned_traces(project_cfg, traces_cfg)
     _check_reference_step1(project_data, published_gaps)
+    traces_cfg = project_cfg.get_traces_config()
     coords, reindexed_masks, frame_list, params_start_volume = \
         _unpack_configs_for_extraction(project_cfg, traces_cfg)
 
     single_channel = project_data.is_single_channel
-    if project_data.red_data is None:
-        raise FileNotFoundError("The red video is missing from this project")
     if not single_channel and project_data.green_data is None:
         raise FileNotFoundError("The green video is missing from this two-channel project")
     opt = dict(name_mode=name_mode, reindexed_masks=reindexed_masks,
@@ -299,12 +281,7 @@ def _extract_traces(project_data, name_mode, green_output, published_gaps):
         traces_cfg.config['traces'].pop('subtracted_offsets', None)
     final_neuron_names = get_names_from_df(df_red)
 
-    # Calibrate the new measurements from the videos, even when project_data also loaded older trace tables.
-    retained = video_background_offsets(project_data)
-    background = {channel: 0.0 if channel in offsets else retained[channel] for channel in ('red', 'green')}
-    if single_channel:
-        background['green'] = background['red']  # Both tables measure red, even on a two-channel acquisition.
-    _save_traces_as_hdf_and_update_configs(final_neuron_names, df_green, df_red, traces_cfg, background, green_output)
+    _save_traces_as_hdf_and_update_configs(final_neuron_names, df_green, df_red, traces_cfg, green_output)
     level_qc_file = Path(traces_cfg.absolute_subfolder) / 'qc_level_match.csv'
     if level_qc:
         # per neuron x boundary: a large factor can also mean the runs followed different cells; check those neurons
@@ -525,7 +502,7 @@ def _locked_trace_outputs(project_cfg, paper_only=False):
     traces_cfg = project_cfg.get_traces_config()
     _require_owned_traces(project_cfg, traces_cfg, paper_only=paper_only)
     folder = Path(traces_cfg.absolute_subfolder)
-    with _trace_output_lock(project_cfg), safe_cd(project_cfg.project_dir):
+    with FileLock(str(Path(project_cfg.project_dir) / '.paper-traces.lock')), safe_cd(project_cfg.project_dir):
         # The managed filenames include both modes. Recovery must work even with unreadable inputs.
         project = ProjectData(project_cfg.project_dir, project_cfg, _is_single_channel=project_cfg.is_single_channel)
         cached = [Path(path) for path in project.data_cacher.disk_cache_filenames()]
@@ -602,10 +579,8 @@ def full_step_4_make_traces_from_config(project_cfg, allow_only_global_tracker=F
                                         **project_kwargs):
     """Publish traces and return the tracks filename used for matching, or write a two-volume debug preview."""
     project_kwargs['verbose'] = project_kwargs.get('verbose', 0)
-    # Acquire both locks before moving any previous trace files or opening the videos.
-    with _locked_trace_outputs(project_cfg) as traces_cfg, preprocessing_lock(project_cfg):
+    with _locked_trace_outputs(project_cfg) as traces_cfg:
         # Fresh extraction uses the current videos, even if an earlier extraction left a marker.
-        project_cfg.get_preprocessing_class(do_background_subtraction=False, refresh=True)
         project_kwargs['initialization_kwargs'] = dict(project_kwargs.get('initialization_kwargs') or {})
         project_kwargs['initialization_kwargs']['_is_single_channel'] = resolve_trace_channel_mode(
             project_cfg, for_extraction=True)
@@ -673,7 +648,8 @@ def full_step_4_make_traces_from_config(project_cfg, allow_only_global_tracker=F
 
         # Reads masks from disk, and writes traces
         project_data = ProjectData.load_final_project_data(project_cfg, skip_nwb_traces=True, **project_kwargs)
-        _extract_traces(project_data, 'neuron', pending_green, published_gaps)
+        extract_traces_using_config(project_data, name_mode='neuron', DEBUG=DEBUG, green_output=pending_green,
+                                    published_gaps=published_gaps)
 
         single_channel = project_data.is_single_channel
         _mark_raw_traces_complete(marker, single_channel)

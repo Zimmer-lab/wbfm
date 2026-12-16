@@ -272,10 +272,6 @@ This writes (among other things):
 - `acquisition['CalciumImageSeries']` — channels stacked as **red then green** (dict
   insertion order: `{'red': …, 'green': …}`), so exported files always follow the
   ch0=red / ch1=green convention.
-- `scratch['wbfm_background_offsets']` stores the per-voxel correction for each exported video channel
-  in acquisition order. It includes the configured `reset_background_per_pixel` when no retained offsets
-  were recorded. Step 0b preserves this calibration when it uses `CalciumImageSeries` as input without new
-  subtraction. A separate `RawCalciumImageSeries` has its own unprocessed values and takes precedence as input.
 - Segmentation, centroids, and red/green/ratio traces under `processing['CalciumActivity']`.
 - Behavior data under `processing['Behavior']` / `processing['BF_NIR']`.
 

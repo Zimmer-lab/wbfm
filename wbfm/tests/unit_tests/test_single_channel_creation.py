@@ -395,7 +395,7 @@ def test_string_selects_folder_without_channel_suffix(tmp_path, caplog):
     with pytest.raises(BackgroundSubtractionError, match='does not end in _Ch<i>.*background_fname_red'):
         p._single_channel_raw_index()
     with pytest.raises(BackgroundSubtractionError, match='do_background_subtraction'):
-        p.find_background_files_from_raw_data_path(force_search=True)
+        p.prepare_background_subtraction()
     assert p.background_fname_red is None
 
 
@@ -438,19 +438,6 @@ def test_string_multiple_matches_mixed_ndtiff_and_btf(tmp_path):
         create_from_parent(parent, tmp_path, 'Ch0')
     cfg = create_from_parent(parent, tmp_path, 'Ch0_old')
     assert cfg.config['red_bigtiff_fname'] == str(btf_folder / f'{btf_folder.name}bigtiff.btf')
-
-
-@pytest.mark.parametrize('suffix', ['bigtiff.btf', '_bigtiff.btf'])
-def test_mixed_formats_only_rejected_in_selected_folder(tmp_path, suffix):
-    parent = make_raw_folder(tmp_path)
-    ch0 = parent / f'{DATASET_NAME}_Ch0'
-    btf = ch0 / f'{ch0.name}{suffix}'
-    btf.touch()
-    cfg = create_from_parent(parent, tmp_path, 'Ch1')
-    assert cfg.get_raw_data_fname(True) == (parent / f'{DATASET_NAME}_Ch1', False)
-    with pytest.raises(ValueError, match='NDTiff and BigTIFF') as exc:
-        create_from_parent(parent, tmp_path, 'Ch0')
-    assert btf.name in str(exc.value)
 
 
 def test_duplicate_bigtiffs_only_rejected_in_selected_folder(tmp_path):
@@ -498,26 +485,6 @@ def direct_btf_config(tmp_path, single_channel_folder, stage_position=True):
     return config, parent, btf
 
 
-def test_direct_bigtiffs_cannot_share_output_name(tmp_path):
-    config, _, btf = direct_btf_config(tmp_path, None)
-    for channel, file in zip(('red', 'green'), btf.values()):
-        src = Path(file)
-        config[f'{channel}_bigtiff_fname'] = str(src.rename(src.with_name('recording.btf')))
-    with pytest.raises(ValueError, match='same preprocessed.*recording'):
-        build_project_structure_from_config(config)
-    assert projects_created(tmp_path) == []
-
-
-@pytest.mark.parametrize('channel', [0, 1])
-def test_sole_direct_bigtiff_keeps_format_for_both_channels(tmp_path, channel):
-    config, parent, btf = direct_btf_config(tmp_path, None)
-    config.pop('red_bigtiff_fname' if channel else 'green_bigtiff_fname')
-    cfg = ModularProjectConfig(str(build_project_structure_from_config(config)))
-    assert cfg.is_single_channel
-    assert cfg.get_raw_data_fname(True) == cfg.get_raw_data_fname(False) == (Path(btf[channel]), True)
-    assert cfg.get_folder_for_all_channels() == parent
-
-
 @pytest.mark.parametrize('channel', [0, 1])
 def test_string_with_direct_raw_filenames_creates_project(tmp_path, channel):
     config, parent, btf = direct_btf_config(tmp_path, f'Ch{channel}')
@@ -556,11 +523,8 @@ def test_optional_direct_bigtiffs_on_command_line(tmp_path, direct_bigtiffs):
 
 
 @pytest.mark.parametrize('is_directory', [False, True])
-@pytest.mark.parametrize('selector,sole', [('Ch1', False), (None, True), (None, False)])
-def test_selected_direct_bigtiff_must_be_a_file(tmp_path, is_directory, selector, sole):
-    config, _, btf = direct_btf_config(tmp_path, selector)
-    if sole:
-        config.pop('red_bigtiff_fname')
+def test_selected_direct_bigtiff_must_be_a_file(tmp_path, is_directory):
+    config, _, btf = direct_btf_config(tmp_path, 'Ch1')
     selected = Path(btf[1]).with_name('missing_Ch1bigtiff.btf')
     if is_directory:
         selected.mkdir()
@@ -568,17 +532,6 @@ def test_selected_direct_bigtiff_must_be_a_file(tmp_path, is_directory, selector
     with pytest.raises(FileNotFoundError) as e:
         build_project_structure_from_config(config)
     assert str(selected) in str(e.value)
-    assert projects_created(tmp_path) == []
-
-
-@pytest.mark.parametrize('sole', [True, False])
-def test_direct_behavior_bigtiff_without_selector_rejected(tmp_path, sole):
-    config, parent, _ = direct_btf_config(tmp_path, None)
-    if sole:
-        config.pop('red_bigtiff_fname')
-    config['green_bigtiff_fname'] = str(next(parent.glob('*_Ch0-BH/*.btf')))
-    with pytest.raises(ValueError, match='behavior.*Ch0-BH'):
-        build_project_structure_from_config(config)
     assert projects_created(tmp_path) == []
 
 

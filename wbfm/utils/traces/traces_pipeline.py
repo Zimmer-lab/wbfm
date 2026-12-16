@@ -38,8 +38,7 @@ def extract_traces_of_training_data_from_config(project_cfg: SubfolderConfigFile
 def _save_traces_as_hdf_and_update_configs(final_neuron_names: list,
                                            df_green: pd.DataFrame,
                                            df_red: pd.DataFrame,
-                                           traces_cfg: SubfolderConfigFile, background_per_pixel: dict,
-                                           green_output=None) -> None:
+                                           traces_cfg: SubfolderConfigFile, green_output=None) -> None:
     # Save traces (red and green) and neuron names
     # Note: both files are always written (snakemake targets and status checks need them); for single-channel
     # projects they are identical
@@ -56,10 +55,7 @@ def _save_traces_as_hdf_and_update_configs(final_neuron_names: list,
     try:
         for channel, df in [('red', df_red), ('green', df_green)]:
             path = staged / f'{channel}.h5'
-            # Keep the remaining correction with the sums, including when a project borrows just these HDFs.
-            with pd.HDFStore(path, mode='w') as store:
-                store.put('df_with_missing', df)
-                store.get_storer('df_with_missing').attrs.background_per_pixel = background_per_pixel[channel]
+            df.to_hdf(path, key='df_with_missing')
             read_step4_traces(path, channel)
         (staged / 'red.h5').replace(red_path)
         (staged / 'green.h5').replace(green_path)

@@ -4,7 +4,7 @@ import shutil
 from collections import defaultdict
 from sklearn.preprocessing import StandardScaler
 from sklearn.pipeline import Pipeline
-from copy import copy, deepcopy
+from copy import copy
 from typing import Sequence, List, Optional
 import numpy as np
 import dask.array as da
@@ -121,29 +121,10 @@ def resolve_trace_channel_mode(cfg, *, for_extraction=False):
     return bool(path and Path(path).is_file() and _nwb_paper_channel_count(path) == 1)
 
 
-def _read_trace_hdf(path):
-    """Read the measurements and their per-voxel correction from the same table."""
-    with pd.HDFStore(path, mode='r') as store:
-        table = pd.read_hdf(store)
-        attrs = store.get_storer(store.keys()[0]).attrs
-        if 'background_per_pixel' in attrs:
-            offset = attrs.background_per_pixel
-            if not isinstance(offset, (float, int, np.floating, np.integer)) or not np.isfinite(offset) or offset < 0:
-                raise ValueError(f"Invalid background_per_pixel {offset!r} in {path}")
-            table.attrs['background_per_pixel'] = float(offset)
-    return table
-
-
-def _read_optional_traces(path):
-    if path and Path(path).suffix == '.h5':
-        return read_if_exists(path, _read_trace_hdf)
-    return read_if_exists(path)
-
-
 def read_step4_traces(path, channel):
     """Read the configured raw measurements before any single-channel or NWB fallback."""
     try:
-        table = _read_trace_hdf(path)
+        table = pd.read_hdf(path)
         if not isinstance(table, pd.DataFrame):
             raise ValueError("expected a DataFrame")
         if len(table.columns):
@@ -158,49 +139,6 @@ def read_step4_traces(path, channel):
 
 
 _NWB_READER_OPTIONS = ('load_traces', 'lazy_segmentation', 'full_pynwb_read')
-
-
-def _video_store_identity(path):
-    """A ZipStore can keep reading the old inode after a replacement at the same path."""
-    if path is None:
-        return None
-    try:
-        info = Path(path).stat()
-    except FileNotFoundError:
-        return None
-    except PermissionError as error:
-        logging.warning("Cannot access optional video %s: %s", path, error)
-        return None
-    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
-
-
-def current_video_source(project_data):
-    """Under the preprocessing lock, reopen stale videos and their calibration together."""
-    if not hasattr(project_data, '_video_config'):
-        return project_data  # Standalone NWB and in-memory inputs.
-    cfg = project_data.project_config
-    prep = cfg.get_preprocessing_class()
-    if prep.incomplete_marker.exists():
-        raise RuntimeError("Preprocessing is incomplete. Finish step 0b before using the videos.")
-    if (project_data._video_config == cfg.get_preprocessing_config().config
-            and project_data._video_stores == tuple(_video_store_identity(prep.get_path_to_preprocessed_data(red))
-                                                     for red in (True, False))):
-        return project_data  # Preserve in-memory overrides while the source files are unchanged.
-    return ProjectData.load_final_project_data(cfg.absolute_self_path,
-                                               allow_hybrid_loading=hasattr(project_data, '_nwb_io'),
-                                               skip_nwb_traces=True)
-
-
-def video_background_offsets(project_data):
-    """Correction for the open videos, independent of any already corrected trace tables."""
-    offsets = getattr(project_data, '_video_offsets', None)
-    if offsets is None:
-        # Standalone NWB handles and projects assembled in memory have no local config snapshot.
-        prep = project_data.project_config.get_preprocessing_class()
-        offsets = prep.background_offsets
-        if offsets is None:
-            return dict.fromkeys(('red', 'green'), prep.reset_background_per_pixel)
-    return dict(offsets)
 
 
 def _nwb_segmentation_to_tzxy(dat, lazy: bool) -> da.Array:
@@ -276,7 +214,7 @@ class ProjectData:
     green_traces: pd.DataFrame = None
 
     # For plotting and visualization
-    background_per_pixel: Union[float, Dict[str, float]] = None  # Shared or per-channel trace correction
+    background_per_pixel: float = None  # Simple version of background correction
     likelihood_thresh: float = None  # When plotting, plot gaps for low-confidence time points
 
     all_used_fnames: list = None  # Save a list of all paths to raw data
@@ -793,18 +731,8 @@ class ProjectData:
         obj.all_used_fnames = []
         preprocessing_settings = cfg.get_preprocessing_class(do_background_subtraction=False)
 
-        # Writers can mutate or replace the shared settings while this object still holds the old ZipStores.
-        obj._video_config = deepcopy(preprocessing_settings.cfg_preprocessing.config)
-        obj._video_fallback_offset = obj._video_config.get('reset_background_per_pixel',
-                                                           type(preprocessing_settings).reset_background_per_pixel)
-        # A previous hybrid load may have substituted NWB offsets on the shared settings.
-        obj._video_offsets = obj._video_config.get('background_offsets')
-        if obj._video_offsets is None:
-            obj._video_offsets = dict.fromkeys(('red', 'green'), obj._video_fallback_offset)
         red_dat_fname = preprocessing_settings.get_path_to_preprocessed_data(red_not_green=True)
         green_dat_fname = preprocessing_settings.get_path_to_preprocessed_data(red_not_green=False)
-        obj._video_stores = None if require_step4_traces else (
-            _video_store_identity(red_dat_fname), _video_store_identity(green_dat_fname))
         red_traces_fname = traces_cfg.resolve_relative_path(traces_cfg.config['traces'].get('red'))
         green_traces_fname = traces_cfg.resolve_relative_path(traces_cfg.config['traces'].get('green'))
 
@@ -850,8 +778,8 @@ class ProjectData:
                 else:
                     red_data = ex.submit(read_if_exists, red_dat_fname, zarr_reader_folder_or_zipstore).result()
                     green_data = ex.submit(read_if_exists, green_dat_fname, zarr_reader_folder_or_zipstore).result()
-                    red_traces = ex.submit(_read_optional_traces, red_traces_fname).result()
-                    green_traces = ex.submit(_read_optional_traces, green_traces_fname).result()
+                    red_traces = ex.submit(read_if_exists, red_traces_fname).result()
+                    green_traces = ex.submit(read_if_exists, green_traces_fname).result()
                 raw_segmentation = ex.submit(read_if_exists, seg_fname_raw, zarr_reader_folder_or_zipstore).result()
                 segmentation = ex.submit(read_if_exists, seg_fname, zarr_reader_folder_or_zipstore).result()
 
@@ -870,12 +798,10 @@ class ProjectData:
         if have_local_fluorescence and obj.is_single_channel:
             # One channel, aliased to both names (docs/single_channel_design.md); normally both config keys already
             # point to the same files, but be robust if only one of them is set or written
-            if green_data is None and red_data is not None:
+            if green_data is None:
                 green_data = red_data
-                obj._video_offsets = dict.fromkeys(('red', 'green'), obj._video_offsets['red'])
-            elif red_data is None and green_data is not None:
+            elif red_data is None:
                 red_data = green_data
-                obj._video_offsets = dict.fromkeys(('red', 'green'), obj._video_offsets['green'])
             if green_traces is None and red_traces is not None:
                 green_traces = red_traces.copy()
             elif red_traces is None and green_traces is not None:
@@ -885,19 +811,8 @@ class ProjectData:
                                     seg_fname_raw, seg_fname])
         cfg.logger.debug(f"Read all data from files: {obj.all_used_fnames}")
 
-        def trace_offset(channel, table):
-            if table is not None and 'background_per_pixel' in table.attrs:
-                return table.attrs['background_per_pixel']
-            if traces_cfg.config['traces'].get('subtracted_offsets'):
-                return 0.0
-            if table is None:
-                return obj._video_offsets[channel]
-            # Legacy tables predate recorded offsets. A later preprocessing run cannot recalibrate them.
-            return obj._video_fallback_offset
-
-        offsets = dict(red=trace_offset('red', red_traces), green=trace_offset('green', green_traces))
-        # Keep the scalar interface whenever both channels retained the same offset.
-        background_per_pixel = offsets['red'] if offsets['red'] == offsets['green'] else offsets
+        background_per_pixel = (0.0 if traces_cfg.config['traces'].get('subtracted_offsets')
+                                else preprocessing_settings.reset_background_per_pixel)
         likelihood_thresh = traces_cfg.config['visualization']['likelihood_thresh']
 
         # Return a full object
@@ -1024,7 +939,6 @@ class ProjectData:
                     if nwb_preprocessing_class.has_raw_data:
                         preprocessing_class._raw_red_data = nwb_preprocessing_class._raw_red_data
                         preprocessing_class._raw_green_data = nwb_preprocessing_class._raw_green_data
-                        preprocessing_class._raw_background_offsets = nwb_preprocessing_class._raw_background_offsets
                         _update_project_with_nwb_file_handles()
                         project_data.logger.info(f"Successfully imported raw data from nwb file")
                     else:
@@ -1044,22 +958,10 @@ class ProjectData:
                 ]
 
                 for field, update_handles in fields_to_load:
-                    if field in ('red_data', 'green_data') and preprocessing_class.incomplete_marker.exists():
-                        # Do not let a hybrid load make interrupted local preprocessing appear complete.
-                        continue
                     if getattr(project_data, field, None) is None:
                         nwb_value = getattr(project_data_nwb, field, None)
                         if nwb_value is not None:
                             setattr(project_data, field, nwb_value)
-                            if field in ('red_data', 'green_data'):
-                                # Hybrid projects can supply just one video locally. Keep its own calibration.
-                                channel = field.split('_')[0]
-                                imported = nwb_preprocessing_class.background_offsets
-                                offsets = video_background_offsets(project_data)
-                                offsets[channel] = (project_data._video_fallback_offset
-                                                    if imported is None else imported[channel])
-                                project_data._video_offsets = offsets
-                                preprocessing_class.background_offsets = dict(offsets)
                             if field == 'raw_segmentation':
                                 project_data.raw_segmentation_is_tracked = project_data_nwb.raw_segmentation_is_tracked
                             if update_handles:
@@ -1166,19 +1068,16 @@ class ProjectData:
         # Fluorescence data
         preprocessing_settings = PreprocessingSettings()
         obj.project_config._preprocessing_class = preprocessing_settings
-        from wbfm.utils.nwb.utils_nwb_export import nwb_background_offsets, nwb_calcium_data_to_red_green, nwb_channel_count
+        from wbfm.utils.nwb.utils_nwb_export import nwb_calcium_data_to_red_green, nwb_channel_count
         count = nwb_channel_count(nwb_obj)
         if count is not None:
             obj._is_single_channel = count == 1
         if 'CalciumImageSeries' in nwb_obj.acquisition:
-            preprocessing_settings.background_offsets = nwb_background_offsets(nwb_obj)
             # Transpose data from TXYZC (or TXYZ) to TZXY, splitting the channels; one channel is used for both
             red, green, n_channels = nwb_calcium_data_to_red_green(nwb_obj.acquisition['CalciumImageSeries'].data)
             obj.red_data, obj.green_data = red, green
-            if 'RawCalciumImageSeries' not in nwb_obj.acquisition:
-                # Step 0b can use the calibrated video as input only when there is no raw acquisition.
-                preprocessing_settings._raw_red_data, preprocessing_settings._raw_green_data = red, green
-                preprocessing_settings._raw_background_offsets = preprocessing_settings.background_offsets
+            # Load this into the raw data as well; needed for certain steps
+            preprocessing_settings._raw_red_data, preprocessing_settings._raw_green_data = red, green
             if n_channels == 1:
                 obj.logger.debug("Only one video channel found; using it as both red and green (single channel)")
             elif n_channels > 2:
@@ -2812,9 +2711,6 @@ class ProjectData:
     
     # Functions for the current status of a project (and which steps have been completed)
     def check_preprocessed_data(self):
-        if self.project_config is not None and self.project_config.has_valid_self_path:
-            if self.project_config.get_preprocessing_class().incomplete_marker.exists():
-                return False
         return (self.red_data is not None) and (self.green_data is not None)
     
     def check_segmentation(self):
