@@ -1,8 +1,6 @@
 import logging
 import os
 import shutil
-from pathlib import Path
-from tempfile import TemporaryDirectory
 
 from ruamel.yaml import YAML
 from wbfm.utils.segmentation.util.utils_paths import (
@@ -14,7 +12,6 @@ import snakemake
 from wbfm.utils.tracklets.utils_identity_tracklets import reference_tracking_outputs
 
 from wbfm.utils.general.utils_hardcoded import load_hardcoded_neural_network_paths
-from wbfm.utils.general.postures.behavior_video import ARCHIVE_NAME, require_raw_video, validate_archive
 
 
 configfile: "snakemake_config.yaml"
@@ -33,16 +30,15 @@ project_data = ProjectData.load_final_project_data(project_cfg_fname, allow_hybr
 project_config = project_data.project_config
 output_visualization_directory = project_config.get_visualization_config().absolute_subfolder
 
-pose_access_error = None
 try:
-    _, raw_data_subfolder, output_behavior_dir, background_img, background_video, behavior_btf = \
+    raw_data_dir, raw_data_subfolder, output_behavior_dir, background_img, background_video, behavior_btf = \
         project_config.get_folders_for_behavior_pipeline()
-except (NoBehaviorDataError, RawDataFormatError, OSError) as e:
+except (NoBehaviorDataError, RawDataFormatError, FileNotFoundError) as e:
     # Note: these strings can't be empty, otherwise snakemake can have weird issues
-    logging.warning(f"Cannot regenerate pose data. Existing behavior results can still be used. {e}")
-    if isinstance(e, OSError) and not isinstance(e, FileNotFoundError):
-        pose_access_error = e
-    output_behavior_dir = os.path.join(project_dir, "behavior")
+    logging.warning(f"No behavior data found, behavior will not run. Only 'traces' can be processed. "
+                    f"Error message: {e}")
+    raw_data_dir = "NOTFOUND_raw_data_dir"
+    output_behavior_dir = "NOTFOUND_output_behavior_dir"
     background_img = "NOTFOUND_background_img"
     background_video = "NOTFOUND_background_video"
     behavior_btf = "NOTFOUND_behavior_btf"
@@ -177,10 +173,6 @@ reference_outputs, local_reference_outputs = reference_tracking_outputs(project_
 
 onstart:
     # Snakemake 7.32 prepares jobs by deleting their declared outputs, before the run block.
-    for job in workflow.persistence.dag.needrun_jobs():
-        if job.rule.name in {'calculate_parameters', 'make_behaviour_figure'} and not job.input.stage_position:
-            raise FileNotFoundError(f"{job.rule.name} requires a *TablePosRecord.txt file. "
-                                    f"Restore the original or copy it to {output_behavior_dir}.")
     if reference_project:
         scheduled = {job.rule.name for job in workflow.persistence.dag.needrun_jobs()}
         if 'restore_reference_tracks' in scheduled:
@@ -262,40 +254,18 @@ rule traces:
         traces=trace_inputs
 
 # Many projects will also want to run behavior
-behavior_archive = os.path.join(project_dir, "behavior", ARCHIVE_NAME)
-behavior_marker = behavior_archive + ".done"
-
-
-def _behavior_archive_input(wildcards, creating=False):
-    # Defer validation until a behavior target is requested, leaving traces independent.
-    if os.path.exists(behavior_archive):
-        validate_archive(behavior_archive, project_config)
-        return behavior_archive
-    if os.path.exists(behavior_marker):
-        raise FileNotFoundError(f"Missing behavior archive {behavior_archive}. Restore it or remove the stale "
-                                f"marker {behavior_marker} to rebuild from the acquisition.")
-    if creating:
-        # Check availability now, but a concurrent CLI write may finish and the raw data go offline
-        # before job preparation. Only the settings file must remain available throughout.
-        require_raw_video(project_config)
-        return os.path.join(project_dir, "behavior", "behavior_config.yaml")
-    return behavior_marker
-
-
 rule traces_and_behavior:
     input:
         traces=trace_inputs,
         #trace_summary=os.path.join(output_visualization_directory, "heatmap_with_behavior.mp4"),
         beh_figure=f"{output_behavior_dir}/behavioral_summary_figure.pdf",
-        beh_hilbert=f"{output_behavior_dir}/hilbert_inst_amplitude.csv",
-        video=_behavior_archive_input
+        beh_hilbert=f"{output_behavior_dir}/hilbert_inst_amplitude.csv"
 
 
 rule behavior:
     input:
         beh_figure= f"{output_behavior_dir}/behavioral_summary_figure.pdf",
-        beh_hilbert=f"{output_behavior_dir}/hilbert_inst_amplitude.csv",
-        video=_behavior_archive_input
+        beh_hilbert=f"{output_behavior_dir}/hilbert_inst_amplitude.csv"
 
 #
 # Snakemake for traces
@@ -530,26 +500,6 @@ if owns_traces:
 # Behavioral analysis (kymographs)
 #
 
-def _pose_video_input(wildcards):
-    if pose_access_error is not None:
-        raise pose_access_error
-    return behavior_btf if os.path.exists(behavior_btf) else raw_data_subfolder
-
-
-# Snakemake can delete outputs before the writer acquires its lock. Only expose a disposable marker.
-rule archive_behavior_video:
-    input:
-        lambda wildcards: _behavior_archive_input(wildcards, creating=True)
-    output:
-        temp(touch(behavior_marker))
-    threads: 10
-    run:
-        from wbfm.utils.general.postures.behavior_video import archive_behavior_video
-        if not os.path.exists(behavior_archive):
-            archive_behavior_video(project_config, workers=threads)
-        elif behavior_archive not in input:
-            validate_archive(behavior_archive, project_config)
-
 rule z_project_background:
     input:
         background_video = background_video
@@ -569,7 +519,7 @@ rule z_project_background:
 
 rule subtract_background:
     input:
-        ndtiff_subfolder = _pose_video_input,
+        ndtiff_subfolder = behavior_btf if os.path.exists(behavior_btf) else raw_data_subfolder,
         background_img = background_img
     params:
         do_inverse = config["do_inverse"]
@@ -624,7 +574,7 @@ rule worm_unet:
 
 rule sam2_segment:
     input:
-        ndtiff_subfolder = _pose_video_input,
+        ndtiff_subfolder = behavior_btf if os.path.exists(behavior_btf) else raw_data_subfolder,
         dlc_csv=f"{output_behavior_dir}/raw_stack_dlc.csv"
     output:
         output_file=_cleanup_helper(f"{output_behavior_dir}/raw_stack_mask.btf"),
@@ -708,7 +658,7 @@ rule binarize_coil:
 
 rule tiff2avi:
     input:
-        input_img = _pose_video_input
+        input_img = behavior_btf if os.path.exists(behavior_btf) else raw_data_subfolder
     params:
         fourcc = config["fourcc"], #"0",
         fps = config["fps"] # "167"
@@ -842,7 +792,8 @@ rule average_xy_coords:
 
 rule hilbert_transform_on_kymogram:
     input:
-        spline_K = f"{output_behavior_dir}/skeleton_spline_K__equi_dist_segment_2D_smoothed_signed.csv"
+        spline_K = f"{output_behavior_dir}/skeleton_spline_K__equi_dist_segment_2D_smoothed_signed.csv",
+        output_path = f"{output_behavior_dir}/", # Ulises' functions expect the final slash
     params:
         output_path = f"{output_behavior_dir}/", # Ulises' functions expect the final slash
         fs = config["sampling_frequency"],
@@ -972,41 +923,10 @@ rule self_touch:
         df.to_csv(output.self_touch)
 
 
-def _stage_folders():
-    # Match WormFullVideoPosture's local-first lookup, independent of background discovery.
-    yield Path(output_behavior_dir)
-    location = project_config.get_behavior_raw_location()
-    if location is not None:
-        raw_folder = location.parent if location.suffix == '.btf' else location
-        yield raw_folder.parent
-
-
-def _stage_position_input(wildcards):
-    for folder in _stage_folders():
-        if not folder.is_dir():
-            continue
-        files = [p for p in folder.iterdir() if p.name.endswith("TablePosRecord.txt")]
-        if len(files) > 1:
-            raise RawDataFormatError(f"Multiple *TablePosRecord.txt files in {folder}: {files}")
-        if files:
-            with files[0].open('rb'):  # Check readability before Snakemake removes existing results.
-                return str(files[0])
-    # Completed results can remain offline. The onstart hook checks jobs selected for rerun.
-    return []
-
-
-def _run_with_stage(main, stage_position, args):
-    # Both scripts glob their -r directory, and the plotter requires a hyphen before TablePosRecord.
-    with TemporaryDirectory() as folder:
-        shutil.copyfile(stage_position, os.path.join(folder, 'worm-TablePosRecord.txt'))
-        main(['-r', folder, *args])
-
-
 rule calculate_parameters:
     #So far it only calculates speed
     input:
-        curvature_file = f"{output_behavior_dir}/skeleton_spline_K__equi_dist_segment_2D_smoothed_signed.csv",
-        stage_position = _stage_position_input
+        curvature_file = f"{output_behavior_dir}/skeleton_spline_K__equi_dist_segment_2D_smoothed_signed.csv" #This is used as a parameter because it is only used to find the main dir
     output:
         speed_file = f"{output_behavior_dir}/raw_worm_speed.csv" # This is never produced, so this will always run
     params:
@@ -1014,8 +934,9 @@ rule calculate_parameters:
     run:
         from centerline_behavior_annotation.behavior_analysis.src import calculate_parameters
 
-        _run_with_stage(calculate_parameters.main, input.stage_position, [
+        calculate_parameters.main([
             '-i', str(params.output_path),
+            '-r', str(raw_data_dir),
         ])
 
 
@@ -1041,8 +962,7 @@ rule make_behaviour_figure:
         pc_file = f"{output_behavior_dir}/principal_components.csv",
         beh_annotation_file = f"{output_behavior_dir}/beh_annotation.csv",
         speed_file = f"{output_behavior_dir}/signed_worm_speed.csv",
-        turns_annotation = f"{output_behavior_dir}/turns_annotation.csv",
-        stage_position = _stage_position_input
+        turns_annotation = f"{output_behavior_dir}/turns_annotation.csv"
     output:
         figure = f"{output_behavior_dir}/behavioral_summary_figure.pdf" #This is never produced, so it will always run
     params:
@@ -1050,8 +970,9 @@ rule make_behaviour_figure:
     run:
         from centerline_behavior_annotation.behavior_analysis.src import make_figure_2
 
-        _run_with_stage(make_figure_2.main, input.stage_position, [
+        make_figure_2.main([
             '-i', str(params.output_path),
+            '-r', str(raw_data_dir),
             '-k', str(input.curvature_file),
             '-pcs', str(input.pc_file),
             '-beh', str(input.beh_annotation_file),
@@ -1106,7 +1027,7 @@ rule make_heatmap_with_behavior_video:
     input:
         cfg=project_cfg_fname,
         traces=trace_inputs,
-        behavior_btf=_pose_video_input,
+        behavior_btf=behavior_btf if os.path.exists(behavior_btf) else raw_data_subfolder,
     output:
         figure=os.path.join(output_visualization_directory, "heatmap_with_behavior.mp4")
     run:

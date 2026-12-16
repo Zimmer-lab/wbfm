@@ -20,7 +20,7 @@ from numpy.linalg import LinAlgError
 from tqdm.auto import tqdm
 from PyQt5.QtWidgets import QApplication, QProgressDialog
 from wbfm.gui.utils.utils_gui_matplot import PlotQWidget
-from wbfm.utils.external.custom_errors import NoBehaviorAnnotationsError, RawDataFormatError
+from wbfm.utils.external.custom_errors import NoBehaviorAnnotationsError
 from wbfm.utils.general.postures.centerline_classes import WormFullVideoPosture
 from wbfm.utils.general.utils_behavior_annotation import BehaviorCodes
 from wbfm.utils.general.utils_paper import channel_mode_requires_two_channels
@@ -2375,24 +2375,36 @@ def napari_trace_explorer(project_data: ProjectData,
 
 
 def napari_behavior_explorer_from_config(project_path, fluorescence_fps=True, DEBUG=False):
-    try:
-        project_data = ProjectData.load_final_project_data_from_config(project_path)
-        posture = project_data.worm_posture_class
-        video = posture.raw_behavior_video
-    except (OSError, RawDataFormatError, ValueError) as exc:
-        message = f"Cannot open behavior video for {project_path}: {exc}"
-        logging.error(message)  # The standalone launcher has no viewer to display notifications yet.
-        show_warning(message)
-        return
+    # Load project
+    project_data = ProjectData.load_final_project_data_from_config(project_path)
 
+    # Load specific data
     try:
-        df_kymo = posture.curvature(fluorescence_fps=fluorescence_fps)
-    except NoBehaviorAnnotationsError:
+        df_kymo = project_data.worm_posture_class.curvature(fluorescence_fps=fluorescence_fps)
+    except NoBehaviorAnnotationsError as e:
         print("No behavior annotations were found; showing only the video")
         df_kymo = None
-
+        
+    video_fname = project_data.worm_posture_class.behavior_video_btf_fname(raw=True)
+    try:
+        # store = tifffile.imread(video_fname, aszarr=True)
+        # video_zarr = zarr.open(store, mode='r')
+        video_zarr = project_data.worm_posture_class.raw_behavior_video
+    except ValueError:
+        print("Failed to open video as tiff; trying zarr format")
+        print(video_fname)
+        return
+    if video_zarr is None:
+        print("No behavior video found (raw data or project copy); see the log for the searched locations")
+        return
+    # Subset video to be the same fps as the fluorescence
     if fluorescence_fps:
-        video = video[::project_data.physical_unit_conversion.frames_per_volume, :, :]
+        video_zarr = video_zarr[::project_data.physical_unit_conversion.frames_per_volume, :, :]
+    video = video_zarr
+
+    # dask_chunk = list(video_zarr.chunks).copy()
+    # dask_chunk[0] = 1000
+    # video = dask.array.from_zarr(video_zarr, chunks=dask_chunk)
 
     # Main viewer
     viewer = napari.view_image(video)

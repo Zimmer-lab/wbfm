@@ -5,7 +5,6 @@ Everything is built in memory (a few neurons, a handful of tiny volumes) and wri
 The ProjectData attributes used by nwb_using_project_data are provided by a small stand-in object, following the
 single-channel convention: red and green are the same data and two-channel trace modes raise ValueError.
 """
-import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -156,69 +155,6 @@ def _expected_trace_matrix(project, mode):
 def test_paper_trace_modes_per_channel():
     assert get_nwb_paper_trace_modes(False) == {'red': 'red', 'green': 'green', 'ratio': TWO_CHANNEL_DFF_TRACE_MODE}
     assert get_nwb_paper_trace_modes(True) == {'green': 'green', 'ratio': SINGLE_CHANNEL_DFF_TRACE_MODE}
-
-
-@pytest.fixture
-def behavior_project(tmp_path, monkeypatch):
-    from wbfm.utils.general.postures.centerline_classes import WormFullVideoPosture
-
-    project = _FakeProjectData(single_channel=True)
-    coords = tmp_path / 'coords.csv'
-    np.savetxt(coords, np.arange(T * 2).reshape(T, 2), delimiter=',')
-    project.worm_posture_class = WormFullVideoPosture(
-        filename_x=str(coords), filename_y=str(coords), filename_curvature=str(coords),
-        physical_unit_conversion=SimpleNamespace(zimmer_behavior_um_per_pixel_xy=1),
-        behavior_subfolder=tmp_path)
-    monkeypatch.setattr(nwb_export, '_calc_behavior_time_series_dict',
-                        lambda posture, **kwargs: {'kymograph': posture.raw_curvature})
-    return project
-
-
-def test_image_export_keeps_kymograph_if_behavior_video_missing(tmp_path, full_export, behavior_project, caplog):
-    project = behavior_project
-    fname = full_export(project, tmp_path)
-    assert 'raw_stack.zarr.zip' in caplog.text
-    with h5py.File(fname) as f:
-        assert 'processing/Behavior/kymograph' in f
-        assert 'processing/CalciumActivity/CalciumSeriesSegmentation' in f
-        assert 'processing/BF_NIR' not in f
-    (tmp_path / 'raw_stack.zarr.zip').write_bytes(b'broken')
-    with pytest.raises(ValueError, match='raw_stack.zarr.zip'):
-        full_export(project, tmp_path)
-
-
-@pytest.mark.parametrize('archived', [False, True])
-def test_behavior_video_provenance(tmp_path, full_export, behavior_project, archived):
-    import tifffile
-    import zarr
-    from wbfm.utils.general.postures.behavior_video import archive_behavior_video
-    from wbfm.utils.projects.project_config_classes import ModularProjectConfig
-
-    raw = tmp_path / 'camera.btf'
-    frames = np.random.default_rng(42).integers(100, 120, (T, 24, 24), dtype=np.uint8)
-    tifffile.imwrite(raw, frames, bigtiff=True, photometric='minisblack')
-    (tmp_path / 'project_config.yaml').write_text(f'behavior_bigtiff_fname: {raw}\n')
-    (tmp_path / 'behavior').mkdir()
-    (tmp_path / 'behavior/behavior_config.yaml').write_text('behavior_video_filter: nlm\n')
-    cfg = ModularProjectConfig(str(tmp_path))
-    behavior_project.worm_posture_class.project_config = cfg
-    output = archive_behavior_video(cfg)
-    if archived:
-        raw.unlink()
-    fname = full_export(behavior_project, tmp_path)
-    with h5py.File(fname) as f:
-        series = f['processing/BF_NIR/BrightFieldNIR']
-        metadata = json.loads(series.attrs['comments'])
-        if archived:
-            assert metadata['source'] == output.name
-            with zarr.ZipStore(str(output), mode='r') as store:
-                video = zarr.open_array(store, mode='r')
-                for key in ('filter', 'sigma', 'h', 'templateWindowSize', 'searchWindowSize', 'opencv_version'):
-                    assert metadata[key] == video.attrs[key]
-                np.testing.assert_array_equal(series['data'][:], video[:])
-        else:
-            assert metadata['source'] == raw.name and metadata['filter'] == 'none'
-            np.testing.assert_array_equal(series['data'][:], frames)
 
 
 def test_single_channel_export_structure(tmp_path, full_export):

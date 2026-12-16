@@ -1,4 +1,3 @@
-import json
 import logging
 import os
 import re
@@ -381,16 +380,13 @@ def nwb_using_project_data(project_data: ProjectData, include_image_data=True, o
         segmentation_video = None
         raw_segmentation_video = None
 
-    # Unpack behavior video and time series
+    # Unpack behavior video and time seriesdata
     video_class = project_data.worm_posture_class
-    behavior_video_metadata = None
     if video_class.has_full_kymograph:
-        behavior_video = None
         if include_image_data:
-            try:
-                behavior_video, behavior_video_metadata = video_class.behavior_video_with_metadata()
-            except FileNotFoundError as exc:
-                logging.warning("NWB export will omit the optional behavior video: %s", exc)
+            behavior_video = video_class.raw_behavior_video
+        else:
+            behavior_video = None
         # Index all behavior series in physical time (seconds), matching the traces (rate=volumes_per_second)
         original_use_physical_time = video_class.use_physical_time
         video_class.use_physical_time = True
@@ -421,7 +417,6 @@ def nwb_using_project_data(project_data: ProjectData, include_image_data=True, o
                                                       behavior_high_res_time_series_dict=behavior_high_res_time_series_dict,
                                                       project_neuron_names=project_neuron_names,
                                                       raw_segmentation_video=raw_segmentation_video,
-                                                      behavior_video_metadata=behavior_video_metadata,
                                                       experimenter=experimenter)
     # Update in the project config. The export itself is already saved at this
     # point, so a failure here (e.g. read-only filesystem) is only a warning.
@@ -581,8 +576,7 @@ def nwb_from_matlab_tracker(matlab_fname, output_folder=None):
 def nwb_with_traces_from_components(calcium_video_dict, segmentation_video, gce_quant_dict, session_start_time, subject_id, strain,
                                     physical_units_class, behavior_video, behavior_time_series_dict, df_tracking,
                                     output_fname, include_image_data, behavior_high_res_time_series_dict=None,
-                                    project_neuron_names=None, raw_segmentation_video=None, experimenter=None,
-                                    behavior_video_metadata=None):
+                                    project_neuron_names=None, raw_segmentation_video=None, experimenter=None):
     """
     segmentation_video: tracked segmentation (TZXY), written as CalciumSeriesSegmentation
     raw_segmentation_video: raw segmentation before tracking (TZXY), written as CalciumSeriesSegmentationUntracked.
@@ -634,8 +628,7 @@ def nwb_with_traces_from_components(calcium_video_dict, segmentation_video, gce_
 
     # Add the behavior video and time series, if they exist
     if behavior_video is not None and include_image_data:
-        nwbfile = convert_behavior_video_to_nwb(nwbfile, behavior_video, fps=physical_units_class.frames_per_second,
-                                               metadata=behavior_video_metadata)
+        nwbfile = convert_behavior_video_to_nwb(nwbfile, behavior_video, fps=physical_units_class.frames_per_second)
     if behavior_time_series_dict is not None:
         nwbfile = convert_behavior_series_to_nwb(nwbfile, behavior_time_series_dict)
     else:
@@ -1115,7 +1108,7 @@ def convert_segmentation_video_to_nwb(CalcImagingVolume, device, segmentation_vi
     return CalciumSegSeries
 
 
-def convert_behavior_video_to_nwb(nwbfile, behavior_video, fps, metadata=None):
+def convert_behavior_video_to_nwb(nwbfile, behavior_video, fps):
     print("Converting behavior to nwb format...")
     # Behavior is expected to be TXY (time, y, x). Chunk one frame at a time:
     # using the whole video as a single chunk exceeds the HDF5 4GB chunk limit
@@ -1141,15 +1134,9 @@ def convert_behavior_video_to_nwb(nwbfile, behavior_video, fps, metadata=None):
     )
     wrapped_data = H5DataIO(data=data, compression="gzip", compression_opts=4)
 
-    description = "Behavioral image in near-infrared light"
-    if metadata is not None:
-        if metadata.get('filter') not in ('none', 'nlm'):
-            raise ValueError(f"Missing or unknown behavior video filter for {metadata['source']}")
-        description += f" ({metadata['source_type']} {metadata['source']}, filter={metadata['filter']})"
     behavior_video_series = ImageSeries(
         name="BrightFieldNIR",
-        description=description,
-        comments=json.dumps(metadata, sort_keys=True) if metadata is not None else "no comments",
+        description="Behavioral image in near-infrared light",
         data=wrapped_data,
         unit="seconds",
         rate=fps
