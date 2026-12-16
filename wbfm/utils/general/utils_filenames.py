@@ -445,10 +445,13 @@ def get_location_of_alternative_project_defaults():
     return str(target_folder)
 
 
+def _bigtiff_suffixes(channel):
+    return f'_Ch{channel}bigtiff.btf', f'_Ch{channel}_bigtiff.btf'
+
+
 def get_bigtiff_fname_from_folder(folder_fname, channel_to_check=0):
     fname = None
-    str_pattern = f'_Ch{channel_to_check}bigtiff.btf'
-    alt_str_pattern = f'_Ch{channel_to_check}_bigtiff.btf'
+    str_pattern, alt_str_pattern = _bigtiff_suffixes(channel_to_check)
     for item in Path(folder_fname).iterdir():
         if str(item).endswith(str_pattern) or str(item).endswith(alt_str_pattern):
             fname = str(item)
@@ -610,7 +613,13 @@ def _raw_channel_folder_candidates(parent_data_folder) -> Dict[str, Tuple[List[P
         if is_folder_ndtiff_format(subfolder):
             candidates[subfolder.name] = ([subfolder], False)
             continue
-        btf_fnames = [subfolder / f'{subfolder.name}{suffix}' for suffix in ('bigtiff.btf', '_bigtiff.btf')]
+        channel = re.search(r'_Ch(\d+)$', subfolder.name)
+        if channel:
+            # As in automatic discovery, only the channel suffix has to match (e.g. raw_Ch1bigtiff.btf).
+            suffixes = _bigtiff_suffixes(channel.group(1))
+            btf_fnames = [f for f in sorted(subfolder.iterdir()) if f.name.endswith(suffixes)]
+        else:
+            btf_fnames = [subfolder / f'{subfolder.name}{suffix}' for suffix in ('bigtiff.btf', '_bigtiff.btf')]
         btf_fnames = [f for f in btf_fnames if f.is_file()]
         if btf_fnames:
             candidates[subfolder.name] = (btf_fnames, True)
@@ -640,7 +649,7 @@ def get_raw_channel_fname_matching_name(parent_data_folder, channel_name_pattern
     if not candidates:
         all_subfolders = sorted(p.name for p in parent_data_folder.iterdir() if p.is_dir())
         raise FileNotFoundError(f"{key}, but no raw fluorescence channel folder (NDTiff, or containing "
-                                f"'<folder name>bigtiff.btf'; behavior folders excluded) was found in "
+                                f"a matching bigtiff.btf file; behavior folders excluded) was found in "
                                 f"{parent_data_folder}. Subfolders: {all_subfolders}")
     matches = [name for name in candidates if channel_name_pattern in name]
     if len(matches) == 0:

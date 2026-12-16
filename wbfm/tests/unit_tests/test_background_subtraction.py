@@ -17,10 +17,11 @@ from wbfm.pipeline.project_initialization import build_project_structure_from_co
 from wbfm.utils.external.custom_errors import BackgroundSubtractionError
 from wbfm.utils.external.utils_zarr import zarr_reader_folder_or_zipstore
 from wbfm.utils.general.preprocessing.utils_preprocessing import PreprocessingSettings, perform_preprocessing, \
-    preprocess_all_frames
+    preprocess_all_frames, preprocess_all_frames_using_config
 from wbfm.utils.general.utils_filenames import find_background_for_channel
 from wbfm.utils.projects.project_config_classes import ModularProjectConfig
-from wbfm.tests.unit_tests.test_single_channel_creation import make_raw_folder, make_config
+from wbfm.tests.unit_tests.test_single_channel_creation import make_raw_folder, make_btf_raw_folder, make_config, \
+    create_from_parent
 from wbfm.tests.unit_tests.test_single_channel_preprocessing import use_local_project_defaults, fake_raw_data, \
     warp_mat_spy, run_preprocessing, NUM_VOLUMES, NUM_PLANES, SZ  # noqa: F401 (fixtures)
 
@@ -102,6 +103,38 @@ def _create_project(tmp_path, channels, backgrounds=(), background_format='btf',
 def _preprocessed(cfg, red):
     p = cfg.get_preprocessing_class(do_background_subtraction=False)
     return np.array(zarr_reader_folder_or_zipstore(p.get_path_to_preprocessed_data(red_not_green=red)))
+
+
+def test_configured_background_uses_mount_resolver(tmp_path, fake_raw_data, monkeypatch):
+    mounted = 'Z:/recordings/background.btf'
+    _write_background(tmp_path / 'recording', BACKGROUND[0])
+    local = tmp_path / 'recording' / 'recordingbigtiff.btf'
+    cfg = _create_project(tmp_path, (0,), background_fname_red=mounted)
+    monkeypatch.setattr('wbfm.utils.projects.project_config_classes.resolve_mounted_path_in_current_os',
+                        lambda path: str(local) if path == mounted else path)
+    p = cfg.get_preprocessing_class()
+    p.prepare_background_subtraction()
+    assert np.all(p.background_red == BACKGROUND[0] - RESET)
+    assert cfg.get_preprocessing_config().config['background_fname_red'] == mounted
+
+
+def test_direct_preprocessing_checks_backgrounds_before_overwriting(tmp_path, fake_raw_data):
+    videos, _ = fake_raw_data
+    cfg = _create_project(tmp_path, (0, 1))
+    out = str(tmp_path / 'red.zarr')
+    with pytest.warns(RuntimeWarning, match='will NOT be background subtracted'):
+        result = preprocess_all_frames_using_config(cfg, which_channel='red', out_fname=out)
+    np.testing.assert_array_equal(result[:], videos[True])
+
+    pre = cfg.get_preprocessing_config()
+    pre.config['background_fname_green'] = str(tmp_path / 'missing.btf')
+    pre.update_self_on_disk()
+    cfg = ModularProjectConfig(cfg.absolute_self_path)
+    before = Path(pre.absolute_self_path).read_bytes()
+    with pytest.raises(BackgroundSubtractionError, match='missing.btf does not exist'):
+        preprocess_all_frames_using_config(cfg, cfg.get_preprocessing_class(), which_channel='red', out_fname=out)
+    np.testing.assert_array_equal(result[:], videos[True])
+    assert Path(pre.absolute_self_path).read_bytes() == before
 
 
 @pytest.mark.parametrize('background_format', ['btf', 'ndtiff'])
@@ -186,6 +219,21 @@ def test_background_problems_raise_before_anything_is_written(tmp_path, fake_raw
     assert config_fname.read_bytes() == before
 
 
+def test_bigtiff_checks_background_before_saving_num_frames(tmp_path, fake_raw_data):
+    cfg = create_from_parent(make_btf_raw_folder(tmp_path, channels=(0,)), tmp_path)
+    assert cfg.num_frames is None
+    tifffile.imwrite(cfg.config['red_bigtiff_fname'], np.ones((2 * cfg.num_slices, SZ, SZ), dtype='uint16'))
+    pre = cfg.get_preprocessing_config()
+    pre.config['background_fname_red'] = str(tmp_path / 'missing.btf')
+    pre.update_self_on_disk()
+    configs = [Path(cfg.absolute_self_path), Path(pre.absolute_self_path)]
+    before = [path.read_bytes() for path in configs]
+    with pytest.raises(BackgroundSubtractionError, match='missing.btf does not exist'):
+        preprocess_fluorescence_data(cfg.absolute_self_path, to_zip_zarr_using_7z=False)
+    assert [path.read_bytes() for path in configs] == before
+    assert not list((Path(cfg.project_dir) / 'dat').glob('*.zarr*'))
+
+
 def _red_mtime(cfg):
     red = cfg.get_preprocessing_class(do_background_subtraction=False).get_path_to_preprocessed_data(red_not_green=True)
     return (Path(red) / '0.0.0.0').stat().st_mtime_ns
@@ -208,6 +256,20 @@ def test_red_is_only_reused_if_preprocessed_without_subtraction(tmp_path, fake_r
         assert _red_mtime(cfg) != before
         assert cfg.get_preprocessing_config().config['background_subtraction_applied'] is True
         np.testing.assert_array_equal(_preprocessed(cfg, True), videos[True].astype(int) - (BACKGROUND[0] - RESET))
+
+
+def test_turning_subtraction_off_replaces_subtracted_red(tmp_path, fake_raw_data, warp_mat_spy):
+    videos, _ = fake_raw_data
+    cfg = _create_project(tmp_path, (0, 1), backgrounds=(0, 1))
+    cfg = run_preprocessing(cfg, zip_zarr=False)
+    np.testing.assert_array_equal(_preprocessed(cfg, True), videos[True].astype(int) - (BACKGROUND[0] - RESET))
+
+    pre = cfg.get_preprocessing_config()
+    pre.config['do_background_subtraction'] = False
+    pre.update_self_on_disk()
+    cfg = run_preprocessing(ModularProjectConfig(cfg.absolute_self_path), zip_zarr=False)
+    assert cfg.get_preprocessing_config().config['background_subtraction_applied'] is False
+    np.testing.assert_array_equal(_preprocessed(cfg, True), videos[True])
 
 
 def test_find_background_for_channel(tmp_path):

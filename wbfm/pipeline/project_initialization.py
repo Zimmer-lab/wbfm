@@ -474,7 +474,7 @@ def write_data_subset_using_config(cfg: ModularProjectConfig,
                                    use_preprocessed_data: bool = False,
                                    preprocessing_settings: PreprocessingSettings = None,
                                    which_channel: str = None,
-                                   DEBUG: bool = False) -> None:
+                                   DEBUG: bool = False, *, backgrounds_prepared: bool = False) -> None:
     """
     Takes the original giant .btf file from and writes the subset of the data (or full dataset) as zarr or tiff
 
@@ -489,6 +489,7 @@ def write_data_subset_using_config(cfg: ModularProjectConfig,
     preprocessing_settings: class with preprocessing settings. Can be loaded from cfg
     which_channel: green or red
     DEBUG
+    backgrounds_prepared: step 0b already checked both channels before writing either one
 
     Returns
     -------
@@ -500,7 +501,8 @@ def write_data_subset_using_config(cfg: ModularProjectConfig,
 
     with safe_cd(project_dir):
         preprocessed_dat = preprocess_all_frames_using_config(cfg, preprocessing_settings, None,
-                                                              which_channel, out_fname, verbose, DEBUG)
+                                                              which_channel, out_fname, verbose, DEBUG,
+                                                              backgrounds_prepared=backgrounds_prepared)
 
     original_length = preprocessed_dat.shape[0]
     if not pad_to_align_with_original and bigtiff_start_volume > 0:
@@ -673,10 +675,6 @@ def preprocess_fluorescence_data(cfg, to_zip_zarr_using_7z, DEBUG=False):
     configured_single_channel = cfg.is_single_channel
     project_data = ProjectData.load_final_project_data(cfg, allow_hybrid_loading=True)
     cfg = project_data.project_config
-    if cfg.is_single_channel != configured_single_channel:
-        # Keep the inferred channel count for subsequent steps that load only the preprocessed files.
-        cfg.update_self_on_disk()
-
     options = {'tiff_not_zarr': False,
                'use_preprocessed_data': False,
                'DEBUG': DEBUG}
@@ -687,8 +685,6 @@ def preprocess_fluorescence_data(cfg, to_zip_zarr_using_7z, DEBUG=False):
     red_output_fname, green_output_fname = generate_output_data_names(cfg)
     # Open the raw data using the config file directly
     _, is_btf = cfg.get_raw_data_fname(red_not_green=True)
-    if is_btf:
-        calculate_total_number_of_frames_from_bigtiff(cfg)
     bbox_fname = preprocessing_cfg.config.get('bounding_boxes_fname', None)
     if bbox_fname is None:
         bbox_fname = generate_legacy_bbox_fname(project_dir)
@@ -699,7 +695,14 @@ def preprocess_fluorescence_data(cfg, to_zip_zarr_using_7z, DEBUG=False):
         # Loading the project above cached the settings with background subtraction off (readers do not need the
         # background): use the value in the preprocessing config, and find and check the backgrounds
         preprocessing_settings.prepare_background_subtraction()
+        options['backgrounds_prepared'] = True
         do_subtraction = preprocessing_settings.do_background_subtraction
+
+        if single_channel != configured_single_channel:
+            # Keep the inferred channel count for subsequent steps that load only the preprocessed files.
+            cfg.update_self_on_disk()
+        if is_btf:
+            calculate_total_number_of_frames_from_bigtiff(cfg)
 
         if single_channel:
             # One channel only: no camera alignment, no mirroring, and the one channel is processed (once) as red

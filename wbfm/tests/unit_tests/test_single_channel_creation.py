@@ -366,6 +366,22 @@ def test_string_selects_channel_btf(tmp_path, channel, underscore):
     assert preprocessing_class(cfg)._single_channel_raw_index() == channel
 
 
+def test_single_channel_finds_freely_moving_bigtiff(tmp_path):
+    parent = make_btf_raw_folder(tmp_path)
+    folder = parent / f'{DATASET_NAME}_Ch1'
+    raw = folder / 'raw_Ch1bigtiff.btf'
+    (folder / f'{folder.name}bigtiff.btf').rename(raw)
+    (folder / 'raw_Ch10bigtiff.btf').touch()
+    automatic = create_from_parent(parent, tmp_path)
+    selected = create_from_parent(parent, tmp_path, 'Ch1')
+    assert automatic.get_raw_data_fname(False) == (raw, True)
+    assert selected.get_raw_data_fname(True) == selected.get_raw_data_fname(False) == (raw, True)
+
+    (folder / 'other_Ch1_bigtiff.btf').touch()
+    with pytest.raises(ValueError, match='more than one raw bigtiff'):
+        create_from_parent(parent, tmp_path, 'Ch1')
+
+
 def test_string_any_distinguishing_substring(tmp_path):
     parent = make_raw_folder(tmp_path, channels=(0, 1))
     cfg = create_from_parent(parent, tmp_path, 'worm1_Ch1')

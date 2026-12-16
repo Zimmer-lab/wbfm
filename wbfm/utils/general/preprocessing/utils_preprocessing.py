@@ -220,7 +220,8 @@ class PreprocessingSettings(RawFluorescenceData):
         Raises BackgroundSubtractionError if a configured background does not exist, or a background is ambiguous,
         unreadable, the wrong shape, or brighter than the data
         """
-        self.do_background_subtraction = bool(self.cfg_preprocessing.config.get('do_background_subtraction', True))
+        if self.cfg_project is not None:
+            self.do_background_subtraction = bool(self.cfg_preprocessing.config.get('do_background_subtraction', True))
         if not self.do_background_subtraction:
             logging.info("Background subtraction is off (do_background_subtraction: false)")
             return
@@ -233,7 +234,7 @@ class PreprocessingSettings(RawFluorescenceData):
             fname = getattr(self, f'background_fname_{channel}')
             if fname is None:
                 fname = self._find_background(channel)
-            elif not Path(fname).exists():
+            elif not Path(self._background_path(fname)).exists():
                 raise BackgroundSubtractionError(f"background_fname_{channel} {fname} does not exist")
             fnames[channel] = fname
         missing = [c for c in channels if fnames[c] is None]
@@ -254,7 +255,18 @@ class PreprocessingSettings(RawFluorescenceData):
         self.cfg_preprocessing.update_self_on_disk()
         logging.info(f"Subtracting the backgrounds {self.background_fname_red}, {self.background_fname_green}")
 
+    def _background_path(self, fname):
+        """Resolve mounts and project-relative paths without rewriting the configured filename."""
+        if self.cfg_project is None:
+            return fname
+        try:
+            return self.cfg_project.resolve_relative_path(fname)
+        except OSError as e:
+            raise BackgroundSubtractionError(f"could not resolve background {fname}: {e}") from e
+
     def _background_folder(self) -> Optional[Path]:
+        if self.cfg_project is None:
+            return None
         try:
             return self.cfg_project.get_folder_with_background()
         except FileNotFoundError:
@@ -309,7 +321,7 @@ class PreprocessingSettings(RawFluorescenceData):
         the background is darker than that somewhere), so that this offset is kept in the subtracted data
         """
         try:
-            background_video = read_background(background_fname, 10, self.raw_number_of_planes)
+            background_video = read_background(self._background_path(background_fname), 10, self.raw_number_of_planes)
         except BackgroundSubtractionError:
             raise
         except Exception as e:
@@ -975,7 +987,7 @@ def perform_preprocessing(single_volume_raw: np.ndarray,
 def preprocess_all_frames_using_config(config: ModularProjectConfig,
                                        preprocessing_settings: PreprocessingSettings = None, which_frames: list = None,
                                        which_channel: str = None, out_fname: str = None, verbose: int = 0,
-                                       DEBUG: bool = False) -> zarr.Array:
+                                       DEBUG: bool = False, *, backgrounds_prepared: bool = False) -> zarr.Array:
     """
     Preprocesses all frames that will be analyzed as per config
 
@@ -994,6 +1006,7 @@ def preprocess_all_frames_using_config(config: ModularProjectConfig,
     out_fname: filename of output video
     verbose
     DEBUG
+    backgrounds_prepared: step 0b already checked both channels before writing either one
 
     Returns
     -------
@@ -1004,6 +1017,8 @@ def preprocess_all_frames_using_config(config: ModularProjectConfig,
     else:
         p = preprocessing_settings
 
+    if not backgrounds_prepared:
+        p.prepare_background_subtraction()
     video_dat_4d = p.open_raw_data_as_4d_dask(red_not_green=(which_channel == 'red'))
     return preprocess_all_frames(video_dat_4d, p, which_channel, out_fname, DEBUG=DEBUG)
 
