@@ -528,9 +528,11 @@ def test_optional_direct_bigtiffs_on_command_line(tmp_path, direct_bigtiffs):
         args = [f'parent_data_folder={parent}']
         expected = (parent / f'{DATASET_NAME}_Ch1', False)
     script = Path(wbfm.__file__).parent / 'scripts' / '0a-create_new_project.py'
-    subprocess.run([sys.executable, str(script), 'with', *args, f"project_dir={config['project_dir']}",
-                    'dataset_params.single_channel_folder=Ch1'], cwd=tmp_path, check=True)
+    result = subprocess.run([sys.executable, str(script), 'with', *args, f"project_dir={config['project_dir']}",
+                             'dataset_params.single_channel_folder=Ch1'], cwd=tmp_path, check=True,
+                            capture_output=True, text=True)
     project_dir, = projects_created(tmp_path)
+    assert f"Created project at {project_dir / 'project_config.yaml'}" in result.stderr + result.stdout
     cfg = ModularProjectConfig(str(project_dir / 'project_config.yaml'))
     assert cfg.single_channel_folder == 'Ch1'
     assert cfg.get_raw_data_fname(True) == cfg.get_raw_data_fname(False) == expected

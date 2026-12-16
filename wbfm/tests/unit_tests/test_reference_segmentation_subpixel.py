@@ -1221,7 +1221,7 @@ def test_hand_drawn_raw_mask_beyond_manifest_survives_blending(edited_reference_
 def _guide_example(section):
     """Run the guide's calculation with the same inputs as the extraction."""
     from pathlib import Path
-    guide = Path(__file__).resolve().parents[3] / 'docs/immobilized_reference_segmentation.md'
+    guide = Path(__file__).resolve().parents[3] / 'docs/immobilized_method_details.md'
     body = guide.read_text().split('### ' + section + '\n', 1)[1].split('\n### ', 1)[0]
     assert '```python\n' in body, f"Missing calculation in the guide section {section!r}"
     return body.split('```python\n', 1)[1].split('```', 1)[0]

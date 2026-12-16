@@ -6,7 +6,7 @@ Status (2026-11-30): implemented on branch `immobilized-reference-segmentation`:
   alpha / warp-matrix handling; tests `test_single_channel_creation.py`, `test_single_channel_preprocessing.py`
 - loading / traces: `ProjectData.is_single_channel` (robust for NWB-loaded projects) and `default_channel_mode`;
   channel-aware defaults and guards in `utils_paper.py` (`default_channel_mode`, `channel_mode_for_project`,
-  `raise_if_two_channel_mode_on_single_channel`), `TracePlotter(single_channel=...)`, new mode `df_over_f_50`
+  `raise_if_two_channel_mode_on_single_channel`), `TracePlotter`, new mode `df_over_f_50`
   (F0 = median, exponential bleach correction per trace) and `paper_traces_f20`; step 4 reads the video once;
   synthetic project fixture `wbfm/tests/fixtures/synthetic_project.py`; tests `test_single_channel_traces.py`
 - NWB: one Signal channel, no Reference (`utils_nwb_export.py`), loader uses `nwb_calcium_data_to_red_green`;
@@ -16,9 +16,8 @@ Status (2026-11-30): implemented on branch `immobilized-reference-segmentation`:
 - Two-channel step-4 output was verified byte-identical on a synthetic project, and the two-channel NWB structure
   identical, before vs after.
 
-Usage: `0a-create_new_project.py` detects a raw folder with a single `*_Ch0` or `*_Ch1` automatically; to use one
-channel of a two-channel folder (e.g. Ch1 a copy of Ch0) pass `dataset_params.single_channel_folder=Ch1` (see
-"Choosing the channel" below; the old bool `dataset_params.single_channel` is only read in existing projects).
+`0a-create_new_project.py` detects a single `*_Ch0` or `*_Ch1` folder automatically. To use only Ch1 from a
+two-channel recording, pass `dataset_params.single_channel_folder=Ch1`. See [Choosing the channel](#choosing-the-channel).
 
 Since 2026-12, step 0b validates the backgrounds before writing and subtracts them from every volume (if a
 background is missing, it warns and continues without subtraction).
@@ -33,12 +32,10 @@ meaningless). Two channels should not be required.
 
 ## Design: one channel, aliased to both names
 
-- **Flag**: `dataset_params.single_channel_folder` in `project_config.yaml`: a string contained in the name of the
-  one raw channel folder used (null / absent: two channels). Old projects instead have the bool
-  `dataset_params.single_channel`, which is still read (and is written for projects created from an NWB file, which
-  have no raw channel folder). Read only via `ModularProjectConfig.is_single_channel` (always a bool) and
-  `ModularProjectConfig.single_channel_folder`; do not read the keys directly elsewhere
-  (`is_single_channel_from_dataset_params` in `utils/general/utils_filenames.py` interprets them). Wrong types raise.
+- **Channel selection.** In `project_config.yaml`, `dataset_params.single_channel_folder` identifies the raw folder
+  by part or all of its name. Use `ModularProjectConfig.is_single_channel` to check the channel mode. It also
+  handles older projects and NWB imports that have no folder name. Use `ModularProjectConfig.single_channel_folder`
+  to read the selection. Invalid types and contradictory settings raise errors.
 - **Creation (0a)**: a raw folder with only one channel folder (`*_Ch0` or `*_Ch1`) is accepted; both `red_fname`
   and `green_fname` point to that one raw channel and `single_channel_folder` is set to its folder name. With both
   channels, `single_channel_folder` chooses one (below); there is no default channel.
@@ -80,8 +77,6 @@ on the command line:
   candidates at all. If raw filenames are passed directly (`red_bigtiff_fname` / `green_bigtiff_fname`, absolute
   paths) instead of `parent_data_folder`, the string must match exactly one of their channel folder names. Passing
   both `parent_data_folder` and raw filenames is an error.
-- **Old key**: `dataset_params.single_channel` is rejected at creation with a message pointing to
-  `single_channel_folder` (`True` used to choose Ch0 silently when both channels exist).
 - **Recorded**: the string stays in `project_config.yaml`; `red_fname` and `green_fname` both point to the chosen
   folder. Everything downstream reads the chosen channel through `red_fname`: preprocessing, the raw data config and
   laser metadata.
@@ -125,8 +120,7 @@ Choke points:
 
 Pre-existing bugs found on the way (not channel related): undefined `fields` in `crop_zarr_using_config`
 (`project_initialization.py:414`); 2d segmentation and resplit unpack 8 of 9 values (`utils_pipeline.py:152, 586`);
-`nwb_only_raw_data` calls `convert_calcium_videos_to_nwb` with a missing argument (`utils_nwb_export.py:545`);
-background subtraction is switched off after the first volume by a `finally:` (`utils_preprocessing.py:696-698`).
+`nwb_only_raw_data` calls `convert_calcium_videos_to_nwb` with a missing argument (`utils_nwb_export.py:545`).
 
 ## Tests
 

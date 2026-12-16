@@ -166,7 +166,7 @@ Consequences:
 | Segmentation (StarDist) | **Red** (ch 0) | `segment_and_track_on_green_channel: true` → green; or `sum_red_and_green_channels: true` → red+green |
 | Tracking / frame-to-frame matching | **Red** (ch 0) | same flag: `segment_and_track_on_green_channel` |
 | Segmentation metadata (brightness, centroids) | **Always red** (hardcoded) | none |
-| Trace extraction | **Both** → `red_traces.h5` + `green_traces.h5` | per-channel file overrides in `traces_config.yaml` |
+| Trace extraction | **Both** → `red_traces.h5` + `green_traces.h5` | NWB export uses the mask measurements selected in `traces_config.yaml` |
 | Napari GUI layers | Layer name maps to the corresponding array | none |
 
 The relevant keys live in the project's `project_config.yaml`:
@@ -275,9 +275,8 @@ This writes (among other things):
 - Segmentation, centroids, and red/green/ratio traces under `processing['CalciumActivity']`.
 - Behavior data under `processing['Behavior']` / `processing['BF_NIR']`.
 
-Single-channel projects (`dataset_params.single_channel_folder` set, or `single_channel: true` in old and
-NWB-created projects; see
-[single_channel_design.md](single_channel_design.md)) are exported with one channel only:
+WBFM exports [single-channel projects](single_channel_design.md) with one channel, including older projects
+and NWB imports. For new projects created from raw folders, `dataset_params.single_channel_folder` identifies the channel.
 `CalciumImageSeries` (and `RawCalciumImageSeries`) have **C = 1** (the GFP-GCaMP signal, one
 optical channel in `order_optical_channels`), there is **no** `ReferenceFluorescence`, and
 `SignalDFoF` holds the single-channel dF/F (`SINGLE_CHANNEL_DFF_TRACE_MODE` in

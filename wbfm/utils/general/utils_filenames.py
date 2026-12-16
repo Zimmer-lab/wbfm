@@ -479,21 +479,19 @@ def get_both_bigtiff_fnames_from_parent_folder(parent_data_folder):
 
 def get_ndtiff_fnames_from_parent_folder(parent_data_folder):
     """Like get_both_bigtiff_fnames_from_parent_folder, but for ndtiffs, which reference the full folder"""
-    green_ndtiff_fname, red_ndtiff_fname = None, None
+    channels = {}
     for subfolder in Path(parent_data_folder).iterdir():
-        if subfolder.is_file():
+        if not subfolder.name.endswith(('_Ch0', '_Ch1')) or not subfolder.is_dir():
             continue
         if is_folder_ndtiff_format(subfolder):
-            if subfolder.name.endswith('_Ch0'):
-                red_ndtiff_fname = str(subfolder)
-            elif subfolder.name.endswith('_Ch1'):
-                green_ndtiff_fname = str(subfolder)
+            channel = subfolder.name[-3:]
+            if channel in channels:
+                raise RawDataFormatError(f"Multiple {channel} recordings in {parent_data_folder}. "
+                                         "Use a separate parent folder for each recording.")
+            channels[channel] = str(subfolder)
 
-    if green_ndtiff_fname is None or red_ndtiff_fname is None:
-        logging.warning(f"Did not find at least one of the ndtiff files: {(green_ndtiff_fname, red_ndtiff_fname)} in "
-                        f"{parent_data_folder}")
-
-    return green_ndtiff_fname, red_ndtiff_fname
+    # Either channel alone is a valid acquisition. The caller handles missing or legacy input.
+    return channels.get('Ch1'), channels.get('Ch0')
 
 
 # dataset_params keys for single-channel projects; see docs/single_channel_design.md

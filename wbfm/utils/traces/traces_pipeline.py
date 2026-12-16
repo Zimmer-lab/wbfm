@@ -35,18 +35,23 @@ def extract_traces_of_training_data_from_config(project_cfg: SubfolderConfigFile
     training_cfg.save_data_in_local_project(df_train, fname, also_save_csv=True)
 
 
+def mask_trace_filenames(separate_masks):
+    suffix = 'mask_traces' if separate_masks else 'traces'
+    return tuple(f'4-traces/{channel}_{suffix}.h5' for channel in ('red', 'green'))
+
+
 def _save_traces_as_hdf_and_update_configs(final_neuron_names: list,
                                            df_green: pd.DataFrame,
                                            df_red: pd.DataFrame,
-                                           traces_cfg: SubfolderConfigFile, green_output=None) -> None:
+                                           traces_cfg: SubfolderConfigFile, green_output=None,
+                                           separate_masks=False) -> None:
     # Save traces (red and green) and neuron names
     # Note: both files are always written (snakemake targets and status checks need them); for single-channel
     # projects they are identical
     # csv doesn't work well when some entries are lists
-    red_fname = Path('4-traces/red_traces.h5')
-    green_fname = Path('4-traces/green_traces.h5')
-    red_path = Path(traces_cfg.resolve_relative_path(str(red_fname)))
-    green_path = green_output or Path(traces_cfg.resolve_relative_path(str(green_fname)))
+    red_fname, green_fname = mask_trace_filenames(separate_masks)
+    red_path = Path(traces_cfg.resolve_relative_path(red_fname))
+    green_path = green_output or Path(traces_cfg.resolve_relative_path(green_fname))
     red_path.parent.mkdir(parents=True, exist_ok=True)
     # A fixed staging folder, so that one left by a killed attempt is removed by the next
     staged = red_path.parent / '.staging_raw_traces'
@@ -63,10 +68,10 @@ def _save_traces_as_hdf_and_update_configs(final_neuron_names: list,
         shutil.rmtree(staged, ignore_errors=True)
 
     # Save the output filenames
-    traces_cfg.config['traces']['green'] = str(green_fname)
-    traces_cfg.config['traces']['red'] = str(red_fname)
+    traces_cfg.config['traces']['green'] = green_fname
+    traces_cfg.config['traces']['red'] = red_fname
     traces_cfg.config['traces']['neuron_names'] = final_neuron_names
-    traces_cfg.update_self_on_disk()
+    traces_cfg.update_self_on_disk(raise_error_if_failed=True)
 
 
 def match_segmentation_and_tracks_using_indices(final_tracks, frame_list, all_matches):

@@ -678,7 +678,22 @@ class PreprocessingSettings(RawFluorescenceData):
         dat = self._open_raw_data(red_not_green, DEBUG=DEBUG)
         if dat is None:
             return None
-        dat_out = da.squeeze(dat.dask_array)
+        # The microscope reader normally returns PTCZYX. Squeezing all singleton
+        # dimensions would also remove T or Z for one-volume or one-plane recordings.
+        video = dat.dask_array
+        if video.ndim == 6 and video.shape[0] == video.shape[2] == 1:
+            return video[0, :, 0, ...]
+        # NDTiff writers can omit singleton axes. Keep Y and X intact and use
+        # the saved depth to distinguish a single stack from a time series.
+        singleton_axes = tuple(i for i, size in enumerate(video.shape[:-2]) if size == 1)
+        dat_out = da.squeeze(video, axis=singleton_axes)
+        if dat_out.ndim == 2 and self.num_slices == 1:
+            return dat_out[None, None, ...]
+        if dat_out.ndim == 3:
+            if self.num_slices == 1:
+                return dat_out[:, None, ...]
+            if self.num_slices == dat_out.shape[0]:
+                return dat_out[None, ...]
         if dat_out.ndim != 4:
             raise ValueError(f"Expected 4d data, got {dat_out.ndim}d data")
         return dat_out
@@ -1040,11 +1055,13 @@ def preprocess_all_frames(video_dat_4d: da, p: PreprocessingSettings, which_chan
 
     """
 
-    total_sz = video_dat_4d.shape
-    if p.rescale_to_target_z is not None:
-        total_sz = list(total_sz)
-        total_sz[1] = p.rescale_to_target_z
-        total_sz = tuple(total_sz)
+    n_frames, raw_z, height, width = video_dat_4d.shape
+    first = 0 if p.starting_plane is None else p.starting_plane
+    if isinstance(first, bool) or not isinstance(first, (int, np.integer)) or not 0 <= first < raw_z:
+        raise ValueError(f"starting_plane must be an integer from 0 to {raw_z - 1} for {raw_z} saved planes")
+    # perform_preprocessing trims the leading planes before optional resampling.
+    output_z = raw_z - first if p.rescale_to_target_z is None else p.rescale_to_target_z
+    total_sz = (n_frames, output_z, height, width)
 
     chunk_sz = (1,) + total_sz[1:]
 

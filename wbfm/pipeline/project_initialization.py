@@ -1,6 +1,8 @@
 import logging
 import os
 import shutil
+import struct
+from contextlib import ExitStack, closing
 from os import path as osp
 from pathlib import Path
 from shutil import copytree
@@ -18,14 +20,16 @@ from wbfm.utils.projects.project_config_classes import ModularProjectConfig
 from wbfm.utils.general.utils_filenames import error_if_dot_in_name
 
 from wbfm.utils.general.utils_filenames import get_sequential_filename, add_name_suffix, \
-    get_location_of_new_project_defaults, get_both_bigtiff_fnames_from_parent_folder, \
+    get_location_of_new_project_defaults, get_location_of_alternative_project_defaults, \
+    get_both_bigtiff_fnames_from_parent_folder, \
     get_ndtiff_fnames_from_parent_folder, generate_output_data_names, parse_single_channel_folder, \
     get_raw_channel_fname_matching_name, raw_channel_index_from_fname, SINGLE_CHANNEL_FOLDER_KEY, \
     LEGACY_SINGLE_CHANNEL_KEY, SINGLE_CHANNEL_FOLDER_HELP, is_behavior_folder_name
 from wbfm.utils.projects.utils_project import get_relative_project_name, safe_cd, update_project_config_path, \
     update_snakemake_config_path, update_nwb_config_path
-from wbfm.utils.external.custom_errors import IncompleteConfigFileError
+from wbfm.utils.external.custom_errors import IncompleteConfigFileError, RawDataFormatError
 from wbfm.utils.external.utils_yaml import load_config
+from wbfm.utils.projects.physical_units import discarded_flyback_planes
 
 
 def _validate_new_project_config(config, project_config=None, logger=None):
@@ -80,6 +84,119 @@ def _fill_exposure_time_from_raw_data_config(config, raw_data_config_fname, proj
     project_config.update_self_on_disk()
 
 
+def _ndtiff_saved_planes(folder, index, logger):
+    """Count the z coordinates stacked by ndstorage, even if acquisition stopped partway through a volume."""
+    planes, last_planes = set(), set()
+    last_time = None
+    for coordinates in index:
+        axes = dict(coordinates)
+        # A time series of single planes can omit the z axis altogether.
+        z, t = axes.get('z', 0), axes.get('time', 0)
+        planes.add(z)
+        if last_time is None or t > last_time:
+            last_time = t
+            last_planes.clear()
+        if t == last_time:
+            last_planes.add(z)
+    if len(last_planes) < len(planes):
+        logger.warning(f"The last volume in {folder} contains only {len(last_planes)} of {len(planes)} planes. "
+                       "The reader pads missing planes with zeros. Check the last sample before using the traces.")
+    return len(planes)
+
+
+def _ndtiff_camera_frames(folder, index, planes, exposure_ms, logger):
+    """Check two volume intervals using Micro-Manager counters and timestamps, without reading pixels."""
+    from ndstorage.ndtiff_file import SingleNDTiffReader
+
+    # Compare identical planes in consecutive volumes. An incomplete last volume is common.
+    first = dict(next(iter(index)))
+    if not isinstance(first.get('time'), int):
+        return None
+    entries = [index.get(frozenset(dict(first, time=first['time'] + i).items())) for i in range(3)]
+    if any(entry is None for entry in entries):
+        return None
+    try:
+        # Open only the TIFFs containing the sampled metadata, usually just the first file.
+        with ExitStack() as stack:
+            readers = {name: stack.enter_context(closing(SingleNDTiffReader(str(Path(folder) / name))))
+                       for name in {entry.filename for entry in entries}}
+            metadata = [readers[entry.filename].read_metadata(entry) for entry in entries]
+        frames = np.diff([int(md['ImageNumber']) for md in metadata])
+        elapsed = np.diff([float(md['ElapsedTime-ms']) for md in metadata])
+    except (KeyError, TypeError, ValueError, OSError):
+        # Older recordings and third-party writers may omit these optional fields.
+        return None
+    if frames[0] != frames[1] or frames[0] < planes:
+        return None
+    # Some writers renumber only the stored images. Require independent confirmation
+    # within the rounding precision of the millisecond timestamps.
+    if not np.allclose(elapsed, frames * float(exposure_ms), atol=1):
+        logger.warning(f"NDTiff volume intervals in {folder} are {elapsed.tolist()} ms. "
+                       f"Keeping exposure_time={exposure_ms} ms. Check exposure_time and flyback settings.")
+        return None
+    return int(frames[0])
+
+
+def _set_ndtiff_planes(project_config, raw_config_fname, logger):
+    """Set both historical plane-count fields from the actual acquisition, before any preprocessing."""
+    from ndstorage.ndtiff_index import read_ndtiff_index
+
+    raw = load_config(raw_config_fname)
+    if not isinstance(raw, dict):
+        raise IncompleteConfigFileError(f"Expected acquisition settings in {raw_config_fname}")
+    cfg = project_config.config
+    counts = {}
+    camera_counts = set()
+    for folder in dict.fromkeys(cfg[k] for k in ('red_fname', 'green_fname')):
+        try:
+            index = read_ndtiff_index((Path(folder) / 'NDTiff.index').read_bytes(), verbose=False)
+        except (OSError, ValueError, struct.error) as error:
+            logger.warning(f"Could not read the NDTiff index in {folder}: {error}")
+            continue
+        if index:
+            counts[folder] = _ndtiff_saved_planes(folder, index, logger)
+            frames = _ndtiff_camera_frames(folder, index, counts[folder], cfg['physical_units']['exposure_time'], logger)
+            if frames is not None:
+                camera_counts.add(frames)
+    if len(set(counts.values())) > 1:
+        raise RawDataFormatError(f"NDTiff channels have different numbers of z planes: {counts}")
+    if len(camera_counts) > 1:
+        raise RawDataFormatError(f"NDTiff channels have different camera frames per volume: {camera_counts}")
+
+    configured = raw.get('num_z_planes')
+    if counts:
+        planes = next(iter(counts.values()))
+        if configured is not None and str(configured) != str(planes):
+            logger.warning(f"NDTiff contains {planes} planes per volume, but {raw_config_fname} lists "
+                           f"num_z_planes={configured}. Using the NDTiff count. Check the acquisition settings.")
+    else:
+        if not str(configured).isdecimal() or int(configured) < 1:
+            raise IncompleteConfigFileError(f"No z count in the NDTiff index or valid num_z_planes in {raw_config_fname}")
+        planes = int(configured)
+        logger.warning(f"No NDTiff z count available. Using num_z_planes={planes} from {raw_config_fname}")
+
+    if camera_counts:
+        discarded = camera_counts.pop() - planes
+        configured_discarded = 0 if raw.get('flyback_saved') is True else raw.get('num_flyback_planes_discarded')
+        if configured_discarded != discarded:
+            logger.warning(f"Using num_flyback_planes_discarded={discarded} from NDTiff image numbers and "
+                           f"timestamps. The configured count in {raw_config_fname} was {configured_discarded}.")
+    else:
+        discarded = discarded_flyback_planes(raw)
+    logger.info(f"NDTiff per volume: {planes} saved, {discarded} discarded during flyback, "
+                f"{planes + discarded} camera frames")
+    cfg.setdefault('deprecated_dataset_params', {})['num_slices'] = planes
+    if 'num_slices' in cfg.get('dataset_params', {}):
+        cfg['dataset_params']['num_slices'] = planes
+    cfg['physical_units']['num_flyback_planes_discarded'] = discarded
+    preprocessing = project_config.get_preprocessing_config()
+    if Path(project_config.project_dir).resolve() not in Path(preprocessing.absolute_self_path).resolve().parents:
+        raise ValueError(f"Cannot change another project's preprocessing config: {preprocessing.absolute_self_path}")
+    preprocessing.config['raw_number_of_planes'] = planes
+    preprocessing.update_self_on_disk(raise_error_if_failed=True)
+    project_config.update_self_on_disk(raise_error_if_failed=True)
+
+
 def _nwb_acquisition_metadata(nwb_fname):
     """Read the physical units stored in an nwb file (the source of truth for nwb-based projects)"""
     from pynwb import NWBHDF5IO
@@ -131,7 +248,7 @@ def _fill_physical_units_from_nwb_file(project_config, nwb_fname, logger=None):
     project_config.update_self_on_disk()
 
 
-def build_project_structure_from_config(config: dict, logger: logging.Logger = None) -> None:
+def build_project_structure_from_config(config: dict, logger: logging.Logger = None) -> Path:
     """
     Builds a project from passed user data, which determines:
         The location and name of the new project
@@ -147,11 +264,12 @@ def build_project_structure_from_config(config: dict, logger: logging.Logger = N
             green_bigtiff_fname AND red_bigtiff_fname - the individual channel bigtiff files
         Project location, i.e.:
             project_dir - the parent folder where the new project will be created
+        preset - optional segmentation preset, e.g. immobilized_reference
     logger
 
     Returns
     -------
-
+    Path to the new project's project_config.yaml.
     """
     if logger is None:
         logger = logging.getLogger(__name__)
@@ -167,7 +285,7 @@ def build_project_structure_from_config(config: dict, logger: logging.Logger = N
             raise ValueError(f"Pass either parent_data_folder or the raw data filenames, not both: "
                              f"parent_data_folder={parent_data_folder!r}, {given}")
         # Absolute, so that the raw data names found inside it are absolute as well
-        parent_data_folder = str(Path(parent_data_folder).absolute())
+        parent_data_folder = osp.abspath(parent_data_folder)
         config['parent_data_folder'] = parent_data_folder
     green_fname, red_fname = \
         config.get('green_bigtiff_fname', None), config.get('red_bigtiff_fname', None)
@@ -241,7 +359,15 @@ def build_project_structure_from_config(config: dict, logger: logging.Logger = N
         assert project_config.is_single_channel
     beh_folder = project_config.get_behavior_config().absolute_subfolder
     # Note: this needs the project config (to find the raw data config file), so it can't run before creation
-    raw_data_config_fname = _validate_new_project_config(config, project_config, logger)
+    try:
+        raw_data_config_fname = _validate_new_project_config(config, project_config, logger)
+        if parent_data_folder is not None and not is_btf:
+            _set_ndtiff_planes(project_config, raw_data_config_fname, logger)
+    except Exception:
+        # A batch launcher discovers runnable projects by the exact name project_config.yaml.
+        # Preserve this new project's files for diagnosis without publishing the template defaults.
+        project_fname.rename(project_fname.with_name('project_config.incomplete.yaml'))
+        raise
 
     from wbfm.utils.general.postures.centerline_classes import WormFullVideoPosture
     # The recording folder: the parent of the channel folder (ndtiff: the raw 'file' is the channel folder itself)
@@ -309,12 +435,51 @@ def get_absolute_project_name(basename, project_config_updates):
     return abs_new_project_name
 
 
+def check_preset_argument(argv, preset):
+    """Sacred keeps only the last repeated key and treats an explicit None like an omitted option."""
+    count = sum(arg.partition('=')[0].strip() == 'preset' for arg in argv)
+    if count > 1:
+        raise ValueError("Supply only one preset=NAME when creating a project")
+    if count:
+        segmentation_preset_path(preset)
+
+
+def segmentation_preset_path(preset):
+    """Only folders that supply a segment_config.yaml are segmentation presets."""
+    root = Path(get_location_of_alternative_project_defaults())
+    presets = {path.parent.name: path for path in root.glob('*/segment_config.yaml') if path.is_file()}
+    if not isinstance(preset, str) or preset not in presets:
+        raise ValueError(f"Unknown segmentation preset {preset!r}. Valid presets: {', '.join(sorted(presets))}")
+    path = presets[preset]
+    if not path.stat().st_size:
+        raise ValueError(f"Empty segmentation preset: {path}")
+    return path
+
+
 def build_project_structure(project_config_updates, basename=None):
     """project_config_updates must at least have project_dir as a string"""
+    # A preset selects the initial file only. Do not save an instruction to reapply it on reload.
+    if 'preset' in project_config_updates:
+        project_config_updates = dict(project_config_updates)
+    preset = project_config_updates.pop('preset', None)
+    if preset is not None:
+        source = segmentation_preset_path(preset)
+        target = '1-segmentation/segment_config.yaml'
+        if project_config_updates.get('subfolder_configs', {}).get('segmentation', target) != target:
+            raise ValueError("Cannot combine a preset with a custom subfolder_configs.segmentation path")
+
     project_folder_abs = get_absolute_project_name(basename, project_config_updates)
     # Uses the pip installed package location
     src = get_location_of_new_project_defaults()
     copytree(src, project_folder_abs)
+    if preset is not None:
+        try:
+            shutil.copyfile(source, Path(project_folder_abs) / target)
+        except OSError:
+            # Do not let a batch launcher pick up an incomplete project with the default settings.
+            project = Path(project_folder_abs)
+            (project / 'project_config.yaml').rename(project / 'project_config.incomplete.yaml')
+            raise
     # Update the copied project config with the new dest folder
     project_fname = update_project_config_path(project_folder_abs, project_config_updates)
     # Also update the snakemake file with the project directory

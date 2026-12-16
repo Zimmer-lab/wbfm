@@ -178,7 +178,12 @@ owns_segmentation = owns_segmentation_outputs(project_dir, segmentation_cfg)
 traces_cfg = project_config.get_traces_config()
 owns_traces = owns_trace_outputs(project_dir, traces_cfg)
 matches_path, red_path, green_path, reindexed_zip = trace_output_paths(traces_cfg)
-trace_inputs = green_path
+trace_inputs = [red_path, green_path] if reference_project else green_path
+if owns_traces and reference_project:
+    from wbfm.pipeline.seed_traces import seed_trace_options
+    if seed_trace_options(traces_cfg, segment_config)['enabled']:
+        # A standalone seed retry restores only the channels after Snakemake cleans up a failed job.
+        trace_inputs.extend([matches_path, reindexed_zip])
 if not owns_traces:
     # The source project supplies its selected traces and segmentation; the clone has no extraction rule.
     from wbfm.utils.external.utils_zarr import resolve_zarr_path
@@ -192,8 +197,8 @@ reference_outputs, local_reference_outputs = reference_tracking_outputs(project_
 
 onstart:
     # Snakemake 7.32 prepares jobs by deleting their declared outputs, before the run block.
+    scheduled = {job.rule.name for job in workflow.persistence.dag.needrun_jobs()}
     if reference_project:
-        scheduled = {job.rule.name for job in workflow.persistence.dag.needrun_jobs()}
         if 'restore_reference_tracks' in scheduled:
             from wbfm.utils.segmentation.util.utils_reference_segmentation import check_reference_step1_marker
             check_reference_step1_marker(refdir)
@@ -210,6 +215,9 @@ onstart:
         elif 'extract_full_traces' in scheduled:
             from wbfm.pipeline.traces import _check_reference_step1
             _check_reference_step1(project_data)
+    if 'extract_full_traces' in scheduled:
+        from wbfm.pipeline.seed_traces import check_trace_mode
+        check_trace_mode(traces_cfg, segment_config)
 
 
 def _choose_tracker():

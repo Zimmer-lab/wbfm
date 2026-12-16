@@ -42,7 +42,9 @@ conda activate /lisc/data/scratch/neurobiology/zimmer/.conda/envs/wbfm/
 
 # Running the pipeline
 
-See: [Running the pipeline](docs/running_the_pipeline.md)
+- [Immobilized recordings, one or two channels](docs/immobilized_reference_segmentation.md#quick-start)
+- [Freely moving recordings](docs/running_the_pipeline.md)
+- [Zimmer lab NDTiff and batch project creation](docs/running_the_pipeline_zimmer_lab.md)
 
 # Summary of GUIs
 
@@ -79,7 +81,7 @@ crashes with `OutdatedSnakefileError`), see [Updating and migrating existing pro
 
 # FAQ, including fixes for common problems
 
-**Why do immobilized reference traces differ from a GUI mask sum?** Step 4 measures each neuron's fixed 3-D shape at its optical-flow subpixel position and crossfades overlapping runs. The GUI shows one rounded placement per volume (within about half a pixel per axis). Pixel jumps during drift and changes in the mask footprint at run switches can introduce steps. Correct identities or tracklets and rerun step 4. Editing mask voxels leaves the default measurements unchanged. For exact displayed-mask sums, set `reference_traces: {placement: rounded, voxels: per_volume, crossfade: false}` in `4-traces/traces_config.yaml`. This restores those steps. [Production preset, launch and curation guide](docs/immobilized_reference_segmentation.md)
+**Why do immobilized traces differ from the explorer?** The immobilized preset fits the brightness of nearby cells together. The explorer uses masks so you can inspect and correct cell identities. See [troubleshooting for immobilized recordings](docs/immobilized_reference_segmentation.md#troubleshooting).
 
 [FAQ](docs/faq.md)
 
@@ -91,7 +93,7 @@ Please also check (via search) the open and closed issues on github.
 
 [Detailed installation instructions](docs/installation_instructions.md)
 
-[Known issues](docs/known_issues.md)
+[Known issues](docs/faq.md#known-issues-including-warnings)
 
 [Folder organization](docs/data_folder_organization.md)
 
