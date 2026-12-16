@@ -97,3 +97,29 @@ def test_project_falls_back_to_copy_after_raw_deleted(tmp_path, frames, caplog):
     posture.behavior_video_zarr_fname().unlink()
     assert load_posture().raw_behavior_video is None
     assert 'No behavior video found' in caplog.text
+
+
+def test_missing_behavior_fname_folder_uses_archive(tmp_path, frames):
+    sp = make_synthetic_project(tmp_path)
+    cfg = ModularProjectConfig(str(sp.project_config_fname))
+    cfg.config['behavior_fname'] = str(tmp_path / 'deleted-BH')
+    cfg.update_self_on_disk()
+    write_behavior_video_zarr(frames, sp.project_dir / 'behavior' / 'raw_stack.zarr.zip', filter_mode='none')
+
+    posture = ProjectData.load_final_project_data_from_config(sp.project_dir).worm_posture_class
+    np.testing.assert_array_equal(posture.raw_behavior_video.compute(), frames)
+
+
+def test_raw_behavior_video_uses_archive_when_only_avg_remains(tmp_path, frames):
+    sp = make_synthetic_project(tmp_path)
+    raw = tmp_path / 'worm-BH'
+    raw.mkdir()
+    tifffile.imwrite(raw / 'raw_stack_AVG_background_subtracted.btf', np.zeros_like(frames),
+                     bigtiff=True, photometric='minisblack')
+    cfg = ModularProjectConfig(str(sp.project_config_fname))
+    cfg.config['behavior_bigtiff_fname'] = str(raw / 'raw_stack.btf')
+    cfg.update_self_on_disk()
+    write_behavior_video_zarr(frames, sp.project_dir / 'behavior' / 'raw_stack.zarr.zip', filter_mode='none')
+
+    posture = ProjectData.load_final_project_data_from_config(sp.project_dir).worm_posture_class
+    np.testing.assert_array_equal(posture.raw_behavior_video.compute(), frames)

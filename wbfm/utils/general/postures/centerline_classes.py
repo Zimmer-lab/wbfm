@@ -1975,9 +1975,11 @@ class WormFullVideoPosture:
         # Check if it is ndtiff, meaning the folder was saved directly
         if behavior_fname is None and raw_behavior_subfolder is None:
             raw_behavior_subfolder = project_config.config.get('behavior_fname', None)
+            if raw_behavior_subfolder is not None:
+                raw_behavior_subfolder = Path(raw_behavior_subfolder)
 
         # Try to read files from the behavior subfolder (the raw data may have been deleted)
-        if raw_behavior_subfolder is not None and Path(raw_behavior_subfolder).is_dir():
+        if raw_behavior_subfolder is not None and raw_behavior_subfolder.is_dir():
             all_files = WormFullVideoPosture._check_ulises_pipeline_files_in_subfolder(raw_behavior_subfolder)
         else:
             all_files = dict()
@@ -2307,8 +2309,9 @@ class WormFullVideoPosture:
         for file in Path(this_path).iterdir():
             if file.is_dir():
                 continue
-            if raw and file.name.endswith('raw_stack.btf'):
-                return file
+            if raw:
+                if file.name.endswith('raw_stack.btf'):
+                    return file
             elif file.name.endswith('Ch0-BHbigtiff_AVG_background_subtracted.btf'):
                 return file
             elif file.name.endswith('raw_stack_AVG_background_subtracted.btf'):
