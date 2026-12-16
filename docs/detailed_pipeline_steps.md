@@ -90,7 +90,7 @@ Use the [single-recording command](running_the_pipeline_zimmer_lab.md#before-cre
 
 For NDTiff, project creation sets the plane counts automatically. For legacy BigTIFF, check the number of pages per volume in `project_config.yaml` (`deprecated_dataset_params.num_slices`) and `dat/preprocessing_config.yaml` (`raw_number_of_planes`) before preprocessing.
 
-For [immobilized recordings](immobilized_reference_segmentation.md#quick-start), install the reference preset. Reference segmentation requires `start_volume` to stay at zero. Set `num_frames` only if you want to stop early. For freely moving recordings, start with the default segmentation settings.
+For [immobilized recordings](immobilized_reference_segmentation.md#quick-start), add `preset=immobilized_reference` when creating the project. Reference segmentation requires `start_volume` to stay at zero. Set `num_frames` only if you want to stop early. For freely moving recordings, start with the default segmentation settings.
 
 Command:
 ```bash

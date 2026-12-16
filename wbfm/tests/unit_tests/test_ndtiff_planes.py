@@ -33,9 +33,10 @@ def write_channel(parent, z, channel=0, nt=3, metadata=None, last_depth=None, om
     return data
 
 
-def create(tmp_path, parent, metadata, **units):
+def create(tmp_path, parent, metadata, preset=None, **units):
     (parent / 'config.yaml').write_text('exposure_time: 12\n' + metadata)
     config = make_config(parent, tmp_path)
+    config['preset'] = preset
     config['physical_units'].update(units)
     return ModularProjectConfig(str(init.build_project_structure_from_config(config)))
 
@@ -229,15 +230,13 @@ def test_unusable_metadata_never_falls_back_to_22(tmp_path, metadata, key):
 
 def test_immobilized_dry_run_without_behavior_metadata(tmp_path, monkeypatch):
     """The quick start should work with a fluorescence-only acquisition config."""
-    import shutil
     snakemake = pytest.importorskip('snakemake')
     parent = make_raw_folder(tmp_path, channels=(0,))
     write_channel(parent, 14)
-    cfg = create(tmp_path, parent, 'flyback_saved: false\nnum_flyback_planes_discarded: 2\n')
+    cfg = create(tmp_path, parent, 'flyback_saved: false\nnum_flyback_planes_discarded: 2\n',
+                 preset='immobilized_reference')
     package = Path(WORKTREE_DEFAULTS).parent
     project = Path(cfg.project_dir)
-    shutil.copy(package / 'alternative_project_defaults/immobilized_reference/segment_config.yaml',
-                project / '1-segmentation')
     from wbfm.pipeline.seed_traces import seed_trace_options
     assert seed_trace_options(cfg.get_traces_config(), cfg.get_segmentation_config().config)['enabled']
     monkeypatch.setenv('WBFM_CONFIG_PATH', str(package / 'utils/projects/wbfm_config.yaml'))

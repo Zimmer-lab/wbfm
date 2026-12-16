@@ -245,6 +245,20 @@ def seed_project(tmp_path, monkeypatch):
     return cfg
 
 
+def test_reference_preset_with_mask_traces_only(seed_project):
+    from wbfm.pipeline import traces
+
+    tc = seed_project.get_traces_config()
+    tc.config['seed_traces']['enabled'] = False
+    tc.update_self_on_disk()
+    traces.full_step_4_make_traces_from_config(seed_project, make_paper_traces=False)
+    folder = Path(seed_project.project_dir) / '4-traces'
+    assert not (folder / 'seed_traces').exists()
+    for channel in ('red', 'green'):
+        table = pd.read_hdf(folder / f'{channel}_traces.h5')
+        assert {'area', 'intensity_image'} <= set(table.columns.get_level_values(1))
+
+
 def test_step4_publishes_seeds_and_curation_keeps_them(seed_project, monkeypatch):
     from snakemake.persistence import Persistence
     from wbfm.pipeline import traces

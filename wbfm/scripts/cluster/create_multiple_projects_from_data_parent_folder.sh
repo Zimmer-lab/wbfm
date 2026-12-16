@@ -6,17 +6,18 @@
 # project directories (thus cluster is suggested)
 #
 # Usage:
-#   bash create_multiple_projects_from_data_parent_folder.sh -t <DATA_PARENT_FOLDER> -p <PROJECT_PARENT_FOLDER> -n <is_dry_run>
+#   bash create_multiple_projects_from_data_parent_folder.sh -t <DATA_PARENT_FOLDER> -p <PROJECT_PARENT_FOLDER> [preset=NAME]
 #
 # Example:
 #   bash create_multiple_projects_from_data_parent_folder.sh -t /lisc/data/scratch/neurobiology/zimmer/wbfm/data -p/lisc/data/scratch/neurobiology/zimmer/wbfm/projects
 
 function usage {
-  echo "Usage: $0 [-t DATA_PARENT_FOLDER] [-p PROJECT_PARENT_FOLDER] [-n is_dry_run] [-b run_in_background]"
+  echo "Usage: $0 -t DATA_PARENT_FOLDER -p PROJECT_PARENT_FOLDER [-n is_dry_run] [-b run_in_background] [preset=NAME]"
   echo "  -t: parent folder of data (required)"
   echo "  -p: parent folder of projects (required)"
   echo "  -n: dry run of this script (default: false)"
   echo "  -b: run in background (default: True)"
+  echo "  preset=NAME: same segmentation preset as single project creation, e.g. preset=immobilized_reference"
   echo "  -h: display help (this message)"
   exit 1
 }
@@ -34,13 +35,17 @@ do
         *) echo "Error: Unknown flag"; exit 1;;
     esac
 done
+shift $((OPTIND - 1))
 
 if [ -z "$DATA_PARENT_FOLDER" ] || [ -z "$PROJECT_PARENT_FOLDER" ]; then
     usage
 fi
+if [[ $# -gt 1 || ( $# -eq 1 && $1 != preset=* ) ]]; then
+    echo "Expected at most one preset=NAME after the flags, got: $*" >&2
+    exit 1
+fi
 
-# Actually run
-COMMAND="/lisc/data/scratch/neurobiology/zimmer/wbfm/code/wbfm/wbfm/scripts/0a-create_new_project.py"
+COMMAND="$(dirname "${BASH_SOURCE[0]}")/../0a-create_new_project.py"
 
 # Only direct child directories are recordings. The parent itself may be named "worms".
 readarray -d '' -t folders < <(find "$DATA_PARENT_FOLDER" -mindepth 1 -maxdepth 1 -type d \
@@ -51,9 +56,14 @@ if [ "${#folders[@]}" -eq 0 ]; then
 fi
 echo "Found ${#folders[@]} folders in $DATA_PARENT_FOLDER matching *worm* or *animal*"
 
+# Foreground creation already returns the first error. Otherwise check the name before dispatch.
+if [[ $# -eq 1 && ( "$run_in_background" == "True" || -n "$is_dry_run" ) ]]; then
+    python "$COMMAND" check_preset with "$1" || exit 1
+fi
+
 for f in "${folders[@]}"; do
     EXPERIMENTER=${f##*/}
-    ARGS=("project_dir=$PROJECT_PARENT_FOLDER" "experimenter=$EXPERIMENTER" "parent_data_folder=$f")
+    ARGS=("project_dir=$PROJECT_PARENT_FOLDER" "experimenter=$EXPERIMENTER" "parent_data_folder=$f" "$@")
     if [ "$is_dry_run" ]; then
         echo "DRYRUN: Dispatching on folder: $f with EXPERIMENTER: $EXPERIMENTER"
     else

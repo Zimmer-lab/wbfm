@@ -2,6 +2,8 @@
 
 The [quick start](immobilized_reference_segmentation.md#quick-start) uses the `immobilized_reference` preset. It divides the recording into overlapping time windows called runs. In each run, step 1 aligns the images, locates neurons and follows their motion. It also supplies the tracks, so the workflow skips the usual tracking steps.
 
+By default, the workflow fits a signal for each neuron found in the first run. You can also [measure mask traces only](#mask-traces-only).
+
 ## Reading the results
 
 Use `4-traces/red_traces.h5` and `4-traces/green_traces.h5`. Each row is a volume. Each column is a neuron detected in the first run, such as `neuron_003`. These neurons are called **seeds**. The values estimate fluorescence in each channel. They are separate measurements, even when both channels helped locate the neurons. For a single channel the two files are identical.
@@ -37,16 +39,19 @@ You can still curate these projects. To fit seeds again, use a fresh project. Th
 
 ### Mask traces only
 
-For a comparison with the older method, use a separate project. Before the first extraction, set this block in `4-traces/traces_config.yaml`.
+This option keeps the same segmentation and skips the seed fit. The software sums the fluorescence inside each neuron's moving 3D mask. A missing mask can leave a gap in the trace. Light from a neighbour can enter the sum.
+
+Use this method to compare with older mask traces or when you want manual track corrections to change the reported signals. Older projects with a single reference (`segment_volumes: null`) also need masks.
+
+Create a separate project with `preset=immobilized_reference`. Before the first run, open `4-traces/traces_config.yaml` and add `enabled: false` under the existing `seed_traces` heading.
 
 ```yaml
 seed_traces:
+  device: auto
   enabled: false
 ```
 
-The two standard files then contain the mask tables. A mask measurement can be missing when the cell disappears. Light from a neighbour can enter the sum. Freely moving projects already use masks. Older single-reference projects with `segment_volumes` set to `null` also need masks.
-
-The preset sets `seed_traces_default` in `1-segmentation/segment_config.yaml`. An explicit `enabled` value in the trace settings takes precedence. A rerun stops if the existing files contain a different type of measurement.
+Run the workflow as usual. This setting overrides the preset. The files `red_traces.h5` and `green_traces.h5` in `4-traces/` will contain the mask tables. The workflow stops if those files already contain seed traces.
 
 ## Curation and reruns
 
@@ -70,7 +75,7 @@ The script records the completed extraction in Snakemake. If the workflow is loc
 
 ### Repeating an extraction
 
-After changing the trace settings or rerunning segmentation, run step 4. It rebuilds both mask and seed measurements for a project using the preset.
+After changing the trace settings or rerunning segmentation, run step 4. It rebuilds the mask measurements and, if enabled, the seed traces.
 
 ```bash
 python wbfm/scripts/4-make_final_traces.py with project_path=/path/to/project/project_config.yaml

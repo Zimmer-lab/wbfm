@@ -16,17 +16,16 @@ python wbfm/scripts/0a-create_new_project.py with project_dir=/path/to/projects 
 
 Put the recording folders directly under one parent folder. Their names must contain `worm` or `animal`. Use a new destination for each batch. Keep immobilized and freely moving recordings in separate batches.
 
-```bash
-bash wbfm/scripts/cluster/create_multiple_projects_from_data_parent_folder.sh -t /path/to/recordings -p /path/to/projects -b False
-```
-
-Wait for project creation to finish. The script stops at the first error.
-
-**For an immobilized batch only**, apply the preset to the new projects. This replaces the segmentation settings in every project under the destination folder.
+**For immobilized worms**, create the projects with the same preset as in the quick start. **For freely moving worms**, omit `preset=immobilized_reference`.
 
 ```bash
-bash wbfm/scripts/folder_analysis/copy_config_file_to_multiple_projects.sh -t /path/to/projects -c wbfm/alternative_project_defaults/immobilized_reference/segment_config.yaml
+bash wbfm/scripts/cluster/create_multiple_projects_from_data_parent_folder.sh \
+  -t /path/to/recordings \
+  -p /path/to/projects \
+  -b False preset=immobilized_reference
 ```
+
+Wait for project creation to finish. With `-b False`, the script creates one project at a time and stops at the first error.
 
 ## Run the workflow
 

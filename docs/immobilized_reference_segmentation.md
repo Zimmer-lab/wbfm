@@ -6,19 +6,17 @@ Use this workflow if the same neurons stay visible as the worm drifts. For a fre
 
 Use these steps for one NDTiff recording with one channel or a stable red label. See [channel selection](#which-channel-should-i-use) if green is the stable label or the channels mark different cells. For [NWB files](#nwb-input) or [a batch of recordings](running_the_pipeline_zimmer_lab.md#creating-multiple-projects), use the linked creation instructions.
 
-1. **Create a project.** [Activate the wbfm environment](../README.md#running-the-full-pipeline-zimmer-lab) and start in the repository folder. Replace the paths and `worm13` with your own values. Choose the [recording folder](data_folder_organization.md#ndtiff) that contains `config.yaml` and the channel folders. The software counts the planes automatically.
+1. **Create a project with the immobilized preset.** [Activate the wbfm environment](../README.md#running-the-full-pipeline-zimmer-lab) and start in the repository folder. Replace the paths and `worm13` with your own values. Choose the [recording folder](data_folder_organization.md#ndtiff) that contains `config.yaml` and the channel folders. The software counts the planes automatically.
 
    ```bash
-   python wbfm/scripts/0a-create_new_project.py with project_dir=/path/to/projects experimenter=worm13 parent_data_folder=/path/to/recording
+   python wbfm/scripts/0a-create_new_project.py with \
+     project_dir=/path/to/projects \
+     experimenter=worm13 \
+     parent_data_folder=/path/to/recording \
+     preset=immobilized_reference
    ```
 
-2. **Apply the immobilized preset.** The previous command prints the path to `project_config.yaml`. Use the folder containing that file as `/path/to/project` below.
-
-   ```bash
-   cp wbfm/alternative_project_defaults/immobilized_reference/segment_config.yaml /path/to/project/1-segmentation/
-   ```
-
-3. **Run on the cluster.** Keep the terminal open until the workflow finishes.
+2. **Run on the cluster.** The creation command prints the path to `project_config.yaml`. Use the folder containing that file as `/path/to/project` below. Keep the terminal open until the workflow finishes.
 
    ```bash
    cd /path/to/project/snakemake
@@ -33,7 +31,7 @@ Find your results in **`4-traces/red_traces.h5`** and **`4-traces/green_traces.h
 
 With one channel, leave the settings alone. This includes green saved as Ch0. To check which recording the software used, open `project_config.yaml`. Under `dataset_params`, `single_channel_folder` identifies the folder. Both `red_fname` and `green_fname` should point to it.
 
-With two channels, the software uses red to locate neurons and measures both signals. Check the images before step 3.
+With two channels, the software uses red to locate neurons and measures both signals. Check the images before starting the run.
 
 - **Green stays visible throughout.** In `project_config.yaml`, set `segment_and_track_on_green_channel` to `true` under `dataset_params`.
 - **The two labels mark different cells.** In `1-segmentation/segment_config.yaml`, set `sum_red_and_green_channels` to `true` under `segmentation_params`. Leave green-only selection off.
@@ -50,7 +48,12 @@ Preprocessing stops with `BackgroundSubtractionError` if several recordings matc
 For an NWB file, replace the first command with the command below. Then continue at step 2. Check the [NWB channel order and units](nwb_format.md) if the images look wrong.
 
 ```bash
-python wbfm/scripts/0-create_new_project_from_nwb.py with project_dir=/path/to/projects nwb_file=/path/to/recording.nwb copy_nwb_file=True unpack_nwb=True
+python wbfm/scripts/0-create_new_project_from_nwb.py with \
+  project_dir=/path/to/projects \
+  nwb_file=/path/to/recording.nwb \
+  copy_nwb_file=True \
+  unpack_nwb=True \
+  preset=immobilized_reference
 ```
 
 ### NDTiff planes and timing
@@ -80,6 +83,6 @@ Keep the mask ZIP files intact. If an older project expects a folder and the mas
 
 ### Trace fitting failed
 
-Check the step 4 log. Once the job has stopped, fix the reported problem and rerun step 3. If the log reports a conflict between trace types, restore the original settings or start a separate project. Keep the existing results.
+Check the step 4 log. Once the job has stopped, fix the reported problem and repeat the run command in the [quick start](#quick-start). If the log reports a conflict between trace types, restore the original settings or start a separate project. Keep the existing results.
 
 [Details of the method](immobilized_method_details.md) explains how the software measures fluorescence, what the files contain and how manual corrections affect the results.

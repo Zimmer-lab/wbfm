@@ -19,7 +19,7 @@ A quality check accepts a small patch of image only if its brightness varies eno
 
 ## Change one setting at a time
 
-Use a fresh project for a new segmentation of curated data. Apply the `immobilized_reference` preset first. The older `immobilized` preset uses a different method. The settings below belong under `reference_segmentation_params` in `1-segmentation/segment_config.yaml`.
+To repeat segmentation on curated data, create a fresh project with `preset=immobilized_reference`. The older `immobilized` preset uses a different method. The settings below belong under `reference_segmentation_params` in `1-segmentation/segment_config.yaml`.
 
 | Problem | Setting |
 |---|---|

@@ -20,7 +20,8 @@ from wbfm.utils.projects.project_config_classes import ModularProjectConfig
 from wbfm.utils.general.utils_filenames import error_if_dot_in_name
 
 from wbfm.utils.general.utils_filenames import get_sequential_filename, add_name_suffix, \
-    get_location_of_new_project_defaults, get_both_bigtiff_fnames_from_parent_folder, \
+    get_location_of_new_project_defaults, get_location_of_alternative_project_defaults, \
+    get_both_bigtiff_fnames_from_parent_folder, \
     get_ndtiff_fnames_from_parent_folder, generate_output_data_names, parse_single_channel_folder, \
     get_raw_channel_fname_matching_name, raw_channel_index_from_fname, SINGLE_CHANNEL_FOLDER_KEY, \
     LEGACY_SINGLE_CHANNEL_KEY, SINGLE_CHANNEL_FOLDER_HELP, is_behavior_folder_name
@@ -263,6 +264,7 @@ def build_project_structure_from_config(config: dict, logger: logging.Logger = N
             green_bigtiff_fname AND red_bigtiff_fname - the individual channel bigtiff files
         Project location, i.e.:
             project_dir - the parent folder where the new project will be created
+        preset - optional segmentation preset, e.g. immobilized_reference
     logger
 
     Returns
@@ -433,12 +435,51 @@ def get_absolute_project_name(basename, project_config_updates):
     return abs_new_project_name
 
 
+def check_preset_argument(argv, preset):
+    """Sacred keeps only the last repeated key and treats an explicit None like an omitted option."""
+    count = sum(arg.partition('=')[0].strip() == 'preset' for arg in argv)
+    if count > 1:
+        raise ValueError("Supply only one preset=NAME when creating a project")
+    if count:
+        segmentation_preset_path(preset)
+
+
+def segmentation_preset_path(preset):
+    """Only folders that supply a segment_config.yaml are segmentation presets."""
+    root = Path(get_location_of_alternative_project_defaults())
+    presets = {path.parent.name: path for path in root.glob('*/segment_config.yaml') if path.is_file()}
+    if not isinstance(preset, str) or preset not in presets:
+        raise ValueError(f"Unknown segmentation preset {preset!r}. Valid presets: {', '.join(sorted(presets))}")
+    path = presets[preset]
+    if not path.stat().st_size:
+        raise ValueError(f"Empty segmentation preset: {path}")
+    return path
+
+
 def build_project_structure(project_config_updates, basename=None):
     """project_config_updates must at least have project_dir as a string"""
+    # A preset selects the initial file only. Do not save an instruction to reapply it on reload.
+    if 'preset' in project_config_updates:
+        project_config_updates = dict(project_config_updates)
+    preset = project_config_updates.pop('preset', None)
+    if preset is not None:
+        source = segmentation_preset_path(preset)
+        target = '1-segmentation/segment_config.yaml'
+        if project_config_updates.get('subfolder_configs', {}).get('segmentation', target) != target:
+            raise ValueError("Cannot combine a preset with a custom subfolder_configs.segmentation path")
+
     project_folder_abs = get_absolute_project_name(basename, project_config_updates)
     # Uses the pip installed package location
     src = get_location_of_new_project_defaults()
     copytree(src, project_folder_abs)
+    if preset is not None:
+        try:
+            shutil.copyfile(source, Path(project_folder_abs) / target)
+        except OSError:
+            # Do not let a batch launcher pick up an incomplete project with the default settings.
+            project = Path(project_folder_abs)
+            (project / 'project_config.yaml').rename(project / 'project_config.incomplete.yaml')
+            raise
     # Update the copied project config with the new dest folder
     project_fname = update_project_config_path(project_folder_abs, project_config_updates)
     # Also update the snakemake file with the project directory
