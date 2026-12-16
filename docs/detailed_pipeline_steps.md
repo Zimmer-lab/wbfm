@@ -2,10 +2,7 @@
 
 ## Creating a single project
 
-Working examples to create a project are available for 
-[linux](wbfm/scripts/examples/0-create_new_project-linux-EXAMPLE.sh)
-and [windows](wbfm/scripts/examples/0-create_new_project-windows-EXAMPLE.sh).
-Recommended: run these commands on the command line.
+Use the [NDTiff creation command](running_the_pipeline_zimmer_lab.md#before-creating-a-project) or the [NWB creation command](running_the_pipeline.md#creating-a-project).
 
 If your data is visible locally (mounted is okay), for the initial project creation you can use a gui:
 
@@ -43,7 +40,7 @@ bash RUNME.sh
 6. This will run ALL steps in sequence.
    1. Note: you can't close the terminal! You may need to use a long-term terminal program like tmux or screen.
    2. If you get errors, see step 4.
-   3. It will print a lot of green-colored text, and the current analysis step will be written near the top, for example: 'rule: preprocessing'. Depending on how busy the cluster is, it could take 6-24 hours / 1000 volumes.
+   3. Look for the current step near the top of the output, for example `rule: preprocessing`.
 7. Check the log files (they will be in the /snakemake folder) to make sure there were no errors.
 Almost all errors will crash the program (display a lot of red text), but if you find one that doesn't, please file an issue!
 8. If the program crashes and you fix the problem, then you should be able to start again from step 3 (DRYRUN). This should rerun only the steps that failed and after, not the steps that succeeded. 
@@ -100,8 +97,6 @@ Command:
 python scripts/1-segment_video.py with project_path=PATH-TO-YOUR-PROJECT
 ```
 
-Speed: Slowest step; 3-12 hours
-
 Output, in 1-segmentation:
 1. masks.zarr.zip
 ..* .zarr is the data type, similar to btf but faster. It is zipped into a single file once segmentation finishes
@@ -119,8 +114,6 @@ Command:
 ```bash
 python scripts/2ab-build_feature_and_match.py with project_path=PATH-TO-YOUR-PROJECT
 ```
-
-Speed: Fast, but depends on number of frames; 2-6 hours
 
 Output, in 2-training_data/raw:
 1. clust_dat_df.pickle
@@ -143,8 +136,6 @@ Command:
 python scripts/3a-track_time_independent.py with project_path=PATH-TO-YOUR-PROJECT
 ```
 
-Speed: 1-3 hours
-
 Output, in 3-tracking:
 1. A dataframe with positions for all neurons
 
@@ -156,8 +147,6 @@ Command:
 ```bash
 python scripts/3b-match_tracklets_and_tracks_using_neuron_initialization.py with project_path=PATH-TO-YOUR-PROJECT
 ```
-
-Speed: Long; ~6 hours
 
 Output:
 1. A dataframe with positions for each neuron, corrected by the tracklets
@@ -171,12 +160,10 @@ Command:
 python scripts/4-make_final_traces.py with project_path=PATH-TO-YOUR-PROJECT
 ```
 
-Speed: ~30 minutes
+Look in `4-traces/` for the following files.
 
-Output, in 4-traces:
 1. all_matches.pickle, the matches between the DLC tracking and the original segmentation
-2. red_traces.h5 and green_traces.h5
-..* This is the raw time series for all neurons in each channel
+2. `red_traces.h5` and `green_traces.h5`, the final fluorescence traces for each channel
 
 
 ## Visualization of results

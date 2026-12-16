@@ -308,7 +308,7 @@ def test_documented_background_transfer_reproduces_borrowed_traces(completed_pro
     shutil.copyfile(src / 'raw_traces_complete.npz', dest / 'raw_traces_complete.npz')
 
     # Apply the guide's calibration example to the selected raw sums.
-    guide = Path(traces.__file__).parents[2] / 'docs/immobilized_reference_segmentation.md'
+    guide = Path(traces.__file__).parents[2] / 'docs/immobilized_method_details.md'
     borrowing = guide.read_text().partition('### Borrowing raw HDFs')[2]
     example = borrowing.partition('```python\n')[2].partition('```')[0]
     exec(example, {'owner': owner, 'borrower': borrower})

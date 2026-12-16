@@ -138,10 +138,7 @@ bash $SLURM_UPDATE_COMMAND -t "$PROJECT_PATH" -c "$NEW_CONFIG"
 bash $SLURM_UPDATE_COMMAND -t "$PROJECT_PATH" -c "$REFERENCE_SEGMENT_CONFIG"
 bash $COMMAND -t "$PROJECT_PATH" -s traces $RUNME_ARGS
 
-# The same with seed traces (wbfm/pipeline/seed_traces.py): step 4 also writes 4-traces/red_seed_traces.h5 and
-# green_seed_traces.h5. The project's own traces config is switched on (not replaced, so it keeps the current defaults).
-# 150 fit iterations instead of 800: the step-4 jobs may have no GPU (~1 s per iteration on the CPU); this checks that
-# the path runs, not the fit quality.
+# Use short fits for these smoke tests. The single-channel fixture inherits the production seed default.
 for f in immobilized_reference_seed immobilized_single_channel; do
     PROJECT_PATH="$PARENT_PROJECT_DIR/$f"
     SEGMENT_CONFIG="$REFERENCE_SEGMENT_CONFIG"
@@ -152,17 +149,14 @@ for f in immobilized_reference_seed immobilized_single_channel; do
     bash "$SLURM_UPDATE_COMMAND" -t "$PROJECT_PATH" -c "$NEW_CONFIG"
     bash "$SLURM_UPDATE_COMMAND" -t "$PROJECT_PATH" -c "$SEGMENT_CONFIG"
     for config in "$PROJECT_PATH"/*/4-traces/traces_config.yaml; do
-        if ! grep -q '^seed_traces: {}$' "$config"; then
-            echo "Error: no 'seed_traces: {}' line to switch on in $config" >&2
-            exit 1
+        grep -qx 'seed_traces:' "$config" || { echo "Missing seed settings in $config" >&2; exit 1; }
+        sed -i '/^seed_traces:$/a\  tracking:\n    iterations: 150' "$config"
+        if [ "$f" = "immobilized_reference_seed" ]; then
+            # The short-run preset also serves the mask-only test above.
+            sed -i '/^seed_traces:$/a\  enabled: true' "$config"
         fi
-        sed -i 's/^seed_traces: {}$/seed_traces: {enabled: true, tracking: {iterations: 150}}/' "$config"
     done
     bash "$COMMAND" -t "$PROJECT_PATH" -s traces $RUNME_ARGS
-    # Step 4 only logs a seed-trace failure, so a finished job does not mean they ran.
-    echo "After the jobs finish, check the seed traces (both must hold):"
-    echo "  ls $PROJECT_PATH/*/4-traces/red_seed_traces.h5 $PROJECT_PATH/*/4-traces/green_seed_traces.h5"
-    echo "  ! grep -rl 'seed traces FAILED' $PROJECT_PATH/*/log"
 done
 
 # Barlow, which needs the original and an additional config change (behavior can't be run without cluster)

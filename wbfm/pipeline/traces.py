@@ -10,6 +10,7 @@ from filelock import FileLock
 import numpy as np
 import pandas as pd
 
+from wbfm.pipeline.seed_traces import calc_seed_traces_using_config, check_trace_mode
 from wbfm.utils.external.utils_neuron_names import int2name_using_mode, name2int_neuron_and_tracklet
 from wbfm.utils.external.utils_zarr import zip_raw_data_zarr
 from wbfm.utils.general.postprocessing.utils_metadata import region_props_all_volumes, \
@@ -18,7 +19,8 @@ from wbfm.utils.general.utils_filenames import atomic_output_path
 from wbfm.utils.projects.finished_project_data import PAPER_TRACE_FILENAMES, ProjectData, resolve_trace_channel_mode
 from wbfm.utils.projects.utils_project import safe_cd
 from wbfm.utils.segmentation.util.utils_paths import owns_trace_outputs
-from wbfm.utils.traces.traces_pipeline import _unpack_configs_for_traces, match_segmentation_and_tracks_using_centroids, \
+from wbfm.utils.traces.traces_pipeline import _unpack_configs_for_traces, mask_trace_filenames, \
+    match_segmentation_and_tracks_using_centroids, \
     _unpack_configs_for_extraction, _save_traces_as_hdf_and_update_configs, match_segmentation_and_tracks_using_indices
 from wbfm.utils.general.high_performance_pandas import get_names_from_df
 from wbfm.utils.visualization.plot_traces import make_default_summary_plots_using_config
@@ -148,7 +150,7 @@ def _matched_sources(matches, raw_names, min_confidence):
     return pd.DataFrame(data, index=list(matches), columns=raw_names)
 
 
-def _published_gap_samples(project_data):
+def _published_gap_samples(project_data, separate_masks=False):
     """Previously measured (volume, raw label, directly assigned) samples outside the displayed masks."""
     from wbfm.utils.segmentation.util.utils_reference_segmentation import has_reference_runs, reference_segmentation_dir
     from wbfm.utils.segmentation.util.utils_reference_segmentation_segments import _blend_source_labels
@@ -159,7 +161,8 @@ def _published_gap_samples(project_data):
     traces = cfg.get_traces_config()
     folder = Path(traces.absolute_subfolder)
     recovery = folder / '.curation_gap_samples.npy'
-    if not (folder / 'green_traces.h5').exists() and recovery.is_file():
+    green = Path(traces.resolve_relative_path(mask_trace_filenames(separate_masks)[1]))
+    if not green.exists() and recovery.is_file():
         # An interrupted extraction has already replaced the matches or red HDF.
         return pd.MultiIndex.from_arrays(np.load(recovery).T)
     paths = [traces.resolve_relative_path(traces.config['traces'].get(channel)) for channel in ('red', 'green')]
@@ -237,7 +240,7 @@ def _check_reference_step1(project_data, published_gaps=None):
 
 def extract_traces_using_config(project_data: ProjectData,
                                 name_mode='neuron',
-                                DEBUG=False, green_output=None, published_gaps=None):
+                                DEBUG=False, green_output=None, published_gaps=None, separate_masks=None):
     """
     Final step that loops through original data and extracts traces using labeled masks
 
@@ -247,6 +250,8 @@ def extract_traces_using_config(project_data: ProjectData,
     project_cfg = project_data.project_config
     _check_reference_step1(project_data, published_gaps)
     traces_cfg = project_cfg.get_traces_config()
+    if separate_masks is None:  # standalone mask extraction (4c)
+        separate_masks = check_trace_mode(traces_cfg, project_cfg.get_segmentation_config().config)
     coords, reindexed_masks, frame_list, params_start_volume = \
         _unpack_configs_for_extraction(project_cfg, traces_cfg)
 
@@ -281,7 +286,8 @@ def extract_traces_using_config(project_data: ProjectData,
         traces_cfg.config['traces'].pop('subtracted_offsets', None)
     final_neuron_names = get_names_from_df(df_red)
 
-    _save_traces_as_hdf_and_update_configs(final_neuron_names, df_green, df_red, traces_cfg, green_output)
+    _save_traces_as_hdf_and_update_configs(final_neuron_names, df_green, df_red, traces_cfg, green_output,
+                                           separate_masks=separate_masks)
     level_qc_file = Path(traces_cfg.absolute_subfolder) / 'qc_level_match.csv'
     if level_qc:
         # per neuron x boundary: a large factor can also mean the runs followed different cells; check those neurons
@@ -589,9 +595,9 @@ def full_step_4_make_traces_from_config(project_cfg, allow_only_global_tracker=F
             project_data.final_tracks = debug_tracks
         _validate_tracking_for_matching(project_data, allow_only_global_tracker, match_using_indices)
         selected_tracks = project_data.final_tracks_fname
-        from wbfm.pipeline.seed_traces import seed_trace_options
-        seed_traces = seed_trace_options(traces_cfg)['enabled']     # a wrong option fails before the extraction
-        published_gaps = _published_gap_samples(project_data) if after_curation else None
+        separate_masks = check_trace_mode(traces_cfg, project_cfg.get_segmentation_config().config,
+                                          after_curation=after_curation)
+        published_gaps = _published_gap_samples(project_data, separate_masks) if after_curation else None
         _check_reference_step1(project_data, published_gaps)
         if project_data.raw_segmentation is None or project_data.red_data is None:
             raise FileNotFoundError("Step 4 requires raw segmentation masks and the red video")
@@ -604,15 +610,18 @@ def full_step_4_make_traces_from_config(project_cfg, allow_only_global_tracker=F
             match_segmentation_and_tracks_using_config(project_data, allow_only_global_tracker, match_using_indices,
                                                        DEBUG=True)
             return
-        # Staged HDFs of a killed attempt; reclaim the space before the masks are rebuilt (green_traces.previous.h5
-        # is kept for recovery)
-        shutil.rmtree(Path(traces_cfg.resolve_relative_path('4-traces')) / '.staging_raw_traces', ignore_errors=True)
-        Path(traces_cfg.resolve_relative_path('4-traces/green_traces.partial.h5')).unlink(missing_ok=True)
+        # Reclaim any staged masks from a killed extraction. The previous green table is kept for recovery.
+        folder = Path(traces_cfg.absolute_subfolder)
+        green = Path(traces_cfg.resolve_relative_path(mask_trace_filenames(separate_masks)[1]))
+        shutil.rmtree(folder / '.staging_raw_traces', ignore_errors=True)
+        green.with_suffix('.partial.h5').unlink(missing_ok=True)
         _remove_published_paper_traces(traces_cfg)
         project_data.data_cacher.clear_disk_cache(verbose=0)
-        marker = Path(traces_cfg.absolute_subfolder) / 'raw_traces_complete.npz'
-        # The traces target requires green. Publish it last so any interruption schedules raw extraction.
-        green = Path(traces_cfg.resolve_relative_path('4-traces/green_traces.h5'))
+        marker = folder / 'raw_traces_complete.npz'
+        # Invalidate the workflow target on a full rerun. Curation only replaces mask measurements.
+        final_green = folder / 'green_traces.h5'
+        if separate_masks and not after_curation and final_green.exists():
+            final_green.replace(final_green.with_suffix('.previous.h5'))
         pending_green = green.with_suffix('.partial.h5')
         previous_green = green.with_suffix('.previous.h5')
         gap_recovery = green.parent / '.curation_gap_samples.npy'
@@ -649,7 +658,7 @@ def full_step_4_make_traces_from_config(project_cfg, allow_only_global_tracker=F
         # Reads masks from disk, and writes traces
         project_data = ProjectData.load_final_project_data(project_cfg, skip_nwb_traces=True, **project_kwargs)
         extract_traces_using_config(project_data, name_mode='neuron', DEBUG=DEBUG, green_output=pending_green,
-                                    published_gaps=published_gaps)
+                                    published_gaps=published_gaps, separate_masks=separate_masks)
 
         single_channel = project_data.is_single_channel
         _mark_raw_traces_complete(marker, single_channel)
@@ -660,30 +669,24 @@ def full_step_4_make_traces_from_config(project_cfg, allow_only_global_tracker=F
         if not make_paper_traces:
             # A session open during extraction may have cached paper traces of the previous raw traces
             project_data.data_cacher.clear_disk_cache(verbose=0)
-            return selected_tracks
-
-        try:
-            _write_paper_traces(project_cfg, cpu_limit=cpu_limit, **project_kwargs)
-        except Exception as e:
-            project_cfg.logger.exception(f"paper traces FAILED (raw traces are fine): {e}")
-
-        try:
-            # By default make some visualizations
-            project_data = ProjectData.load_final_project_data(project_cfg, **project_kwargs)
-            project_data.data_cacher.ppca_cpu_limit = cpu_limit
-            if project_data.neuron_names:
-                make_default_summary_plots_using_config(project_data)
-            else:
-                project_data.logger.info("No neurons were measured; skipping trace plots")
-        except Exception as e:
-            project_data.logger.error(f"Encountered error while making visualizations; this step may have failed and need to be rerun, but leaving intermediate products for debugging ({e})")
-
-        if seed_traces and not after_curation:
-            # Opt-in (traces config seed_traces.enabled). They depend only on step 1 and the videos, so the
-            # re-extraction after curation (3b+update_after_manual_annotation.py) does not redo them
+        else:
             try:
-                from wbfm.pipeline.seed_traces import calc_seed_traces_using_config
-                calc_seed_traces_using_config(project_cfg, n_workers=cpu_limit)
+                _write_paper_traces(project_cfg, cpu_limit=cpu_limit, **project_kwargs)
             except Exception as e:
-                project_cfg.logger.exception(f"seed traces FAILED (the raw traces are fine): {e}")
+                project_cfg.logger.exception(f"paper traces FAILED (raw traces are fine): {e}")
+
+            try:
+                # By default make some visualizations
+                project_data = ProjectData.load_final_project_data(project_cfg, **project_kwargs)
+                project_data.data_cacher.ppca_cpu_limit = cpu_limit
+                if project_data.neuron_names:
+                    make_default_summary_plots_using_config(project_data)
+                else:
+                    project_data.logger.info("No neurons were measured; skipping trace plots")
+            except Exception as e:
+                project_data.logger.error(f"Encountered error while making visualizations; this step may have failed and need to be rerun, but leaving intermediate products for debugging ({e})")
+
+        if separate_masks and not after_curation:
+            calc_seed_traces_using_config(project_cfg, n_workers=cpu_limit, locked=True)
+            final_green.with_suffix('.previous.h5').unlink(missing_ok=True)
     return selected_tracks

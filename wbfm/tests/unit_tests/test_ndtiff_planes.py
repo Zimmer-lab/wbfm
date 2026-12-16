@@ -224,9 +224,8 @@ def test_immobilized_dry_run_without_behavior_metadata(tmp_path, monkeypatch):
     project = Path(cfg.project_dir)
     shutil.copy(package / 'alternative_project_defaults/immobilized_reference/segment_config.yaml',
                 project / '1-segmentation')
-    traces = cfg.get_traces_config()
-    traces.config['seed_traces'] = {'enabled': True}
-    traces.update_self_on_disk()
+    from wbfm.pipeline.seed_traces import seed_trace_options
+    assert seed_trace_options(cfg.get_traces_config(), cfg.get_segmentation_config().config)['enabled']
     monkeypatch.setenv('WBFM_CONFIG_PATH', str(package / 'utils/projects/wbfm_config.yaml'))
     monkeypatch.chdir(project / 'snakemake')
     assert snakemake.snakemake('pipeline.smk', targets=['traces'], cores=1, dryrun=True)

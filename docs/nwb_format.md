@@ -166,7 +166,7 @@ Consequences:
 | Segmentation (StarDist) | **Red** (ch 0) | `segment_and_track_on_green_channel: true` → green; or `sum_red_and_green_channels: true` → red+green |
 | Tracking / frame-to-frame matching | **Red** (ch 0) | same flag: `segment_and_track_on_green_channel` |
 | Segmentation metadata (brightness, centroids) | **Always red** (hardcoded) | none |
-| Trace extraction | **Both** → `red_traces.h5` + `green_traces.h5` | per-channel file overrides in `traces_config.yaml` |
+| Trace extraction | **Both** → `red_traces.h5` + `green_traces.h5` | NWB export uses the mask measurements selected in `traces_config.yaml` |
 | Napari GUI layers | Layer name maps to the corresponding array | none |
 
 The relevant keys live in the project's `project_config.yaml`:

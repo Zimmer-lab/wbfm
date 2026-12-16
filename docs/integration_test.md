@@ -9,9 +9,9 @@ Script: [`wbfm/scripts/hardcoded_protocols/tests/integration_test.sh`](../wbfm/s
 |---|---|---|
 | `freely_moving` | `freely_moving` | standard freely moving pipeline, plus behavior on the cluster |
 | `immobilized` | `immobilized` | standard immobilized pipeline |
-| `immobilized_reference` | `immobilized` | reference segmentation (`segmentation_type: reference_propagation`, see [immobilized reference segmentation](immobilized_reference_segmentation.md)) |
-| `immobilized_reference_seed` | `immobilized` | the same, plus seed traces in step 4 |
-| `immobilized_single_channel` | `immobilized_single_channel/worm3` | green only, 14 saved planes, production reference preset and seed traces ([#1211](https://github.com/Zimmer-lab/wbfm/issues/1211)) |
+| `immobilized_reference` | `immobilized` | short reference runs with mask measurements only |
+| `immobilized_reference_seed` | `immobilized` | short reference runs with seed traces |
+| `immobilized_single_channel` | `immobilized_single_channel/worm3` | green only, 14 saved planes, [production preset](immobilized_reference_segmentation.md#quick-start) with its default seed traces ([#1211](https://github.com/Zimmer-lab/wbfm/issues/1211)) |
 | `barlow` | `barlow` | Barlow tracking, plus behavior on the cluster |
 | `nwb` | `nwb` | a project created from an NWB file |
 
@@ -77,19 +77,7 @@ The project's own `log/` folder has the detailed wbfm logs.
 The test passed when every controller job finished without an error, i.e. each controller log ends with `100%`
 done, and `sacct -u "$USER" -S today --format JobID,JobName,State` shows no `FAILED`, `TIMEOUT` or `OUT_OF_MEMORY`.
 
-**Seed traces need a separate check.** Step 4 only logs a seed-trace failure (the other traces are still written), so
-a finished job does not mean they ran. Check both projects after the jobs finish.
-
-```bash
-root=/lisc/data/scratch/neurobiology/zimmer/wbfm/test_projects
-for P in "$root"/immobilized_reference_seed "$root"/immobilized_single_channel; do
-    ls "$P"/*/4-traces/red_seed_traces.h5 "$P"/*/4-traces/green_seed_traces.h5
-    ! grep -rl 'seed traces FAILED' "$P"/*/log
-done
-```
-
-For the green-only fixture the two seed files should contain the same values. The last row comes from the
-incomplete volume. Exclude it from quantitative analysis.
+A failed seed fit now fails step 4. For `immobilized_reference_seed` and `immobilized_single_channel`, check the two standard files in `4-traces/`, `red_traces.h5` and `green_traces.h5`. Each should have one column per seed. The two tables should be identical for the green-only fixture. Exclude its last row from quantitative analysis because that volume is incomplete.
 
 ## Running it locally
 

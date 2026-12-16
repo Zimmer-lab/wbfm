@@ -1,7 +1,6 @@
-"""
-Seed traces for a finished project with a reference segmentation in runs (wbfm/pipeline/seed_traces.py): writes
-4-traces/red_seed_traces.h5 and green_seed_traces.h5 (and 4-traces/seed_traces/), whether or not the traces config
-turns them on in step 4. Needs step 1 and the preprocessed videos only (not tracking or step 4).
+"""Rebuild red_traces.h5 and green_traces.h5 for a seed-enabled reference project.
+
+Uses step 1 and the preprocessed videos. Refuses to replace mask tables.
 
 Usage: python 4+calc_seed_traces.py with project_path=/path/to/project_config.yaml [device=cuda] [n_workers=16]
 """
