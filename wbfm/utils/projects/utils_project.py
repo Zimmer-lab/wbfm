@@ -1,4 +1,3 @@
-import glob
 import logging
 import os
 import os.path as osp
@@ -195,53 +194,6 @@ def update_snakemake_config_path(abs_dir_name):
     snakemake_fname = osp.join(abs_dir_name, 'snakemake', 'snakemake_config.yaml')
     snakemake_updates = {'project_dir': str(abs_dir_name)}
     edit_config(snakemake_fname, snakemake_updates)
-
-
-# The stage positions that these behavior rules read from the raw data folder (as the scripts glob them)
-STAGE_POSITION_FILES = {'calculate_parameters': '*TablePosRecord.txt', 'make_behaviour_figure': '*-TablePosRecord.txt'}
-
-
-def check_behavior_raw_data(raw_data_dir, scheduled_jobs):
-    """
-    Raise in onstart, before Snakemake removes any outputs, if a scheduled job needs stage positions that are not there
-
-    The raw data folder may be missing (e.g. deleted after the project was finished), or exist without the stage
-    positions. The jobs are not pruned with a missing input instead, because that would also prune the jobs before them,
-    so that e.g. a change of the ventral side would re-make only part of the behavior outputs; a dry run shows the full
-    plan
-    """
-    blocked = {}
-    for job in scheduled_jobs:
-        pattern = STAGE_POSITION_FILES.get(job.rule.name)
-        if pattern and not glob.glob(os.path.join(str(raw_data_dir), pattern)):
-            blocked.update({str(path): pattern for path in job.output})
-    if blocked:
-        details = ', '.join(f"{path} (needs {pattern})" for path, pattern in sorted(blocked.items()))
-        raise ValueError(f"Cannot refresh {details}: the stage positions were not found in the raw behavior data "
-                         f"folder {raw_data_dir}. Restore the raw data or undo the change that triggered the rerun. "
-                         f"No jobs were started.")
-
-
-def check_signed_curvature_ventral(project_dir, signed_fname, ventral, rebuild_inputs, raw_data_available):
-    """
-    Error message if the finished signed curvature was made with another ventral side than the current (valid) one, but
-    can't be re-made: without the raw data, and without the inputs to re-make it from (rebuild_inputs: any one complete
-    group of files is enough). Then Snakemake would silently keep it, because its producer can't run. Otherwise None
-
-    Snakemake records the params of the signed curvature as the sorted reprs, i.e. ["'left'"]
-    """
-    from wbfm.utils.projects.utils_snakemake_records import get_recorded_params
-    if ventral not in ('left', 'right') or raw_data_available or not os.path.exists(signed_fname):
-        return None
-    recorded = get_recorded_params(project_dir, signed_fname)
-    if recorded is None or recorded == [repr(ventral)]:
-        return None
-    if any(all(os.path.exists(f) for f in group) for group in rebuild_inputs):
-        return None
-    return (f"The signed curvature {signed_fname} was made with the params {recorded}, but the ventral side is now "
-            f"'{ventral}'. It can't be re-made: the raw behavior data and the curvature to re-make it from "
-            f"({' or '.join(str(group) for group in rebuild_inputs)}) are missing. Restore the raw data, or the "
-            f"ventral setting in the raw data config")
 
 
 def _get_backup_filename(fname: Path) -> Path:

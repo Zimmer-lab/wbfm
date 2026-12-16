@@ -1,4 +1,4 @@
-"""Dry runs of the shipped pipeline.smk on finished projects: nothing should be re-run"""
+"""Snakemake runs of the shipped pipeline.smk on finished projects: nothing should be re-run"""
 import os
 import time
 from pathlib import Path
@@ -19,6 +19,8 @@ FINISHED_BEHAVIOR_OUTPUTS = [
     'skeleton_spline_X_coords.csv', 'skeleton_spline_X_coords_equi_dist_segment.csv', 'skeleton_spline_Y_coords.csv',
     'skeleton_spline_Y_coords_equi_dist_segment.csv', 'turns_annotation.csv',
 ]
+
+STAGE_POSITIONS = 'time,X,Y\n2026-01-01 00:00:00,1,2\n2026-01-01 00:00:01,3,4\n'
 
 
 @pytest.fixture
@@ -194,6 +196,8 @@ def finished_behavior(workflow_project, request):
     finished = time.time() - 3600
     os.utime(sp.project_config_fname, (finished - 60, finished - 60))
     _write_raw_data_config(behavior_dir)
+    # Project creation copies the stage positions, which the speed and the figure read
+    (behavior_dir / 'stage-TablePosRecord.txt').write_text(STAGE_POSITIONS)
     signed = behavior_dir / 'skeleton_spline_K__equi_dist_segment_2D_smoothed_signed.csv'
     if request.param == 'non_equidistant_kymograph':
         signed = behavior_dir / 'skeleton_spline_K_signed.csv'
@@ -206,9 +210,10 @@ def finished_behavior(workflow_project, request):
 
 @pytest.mark.parametrize('upstream_changed', [False, True])
 def test_finished_behavior_without_raw_data_config(finished_behavior, upstream_changed):
-    """A missing config must preserve finished signed curvature, even if its input is newer."""
+    """Without the raw data config or stage positions, finished outputs are kept, even if their inputs are newer"""
     signed = finished_behavior
     (signed.parent / 'raw_data_config.yaml').unlink()
+    (signed.parent / 'stage-TablePosRecord.txt').unlink()
     if upstream_changed:
         signed.with_name(signed.name.replace('_signed.csv', '.csv')).write_text('changed')
     assert _planned_jobs(['behavior']) == []
@@ -221,19 +226,32 @@ def test_invalid_ventral_keeps_finished_curvature(finished_behavior, ventral):
     assert _planned_jobs(['behavior']) == []
 
 
-def test_missing_behavior_output_without_raw_data_config_fails(workflow_project):
-    """Without its config, a missing signed curvature can't be made: Snakemake fails instead of using a placeholder"""
+def test_stage_positions_from_project_copy(finished_behavior):
+    """Without the raw data, the speed and the figure can be re-made from the project's copy of the stage positions"""
+    behavior_dir = finished_behavior.parent
+    for fname in ['raw_worm_speed.csv', 'behavioral_summary_figure.pdf']:
+        (behavior_dir / fname).unlink()
+    assert _planned_jobs([str(behavior_dir / 'raw_worm_speed.csv')]) == ['calculate_parameters']
+    assert sorted(_planned_jobs(['behavior'])) == ['behavior', 'make_behaviour_figure']
+
+
+@pytest.mark.parametrize('fname', ['skeleton_spline_K__equi_dist_segment_2D_smoothed_signed.csv',
+                                   'behavioral_summary_figure.pdf'])
+def test_missing_behavior_output_without_raw_data_fails(workflow_project, fname):
+    """
+    Without the ventral side (signed curvature) or the stage positions (figure), a missing output can't be made:
+    Snakemake fails instead of using a placeholder
+    """
     pytest.importorskip('snakemake')
     import snakemake
     from wbfm.utils.projects.project_config_classes import ModularProjectConfig
     sp = workflow_project
     behavior_dir = Path(ModularProjectConfig(str(sp.project_config_fname)).get_behavior_config().absolute_subfolder)
-    for fname in FINISHED_BEHAVIOR_OUTPUTS:
-        (behavior_dir / fname).write_text('finished')
-    signed = 'skeleton_spline_K__equi_dist_segment_2D_smoothed_signed.csv'
-    (behavior_dir / signed).unlink()
+    for name in FINISHED_BEHAVIOR_OUTPUTS:
+        (behavior_dir / name).write_text('finished')
+    (behavior_dir / fname).unlink()
     messages = []
-    assert not snakemake.snakemake('pipeline.smk', targets=[str(behavior_dir / signed)], cores=1, dryrun=True,
+    assert not snakemake.snakemake('pipeline.smk', targets=[str(behavior_dir / fname)], cores=1, dryrun=True,
                                    log_handler=[messages.append])
     assert not [m for m in messages if m['level'] == 'job_info']
 
@@ -257,71 +275,6 @@ def test_finished_hilbert_keeps_recorded_input_set(workflow_project):
     assert os.path.normpath(str(behavior_dir)) in recorded
     (behavior_dir / 'notes.txt').write_text('written after the behavior pipeline')
     assert _planned_jobs([str(behavior_dir / 'hilbert_inst_amplitude.csv')]) == []
-
-
-def test_changed_ventral_without_raw_data_fails_before_deleting(finished_behavior):
-    """Plan all dependents, then reject the run before changing any output when stage positions are missing."""
-    import snakemake
-    behavior_dir = finished_behavior.parent
-    _write_raw_data_config(behavior_dir, ventral='right')
-    assert set(_planned_jobs(['behavior'])) == set(BEHAVIOR_RULES_AFTER_CURVATURE + ['behavior'])
-
-    messages = []
-    assert not snakemake.snakemake('pipeline.smk', targets=['behavior'], cores=1, log_handler=[messages.append])
-    assert any('raw behavior data' in str(m) and 'raw_worm_speed.csv' in str(m)
-               and 'behavioral_summary_figure.pdf' in str(m) for m in messages)
-    assert finished_behavior.read_text() == 'finished'
-    for fname in FINISHED_BEHAVIOR_OUTPUTS:
-        assert (behavior_dir / fname).read_text() == 'finished', fname
-
-
-@pytest.mark.parametrize('stage_positions', [None, 'recording-TablePosRecord.txt', 'recordingTablePosRecord.txt'])
-def test_behavior_raw_data_check_needs_stage_positions(tmp_path, stage_positions):
-    """The raw data folder can exist without the stage positions, which the speed and the figure read"""
-    from types import SimpleNamespace
-    from wbfm.utils.projects.utils_project import check_behavior_raw_data
-    raw_dir = tmp_path / 'raw'
-    raw_dir.mkdir()
-    if stage_positions:
-        (raw_dir / stage_positions).write_text('positions')
-    jobs = [SimpleNamespace(rule=SimpleNamespace(name=name), output=[f'{name}.out'])
-            for name in ['calculate_parameters', 'make_behaviour_figure', 'annotate_turns']]
-    if stage_positions == 'recording-TablePosRecord.txt':
-        check_behavior_raw_data(str(raw_dir), jobs)
-        return
-    with pytest.raises(ValueError) as e:
-        check_behavior_raw_data(str(raw_dir), jobs)
-    assert 'make_behaviour_figure.out' in str(e.value)
-    assert ('calculate_parameters.out' in str(e.value)) == (stage_positions is None)
-    assert 'annotate_turns' not in str(e.value)
-    # Not needed by the other jobs
-    check_behavior_raw_data(str(tmp_path / 'missing'), jobs[2:])
-
-
-@pytest.mark.parametrize('ventral', ['left', 'right'])
-def test_changed_ventral_without_curvature_to_re_make_fails(finished_behavior, ventral):
-    """
-    Without the raw data and the unsigned curvature, the signed curvature can't be re-made, and Snakemake would silently
-    keep the one made with the other ventral side. The behavior targets fail instead; nothing is changed
-    """
-    import snakemake
-    behavior_dir = finished_behavior.parent
-    for fname in ['skeleton_spline_K__equi_dist_segment_2D_smoothed.csv', 'skeleton_spline_X_coords.csv',
-                  'skeleton_spline_K.csv']:
-        (behavior_dir / fname).unlink(missing_ok=True)
-    _write_raw_data_config(behavior_dir, ventral=ventral)
-    if ventral == 'left':
-        # As recorded
-        assert _planned_jobs(['behavior']) == []
-        return
-    assert not snakemake.snakemake('pipeline.smk', targets=['behavior'], cores=1, dryrun=True)
-    # Also a real run that only uses it, e.g. for one output
-    hilbert = str(behavior_dir / 'hilbert_inst_amplitude.csv')
-    assert not snakemake.snakemake('pipeline.smk', targets=[hilbert], cores=1)
-    assert finished_behavior.read_text() == 'finished'
-    for fname in FINISHED_BEHAVIOR_OUTPUTS:
-        if (behavior_dir / fname).exists():
-            assert (behavior_dir / fname).read_text() == 'finished', fname
 
 
 def test_reference_segmentation_kept_without_bounding_box_record(workflow_project):

@@ -159,13 +159,6 @@ def is_recorded_input_unchanged(project_dir: str, output_fname: str, input_fname
     return sha256.hexdigest() == recorded
 
 
-def get_recorded_params(project_dir: str, output_fname: str) -> Optional[list]:
-    """The params (sorted reprs) with which output_fname was last made according to snakemake's record, or None (no or
-    unreadable record)"""
-    params = _get_record(project_dir, output_fname).get('params')
-    return params if isinstance(params, list) else None
-
-
 def _write_atomically(fname: str, write_func, like_fname: str) -> None:
     """Writes fname via a temporary file, with the permissions (and, if it exists, the time) of like_fname"""
     tmp_fname = fname + '.partial'
