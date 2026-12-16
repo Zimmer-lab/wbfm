@@ -5,6 +5,7 @@ old projects from the masks.zarr folder to masks.zarr.zip without snakemake re-r
 Used by wbfm/scripts/hardcoded_protocols/fix_old_projects/zip_raw_segmentation.py, and to check that a project was
 converted before its snakefile is refreshed
 """
+import hashlib
 import json
 import os
 import shutil
@@ -83,13 +84,79 @@ def _get_record_fname(project_dir: str, output_fname: str) -> str:
     return os.path.join(metadata_dir, *['@' + c for c in chunks[:-1]], chunks[-1])
 
 
-def get_recorded_rule(project_dir: str, output_fname: str) -> Optional[str]:
-    """The rule that last made output_fname according to snakemake's record, or None (no or unreadable record)"""
+def _get_record(project_dir: str, output_fname: str) -> dict:
+    """Snakemake's record of output_fname, or an empty dict (no or unreadable record)"""
     try:
         with open(_get_record_fname(project_dir, output_fname)) as f:
-            return json.load(f).get('rule')
-    except (OSError, ValueError, AttributeError):
-        return None
+            record = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return record if isinstance(record, dict) else {}
+
+
+def get_recorded_rule(project_dir: str, output_fname: str) -> Optional[str]:
+    """The rule that last made output_fname according to snakemake's record, or None (no or unreadable record)"""
+    return _get_record(project_dir, output_fname).get('rule')
+
+
+def is_recorded_job_unchanged(project_dir: str, rule_name: str, code: Optional[str], input_fnames: List[str],
+                              output_fnames: List[str]) -> bool:
+    """
+    True if snakemake (7.32, default --rerun-triggers) would not re-run this job of a rule without params, judging only
+    by its own record (not by the jobs that make its inputs): all outputs exist, and the record of each says that
+    rule_name made it with this code (as snakemake.persistence.Persistence._code) and no params from exactly these input
+    files, none of which is newer than the oldest output, unless its content is unchanged (recorded checksum of a small
+    file)
+
+    Use code=None if it is unknown: then the job counts as changed. Stricter than snakemake, which only compares what
+    is recorded (e.g. no record at all is no change), so that an unknown or incomplete record also counts as changed
+    """
+    if code is None or not output_fnames:
+        return False
+    # As snakemake.persistence.Persistence._input: the sorted list (duplicates and spelling count)
+    input_list = sorted(str(f) for f in input_fnames)
+    try:
+        oldest_output = min(_get_snakemake_mtime(str(f)) for f in output_fnames)
+    except OSError:
+        return False
+    for output_fname in output_fnames:
+        record = _get_record(project_dir, str(output_fname))
+        recorded_input = record.get('input')
+        # An older version of the rule may have had params, which snakemake would compare with the current (none)
+        if (record.get('rule') != rule_name or record.get('code') != code or record.get('params') not in (None, []) or
+                recorded_input != input_list):
+            return False
+    for input_fname in input_fnames:
+        try:
+            if _get_snakemake_mtime(str(input_fname)) <= oldest_output:
+                continue
+        except OSError:
+            return False
+        if not all(is_recorded_input_unchanged(project_dir, str(f), str(input_fname)) for f in output_fnames):
+            return False
+    return True
+
+
+def is_recorded_input_unchanged(project_dir: str, output_fname: str, input_fname: str) -> bool:
+    """
+    True if the content of input_fname is unchanged since output_fname was made, according to the checksum in snakemake's
+    record. Snakemake (7.32) records the checksums of small input files, and does not re-run a job if such an input is
+    newer than the output but unchanged (e.g. project_config.yaml rewritten with the same content)
+    """
+    checksums = _get_record(project_dir, output_fname).get('input_checksums')
+    if not isinstance(checksums, dict):
+        return False
+    recorded = checksums.get(str(input_fname))
+    if recorded is None:
+        return False
+    sha256 = hashlib.sha256()
+    try:
+        with open(input_fname, 'rb') as f:
+            for block in iter(lambda: f.read(1 << 16), b''):
+                sha256.update(block)
+    except OSError:
+        return False
+    return sha256.hexdigest() == recorded
 
 
 def _write_atomically(fname: str, write_func, like_fname: str) -> None:
