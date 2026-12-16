@@ -33,6 +33,8 @@ Step 4 records the intermediate mask paths in `traces.red` and `traces.green` in
 
 Older presets keep their original defaults. Older projects can have mask measurements in the standard files and seeds in `red_seed_traces.h5` and `green_seed_traces.h5`. Leave these files in place. The Python reader `wbfm.pipeline.seed_traces.read_seed_traces` takes the `4-traces/` folder and reads the seed pair in either layout. It rejects mixed or inconsistent tables.
 
+You can still curate these projects. To fit seeds again, use a fresh project. The workflow stops before it can delete the original mask tables, even with an older copy of `pipeline.smk`.
+
 ### Mask traces only
 
 For a comparison with the older method, use a separate project. Before the first extraction, set this block in `4-traces/traces_config.yaml`.
@@ -80,7 +82,9 @@ If only the seed fit needs repeating, use the following script in a project with
 python wbfm/scripts/postprocessing/4+calc_seed_traces.py with project_path=/path/to/project/project_config.yaml
 ```
 
-A failed seed fit fails step 4. The file `raw_traces_complete.npz` records completion of the mask measurements only. The workflow needs both final channel files. Disabling paper traces still runs the seed fit.
+A failed seed fit fails step 4. The file `raw_traces_complete.npz` records completion of the mask measurements only. Disabling paper traces still runs the seed fit.
+
+After a workflow failure, Snakemake may remove `all_matches.pickle` and `reindexed_masks.zarr.zip`. The seed script only rebuilds the two channel files. The current workflow repeats step 4 if any of these four files is missing. Older workflows may check only the channel files. If a file is still missing, run the full step 4 command above.
 
 If only the paper traces failed, the final channel files remain usable. Correct the logged error and rebuild the paper traces.
 

@@ -160,6 +160,11 @@ traces_cfg = project_config.get_traces_config()
 owns_traces = owns_trace_outputs(project_dir, traces_cfg)
 matches_path, red_path, green_path, reindexed_zip = trace_output_paths(traces_cfg)
 trace_inputs = [red_path, green_path] if reference_project else green_path
+if owns_traces and reference_project:
+    from wbfm.pipeline.seed_traces import seed_trace_options
+    if seed_trace_options(traces_cfg, segment_config)['enabled']:
+        # A standalone seed retry restores only the channels after Snakemake cleans up a failed job.
+        trace_inputs.extend([matches_path, reindexed_zip])
 if not owns_traces:
     # The source project supplies its selected traces and segmentation; the clone has no extraction rule.
     from wbfm.utils.external.utils_zarr import resolve_zarr_path

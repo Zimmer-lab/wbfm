@@ -95,6 +95,13 @@ def read_seed_traces(folder) -> Dict[str, pd.DataFrame]:
     return tables
 
 
+def _check_seed_destinations(folder, published):
+    if published is False:
+        raise ValueError(f"Refusing to overwrite mask traces in {folder}. Use a fresh reference project.")
+    if any(p.exists() for p in _trace_pair(folder, 'seed_traces').values()):
+        raise ValueError(f"Legacy seed traces already exist in {folder}. Use a fresh reference project.")
+
+
 def check_trace_mode(traces_cfg, segment_config, *, after_curation=False):
     """Return whether masks need separate paths. Never repurpose a finished project's files."""
     enabled = seed_trace_options(traces_cfg, segment_config)['enabled']
@@ -106,8 +113,10 @@ def check_trace_mode(traces_cfg, segment_config, *, after_curation=False):
         # Legacy projects have both canonical masks and separate seed files. Keep that layout.
         read_seed_traces(folder)
         return published is True
-    if published is not None and published != enabled:
-        raise ValueError(f"Refusing to overwrite {'seed' if published else 'mask'} traces in {folder}. "
+    if enabled:
+        _check_seed_destinations(folder, published)
+    elif published:
+        raise ValueError(f"Refusing to overwrite seed traces in {folder}. "
                          "Restore the original seed_traces.enabled setting or use a fresh project.")
     return enabled
 
@@ -127,10 +136,7 @@ def calc_seed_traces(refseg_dir, videos: Dict[str, object], out_folder, n_volume
     tracking = opts['tracking'] if isinstance(opts['tracking'], SeedTrackingOptions) else \
         SeedTrackingOptions.from_dict(opts['tracking'])
     refseg_dir, out_folder = Path(refseg_dir), Path(out_folder)
-    if _published_seed_mode(out_folder) is False:
-        raise ValueError(f"Refusing to overwrite mask traces in {out_folder}. Use a fresh reference project.")
-    if any(p.exists() for p in _trace_pair(out_folder, 'seed_traces').values()):
-        raise ValueError(f"Legacy seed traces already exist in {out_folder}. Use a fresh reference project.")
+    _check_seed_destinations(out_folder, _published_seed_mode(out_folder))
     work = out_folder / 'seed_traces'
     work.mkdir(parents=True, exist_ok=True)
     channels = ['red'] if single_channel else ['red', 'green']

@@ -157,6 +157,10 @@ def test_read_legacy_seed_pair_alongside_masks(tmp_path):
     pd.testing.assert_frame_equal(pst.read_seed_traces(tmp_path)['green'], seeds)
     with pytest.raises(ValueError, match='overwrite mask'):
         pst.calc_seed_traces(tmp_path, {}, tmp_path, 1, True)
+    for color in ('red', 'green'):
+        (tmp_path / f'{color}_traces.h5').unlink()
+    with pytest.raises(ValueError, match='Legacy seed traces'):
+        pst.check_trace_mode(cfg, segment)
     (tmp_path / 'green_seed_traces.h5').unlink()
     with pytest.raises(FileNotFoundError, match='green seed traces'):
         pst.read_seed_traces(tmp_path)
@@ -191,10 +195,11 @@ def test_refuse_ambiguous_destinations(tmp_path):
 
 
 def test_seed_publication_stages_both_channels(tmp_path, monkeypatch):
-    _stub_stages(monkeypatch, 2, [1], single_channel=True)
+    _, signal = _stub_stages(monkeypatch, 2, [1], single_channel=True)
     ref = _segments(tmp_path, 2)
     written = pst.calc_seed_traces(ref, dict(red='r'), tmp_path, 450, True)
     previous = {p: p.read_bytes() for p in written.values()}
+    signal += 100  # A premature red replacement must differ from the first fit.
     write = pd.DataFrame.to_hdf
 
     def fail_green(df, path, **kwargs):
@@ -236,6 +241,7 @@ def seed_project(tmp_path, monkeypatch):
     tc = cfg.get_traces_config()
     tc.config['seed_traces'] = dict(device='cpu', n_workers=1, tracking=dict(iterations=2))
     tc.update_self_on_disk()
+    monkeypatch.setenv('WBFM_CONFIG_PATH', str(Path(__file__).parents[2] / 'utils/projects/wbfm_config.yaml'))
     return cfg
 
 
@@ -257,7 +263,6 @@ def test_step4_publishes_seeds_and_curation_keeps_them(seed_project, monkeypatch
     data = ProjectData.load_final_project_data(cfg, require_step4_traces=True)
     assert 'area' in data.red_traces.columns.get_level_values(1)
     monkeypatch.setattr(pst, 'calc_seed_traces', lambda *a: pytest.fail('curation refitted seeds'))
-    monkeypatch.setenv('WBFM_CONFIG_PATH', str(Path(__file__).parents[2] / 'utils/projects/wbfm_config.yaml'))
     _curate(cfg)
     monkeypatch.chdir(folder.parent / 'snakemake')
     assert all(Persistence().rule(str(path)) == 'extract_full_traces' for path in original)
@@ -268,6 +273,41 @@ def test_step4_publishes_seeds_and_curation_keeps_them(seed_project, monkeypatch
     with pytest.raises(ValueError, match='overwrite seed'):
         traces.full_step_4_make_traces_from_config(cfg, after_curation=True)
     assert all(p.read_bytes() == before for p, before in original.items())
+
+
+def test_old_snakefile_preserves_legacy_masks_and_seeds(seed_project, monkeypatch):
+    from snakemake import snakemake
+    from snakemake.persistence import Persistence
+    from wbfm.tests.unit_tests.test_reference_workflow import _curate
+
+    cfg = seed_project
+    folder = Path(cfg.project_dir) / '4-traces'
+    tc = cfg.get_traces_config()
+    tc.config['seed_traces']['enabled'] = True
+    for channel in ('red', 'green'):
+        tc.config['traces'][channel] = f'4-traces/{channel}_traces.h5'
+        pd.DataFrame({('neuron_001', 'area'): [8]}).to_hdf(folder / f'{channel}_traces.h5', key='df')
+        pd.DataFrame({'neuron_001': [1.]}).to_hdf(folder / f'{channel}_seed_traces.h5', key='df')
+    tc.update_self_on_disk()
+    seeds = {p: p.read_bytes() for p in folder.glob('*_seed_traces.h5')}
+    monkeypatch.chdir(folder.parent / 'snakemake')
+    # Existing projects have the step-1 preflight but no trace-mode check in onstart.
+    workflow = Path('pipeline.smk')
+    source = workflow.read_text()
+    start = source.index("    if 'extract_full_traces' in scheduled:")
+    workflow.write_text(source[:start] + source[source.index('def _choose_tracker()'):])
+    rule = 'extract_full_traces'
+    _curate(cfg)
+    assert Persistence().rule(str(folder / 'green_traces.h5')) == rule
+    assert all(p.read_bytes() == data for p, data in seeds.items())
+
+    original = {p: p.read_bytes() for p in folder.iterdir() if p.is_file()}
+    messages = []
+    assert not snakemake(str(workflow), targets=[rule], allowed_rules=[rule], forcetargets=True,
+                         cores=1, force_use_threads=True, log_handler=[messages.append])
+    assert all(p.read_bytes() == data for p, data in original.items())
+    assert any('overwrite mask' in str(m) for m in messages)
+    assert pst.read_seed_traces(folder)['red'].iloc[0, 0] == 1.
 
 
 def test_seed_failure_fails_step4_without_publishing_masks_as_seeds(seed_project, monkeypatch):
@@ -293,3 +333,31 @@ def test_seed_failure_fails_step4_without_publishing_masks_as_seeds(seed_project
     retry.ex.run(config_updates={'project_path': str(cfg.absolute_self_path)})
     assert check_traces(cfg)
     assert len(pst.read_seed_traces(folder)['green']) == 24
+
+
+def test_seed_retry_does_not_complete_missing_step4_products(seed_project, monkeypatch):
+    from snakemake import snakemake
+
+    cfg = seed_project
+    folder = Path(cfg.project_dir) / '4-traces'
+    monkeypatch.chdir(folder.parent / 'snakemake')
+    products = [folder / 'all_matches.pickle', folder / 'reindexed_masks.zarr.zip']
+
+    def fail(*args):
+        assert all(path.is_file() for path in products)
+        raise RuntimeError('fit failed')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pst, 'calc_seed_traces', fail)
+        messages = []
+        assert not snakemake('pipeline.smk', targets=['traces'], cores=1, force_use_threads=True,
+                             log_handler=[messages.append])
+        assert any('fit failed' in str(m) for m in messages)
+    assert not any(path.exists() for path in products)
+    pst.calc_seed_traces_using_config(cfg)
+    assert len(pst.read_seed_traces(folder)['red']) == 24
+    messages = []
+    assert snakemake('pipeline.smk', targets=['traces'], dryrun=True, cores=1, log_handler=[messages.append])
+    jobs = {m['name']: m for m in messages if m['level'] == 'job_info'}
+    assert 'extract_full_traces' in jobs
+    assert set(map(str, products)) <= set(jobs['traces']['input'])

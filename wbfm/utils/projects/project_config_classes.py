@@ -294,7 +294,7 @@ class ModularProjectConfig(ConfigFileWithProjectContext):
         super().__post_init__()
         # A project's pipeline.smk creates this class while snakemake parses it; this crashes snakemake if that
         # (project-local) snakefile is too old for this version of wbfm
-        check_running_snakefile_is_compatible(self.project_dir)
+        check_running_snakefile_is_compatible(self.project_dir, self)
 
     def get_project_config_of_remote_project(self, step=None) -> Optional[str]:
         # Checks if any of the subfolder configs are absolute paths, and if so, returns the corresponding project path
