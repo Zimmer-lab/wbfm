@@ -275,8 +275,8 @@ This writes (among other things):
 - Segmentation, centroids, and red/green/ratio traces under `processing['CalciumActivity']`.
 - Behavior data under `processing['Behavior']` / `processing['BF_NIR']`.
 
-Single-channel projects (`dataset_params.single_channel: true`, see
-[single_channel_design.md](single_channel_design.md)) are exported with one channel only:
+WBFM exports [single-channel projects](single_channel_design.md) with one channel, including older projects
+and NWB imports. For new projects created from raw folders, `dataset_params.single_channel_folder` identifies the channel.
 `CalciumImageSeries` (and `RawCalciumImageSeries`) have **C = 1** (the GFP-GCaMP signal, one
 optical channel in `order_optical_channels`), there is **no** `ReferenceFluorescence`, and
 `SignalDFoF` holds the single-channel dF/F (`SINGLE_CHANNEL_DFF_TRACE_MODE` in

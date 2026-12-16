@@ -6,7 +6,7 @@ Status (2026-11-30): implemented on branch `immobilized-reference-segmentation`:
   alpha / warp-matrix handling; tests `test_single_channel_creation.py`, `test_single_channel_preprocessing.py`
 - loading / traces: `ProjectData.is_single_channel` (robust for NWB-loaded projects) and `default_channel_mode`;
   channel-aware defaults and guards in `utils_paper.py` (`default_channel_mode`, `channel_mode_for_project`,
-  `raise_if_two_channel_mode_on_single_channel`), `TracePlotter(single_channel=...)`, new mode `df_over_f_50`
+  `raise_if_two_channel_mode_on_single_channel`), `TracePlotter`, new mode `df_over_f_50`
   (F0 = median, exponential bleach correction per trace) and `paper_traces_f20`; step 4 reads the video once;
   synthetic project fixture `wbfm/tests/fixtures/synthetic_project.py`; tests `test_single_channel_traces.py`
 - NWB: one Signal channel, no Reference (`utils_nwb_export.py`), loader uses `nwb_calcium_data_to_red_green`;
@@ -16,12 +16,12 @@ Status (2026-11-30): implemented on branch `immobilized-reference-segmentation`:
 - Two-channel step-4 output was verified byte-identical on a synthetic project, and the two-channel NWB structure
   identical, before vs after.
 
-Usage: `0a-create_new_project.py` detects a raw folder with a single `*_Ch0` or `*_Ch1` automatically; to treat a
-two-channel folder (e.g. Ch1 a copy of Ch0) as single-channel pass `dataset_params.single_channel=True`.
+`0a-create_new_project.py` detects a single `*_Ch0` or `*_Ch1` folder automatically. To use only Ch1 from a
+two-channel recording, pass `dataset_params.single_channel_folder=Ch1`. See [Choosing the channel](#choosing-the-channel).
 
-Known pre-existing issues found on the way (not fixed, they would change two-channel outputs): background
-subtraction is switched off after the first volume (`perform_preprocessing`'s `finally:`). Interpolated paper
-traces require a fixed `np.random` seed for reproducibility (PPCA).
+Since 2026-12, step 0b validates the backgrounds before writing and subtracts them from every volume (if a
+background is missing, it warns and continues without subtraction).
+Interpolated paper traces still require a fixed `np.random` seed for reproducibility (PPCA).
 
 ## Why
 
@@ -32,11 +32,13 @@ meaningless). Two channels should not be required.
 
 ## Design: one channel, aliased to both names
 
-- **Flag**: `dataset_params.single_channel: true` in `project_config.yaml`, read via
-  `ModularProjectConfig.is_single_channel` (the only accessor; do not read the key directly elsewhere).
-- **Creation (0a)**: a raw folder with only one channel folder (`*_Ch0` or `*_Ch1`) is accepted; the flag is set
-  automatically and both `red_fname` and `green_fname` point to that one raw channel. If the flag is set explicitly
-  while both raw channels exist (e.g. Ch1 is a copy of Ch0), Ch0 is used.
+- **Channel selection.** In `project_config.yaml`, `dataset_params.single_channel_folder` identifies the raw folder
+  by part or all of its name. Use `ModularProjectConfig.is_single_channel` to check the channel mode. It also
+  handles older projects and NWB imports that have no folder name. Use `ModularProjectConfig.single_channel_folder`
+  to read the selection. Invalid types and contradictory settings raise errors.
+- **Creation (0a)**: a raw folder with only one channel folder (`*_Ch0` or `*_Ch1`) is accepted; both `red_fname`
+  and `green_fname` point to that one raw channel and `single_channel_folder` is set to its folder name. With both
+  channels, `single_channel_folder` chooses one (below); there is no default channel.
 - **Preprocessing (0b)**: the one channel is preprocessed once (rigid alignment as usual, no camera alignment,
   no mirroring) and both `preprocessed_red_fname` and `preprocessed_green_fname` point to the same zarr. Nothing is
   stored twice. Background / alpha lookups only need the one channel.
@@ -48,10 +50,45 @@ meaningless). Two channels should not be required.
   - any two-channel mode (`ratio`, `dr_over_r_*`, `*_over_*`, `linear_model*`, `*ransac`, `tmac`, ...) raises a
     clear `ValueError` on a single-channel project instead of returning ~1.
 - **NWB export and import.** Export assumes GFP-GCaMP optics with 488 nm excitation and issues a warning so the
-  acquisition metadata can be checked. On import, `SignalFluorescence` supplies the channel intensities.
+  acquisition metadata can be checked; if the laser states stored with the project show that the 488 nm laser was
+  off, the channel gets the excitation that was on instead (see `zimmer_excitation_optics`). On import, `SignalFluorescence` supplies the channel intensities.
   `ProjectData.nwb_dff_traces` holds the exported `SignalDFoF` series, including files that only contain
   normalized traces. For a single-channel acquisition the fluorescence is accessible under both channel names.
 - **Snakemake**: targets unchanged (both trace files still exist).
+
+## Choosing the channel
+
+Set `dataset_params.single_channel_folder` to a string contained in the name of exactly one raw channel folder, e.g.
+on the command line:
+
+    python 0a-create_new_project.py with parent_data_folder=... project_dir=... dataset_params.single_channel_folder=Ch1
+
+| `single_channel_folder` | Result |
+|---|---|
+| null / absent (default) | two channels; single channel only if the raw folder has just one channel folder |
+| a string, e.g. `Ch1` | single channel using the one raw channel folder whose name contains the string |
+| anything else (a bool, a number, `''`) | error listing the accepted values |
+
+- **Candidates**: the fluorescence channel folders directly inside `parent_data_folder`: NDTiff folders and folders
+  containing `<folder name>bigtiff.btf` / `<folder name>_bigtiff.btf`. Behavior folders (`BH` in the name, e.g.
+  `..._Ch0-BH`, or a name ending in `behaviour` / `behavior`; `is_behavior_folder_name`) are never candidates. Any
+  distinguishing substring works, not only `Ch0` / `Ch1`.
+- **Errors** (listing the folder names): the string matches no candidate, more than one candidate, or there are no
+  candidates at all. If raw filenames are passed directly (`red_bigtiff_fname` / `green_bigtiff_fname`, absolute
+  paths) instead of `parent_data_folder`, the string must match exactly one of their channel folder names. Passing
+  both `parent_data_folder` and raw filenames is an error.
+- **Recorded**: the string stays in `project_config.yaml`; `red_fname` and `green_fname` both point to the chosen
+  folder. Everything downstream reads the chosen channel through `red_fname`: preprocessing, the raw data config and
+  laser metadata.
+- **Background subtraction** is on by default. Automatic discovery uses the complete `_Ch<i>` suffix of the chosen
+  folder or BigTIFF name. For example, `_Ch2` never matches `_Ch20`. Step 0b loads one matching BigTIFF or NDTiff
+  recording for both channel names. If the day's background folder or the selected channel's recording is absent,
+  step 0b warns, continues without subtraction and records `background_subtraction_applied: false`. A missing raw
+  channel suffix, an ambiguous or invalid recording, or a missing explicitly configured file raises
+  `BackgroundSubtractionError` before step 0b writes output (if the suffix is missing, creation already logs a
+  warning). To specify the recording explicitly, set `background_fname_red` and `background_fname_green` to the same
+  path in `dat/preprocessing_config.yaml`. To skip subtraction and silence the warning, set
+  `do_background_subtraction: false`.
 
 ## Where two channels are assumed (survey, 2026-11-30; file:line at that time)
 
@@ -83,8 +120,7 @@ Choke points:
 
 Pre-existing bugs found on the way (not channel related): undefined `fields` in `crop_zarr_using_config`
 (`project_initialization.py:414`); 2d segmentation and resplit unpack 8 of 9 values (`utils_pipeline.py:152, 586`);
-`nwb_only_raw_data` calls `convert_calcium_videos_to_nwb` with a missing argument (`utils_nwb_export.py:545`);
-background subtraction is switched off after the first volume by a `finally:` (`utils_preprocessing.py:696-698`).
+`nwb_only_raw_data` calls `convert_calcium_videos_to_nwb` with a missing argument (`utils_nwb_export.py:545`).
 
 ## Tests
 

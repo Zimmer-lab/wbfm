@@ -112,8 +112,16 @@ changes only the given keys and keeps all others.
   ```commandline
   python wbfm/scripts/hardcoded_protocols/fix_old_projects/restore_raw_data_config_from_raw_folder.py /PATH_TO_PARENT_FOLDER --dry_run
   ```
+- **Keep the excitation laser states before deleting the raw data**: which lasers were on is only saved in the raw
+  NDTiff metadata. New projects store it in `behavior/raw_data_config.yaml` (key `excitation_lasers_metadata`) when
+  they are created; for older projects, while the raw data still exists (run after the line above if that file is
+  missing):
+  ```commandline
+  python wbfm/scripts/hardcoded_protocols/fix_old_projects/store_laser_states_from_raw_folder.py /PATH_TO_PARENT_FOLDER --dry_run
+  ```
+  The NWB export uses the stored states for the excitation wavelengths of the optical channels.
 
-The two python scripts find projects (folders with a `project_config.yaml`) in the given folder and its direct
+The python scripts find projects (folders with a `project_config.yaml`) in the given folder and its direct
 subfolders; `copy_config_file_to_multiple_projects.sh` searches all subfolders. To change the defaults of **new** projects instead, see the
 [FAQ](faq.md#changing-defaults-for-new-projects).
 

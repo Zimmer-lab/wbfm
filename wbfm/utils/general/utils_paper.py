@@ -64,7 +64,7 @@ def channel_mode_for_project(channel_mode: str, single_channel: bool) -> str:
 def raise_if_two_channel_mode_on_single_channel(channel_mode: str, single_channel: bool):
     if single_channel and channel_mode_requires_two_channels(channel_mode):
         raise ValueError(f"Trace mode '{channel_mode}' combines the red and green channels, but this is a "
-                         f"single-channel project (dataset_params.single_channel), so red and green are the same "
+                         f"single-channel project (dataset_params.single_channel_folder), so red and green are the same "
                          f"data and the result would be meaningless. Use one of {list(SINGLE_CHANNEL_TRACE_MODES)} "
                          f"(default: '{DEFAULT_CHANNEL_MODE_SINGLE_CHANNEL}', bleach-corrected dF/F with F0 = median)")
 

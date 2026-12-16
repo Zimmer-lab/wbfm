@@ -130,6 +130,20 @@ def test_inconsistent_channel_depths_rejected(tmp_path):
         create(tmp_path, parent, 'flyback_saved: true\n')
 
 
+def test_selected_channel_supplies_depth_and_timing(tmp_path, monkeypatch):
+    parent = make_raw_folder(tmp_path)
+    write_channel(parent, 22)
+    write_channel(parent, 14, channel=1, metadata=lambda t, z: {
+        'ImageNumber': t * 15 + z, 'ElapsedTime-ms': (t * 15 + z) * 12,
+    })
+    monkeypatch.chdir(parent)
+    config = make_config(Path('..') / parent.name, tmp_path, single_channel_folder='Ch1')
+    cfg = ModularProjectConfig(init.build_project_structure_from_config(config))
+    assert cfg.config['red_fname'] == cfg.config['green_fname'] == str(parent / f'{DATASET_NAME}_Ch1')
+    assert cfg.get_preprocessing_config().config['raw_number_of_planes'] == 14
+    assert PhysicalUnitConversion.load_from_config(cfg).frames_per_volume == 15
+
+
 def test_multiple_recordings_in_one_folder_are_ambiguous(tmp_path):
     parent = make_raw_folder(tmp_path, channels=(0,))
     other = parent / 'other_worm_Ch0'
@@ -229,6 +243,14 @@ def test_immobilized_dry_run_without_behavior_metadata(tmp_path, monkeypatch):
     monkeypatch.setenv('WBFM_CONFIG_PATH', str(package / 'utils/projects/wbfm_config.yaml'))
     monkeypatch.chdir(project / 'snakemake')
     assert snakemake.snakemake('pipeline.smk', targets=['traces'], cores=1, dryrun=True)
+
+    # The same acquisition lacks the side needed to sign curvature, even with a finished spline.
+    behavior = Path(cfg.get_behavior_config().absolute_subfolder)
+    (behavior / 'skeleton_spline_K__equi_dist_segment_2D_smoothed.csv').touch()
+    messages = []
+    assert not snakemake.snakemake('pipeline.smk', targets=['invert_curvature_sign'], cores=1, dryrun=True,
+                                   log_handler=[messages.append])
+    assert any('NOTFOUND_ventral_in_raw_data_config' in m['msg'] for m in messages if m['level'] == 'error')
 
 
 def test_existing_num_slices_override_and_archived_acquisition(tmp_path, monkeypatch):

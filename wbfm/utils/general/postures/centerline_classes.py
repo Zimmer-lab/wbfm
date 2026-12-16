@@ -35,6 +35,7 @@ from wbfm.utils.projects.physical_units import PhysicalUnitConversion, acquisiti
 from wbfm.utils.projects.project_config_classes import ModularProjectConfig
 from wbfm.utils.general.utils_filenames import resolve_mounted_path_in_current_os, read_if_exists, \
     load_file_according_to_precedence
+from wbfm.utils.general.postures.behavior_video import BEHAVIOR_VIDEO_ZARR_NAME, open_behavior_video_zarr
 from wbfm.utils.traces.triggered_averages import TriggeredAverageIndices, \
     assign_id_based_on_closest_onset_in_split_lists, calc_time_series_from_starts_and_ends
 from wbfm.utils.general.high_performance_pandas import get_names_from_df
@@ -1974,9 +1975,11 @@ class WormFullVideoPosture:
         # Check if it is ndtiff, meaning the folder was saved directly
         if behavior_fname is None and raw_behavior_subfolder is None:
             raw_behavior_subfolder = project_config.config.get('behavior_fname', None)
+            if raw_behavior_subfolder is not None:
+                raw_behavior_subfolder = Path(raw_behavior_subfolder)
 
-        # Try to read files from the behavior subfolder
-        if raw_behavior_subfolder is not None:
+        # Try to read files from the behavior subfolder (the raw data may have been deleted)
+        if raw_behavior_subfolder is not None and raw_behavior_subfolder.is_dir():
             all_files = WormFullVideoPosture._check_ulises_pipeline_files_in_subfolder(raw_behavior_subfolder)
         else:
             all_files = dict()
@@ -2301,13 +2304,14 @@ class WormFullVideoPosture:
         See behavior_video_avi_fname
         """
         this_path = self.raw_behavior_subfolder if raw else self.behavior_subfolder
-        if this_path is None:
+        if this_path is None or not Path(this_path).is_dir():
             return None
         for file in Path(this_path).iterdir():
             if file.is_dir():
                 continue
-            if raw and file.name.endswith('raw_stack.btf'):
-                return file
+            if raw:
+                if file.name.endswith('raw_stack.btf'):
+                    return file
             elif file.name.endswith('Ch0-BHbigtiff_AVG_background_subtracted.btf'):
                 return file
             elif file.name.endswith('raw_stack_AVG_background_subtracted.btf'):
@@ -2321,7 +2325,7 @@ class WormFullVideoPosture:
 
         See behavior_video_avi_fname
         """
-        if self.raw_behavior_subfolder is None:
+        if self.raw_behavior_subfolder is None or not Path(self.raw_behavior_subfolder).is_dir():
             return None
         for file in Path(self.raw_behavior_subfolder).iterdir():
             if file.is_dir():
@@ -2330,15 +2334,37 @@ class WormFullVideoPosture:
                 return self.raw_behavior_subfolder  # Return folder, not this file
         return None
 
+    def behavior_video_zarr_fname(self) -> Optional[Path]:
+        """Project copy of the full-resolution video (see wbfm/scripts/archive_behavior_video.py), if it exists"""
+        if self.project_config is not None and self.project_config.has_valid_self_path:
+            folder = Path(self.project_config.project_dir) / 'behavior'
+        elif self.behavior_subfolder is not None:
+            folder = Path(self.behavior_subfolder)
+        else:
+            return None
+        fname = folder / BEHAVIOR_VIDEO_ZARR_NAME
+        return fname if fname.exists() else None
+
     @cached_property
     def raw_behavior_video(self) -> Optional[da.Array]:
         """
-        Returns the raw behavior video, if it exists
+        Returns the full-resolution behavior video (time, y, x) as a lazy dask array, or None if not found
 
-        Returns
-        -------
-
+        Uses the raw data (btf or ndtiff) if present, otherwise the (possibly denoised) copy in the project
         """
+        video = self.raw_behavior_video_from_raw_data()
+        if video is not None:
+            return video
+        zarr_fname = self.behavior_video_zarr_fname()
+        if zarr_fname is not None:
+            logging.info(f"Raw behavior video not found; using project copy {zarr_fname}")
+            return open_behavior_video_zarr(zarr_fname)
+        logging.warning(f"No behavior video found: no raw btf or ndtiff in {self.raw_behavior_subfolder}, "
+                        f"and no {BEHAVIOR_VIDEO_ZARR_NAME} in the project behavior folder")
+        return None
+
+    def raw_behavior_video_from_raw_data(self) -> Optional[da.Array]:
+        """Returns the behavior video from the raw data folder (btf or ndtiff), if it exists"""
         possible_fnames = dict(btf=self.behavior_video_btf_fname(True),
                                ndtiff=self.behavior_video_ndtiff_fname())
         fname_precedence = ['ndtiff', 'btf']

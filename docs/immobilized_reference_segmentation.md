@@ -31,10 +31,19 @@ Find your results in **`4-traces/red_traces.h5`** and **`4-traces/green_traces.h
 
 ### Which channel should I use?
 
-With one channel, leave the settings alone. This includes green saved as Ch0. With two channels, the software uses red to locate neurons. If the red label fades or some cells appear only in green, check the images before step 3.
+With one channel, leave the settings alone. This includes green saved as Ch0. To check which recording the software used, open `project_config.yaml`. Under `dataset_params`, `single_channel_folder` identifies the folder. Both `red_fname` and `green_fname` should point to it.
+
+With two channels, the software uses red to locate neurons and measures both signals. Check the images before step 3.
 
 - **Green stays visible throughout.** In `project_config.yaml`, set `segment_and_track_on_green_channel` to `true` under `dataset_params`.
 - **The two labels mark different cells.** In `1-segmentation/segment_config.yaml`, set `sum_red_and_green_channels` to `true` under `segmentation_params`. Leave green-only selection off.
+- **Only one channel is useful.** To use Ch1 alone, add `dataset_params.single_channel_folder=Ch1` to the creation command in step 1. The text must match [exactly one fluorescence folder](single_channel_design.md#choosing-the-channel). Both trace files will contain that signal.
+
+### Background warning or error
+
+For new NDTiff projects, preprocessing subtracts the background from every volume by default. If the automatic search finds no background for one of the channels, you’ll see a warning. Processing continues without subtraction for any channel. Check `background_subtraction_applied` in `dat/preprocessing_config.yaml` after the run.
+
+Preprocessing stops with `BackgroundSubtractionError` if several recordings match, a path you supplied is missing or the background fails validation. Check the image size and camera settings. Set `background_fname_red` and `background_fname_green` in the same file to the correct paths. For one channel, use the same path for both. To skip subtraction deliberately, set `do_background_subtraction` to `false`.
 
 ### NWB input
 

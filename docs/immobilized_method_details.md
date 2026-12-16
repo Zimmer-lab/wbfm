@@ -31,7 +31,7 @@ Step 4 records the intermediate mask paths in `traces.red` and `traces.green` in
 
 ### Existing projects
 
-Older presets keep their original defaults. Older projects can have mask measurements in the standard files and seeds in `red_seed_traces.h5` and `green_seed_traces.h5`. Leave these files in place. The Python reader `wbfm.pipeline.seed_traces.read_seed_traces` takes the `4-traces/` folder and reads the seed pair in either layout. It rejects mixed or inconsistent tables.
+Older presets keep their original defaults. Older projects can have mask measurements in the standard files and seed measurements in separate files. Leave these files in place. The Python reader `wbfm.pipeline.seed_traces.read_seed_traces` takes the `4-traces/` folder and reads the seed pair in either layout. It rejects mixed or inconsistent tables.
 
 You can still curate these projects. To fit seeds again, use a fresh project. The workflow stops before it can delete the original mask tables, even with an older copy of `pipeline.smk`.
 
@@ -180,7 +180,7 @@ target.update_self_on_disk()
 
 For NDTiff, project creation compares the first two volume intervals with camera image numbers and the exposure time. When they agree, it infers the discarded exposures. Otherwise it keeps the configured timing. A supplied `physical_units.volumes_per_second` overrides the calculation. Cropping saved planes does not change the acquisition time.
 
-For NWB, the file supplies the volume rate in Hz. Channel order follows the [NWB conventions](nwb_format.md). For fewer than ten volumes, preprocessing uses every available volume to estimate the intensity scale.
+For NWB, the file supplies the volume rate in Hz. Channel order follows the [NWB conventions](nwb_format.md). NWB imports start with background subtraction off because the file contains no separate background recording. For fewer than ten volumes, preprocessing uses every available volume to estimate the intensity scale.
 
 NWB export records the original neuron name in `project_neuron_id`. The explorer matches channels by these IDs or by a shared table of regions of interest. Ratio traces use only matched neurons. If the channels cannot be matched, inspect each channel separately. Re-export older files when neuron labels are ambiguous.
 
