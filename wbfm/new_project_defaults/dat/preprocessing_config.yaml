@@ -43,12 +43,20 @@ to_save_warp_matrices: true
 to_use_previous_warp_matrices: false
 path_to_previous_warp_matrices: null  # This file may not exist, and will be written the first time
 
-# For background subtraction
+# Background subtraction in step 0b: the mean image of the background recording is subtracted from every volume,
+# keeping reset_background_per_pixel. The backgrounds are background_fname_red / background_fname_green, or else found
+# in the day's background folder next to the raw data folder: a .btf file or an NDTiff recording in
+# <...>background<...>_Ch<i> (raw Ch0: red, Ch1: green).
+# If none is found, preprocessing warns and continues without background subtraction; set
+# do_background_subtraction: false to skip it without a warning. A configured file that does not exist, or a background
+# that is ambiguous, unreadable, the wrong shape or brighter than the data stops preprocessing.
+# background_subtraction_applied is written by step 0b: whether the preprocessed data is background subtracted
 do_background_subtraction: true
 background_fname_red: null
 background_fname_green: null
+background_subtraction_applied: null
 
-reset_background: true
+reset_background: true  # Must be true for background subtraction: the traces assume reset_background_per_pixel is kept
 reset_background_per_pixel: 75
 
 # Final output

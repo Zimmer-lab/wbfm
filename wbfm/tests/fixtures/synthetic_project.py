@@ -82,8 +82,9 @@ def make_synthetic_project(parent_dir: Union[str, Path],
     """
     Create a synthetic project in parent_dir/project_name (default: 'synthetic_single' or 'synthetic_two_channel').
 
-    Single-channel projects follow the convention of docs/single_channel_design.md: dataset_params.single_channel is
-    True and preprocessed_red_fname and preprocessed_green_fname point to the same zarr.
+    Single-channel projects follow the convention of docs/single_channel_design.md: dataset_params.single_channel (the
+    bool key of old projects, still read; there is no raw channel folder to put in single_channel_folder) is True and
+    preprocessed_red_fname and preprocessed_green_fname point to the same zarr.
     """
     from wbfm.utils.projects.project_config_classes import ModularProjectConfig
     from wbfm.utils.segmentation.util.utils_metadata import calc_metadata_full_video

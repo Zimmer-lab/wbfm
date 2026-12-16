@@ -1,4 +1,3 @@
-import concurrent
 import logging
 import os
 import shutil
@@ -14,14 +13,15 @@ from wbfm.utils.general.preprocessing.bounding_boxes import generate_legacy_bbox
     calculate_bounding_boxes_from_cfg_and_save
 from wbfm.utils.general.preprocessing.utils_preprocessing import (
     PREPROCESSED_ATTR_REMOVED_VOLUMES, PreprocessingSettings, preprocess_all_frames_using_config,
-    background_subtract_single_channel,
 )
 from wbfm.utils.projects.project_config_classes import ModularProjectConfig
 from wbfm.utils.general.utils_filenames import error_if_dot_in_name
 
 from wbfm.utils.general.utils_filenames import get_sequential_filename, add_name_suffix, \
     get_location_of_new_project_defaults, get_both_bigtiff_fnames_from_parent_folder, \
-    get_ndtiff_fnames_from_parent_folder, generate_output_data_names
+    get_ndtiff_fnames_from_parent_folder, generate_output_data_names, parse_single_channel_folder, \
+    get_raw_channel_fname_matching_name, raw_channel_index_from_fname, SINGLE_CHANNEL_FOLDER_KEY, \
+    LEGACY_SINGLE_CHANNEL_KEY, SINGLE_CHANNEL_FOLDER_HELP, is_behavior_folder_name
 from wbfm.utils.projects.utils_project import get_relative_project_name, safe_cd, update_project_config_path, \
     update_snakemake_config_path, update_nwb_config_path
 from wbfm.utils.external.custom_errors import IncompleteConfigFileError
@@ -120,7 +120,9 @@ def _fill_physical_units_from_nwb_file(project_config, nwb_fname, logger=None):
 
     new_units, channel_count = _nwb_acquisition_metadata(nwb_fname)
     if channel_count is not None:
-        project_config.config.setdefault('dataset_params', {})['single_channel'] = channel_count == 1
+        # There is no raw channel folder to name (single_channel_folder), so the channel count is recorded with the
+        # bool key that old projects use; ModularProjectConfig.is_single_channel reads both
+        project_config.config.setdefault('dataset_params', {})[LEGACY_SINGLE_CHANNEL_KEY] = channel_count == 1
     logger.info(f"Using physical units {new_units} from nwb file {nwb_fname}")
 
     physical_units = dict(project_config.config.get('physical_units', {}))
@@ -156,27 +158,40 @@ def build_project_structure_from_config(config: dict, logger: logging.Logger = N
 
     # If the user just passed the parent raw data folder, then convert that into green and red
     parent_data_folder = config.get('parent_data_folder', None)
+    raw_fname_keys = ['red_fname', 'green_fname', 'red_bigtiff_fname', 'green_bigtiff_fname']
+    if parent_data_folder is not None:
+        # Raw filenames passed as well would compete with the ones found in the folder (get_raw_data_fname reads the
+        # bigtiff keys first), so they are not allowed
+        given = {k: config[k] for k in raw_fname_keys if config.get(k, None) is not None}
+        if given:
+            raise ValueError(f"Pass either parent_data_folder or the raw data filenames, not both: "
+                             f"parent_data_folder={parent_data_folder!r}, {given}")
+        # Absolute, so that the raw data names found inside it are absolute as well
+        parent_data_folder = str(Path(parent_data_folder).absolute())
+        config['parent_data_folder'] = parent_data_folder
     green_fname, red_fname = \
         config.get('green_bigtiff_fname', None), config.get('red_bigtiff_fname', None)
-    # Single-channel recordings: only one raw channel folder, or explicitly requested (see _resolve_single_channel)
-    single_channel_requested = _single_channel_requested_in_new_config(config)
+    # Single-channel recordings: only one raw channel folder (see _resolve_single_channel), or the raw channel folder
+    # chosen by name, e.g. dataset_params.single_channel_folder=Ch1 (see _select_single_channel_by_name)
+    channel_name_pattern = _single_channel_folder_in_new_config(config)
     single_channel = False
     # First try for the new format: ndtiff
     is_btf = False
-    if parent_data_folder is not None:
+    if channel_name_pattern is not None:
+        green_fname, red_fname, is_btf = _select_single_channel_by_name(parent_data_folder, channel_name_pattern,
+                                                                        green_fname, red_fname, logger)
+        single_channel = True
+    elif parent_data_folder is not None:
         green_fname, red_fname = get_ndtiff_fnames_from_parent_folder(parent_data_folder)
-        green_fname, red_fname, single_channel = _resolve_single_channel(green_fname, red_fname,
-                                                                         single_channel_requested, logger)
+        green_fname, red_fname, single_channel = _resolve_single_channel(green_fname, red_fname, logger)
         search_failed = _check_if_search_succeeded(config, green_fname, red_fname)
 
         if search_failed:
             green_fname, red_fname = get_both_bigtiff_fnames_from_parent_folder(parent_data_folder)
-            green_fname, red_fname, single_channel = _resolve_single_channel(green_fname, red_fname,
-                                                                             single_channel_requested, logger)
+            green_fname, red_fname, single_channel = _resolve_single_channel(green_fname, red_fname, logger)
             is_btf = True
     else:
-        green_fname, red_fname, single_channel = _resolve_single_channel(green_fname, red_fname,
-                                                                         single_channel_requested, logger)
+        green_fname, red_fname, single_channel = _resolve_single_channel(green_fname, red_fname, logger)
     search_failed = _check_if_search_succeeded(config, green_fname, red_fname)
 
     if search_failed:
@@ -185,6 +200,9 @@ def build_project_structure_from_config(config: dict, logger: logging.Logger = N
                                 "b) proper parent folder with bigtiffs or ndtiffs in it.")
     else:
         # Convert to absolute paths if not already
+        if parent_data_folder is None and not (osp.isabs(green_fname) and osp.isabs(red_fname)):
+            raise ValueError(f"Raw data filenames must be absolute paths if parent_data_folder is not given: "
+                             f"{red_fname}, {green_fname}")
         if not osp.isabs(green_fname):
             green_fname = osp.join(parent_data_folder, green_fname)
         if not osp.isabs(red_fname):
@@ -213,7 +231,11 @@ def build_project_structure_from_config(config: dict, logger: logging.Logger = N
     if single_channel:
         # Set after creation (not via the update dict) so that the other dataset_params keys are kept
         dataset_params = dict(project_config.config.get('dataset_params', None) or {})
-        dataset_params['single_channel'] = True
+        # Record which raw channel folder is used: the user's string, or else the name of the only channel folder
+        if channel_name_pattern is None:
+            channel_name_pattern = Path(red_fname).name if Path(red_fname).is_dir() else Path(red_fname).parent.name
+        dataset_params[SINGLE_CHANNEL_FOLDER_KEY] = channel_name_pattern
+        dataset_params.pop(LEGACY_SINGLE_CHANNEL_KEY, None)
         project_config.config['dataset_params'] = dataset_params
         project_config.update_self_on_disk()
         assert project_config.is_single_channel
@@ -222,7 +244,11 @@ def build_project_structure_from_config(config: dict, logger: logging.Logger = N
     raw_data_config_fname = _validate_new_project_config(config, project_config, logger)
 
     from wbfm.utils.general.postures.centerline_classes import WormFullVideoPosture
-    stage_position_filename = WormFullVideoPosture.find_stage_position_in_folder(parent_data_folder)
+    # The recording folder: the parent of the channel folder (ndtiff: the raw 'file' is the channel folder itself)
+    recording_folder = parent_data_folder
+    if recording_folder is None:
+        recording_folder = str(Path(red_fname).parent if Path(red_fname).is_dir() else Path(red_fname).parents[1])
+    stage_position_filename = WormFullVideoPosture.find_stage_position_in_folder(recording_folder)
     if stage_position_filename is not None:
         shutil.copy(stage_position_filename, osp.join(beh_folder, Path(stage_position_filename).name))
     else:
@@ -318,29 +344,106 @@ def build_project_structure_from_nwb_file(config, nwb_file, copy_nwb_file=False)
     project_config = ModularProjectConfig(project_fname)
     _fill_physical_units_from_nwb_file(project_config, target_nwb_filename_abs)
 
+    # An nwb file holds no background recording, so preprocessing its raw data (if any) can not subtract one
+    preprocessing_config = project_config.get_preprocessing_config()
+    preprocessing_config.config['do_background_subtraction'] = False
+    preprocessing_config.update_self_on_disk()
+
     return project_fname
 
 
-def _single_channel_requested_in_new_config(config: dict) -> bool:
+def _single_channel_folder_in_new_config(config: dict):
     """
-    Whether the user explicitly requested a single-channel project, e.g. via the command line:
-        python 0a-create_new_project.py with ... dataset_params.single_channel=True
+    The raw channel folder requested for a single-channel project (a string contained in its name), e.g. 'Ch1' from:
+        python 0a-create_new_project.py with ... dataset_params.single_channel_folder=Ch1
+    None if not set (two channels, unless only one raw channel folder exists).
+
+    Raises if the value has the wrong type, or if the old key dataset_params.single_channel is passed: it was a bool,
+    and True silently chose Ch0 when both channels exist.
 
     Note: this only reads the plain dict that is used to create a project; once the project exists, use
     ModularProjectConfig.is_single_channel instead
     """
     dataset_params = config.get('dataset_params', None) or {}
-    return bool(dataset_params.get('single_channel', False))
+    if LEGACY_SINGLE_CHANNEL_KEY in dataset_params:
+        raise ValueError(f"dataset_params.{LEGACY_SINGLE_CHANNEL_KEY} (value {dataset_params[LEGACY_SINGLE_CHANNEL_KEY]!r}) "
+                         f"is no longer accepted when creating a project; use dataset_params.{SINGLE_CHANNEL_FOLDER_KEY} "
+                         f"instead: {SINGLE_CHANNEL_FOLDER_HELP} (behavior folders are ignored). Leave it unset for "
+                         f"two channels; a raw folder with only one channel folder is detected automatically.")
+    try:
+        return parse_single_channel_folder(dataset_params.get(SINGLE_CHANNEL_FOLDER_KEY, None))
+    except (TypeError, ValueError) as e:
+        raise type(e)(f"{e}. Example: python 0a-create_new_project.py with ... "
+                      f"dataset_params.{SINGLE_CHANNEL_FOLDER_KEY}=Ch1") from e
 
 
-def _resolve_single_channel(green_fname, red_fname, single_channel_requested: bool, logger=None):
+def raise_if_legacy_single_channel_argument(argv):
+    """
+    For the command line of 0a-create_new_project.py: the old dataset_params.single_channel=... is rejected with the
+    same message as in _single_channel_folder_in_new_config (sacred would reject it as an unknown key, without saying
+    which key to use)
+    """
+    prefix = f'dataset_params.{LEGACY_SINGLE_CHANNEL_KEY}='
+    for arg in argv:
+        if arg.startswith(prefix):
+            _single_channel_folder_in_new_config({'dataset_params': {LEGACY_SINGLE_CHANNEL_KEY: arg[len(prefix):]}})
+
+
+def _select_single_channel_by_name(parent_data_folder, channel_name_pattern: str, green_fname=None, red_fname=None,
+                                   logger=None):
+    """
+    Single-channel project using the raw channel whose folder name contains channel_name_pattern
+
+    With a parent data folder, the channel folders inside it are searched (NDTiff or bigtiff; behavior folders
+    excluded, see is_behavior_folder_name), see get_raw_channel_fname_matching_name. Without one, the pattern is
+    matched against the (non-behavior) channel folder names of the directly passed raw filenames.
+
+    Returns
+    -------
+    green_fname, red_fname, is_btf: both names point to the chosen raw channel
+    """
+    if logger is None:
+        logger = logging.getLogger(__name__)
+    if parent_data_folder is not None:
+        the_channel, is_btf = get_raw_channel_fname_matching_name(parent_data_folder, channel_name_pattern)
+    else:
+        given = [f for f in (red_fname, green_fname) if f is not None]
+        if not given:
+            raise FileNotFoundError(f"dataset_params.{SINGLE_CHANNEL_FOLDER_KEY}={channel_name_pattern!r}, but neither "
+                                    f"parent_data_folder nor raw data filenames were given")
+        # btf files are inside their channel folder; ndtiff 'files' are the channel folder itself
+        channel_folder_names = {f: (Path(f).name if Path(f).is_dir() else Path(f).parent.name) for f in given}
+        channel_folder_names = {f: name for f, name in channel_folder_names.items() if not is_behavior_folder_name(name)}
+        matches = sorted({f for f, name in channel_folder_names.items() if channel_name_pattern in name})
+        if len(matches) != 1:
+            raise ValueError(f"dataset_params.{SINGLE_CHANNEL_FOLDER_KEY}={channel_name_pattern!r} must match exactly one of the "
+                             f"raw channel folders {sorted(set(channel_folder_names.values()))}, but matches "
+                             f"{len(matches)}: {matches}")
+        the_channel = matches[0]
+        if not Path(the_channel).is_file():
+            raise FileNotFoundError(f"Selected BigTIFF for dataset_params.{SINGLE_CHANNEL_FOLDER_KEY}="
+                                    f"{channel_name_pattern!r} is missing or not a file: {the_channel}. "
+                                    f"Candidates: {given}")
+        # These came from the *_bigtiff_fname keys, which get_raw_data_fname reads first: overwrite both of them
+        is_btf = True
+    if raw_channel_index_from_fname(the_channel, is_btf) is None:
+        logger.warning(f"The chosen raw channel {the_channel} does not end in _Ch<i>, so its background can not be "
+                       f"found automatically: preprocessing with background subtraction will raise an error unless "
+                       f"background_fname_red / background_fname_green are set in dat/preprocessing_config.yaml (or "
+                       f"do_background_subtraction is false)")
+    logger.info(f"Single channel requested by name ({SINGLE_CHANNEL_FOLDER_KEY}={channel_name_pattern!r}); "
+                f"using: {the_channel}")
+    return the_channel, the_channel, is_btf
+
+
+def _resolve_single_channel(green_fname, red_fname, logger=None):
     """
     Decide if the raw data is a single-channel recording, and if so point both channels to the one raw channel
 
     Cases:
-        - Both channels found and single channel not requested: unchanged (two-channel project)
+        - Both channels found: unchanged (two-channel project). To use only one of them, set
+          dataset_params.single_channel_folder (see _select_single_channel_by_name)
         - Exactly one channel found (either Ch0 or Ch1): single channel, both names point to that channel
-        - Both channels found and single channel requested: single channel using Ch0 (red)
         - No channel found: unchanged (the search failed)
 
     See docs/single_channel_design.md
@@ -352,12 +455,9 @@ def _resolve_single_channel(green_fname, red_fname, single_channel_requested: bo
     if logger is None:
         logger = logging.getLogger(__name__)
     if green_fname is None and red_fname is None:
-        return green_fname, red_fname, single_channel_requested
+        return green_fname, red_fname, False
     if green_fname is not None and red_fname is not None:
-        if not single_channel_requested:
-            return green_fname, red_fname, False
-        logger.info(f"Single channel requested, but both channels were found; using Ch0 only: {red_fname}")
-        return red_fname, red_fname, True
+        return green_fname, red_fname, False
     # Exactly one channel found
     the_channel = red_fname if red_fname is not None else green_fname
     logger.info(f"Found only one raw fluorescence channel; creating a single-channel project using: {the_channel}")
@@ -402,7 +502,7 @@ def write_data_subset_using_config(cfg: ModularProjectConfig,
                                    use_preprocessed_data: bool = False,
                                    preprocessing_settings: PreprocessingSettings = None,
                                    which_channel: str = None,
-                                   DEBUG: bool = False) -> None:
+                                   DEBUG: bool = False, *, backgrounds_prepared: bool = False) -> None:
     """
     Takes the original giant .btf file from and writes the subset of the data (or full dataset) as zarr or tiff
 
@@ -417,6 +517,7 @@ def write_data_subset_using_config(cfg: ModularProjectConfig,
     preprocessing_settings: class with preprocessing settings. Can be loaded from cfg
     which_channel: green or red
     DEBUG
+    backgrounds_prepared: step 0b already checked both channels before writing either one
 
     Returns
     -------
@@ -428,7 +529,8 @@ def write_data_subset_using_config(cfg: ModularProjectConfig,
 
     with safe_cd(project_dir):
         preprocessed_dat = preprocess_all_frames_using_config(cfg, preprocessing_settings, None,
-                                                              which_channel, out_fname, verbose, DEBUG)
+                                                              which_channel, out_fname, verbose, DEBUG,
+                                                              backgrounds_prepared=backgrounds_prepared)
 
     original_length = preprocessed_dat.shape[0]
     if not pad_to_align_with_original and bigtiff_start_volume > 0:
@@ -552,44 +654,6 @@ def zip_zarr_using_config(preprocessing_class: PreprocessingSettings):
     cfg.update_self_on_disk()
 
 
-def subtract_background_using_config(cfg: ModularProjectConfig, do_preprocessing=True, DEBUG=False):
-    """
-    Read a video of the background and the otherwise fully preprocessed data, and simply subtract
-
-    NOTE: if z-alignment (rotation) is used, then this can cause some artifacts
-    """
-
-    preprocessing_settings = cfg.get_preprocessing_class()
-    num_slices = preprocessing_settings.raw_number_of_planes
-    num_frames = 50
-    if DEBUG:
-        num_frames = 2
-
-    opt = dict(num_frames=num_frames, num_slices=num_slices, preprocessing_settings=preprocessing_settings,
-               DEBUG=DEBUG)
-    if not do_preprocessing:
-        opt['preprocessing_settings'] = None
-    raw_fname_red = preprocessing_settings.get_path_to_preprocessed_data(red_not_green=True)
-    background_fname_red = preprocessing_settings.cfg_preprocessing.config[f'background_fname_red']
-    raw_fname_green = preprocessing_settings.get_path_to_preprocessed_data(red_not_green=False)
-    background_fname_green = preprocessing_settings.cfg_preprocessing.config[f'background_fname_green']
-
-    if raw_fname_red == raw_fname_green:
-        # Single-channel projects: both channels are the same file, so only subtract once
-        red_fname_subtracted = background_subtract_single_channel(raw_fname_red, background_fname_red, **opt)
-        green_fname_subtracted = red_fname_subtracted
-    else:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
-            red_fname_subtracted = ex.submit(background_subtract_single_channel, raw_fname_red, background_fname_red,
-                                             **opt).result()
-            green_fname_subtracted = ex.submit(background_subtract_single_channel, raw_fname_green,
-                                               background_fname_green, **opt).result()
-    preprocessing_settings.cfg_preprocessing.config['preprocessed_red_fname'] = str(red_fname_subtracted)
-    preprocessing_settings.cfg_preprocessing.config['preprocessed_green_fname'] = str(green_fname_subtracted)
-
-    zip_zarr_using_config(preprocessing_settings)
-
-
 def calculate_total_number_of_frames_from_bigtiff(cfg):
     cfg.logger.warning("Deprecated function: calculate_total_number_of_frames_from_bigtiff")
     num_frames = cfg.num_frames
@@ -639,10 +703,6 @@ def preprocess_fluorescence_data(cfg, to_zip_zarr_using_7z, DEBUG=False):
     configured_single_channel = cfg.is_single_channel
     project_data = ProjectData.load_final_project_data(cfg, allow_hybrid_loading=True)
     cfg = project_data.project_config
-    if cfg.is_single_channel != configured_single_channel:
-        # Keep the inferred channel count for subsequent steps that load only the preprocessed files.
-        cfg.update_self_on_disk()
-
     options = {'tiff_not_zarr': False,
                'use_preprocessed_data': False,
                'DEBUG': DEBUG}
@@ -653,8 +713,6 @@ def preprocess_fluorescence_data(cfg, to_zip_zarr_using_7z, DEBUG=False):
     red_output_fname, green_output_fname = generate_output_data_names(cfg)
     # Open the raw data using the config file directly
     _, is_btf = cfg.get_raw_data_fname(red_not_green=True)
-    if is_btf:
-        calculate_total_number_of_frames_from_bigtiff(cfg)
     bbox_fname = preprocessing_cfg.config.get('bounding_boxes_fname', None)
     if bbox_fname is None:
         bbox_fname = generate_legacy_bbox_fname(project_dir)
@@ -662,6 +720,17 @@ def preprocess_fluorescence_data(cfg, to_zip_zarr_using_7z, DEBUG=False):
     with safe_cd(project_dir):
         preprocessing_settings = cfg.get_preprocessing_class()
         options['pad_to_align_with_original'] = preprocessing_settings.pad_to_align_with_original
+        # Loading the project above cached the settings with background subtraction off (readers do not need the
+        # background): use the value in the preprocessing config, and find and check the backgrounds
+        preprocessing_settings.prepare_background_subtraction()
+        options['backgrounds_prepared'] = True
+        do_subtraction = preprocessing_settings.do_background_subtraction
+
+        if single_channel != configured_single_channel:
+            # Keep the inferred channel count for subsequent steps that load only the preprocessed files.
+            cfg.update_self_on_disk()
+        if is_btf:
+            calculate_total_number_of_frames_from_bigtiff(cfg)
 
         if single_channel:
             # One channel only: no camera alignment, no mirroring, and the one channel is processed (once) as red
@@ -681,7 +750,10 @@ def preprocess_fluorescence_data(cfg, to_zip_zarr_using_7z, DEBUG=False):
         fname = red_name.parent / (red_name.stem + "_preprocessed.pickle")
         preprocessing_settings.path_to_previous_warp_matrices = fname
 
-        reuse_red = Path(red_output_fname).exists() and fname.exists()
+        # Reuse red only if it was saved without background subtraction and subtraction is still off; a saved red can
+        # not be checked against the current background, so with background subtraction it is always redone
+        reuse_red = (Path(red_output_fname).exists() and fname.exists() and not do_subtraction
+                     and preprocessing_settings.background_subtraction_applied is False)
         if reuse_red:
             logger.info("Reusing preprocessed red and its saved per-volume alignment")
             if not single_channel:
@@ -719,6 +791,10 @@ def preprocess_fluorescence_data(cfg, to_zip_zarr_using_7z, DEBUG=False):
         # before preprocessing and would overwrite the new filenames and alphas on disk with stale values
         cfg_preprocessing_used = preprocessing_settings.cfg_preprocessing
         cfg_preprocessing_used.config['bounding_boxes_fname'] = bbox_fname
+        # Background subtraction either ran on every volume of both channels, or was off
+        cfg_preprocessing_used.config['background_subtraction_applied'] = do_subtraction
+        preprocessing_settings.background_subtraction_applied = do_subtraction
+        logger.info(f"The preprocessed data is {'' if do_subtraction else 'NOT '}background subtracted")
         cfg_preprocessing_used.update_self_on_disk()
     if to_zip_zarr_using_7z:
         # Reload the config file to make sure all filenames are correct

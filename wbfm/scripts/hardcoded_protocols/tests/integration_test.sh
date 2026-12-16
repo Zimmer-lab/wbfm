@@ -78,6 +78,19 @@ done
 # Sleep, waiting for the projects to be created
 echo "Projects should have been created... starting to run the integration test"
 
+# Immobilized projects exercise the warning for a missing background. Only barlow needs an override.
+# Its green background fails the brightness check at ~85 counts above the recording's empty pixels.
+function turn_off_background_subtraction {
+    local CONFIGS
+    CONFIGS=$(find "$1" -path '*/dat/preprocessing_config.yaml')
+    if [ -z "$CONFIGS" ] || ! grep -q '^do_background_subtraction: true$' $CONFIGS; then
+        echo "Error: no 'do_background_subtraction: true' line to switch off in $1/*/dat/preprocessing_config.yaml"
+        exit 1
+    fi
+    sed -i 's/^do_background_subtraction: true$/do_background_subtraction: false/' $CONFIGS
+}
+turn_off_background_subtraction "$PARENT_PROJECT_DIR/barlow"
+
 # Modify snakemake slurm options to have very short jobs, then actually run
 SLURM_UPDATE_COMMAND=$CODE_DIR/"scripts/folder_analysis/copy_config_file_to_multiple_projects.sh"
 NEW_CONFIG=$CODE_DIR/"alternative_project_defaults/short_video/cluster_config.yaml"
