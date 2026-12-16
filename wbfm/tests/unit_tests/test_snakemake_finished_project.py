@@ -1,7 +1,9 @@
 """Snakemake runs of the shipped pipeline.smk on finished projects: nothing should be re-run"""
 import os
+import sys
 import time
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 from ruamel.yaml import YAML
@@ -133,18 +135,35 @@ def test_invalid_ventral_keeps_finished_curvature(finished_behavior, ventral):
     assert _planned_jobs(['behavior']) == []
 
 
-def test_stage_positions_from_project_copy(finished_behavior):
+def test_stage_positions_from_project_copy(finished_behavior, monkeypatch):
     """Without the raw data, the speed and the figure can be re-made from the project's copy of the stage positions"""
+    import snakemake
     behavior_dir = finished_behavior.parent
-    for fname in ['raw_worm_speed.csv', 'behavioral_summary_figure.pdf']:
-        (behavior_dir / fname).unlink()
-    assert _planned_jobs([str(behavior_dir / 'raw_worm_speed.csv')]) == ['calculate_parameters']
+    speed = behavior_dir / 'raw_worm_speed.csv'
+    figure = behavior_dir / 'behavioral_summary_figure.pdf'
+    speed.unlink()
+    figure.unlink()
+    assert _planned_jobs([str(speed)]) == ['calculate_parameters']
     assert sorted(_planned_jobs(['behavior'])) == ['behavior', 'make_behaviour_figure']
 
+    # The rules pass -r inside their Python run blocks, which a dry run skips.
+    src = Mock()
+    monkeypatch.setitem(sys.modules, 'centerline_behavior_annotation.behavior_analysis.src', src)
+    src.calculate_parameters.main.side_effect = lambda args: speed.touch()
+    src.make_figure_2.main.side_effect = lambda args: figure.touch()
+    rules = ['calculate_parameters', 'make_behaviour_figure']
+    assert snakemake.snakemake('pipeline.smk', targets=rules, allowed_rules=rules, cores=1, force_use_threads=True)
+    for main in (src.calculate_parameters.main, src.make_figure_2.main):
+        main.assert_called_once()
+        args, = main.call_args.args
+        assert args[args.index('-r') + 1] == str(behavior_dir)
 
-@pytest.mark.parametrize('fname', ['skeleton_spline_K__equi_dist_segment_2D_smoothed_signed.csv',
-                                   'behavioral_summary_figure.pdf'])
-def test_missing_behavior_output_without_raw_data_fails(workflow_project, fname):
+
+@pytest.mark.parametrize('fname, missing_input', [
+    ('skeleton_spline_K__equi_dist_segment_2D_smoothed_signed.csv', 'NOTFOUND_ventral_in_raw_data_config'),
+    ('behavioral_summary_figure.pdf', 'NOTFOUND_raw_data_dir'),
+])
+def test_missing_behavior_output_without_raw_data_fails(workflow_project, fname, missing_input):
     """
     Without the ventral side (signed curvature) or the stage positions (figure), a missing output can't be made:
     Snakemake fails instead of using a placeholder
@@ -160,6 +179,10 @@ def test_missing_behavior_output_without_raw_data_fails(workflow_project, fname)
     messages = []
     assert not snakemake.snakemake('pipeline.smk', targets=[str(behavior_dir / fname)], cores=1, dryrun=True,
                                    log_handler=[messages.append])
+    error, = [m['msg'] for m in messages if m['level'] == 'error']
+    assert error.startswith('MissingInputException')
+    assert str(behavior_dir / fname) in error
+    assert missing_input in error
     assert not [m for m in messages if m['level'] == 'job_info']
 
 
