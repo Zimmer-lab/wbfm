@@ -92,14 +92,6 @@ def get_recorded_rule(project_dir: str, output_fname: str) -> Optional[str]:
         return None
 
 
-def get_recorded_params(persistence, output_fname: str) -> Optional[list]:
-    """Read the sorted parameter reprs from the active Snakemake run, even for a deleted output."""
-    params = persistence.params(output_fname)
-    if params is not None and (not isinstance(params, list) or not all(isinstance(p, str) for p in params)):
-        raise ValueError(f"Invalid Snakemake parameters for {output_fname}: {params!r}")
-    return params
-
-
 def _write_atomically(fname: str, write_func, like_fname: str) -> None:
     """Writes fname via a temporary file, with the permissions (and, if it exists, the time) of like_fname"""
     tmp_fname = fname + '.partial'

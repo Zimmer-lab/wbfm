@@ -26,19 +26,21 @@ project_config = ModularProjectConfig(project_cfg_fname)
 output_visualization_directory = project_config.get_visualization_config().absolute_subfolder
 
 try:
-    _, raw_data_subfolder, output_behavior_dir, background_img, background_video, behavior_btf = \
+    raw_data_dir, raw_data_subfolder, output_behavior_dir, background_img, background_video, behavior_btf = \
         project_config.get_folders_for_behavior_pipeline()
 except (NoBehaviorDataError, RawDataFormatError, FileNotFoundError) as e:
     # Note: these strings can't be empty, otherwise snakemake can have weird issues
-    logging.warning(f"Raw behavior data unavailable. Finished behavior outputs can still be used. {e}")
-    # The outputs are in the project, so they don't need the raw data: finished behavior outputs (e.g. after the raw
-    # data was deleted) are kept, and a target that needs them doesn't fail just because the raw data is missing
+    logging.warning(f"No raw behavior data found; only finished behavior outputs can be used. Error message: {e}")
+    raw_data_dir = "NOTFOUND_raw_data_dir"
+    # The behavior outputs are in the project, so finished ones (e.g. after the raw data was deleted) are still found
     try:
         output_behavior_dir = project_config.get_behavior_config().absolute_subfolder or "NOTFOUND_output_behavior_dir"
     except FileNotFoundError:
         output_behavior_dir = "NOTFOUND_output_behavior_dir"
-    # Its name comes from the raw background video. It is a temporary output, so it isn't needed once the behavior
-    # outputs are finished
+    # The speed and figure rules only need the stage positions, which project creation copies to the behavior folder
+    if os.path.isdir(output_behavior_dir) and any(fname.endswith('-TablePosRecord.txt')
+                                                  for fname in os.listdir(output_behavior_dir)):
+        raw_data_dir = output_behavior_dir
     background_img = "NOTFOUND_background_img"
     background_video = "NOTFOUND_background_video"
     behavior_btf = "NOTFOUND_behavior_btf"
@@ -58,27 +60,19 @@ try:
         worm_config = YAML().load(f)
 except FileNotFoundError:
     raw_data_config_fname = "NOTFOUND_raw_data_config_fname"
-    worm_config = {}
+    worm_config = dict(ventral='NOTFOUND')
 
-# Only add a missing input for an invalid setting (including a blank "ventral:"). This keeps finished
-# signed curvature without changing the recorded input set for projects with a valid setting.
+# Rules that need missing raw data or a valid ventral side (left/right) get a placeholder (NOTFOUND_...) input: Snakemake
+# can't run them, so it keeps their finished outputs (e.g. after the raw data was deleted) instead of re-making them with
+# a placeholder, and fails if such an output is missing. Nothing is added if the data is there, so the recorded input
+# sets of finished projects don't change
+# Note: if ventral is changed in a project without its raw data (and without a copy of the stage positions), the
+# signed curvature is re-made, but the behavior figure is kept with the old side: rebuilding it is up to the user
 ventral = (worm_config or {}).get('ventral')
 if ventral not in ('left', 'right'):
     ventral = 'NOTFOUND'
 missing_ventral = ["NOTFOUND_ventral_in_raw_data_config"] if ventral == 'NOTFOUND' else []
-
-from wbfm.utils.projects.utils_project import StagePositionDirectory, deferred_ventral_inputs, signed_curvature_check
-raw_data_dir = StagePositionDirectory(project_config, output_behavior_dir)
-signed_curvature_fname = f"{output_behavior_dir}/skeleton_spline_K__equi_dist_segment_2D_smoothed_signed.csv"
-ventral_check = signed_curvature_check(workflow, project_dir, signed_curvature_fname, ventral)
-
-
-onstart:
-    from wbfm.utils.projects.utils_project import check_behavior_raw_data
-    if ventral_check:
-        ventral_check()
-    check_behavior_raw_data(raw_data_dir, workflow.persistence.dag.needrun_jobs())
-
+missing_raw_data_dir = [] if os.path.isdir(raw_data_dir) else [raw_data_dir]
 
 # Additionally update the paths used for the behavior pipeline (note that this needs to be loaded even if behavior is not run)
 hardcoded_paths = load_hardcoded_neural_network_paths()
@@ -159,7 +153,6 @@ def _choose_tracker():
 # By default, wbfm projects will run everything
 rule traces_and_behavior:
     input:
-        deferred_ventral_inputs(ventral_check),
         traces=os.path.join(project_dir, "4-traces/green_traces.h5"),
         trace_summary=os.path.join(output_visualization_directory, "heatmap_with_behavior.mp4"),
         beh_figure=f"{output_behavior_dir}/behavioral_summary_figure.pdf",
@@ -172,7 +165,6 @@ rule traces:
 
 rule behavior:
     input:
-        deferred_ventral_inputs(ventral_check),
         beh_figure= f"{output_behavior_dir}/behavioral_summary_figure.pdf",
         beh_hilbert=f"{output_behavior_dir}/hilbert_inst_amplitude.csv"
 
@@ -603,7 +595,6 @@ rule create_centerline:
 # Benjamin-style rule that directly reads the config file
 rule invert_curvature_sign:
     input:
-        deferred_ventral_inputs(ventral_check),
         spline_K = f"{output_behavior_dir}/skeleton_spline_K__equi_dist_segment_2D_smoothed.csv",
         missing_ventral = missing_ventral
     params:
@@ -658,10 +649,9 @@ rule average_xy_coords:
 
 rule hilbert_transform_on_kymogram:
     input:
-        deferred_ventral_inputs(ventral_check),
         spline_K = f"{output_behavior_dir}/skeleton_spline_K__equi_dist_segment_2D_smoothed_signed.csv",
-        # ancient: the folder changes whenever any file is written to it, which would otherwise re-run this rule. Not
-        # only a param, because that would change the recorded input set of finished projects, which also re-runs it
+        # ancient: any file written to the folder would re-run this rule. Not only a param: that would change the
+        # recorded input set of finished projects, which also re-runs it
         output_path = ancient(f"{output_behavior_dir}/"), # Ulises' functions expect the final slash
     params:
         output_path = f"{output_behavior_dir}/", # Ulises' functions expect the final slash
@@ -730,7 +720,6 @@ rule reformat_skeleton_files:
 
 rule annotate_behaviour:
     input:
-        deferred_ventral_inputs(ventral_check),
         curvature_file = f"{output_behavior_dir}/skeleton_spline_K__equi_dist_segment_2D_smoothed_signed.csv"
 
     params:
@@ -756,7 +745,6 @@ rule annotate_behaviour:
 
 rule annotate_turns:
     input:
-        deferred_ventral_inputs(ventral_check),
         #principal_components = f"{output_behavior_dir}/principal_components.csv"
         spline_K  = f"{output_behavior_dir}/skeleton_spline_K__equi_dist_segment_2D_smoothed_signed.csv"
     params:
@@ -797,8 +785,8 @@ rule self_touch:
 rule calculate_parameters:
     #So far it only calculates speed
     input:
-        deferred_ventral_inputs(ventral_check),
-        curvature_file = f"{output_behavior_dir}/skeleton_spline_K__equi_dist_segment_2D_smoothed_signed.csv" #This is used as a parameter because it is only used to find the main dir
+        curvature_file = f"{output_behavior_dir}/skeleton_spline_K__equi_dist_segment_2D_smoothed_signed.csv", #This is used as a parameter because it is only used to find the main dir
+        missing_raw_data_dir = missing_raw_data_dir
     output:
         speed_file = f"{output_behavior_dir}/raw_worm_speed.csv" # This is never produced, so this will always run
     params:
@@ -814,7 +802,6 @@ rule calculate_parameters:
 
 rule save_signed_speed:
     input:
-        deferred_ventral_inputs(ventral_check),
         raw_speed_file = f"{output_behavior_dir}/raw_worm_speed.csv",
         behaviour_annotation= f"{output_behavior_dir}/beh_annotation.csv"
     output:
@@ -831,12 +818,12 @@ rule save_signed_speed:
 
 rule make_behaviour_figure:
     input:
-        deferred_ventral_inputs(ventral_check),
         curvature_file = f"{output_behavior_dir}/skeleton_spline_K__equi_dist_segment_2D_smoothed_signed.csv",
         pc_file = f"{output_behavior_dir}/principal_components.csv",
         beh_annotation_file = f"{output_behavior_dir}/beh_annotation.csv",
         speed_file = f"{output_behavior_dir}/signed_worm_speed.csv",
-        turns_annotation = f"{output_behavior_dir}/turns_annotation.csv"
+        turns_annotation = f"{output_behavior_dir}/turns_annotation.csv",
+        missing_raw_data_dir = missing_raw_data_dir
     output:
         figure = f"{output_behavior_dir}/behavioral_summary_figure.pdf" #This is never produced, so it will always run
     params:
