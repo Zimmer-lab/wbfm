@@ -273,13 +273,15 @@ def nwb_using_project_data(project_data: ProjectData, include_image_data=True, o
     if strain is None and raw_data_cfg.has_valid_self_path:
         strain = raw_data_cfg.config.get('strain', 'unknown')
     physical_units_class = project_data.physical_unit_conversion
+    excitation_lasers = _stored_excitation_lasers_or_none(project_data)
 
     flag = check_all_needed_data_for_step(project_data.project_config, 5, raise_error=False,
                                           verbose=0)
     if not flag:
         logging.info("Project data is incomplete, will save only the raw data")
         nwbfile, fname = nwb_only_raw_data(project_data, session_start_time, subject_id, strain,
-                                           physical_units_class, output_folder, experimenter=experimenter)
+                                           physical_units_class, output_folder, experimenter=experimenter,
+                                           excitation_lasers=excitation_lasers)
         return nwbfile, fname
 
     # Full export recalculates paper traces from disk caches; out-of-date caches would
@@ -417,7 +419,8 @@ def nwb_using_project_data(project_data: ProjectData, include_image_data=True, o
                                                       behavior_high_res_time_series_dict=behavior_high_res_time_series_dict,
                                                       project_neuron_names=project_neuron_names,
                                                       raw_segmentation_video=raw_segmentation_video,
-                                                      experimenter=experimenter)
+                                                      experimenter=experimenter,
+                                                      excitation_lasers=excitation_lasers)
     # Update in the project config. The export itself is already saved at this
     # point, so a failure here (e.g. read-only filesystem) is only a warning.
     if cfg_nwb is not None:
@@ -429,6 +432,20 @@ def nwb_using_project_data(project_data: ProjectData, include_image_data=True, o
                             f"the project nwb config ({e}). Continuing.")
 
     return nwb_file, fname
+
+
+def _stored_excitation_lasers_or_none(project_data):
+    """
+    The laser states stored with the project (utils_laser_metadata.stored_excitation_lasers), or None. Only the
+    stored copy is used, not the raw data, so that the export does not depend on whether the raw data still exists.
+    """
+    from wbfm.utils.general.utils_laser_metadata import stored_excitation_lasers
+    try:
+        return stored_excitation_lasers(project_data.project_config)
+    except Exception as e:
+        logging.warning(f"Could not read the stored excitation lasers of {project_data.shortened_name} "
+                        f"({type(e).__name__}: {e}); exporting without them")
+        return None
 
 
 def untracked_segmentation_or_none(project_data):
@@ -576,15 +593,20 @@ def nwb_from_matlab_tracker(matlab_fname, output_folder=None):
 def nwb_with_traces_from_components(calcium_video_dict, segmentation_video, gce_quant_dict, session_start_time, subject_id, strain,
                                     physical_units_class, behavior_video, behavior_time_series_dict, df_tracking,
                                     output_fname, include_image_data, behavior_high_res_time_series_dict=None,
-                                    project_neuron_names=None, raw_segmentation_video=None, experimenter=None):
+                                    project_neuron_names=None, raw_segmentation_video=None, experimenter=None,
+                                    excitation_lasers=None):
     """
     segmentation_video: tracked segmentation (TZXY), written as CalciumSeriesSegmentation
     raw_segmentation_video: raw segmentation before tracking (TZXY), written as CalciumSeriesSegmentationUntracked.
         The NeuronSegmentationID table holds labels of this one (df_tracking's raw_segmentation_id)
     experimenter: optional; see initialize_nwb_file
+    excitation_lasers: laser states of the recording (see zimmer_excitation_optics); None if not recorded
     """
     # Initialize and populate the NWB file
-    nwbfile = initialize_nwb_file(session_start_time, strain, subject_id, experimenter=experimenter)
+    video_keys = list(calcium_video_dict.keys())
+    channel_metadata, excitation_note, off_channels = zimmer_excitation_optics(video_keys, excitation_lasers)
+    nwbfile = initialize_nwb_file(session_start_time, strain, subject_id, experimenter=experimenter,
+                                  description_note=excitation_note)
 
     # Get the overall metadata of the imaging device
     device = _zimmer_microscope_device(nwbfile)
@@ -596,7 +618,9 @@ def nwb_with_traces_from_components(calcium_video_dict, segmentation_video, gce_
     else:
         grid_spacing = physical_units_class.grid_spacing
         rate = physical_units_class.volumes_per_second
-    CalcImagingVolume, order_optical_channels = build_optical_channel_objects(device, grid_spacing, list(calcium_video_dict.keys()))
+    CalcImagingVolume, order_optical_channels = build_optical_channel_objects(
+        device, grid_spacing, video_keys, channel_metadata=channel_metadata,
+        description=_calcium_volume_description(excitation_note, excitation_lasers))
     nwbfile.add_imaging_plane(CalcImagingVolume)
 
     # Add the traces and tracking data
@@ -609,7 +633,8 @@ def nwb_with_traces_from_components(calcium_video_dict, segmentation_video, gce_
 
     # Add the video data (optional)
     if include_image_data:
-        convert_calcium_videos_to_nwb(nwbfile, calcium_video_dict, device, CalcImagingVolume, rate)
+        convert_calcium_videos_to_nwb(nwbfile, calcium_video_dict, device, CalcImagingVolume, rate,
+                                      comments_note=_off_channels_comment(off_channels))
         CalciumSegSeries = convert_segmentation_video_to_nwb(CalcImagingVolume, device, segmentation_video, physical_units_class=physical_units_class)
         nwbfile.processing['CalciumActivity'].add(CalciumSegSeries)
         if raw_segmentation_video is not None and raw_segmentation_video is segmentation_video:
@@ -663,13 +688,14 @@ def nwb_with_traces_from_components(calcium_video_dict, segmentation_video, gce_
 
 
 def nwb_only_raw_data(project_data, session_start_time, subject_id, strain, physical_units_class,
-                      output_folder=None, experimenter=None):
+                      output_folder=None, experimenter=None, excitation_lasers=None):
     """
     Convert a ProjectData class to an NWB h5 file, but only include the raw data.
 
     Parameters
     ----------
     project_data
+    excitation_lasers: laser states of the recording (see zimmer_excitation_optics); None if not recorded
 
     Returns
     -------
@@ -685,14 +711,19 @@ def nwb_only_raw_data(project_data, session_start_time, subject_id, strain, phys
                           'green': p.open_raw_data_as_4d_dask(red_not_green=False)}
 
     # NWB file
-    nwbfile = initialize_nwb_file(session_start_time, strain, subject_id, experimenter=experimenter)
+    channel_metadata, excitation_note, off_channels = zimmer_excitation_optics(list(raw_video_dict.keys()),
+                                                                               excitation_lasers)
+    nwbfile = initialize_nwb_file(session_start_time, strain, subject_id, experimenter=experimenter,
+                                  description_note=excitation_note)
 
     device = _zimmer_microscope_device(nwbfile)
     rate = physical_units_class.volumes_per_second
     CalcImagingVolume, order_optical_channels = build_optical_channel_objects(
-        device, physical_units_class.grid_spacing, list(raw_video_dict.keys()))
+        device, physical_units_class.grid_spacing, list(raw_video_dict.keys()), channel_metadata=channel_metadata,
+        description=_calcium_volume_description(excitation_note, excitation_lasers))
     nwbfile.add_imaging_plane(CalcImagingVolume)
-    convert_calcium_videos_to_nwb(nwbfile, raw_video_dict, device, CalcImagingVolume, rate, raw_videos=True)
+    convert_calcium_videos_to_nwb(nwbfile, raw_video_dict, device, CalcImagingVolume, rate, raw_videos=True,
+                                  comments_note=_off_channels_comment(off_channels))
 
     # Create a stub processing module, because I'm not sure where else the channel order should go
     calcium_imaging_module = nwbfile.create_processing_module(
@@ -713,18 +744,22 @@ def nwb_only_raw_data(project_data, session_start_time, subject_id, strain, phys
     return nwbfile, fname
 
 
-def initialize_nwb_file(session_start_time, strain, subject_id, experimenter=None):
+def initialize_nwb_file(session_start_time, strain, subject_id, experimenter=None, description_note=None):
     """
     experimenter: optional; who recorded the data, as a string or list of strings in 'Last, First' form
         (e.g. 'Rey, Ulises'). If None (default), NWBFile.experimenter is not written
+    description_note: optional text appended to the session description (e.g. the excitation lasers)
     """
     print("Initializing nwb file...")
     if isinstance(experimenter, str):
         experimenter = [experimenter]
     elif experimenter is not None:
         experimenter = list(experimenter)
+    session_description = 'Add a description for the experiment/session. Can be just long form text'
+    if description_note:
+        session_description = f"{session_description}. {description_note}"
     nwbfile = NWBFile(
-        session_description='Add a description for the experiment/session. Can be just long form text',
+        session_description=session_description,
         # Can use any identity marker that is specific to an individual trial. We use date-time to specify trials
         identifier=session_start_time.strftime("%Y%m%d-%H-%M-%S"),
         # Specify date and time of trial. Datetime entries are in order Year, Month, Day, Hour, Minute, Second. Not all entries are necessary
@@ -782,7 +817,131 @@ def laser_properties(channel_str='red'):
     return emission_lambda, emission_delta, excitation_lambda, laser_description, laser_tuple
 
 
-def convert_calcium_videos_to_nwb(nwbfile, video_dict: dict, device, CalcImagingVolume, rate, raw_videos=False):
+def _format_wavelengths(wavelengths):
+    wavelengths = [f"{w:g}" for w in wavelengths]
+    return (" and ".join(wavelengths) if len(wavelengths) <= 2 else ", ".join(wavelengths)) + " nm"
+
+
+def _format_set_points(df):
+    values = [f"{v:g}" for v in pd.unique(df.power_set_point.dropna())]
+    return "/".join(values) if values else "not saved"
+
+
+def zimmer_excitation_optics(video_keys: list, lasers: dict = None):
+    """
+    Excitation of the Zimmer-setup channels in video_keys ('red' / 'green'), given the laser states of the recording
+    (as from utils_laser_metadata.stored_excitation_lasers; None if they are not recorded).
+
+    The optical channels keep the default Zimmer optics (laser_properties) when the laser of each channel's
+    fluorophore was on, or when its state is missing in any sampled volume. A channel whose fluorophore's laser was
+    off in every sampled volume (e.g. green in a 561 nm only recording) gets the excitation that reached the sample: the
+    one known laser that was on, or NaN if that is not a single known wavelength (also if a source of unknown
+    wavelength was on). Its description says that its fluorophore was not excited. A laser whose source is not in the
+    metadata at all is not taken to be off: its channel keeps the default optics, and the note says its state is
+    unknown.
+
+    Wavelengths come from lasers['laser_sources'] (the mapping the summary was made with; default LASER_SOURCES).
+
+    Returns
+    -------
+    channel_metadata: for build_optical_channel_objects; None means the default Zimmer optics
+    excitation_note: sentences on the excitation lasers (or that they were not recorded), for the file and imaging
+        volume descriptions
+    off_channels: the keys of channels whose fluorophore's laser was off
+    """
+    if lasers is None:
+        defaults = [f"{ZIMMER_CHANNEL_OPTICS[k][1]:g} nm for {ZIMMER_CHANNEL_OPTICS[k][0]}" for k in video_keys]
+        note = ("Excitation lasers: not recorded with this project (which lasers were on is only saved in the raw "
+                "NDTiff metadata); the optical channels give the setup's standard excitation ("
+                + ", ".join(defaults) + "), not the recorded laser states.")
+        return None, note, []
+
+    from wbfm.utils.general.utils_laser_metadata import LASER_SOURCES, emitting
+    # An empty mapping is valid (no source has a known wavelength); the default is only for a missing one
+    laser_sources = lasers.get('laser_sources')
+    laser_sources = LASER_SOURCES if laser_sources is None else laser_sources
+    lasers_on = [float(w) for w in lasers['lasers_on']]
+    unknown_on = list(lasers.get('unknown_sources_on') or [])
+    states = lasers.get('states')
+    # Check each source separately, even if several sources share a wavelength. A missing emission has no row.
+    sampled_volumes = set(lasers.get('sampled_volumes') or [])
+    observed = {}
+    if states is not None and len(states):
+        if 'time' in states:
+            sampled_volumes = sampled_volumes or set(states.time)
+            observed = {s: set(rows.time) for s, rows in states.groupby('source')}
+        else:
+            observed = {s: {0} for s in states.source}  # Single image
+    n_volumes = len(sampled_volumes)  # Includes volumes without laser states in their metadata
+    sampled = f", at {n_volumes} volumes sampled over the recording" if n_volumes else ""
+    on_str = _format_wavelengths(lasers_on) if lasers_on else "none of the known lasers"
+    note = f"Excitation lasers on (Micro-Manager device states in the raw NDTiff metadata{sampled}): {on_str}."
+    if states is not None and len(states):
+        on_sources = sorted(set(states.source[emitting(states)]))
+        known = [s for s in on_sources if s in laser_sources]
+        if known:
+            note += " Laser power set points (laser controller units): " + ", ".join(
+                f"{laser_sources[s]:g} nm ({s}) {_format_set_points(states[states.source == s])}"
+                for s in known) + "."
+    if unknown_on:
+        note += (" Also on, with unknown wavelength: " + ", ".join(unknown_on) + ".")
+    if not lasers.get('constant', True):
+        note += (" The laser states were not the same in all sampled volumes (they changed, or a source was not "
+                 "reported in every volume).")
+
+    channel_metadata, off_channels = [], []
+    for key in video_keys:
+        fluorophore, excitation, emission, width = ZIMMER_CHANNEL_OPTICS[key]
+        observations = [observed.get(s, set()) for s, w in laser_sources.items() if float(w) == excitation]
+        if any(observations) and not all(sampled_volumes <= times for times in observations):
+            channel_metadata.append(laser_properties(key)[-1])
+            note += (f" The state of the {excitation:g} nm laser is incomplete because some sampled volumes lack "
+                     f"source data. The {fluorophore} channel gives the standard {excitation:g} nm excitation.")
+            continue
+        if excitation in lasers_on:
+            channel_metadata.append(laser_properties(key)[-1])
+            continue
+        if not any(observations):
+            # Not in the metadata: unknown, not off
+            channel_metadata.append(laser_properties(key)[-1])
+            note += (f" The state of the {excitation:g} nm laser is not in the metadata; the {fluorophore} channel "
+                     f"gives the standard {excitation:g} nm excitation.")
+            continue
+        off_channels.append(key)
+        single = len(lasers_on) == 1 and not unknown_on
+        actual = lasers_on[0] if single else np.nan
+        actual_str = f"{actual:g} nm" if single else "unknown"
+        description = (f"{fluorophore} emission channel, {emission}/{width} nm emission; the {excitation:g} nm laser "
+                       f"was off in this recording (excitation: {actual_str}), so {fluorophore} was not excited; "
+                       f"emission filter Chroma ET {emission}/{width}")
+        channel_metadata.append((fluorophore, description, f"{actual}-{emission}-{width}m"))
+        note += (f" The {excitation:g} nm laser was off, so {fluorophore} was not excited "
+                 f"(the {fluorophore} channel has excitation {actual_str}).")
+    if not off_channels:
+        channel_metadata = None
+    elif len(video_keys) == 1:
+        # Custom excitation bypasses the default warning in build_optical_channel_objects.
+        logging.warning(f"Single-channel NWB export assumes {channel_metadata[0][0]} and its emission filter. "
+                        "Verify the fluorophore and wavelengths against the acquisition metadata.")
+    return channel_metadata, note, off_channels
+
+
+def _calcium_volume_description(excitation_note, excitation_lasers):
+    """With recorded laser states, the imaging volume description also has them; otherwise it is the default"""
+    if excitation_lasers is None:
+        return None
+    return f"Imaging plane used to acquire calcium imaging data. {excitation_note}"
+
+
+def _off_channels_comment(off_channels):
+    if not off_channels:
+        return None
+    names = ", ".join(ZIMMER_CHANNEL_OPTICS[k][0] for k in off_channels)
+    return f"However, the excitation laser of {names} was off in this recording; see the optical channel descriptions"
+
+
+def convert_calcium_videos_to_nwb(nwbfile, video_dict: dict, device, CalcImagingVolume, rate, raw_videos=False,
+                                  comments_note=None):
     print("Initializing imaging channels...")
     # Convert a dictionary of video data into a single multi-channel numpy array
     # With proper metadata
@@ -813,6 +972,8 @@ def convert_calcium_videos_to_nwb(nwbfile, video_dict: dict, device, CalcImaging
         comments = "Single fluorescence channel (GFP-GCaMP signal); there is no reference channel"
     else:
         comments = "GFP-GCaMP channel is the GCaMP signal, mScarlet is the reference signal"
+    if comments_note:
+        comments = f"{comments}. {comments_note}"
 
     calcium_image_series = MultiChannelVolumeSeries(
         name="CalciumImageSeries" if not raw_videos else "RawCalciumImageSeries",
@@ -845,12 +1006,14 @@ def unrecorded_optics_channel_metadata(red_description, green_description):
             ("green", f"{green_description}; {note}", None)]
 
 
-def build_optical_channel_objects(device, grid_spacing, video_keys: list, channel_metadata=None):
+def build_optical_channel_objects(device, grid_spacing, video_keys: list, channel_metadata=None, description=None):
     """
     channel_metadata: optional list of (name, description, 'excitation-emission-bandwidth' string) per video key,
-        for data not taken on the Zimmer setup. By default the Zimmer optics (laser_properties) are used.
+        for data not taken on the Zimmer setup, or with other lasers on (zimmer_excitation_optics). By default the
+        Zimmer optics (laser_properties) are used.
         A wavelength string of None means the optics are unknown: the wavelengths are written as NaN, and the
         channel order lists '<name>: wavelengths unknown'.
+    description: of the imaging volume; default 'Imaging plane used to acquire calcium imaging data'
     """
     if channel_metadata is not None:
         if len(channel_metadata) != len(video_keys):
@@ -892,7 +1055,7 @@ def build_optical_channel_objects(device, grid_spacing, video_keys: list, channe
 
     CalcImagingVolume = ImagingVolume(
         name='CalciumImVol',
-        description='Imaging plane used to acquire calcium imaging data',
+        description=description or 'Imaging plane used to acquire calcium imaging data',
         optical_channel_plus=CalcOptChannels,
         order_optical_channels=order_optical_channels,
         device=device,

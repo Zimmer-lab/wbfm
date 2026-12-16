@@ -368,7 +368,8 @@ class ModularProjectConfig(ConfigFileWithProjectContext):
     def get_behavior_config(self) -> SubfolderConfigFile:
         if not self.has_valid_self_path:
             raise FileNotFoundError
-        fname = Path(self.project_dir).joinpath('behavior', 'behavior_config.yaml')
+        # This path already includes the project directory. Don't resolve it relative to the project a second time.
+        fname = Path(self.project_dir, 'behavior', 'behavior_config.yaml').absolute()
         if not fname.exists():
             raise FileNotFoundError
         return SubfolderConfigFile(**self._check_path_and_load_config(fname))
@@ -429,7 +430,7 @@ class ModularProjectConfig(ConfigFileWithProjectContext):
             except FileNotFoundError:
                 # Allow a hardcoded default... fragile, but necessary for projects with deleted raw data
                 cfg = default_raw_data_config()
-                self._logger.debug(f"Could not find file {fname}; "
+                self.logger.debug(f"Could not find file {fname}; "
                                 f"Using hardcoded default raw data config: {cfg}")
                 return SubfolderConfigFile(_self_path=None, _config=cfg, project_dir=self.project_dir)
 
