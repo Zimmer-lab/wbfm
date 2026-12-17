@@ -434,6 +434,14 @@ def get_location_of_installed_project():
 
 
 def get_location_of_new_project_defaults():
+    """Folder that is copied to make every new project.
+
+    Set the environment variable WBFM_NEW_PROJECT_DEFAULTS to use a site-specific copy
+    (e.g. one with that cluster's snakemake/cluster_config.yaml and RUNME.sh).
+    """
+    override = os.environ.get('WBFM_NEW_PROJECT_DEFAULTS')
+    if override:
+        return str(Path(override).resolve())
     parent_folder = Path(get_location_of_installed_project())
     target_folder = parent_folder.joinpath('wbfm').joinpath('new_project_defaults').resolve()
     return str(target_folder)
