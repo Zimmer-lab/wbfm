@@ -2,6 +2,7 @@ import logging
 import os
 import pickle
 import re
+import shutil
 from contextlib import contextmanager
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Dict, List, Optional, Tuple, Union
@@ -434,17 +435,48 @@ def get_location_of_installed_project():
 
 
 def get_location_of_new_project_defaults():
-    """Folder that is copied to make every new project.
-
-    Set the environment variable WBFM_NEW_PROJECT_DEFAULTS to use a site-specific copy
-    (e.g. one with that cluster's snakemake/cluster_config.yaml and RUNME.sh).
-    """
-    override = os.environ.get('WBFM_NEW_PROJECT_DEFAULTS')
-    if override:
-        return str(Path(override).resolve())
+    """Folder that is copied to make every new project. Site overrides: see get_site_project_defaults"""
     parent_folder = Path(get_location_of_installed_project())
     target_folder = parent_folder.joinpath('wbfm').joinpath('new_project_defaults').resolve()
     return str(target_folder)
+
+
+def get_site_project_defaults() -> Optional[Path]:
+    """
+    Folder of site-specific template files, from the environment variable WBFM_NEW_PROJECT_DEFAULTS, or None.
+
+    It holds only the files that differ at this site, e.g. snakemake/cluster_config.yaml and snakemake/RUNME.sh of
+    another cluster, at the same relative paths as in new_project_defaults. They are copied over the repo template
+    when a project is created or its snakemake folder is refreshed; all other files still come from the repo, so
+    they stay up to date.
+    """
+    folder = os.environ.get('WBFM_NEW_PROJECT_DEFAULTS')
+    if not folder:
+        return None
+    folder = Path(folder).resolve()
+    if not folder.is_dir():
+        raise FileNotFoundError(f"WBFM_NEW_PROJECT_DEFAULTS is set, but is not a folder: {folder}")
+    return folder
+
+
+def get_project_template_file(relative_path) -> Path:
+    """A file of the new project template: the site's copy (see get_site_project_defaults) if it has one"""
+    site_folder = get_site_project_defaults()
+    if site_folder is not None and (site_folder / relative_path).is_file():
+        return site_folder / relative_path
+    return Path(get_location_of_new_project_defaults()) / relative_path
+
+
+def copy_site_project_defaults(project_dir):
+    """Copy the site's template files (see get_site_project_defaults) over those of a newly created project"""
+    site_folder = get_site_project_defaults()
+    if site_folder is None:
+        return
+    for src_file in site_folder.rglob('*'):
+        if src_file.is_file():
+            dst_file = Path(project_dir) / src_file.relative_to(site_folder)
+            dst_file.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src_file, dst_file)
 
 
 def get_location_of_alternative_project_defaults():

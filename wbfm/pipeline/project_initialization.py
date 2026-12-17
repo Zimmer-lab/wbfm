@@ -20,7 +20,7 @@ from wbfm.utils.projects.project_config_classes import ModularProjectConfig
 from wbfm.utils.general.utils_filenames import error_if_dot_in_name
 
 from wbfm.utils.general.utils_filenames import get_sequential_filename, add_name_suffix, \
-    get_location_of_new_project_defaults, get_location_of_alternative_project_defaults, \
+    get_location_of_new_project_defaults, get_location_of_alternative_project_defaults, copy_site_project_defaults, \
     get_both_bigtiff_fnames_from_parent_folder, \
     get_ndtiff_fnames_from_parent_folder, generate_output_data_names, parse_single_channel_folder, \
     get_raw_channel_fname_matching_name, raw_channel_index_from_fname, SINGLE_CHANNEL_FOLDER_KEY, \
@@ -472,6 +472,7 @@ def build_project_structure(project_config_updates, basename=None):
     # Uses the pip installed package location
     src = get_location_of_new_project_defaults()
     copytree(src, project_folder_abs)
+    copy_site_project_defaults(project_folder_abs)
     if preset is not None:
         try:
             shutil.copyfile(source, Path(project_folder_abs) / target)
