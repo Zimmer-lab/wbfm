@@ -1,7 +1,7 @@
 import logging
 import os
 from dataclasses import dataclass
-from typing import Union, List
+from typing import Dict, List, Optional, Tuple, Union
 import numpy as np
 import pandas as pd
 import zarr
@@ -163,10 +163,12 @@ class NapariLayerInitializer:
                               'Colored segmentation', 'Neuron IDs', 'Manual IDs', 'Intermediate global IDs']
         if which_layers == 'all':
             which_layers = basic_valid_layers
+        layer_names = image_layer_names(project_data)
         if check_if_layers_already_exist:
             # NOTE: only works if the layer names are the same as these convenience names
-            new_layers = set(which_layers) - set([layer.name for layer in viewer.layers])
-            which_layers = list(new_layers)
+            existing = {layer.name for layer in viewer.layers}
+            which_layers = [name for name in which_layers
+                            if name not in existing and layer_names.get(name, name) not in existing]
 
         project_data.logger.info(f"Finished loading data, trying to add following layers: {which_layers}")
         layers_actually_added = []
@@ -198,22 +200,22 @@ class NapariLayerInitializer:
 
         # Normal (processed) data
         if 'Red data' in which_layers and project_data.red_data is not None:
-            layer_name = 'Red data'
+            layer_name = layer_names['Red data']
             contrast_high = NapariLayerInitializer._get_contrast_limits(project_data, red_not_green=True)
             viewer.add_image(project_data.red_data, name=layer_name, opacity=0.5, colormap='PiYG',
                              contrast_limits=[0, contrast_high],
                              scale=scale,
                              experimental_clipping_planes=clipping_list)
-            layers_actually_added.append(layer_name)
+            layers_actually_added.append('Red data')
         if 'Green data' in which_layers and project_data.green_data is not None:
-            layer_name = 'Green data'
+            layer_name = layer_names['Green data']
             contrast_high = NapariLayerInitializer._get_contrast_limits(project_data, red_not_green=False)
             viewer.add_image(project_data.green_data, name=layer_name, opacity=0.5, colormap='green',
                              visible=force_all_visible,
                              contrast_limits=[0, contrast_high],
                              scale=scale,
                              experimental_clipping_planes=clipping_list)
-            layers_actually_added.append(layer_name)
+            layers_actually_added.append('Green data')
         if 'Raw segmentation' in which_layers:
             if project_data.raw_segmentation is not None:
                 layer_name = 'Raw segmentation'
@@ -435,6 +437,30 @@ class NapariLayerInitializer:
             return 2 * np.max(data[0] + 1)
         elif isinstance(data, da.Array):
             return 2 * np.max(data[0].compute() + 1)
+
+
+def raw_channel_names(project_data) -> Tuple[Optional[str], Optional[str]]:
+    """The raw channels (e.g. 'Ch0', 'Ch1') stored as red and green; None where unknown"""
+    cfg = getattr(project_data, 'project_config', None)
+    if cfg is None or not getattr(cfg, 'has_valid_self_path', False):
+        return None, None
+    return cfg.raw_channel_name(red_not_green=True), cfg.raw_channel_name(red_not_green=False)
+
+
+def image_layer_names(project_data) -> Dict[str, str]:
+    """
+    Napari names of the 'Red data' and 'Green data' layers, which say what each layer shows, e.g.
+    {'Red data': 'Reference (Ch0)', 'Green data': 'Signal (Ch1)'}
+
+    In a single-channel project both layers show the same channel.
+    """
+    red, green = raw_channel_names(project_data)
+    if getattr(project_data, 'is_single_channel', False):
+        channel = red or green
+        return {'Red data': f"Reference ({channel}, same data as signal)" if channel else "Reference (same data as signal)",
+                'Green data': f"Signal ({channel})" if channel else "Signal"}
+    return {'Red data': f"Reference ({red})" if red else "Reference",
+            'Green data': f"Signal ({green})" if green else "Signal"}
 
 
 def take_screenshot_using_project(project_data, additional_layers: List[list], base_layers=None, t_target=None,

@@ -654,6 +654,16 @@ class ModularProjectConfig(ConfigFileWithProjectContext):
                 is_btf = False
         return fname, is_btf
 
+    def raw_channel_name(self, red_not_green: bool) -> Optional[str]:
+        """
+        The raw channel stored as red (reference) or green (signal), e.g. 'Ch0', from the end of its folder or bigtiff
+        name; None if unknown, e.g. for projects created from an NWB file
+        """
+        from wbfm.utils.general.utils_filenames import raw_channel_index_from_fname
+        fname, is_btf = self.get_raw_data_fname(red_not_green)
+        index = raw_channel_index_from_fname(fname, is_btf) if fname is not None else None
+        return None if index is None else f"Ch{index}"
+
     @property
     def start_volume(self):
         """Only for backwards compatibility; function is now in PreprocessingSettings"""

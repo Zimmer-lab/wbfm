@@ -23,7 +23,8 @@ from wbfm.gui.utils.utils_gui_matplot import PlotQWidget
 from wbfm.utils.external.custom_errors import NoBehaviorAnnotationsError
 from wbfm.utils.general.postures.centerline_classes import WormFullVideoPosture
 from wbfm.utils.general.utils_behavior_annotation import BehaviorCodes
-from wbfm.utils.general.utils_paper import channel_mode_requires_two_channels
+from wbfm.utils.general.utils_paper import channel_mode_requires_two_channels, trace_mode_label
+from wbfm.utils.visualization.napari_from_project_data_class import image_layer_names, raw_channel_names
 from wbfm.utils.external.utils_neuron_names import int2name_neuron
 from wbfm.gui.utils.utils_gui import zoom_using_layer_in_viewer, change_viewer_time_point, \
     zoom_using_viewer, add_fps_printer, on_close, NeuronNameEditor
@@ -60,8 +61,8 @@ def _trace_explorer_modes(project):
     else:
         shared = trace_neuron_names(project, 'ratio')
         linear = trace_neuron_names(project, 'linear_model')
-        channels = {'green': green, 'red': red, 'ratio': shared, 'linear_model': linear,
-                    'df_over_f_20': green, 'dr_over_r_20': shared}
+        channels = {'green': green, 'red': red, 'ratio': shared, 'inverted_ratio': shared, 'linear_model': linear,
+                    'df_over_f_20': green, 'dr_over_r_20': shared, 'inverted_dr_over_r_20': shared}
         channels = {mode: names for mode, names in channels.items() if names}
         default = 'ratio' if shared else 'green'
     measurements = _trace_measurements(project, default, channels[default])
@@ -311,9 +312,11 @@ class NapariTraceExplorer(QtWidgets.QWidget):
         self.groupBox2TraceCalculation = QtWidgets.QGroupBox("Trace calculation options", self.verticalLayoutWidget)
         self.formlayout3 = QtWidgets.QFormLayout(self.groupBox2TraceCalculation)
 
+        # Each entry says what it shows (e.g. 'Ratio: signal / reference (Ch1 / Ch0)'); its data is the trace mode
         self.changeChannelDropdown = QtWidgets.QComboBox()
-        self.changeChannelDropdown.addItems(self.trace_channels)
-        self.changeChannelDropdown.setCurrentText(self.initial_channel)
+        for mode in self.trace_channels:
+            self.changeChannelDropdown.addItem(self.trace_mode_label(mode), mode)
+        self.changeChannelDropdown.setCurrentIndex(self.changeChannelDropdown.findData(self.initial_channel))
         stored = self.initial_channel == 'SignalDFoF'
         self.changeChannelDropdown.currentIndexChanged.connect(self._change_trace_channel)
         self.formlayout3.addRow("Trace calculation mode:", self.changeChannelDropdown)
@@ -411,7 +414,7 @@ class NapariTraceExplorer(QtWidgets.QWidget):
                 dropdown.setCurrentText(previous)
 
     def _set_trace_choices(self):
-        channel = self.changeChannelDropdown.currentText()
+        channel = self.current_trace_channel
         names = self.neurons_by_channel[channel]
         self._set_neuron_choices(names)
         self.traces_mode_calculation_options = _trace_measurements(self.dat, channel, names)
@@ -421,6 +424,15 @@ class NapariTraceExplorer(QtWidgets.QWidget):
             dropdown.clear()
             dropdown.addItems(self.traces_mode_calculation_options)
             dropdown.setCurrentText(previous)
+
+    @property
+    def current_trace_channel(self) -> str:
+        """The trace mode selected in the dropdown, e.g. 'ratio'"""
+        return self.changeChannelDropdown.currentData()
+
+    def trace_mode_label(self, mode) -> str:
+        red, green = raw_channel_names(self.dat)
+        return trace_mode_label(mode, red, green, single_channel=self.dat.is_single_channel)
 
     def _change_trace_channel(self):
         if self.changeTraceTrackletDropdown.currentText() == 'traces':
@@ -628,7 +640,7 @@ class NapariTraceExplorer(QtWidgets.QWidget):
 
     @property
     def red_data_layer(self):
-        return self.viewer.layers['Red data']
+        return self.viewer.layers[image_layer_names(self.dat)['Red data']]
 
     @property
     def final_track_layer(self):
@@ -1473,7 +1485,10 @@ class NapariTraceExplorer(QtWidgets.QWidget):
                 self.time_line = None
 
         # Try to preserve the xlimits
-        self.static_ax.set_ylabel(self.changeTraceCalculationDropdown.currentText())
+        if self.changeTraceTrackletDropdown.currentText() == 'traces':
+            self.static_ax.set_ylabel(self.changeChannelDropdown.currentText())
+        else:
+            self.static_ax.set_ylabel(self.changeTraceCalculationDropdown.currentText())
         self.color_using_behavior()
         if self.current_subplot_xlim is not None:
             self.static_ax.set_xlim(self.current_subplot_xlim)
@@ -1582,7 +1597,7 @@ class NapariTraceExplorer(QtWidgets.QWidget):
         # TODO: will improperly jump to selected tracklets when added; should be able to loop over self.tracklet_lines
 
         self.remove_tracking_outliers_from_plot()
-        flags = self.dat.ppca_flags_for_channel(self.changeChannelDropdown.currentText())
+        flags = self.dat.ppca_flags_for_channel(self.current_trace_channel)
         neuron_name = self.changeNeuronDropdown.currentText()
         if neuron_name not in flags or len(flags) != len(self.tspan):
             return
@@ -1763,7 +1778,7 @@ class NapariTraceExplorer(QtWidgets.QWidget):
         if traces_or_tracklets == 'tracklets':
             title = f"Tracklets for {neuron_name}"
         else:
-            title = f"{red_green_or_ratio} trace for {integration_or_not} mode for {neuron_name}"
+            title = f"{neuron_name}: {red_green_or_ratio} ({integration_or_not})"
             if ref_name != "None":
                 title = f"{title} with reference {ref_name}"
 
@@ -2050,7 +2065,7 @@ class NapariTraceExplorer(QtWidgets.QWidget):
         return t, y
 
     def get_trace_opt(self):
-        channel = self.changeChannelDropdown.currentText()
+        channel = self.current_trace_channel
         calc_mode = self.changeTraceCalculationDropdown.currentText()
         min_confidence = None
         remove_outliers_activity = self.changeTraceOutlierCheckBox.isChecked()
@@ -2173,7 +2188,7 @@ class NapariTraceExplorer(QtWidgets.QWidget):
 
     def build_tracks_from_name(self):
         neuron_name = self.current_neuron_name
-        traces = available_trace_table(self.dat, self.changeChannelDropdown.currentText())
+        traces = available_trace_table(self.dat, self.current_trace_channel)
         if (neuron_name not in self.dat.final_tracks or
                 (self.changeTraceTrackletDropdown.currentText() == 'traces'
                  and not trace_tables_share_neuron_ids(traces, self.dat.final_tracks))):
@@ -2193,7 +2208,7 @@ class NapariTraceExplorer(QtWidgets.QWidget):
     def _add_correlation_heatmap_layer(self, y, layer_name):
         """Shared helper: color neurons by correlation to a given timeseries y."""
         df = self.df_of_current_traces
-        traces = available_trace_table(self.dat, self.changeChannelDropdown.currentText())
+        traces = available_trace_table(self.dat, self.current_trace_channel)
         if not trace_tables_share_neuron_ids(traces, available_trace_table(self.dat)):
             self.logger.warning("No corresponding segmentation labels for this ROI table")
             return
