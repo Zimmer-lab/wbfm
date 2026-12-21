@@ -18,7 +18,8 @@ from wbfm.utils.external.custom_errors import NoBehaviorDataError, IncompleteCon
 from wbfm.utils.general.utils_logging import setup_logger_object, setup_root_logger
 from wbfm.utils.general.utils_filenames import check_exists, resolve_mounted_path_in_current_os, \
     get_sequential_filename, get_location_of_new_project_defaults, is_absolute_in_any_os, \
-    get_location_of_alternative_project_defaults
+    get_location_of_alternative_project_defaults, is_single_channel_from_dataset_params, \
+    parse_single_channel_folder, SINGLE_CHANNEL_FOLDER_KEY
 from wbfm.utils.projects.utils_project import safe_cd, update_project_config_path, \
     update_snakemake_config_path, RawFluorescenceData
 from wbfm.utils.external.utils_yaml import edit_config, load_config
@@ -294,7 +295,7 @@ class ModularProjectConfig(ConfigFileWithProjectContext):
         super().__post_init__()
         # A project's pipeline.smk creates this class while snakemake parses it; this crashes snakemake if that
         # (project-local) snakefile is too old for this version of wbfm
-        check_running_snakefile_is_compatible(self.project_dir)
+        check_running_snakefile_is_compatible(self.project_dir, self)
 
     def get_project_config_of_remote_project(self, step=None) -> Optional[str]:
         # Checks if any of the subfolder configs are absolute paths, and if so, returns the corresponding project path
@@ -345,12 +346,10 @@ class ModularProjectConfig(ConfigFileWithProjectContext):
         preprocessing_settings = PreprocessingSettings.load_from_yaml(fname, do_background_subtraction)
         preprocessing_settings.cfg_preprocessing = self.get_preprocessing_config()
         preprocessing_settings.cfg_project = self
-        if not preprocessing_settings.background_is_ready:
-            try:
-                preprocessing_settings.find_background_files_from_raw_data_path()
-            except FileNotFoundError:
-                self.logger.warning("Did not find background; turning off background subtraction")
-                preprocessing_settings.do_background_subtraction = False
+        # Note: the backgrounds are not searched for or loaded here (only preprocessing needs them, and a project must
+        # load without its raw data). The preprocessing step calls prepare_background_subtraction(), which also resets
+        # do_background_subtraction to the config value: the object is cached, and the first caller may have turned
+        # it off (do_background_subtraction=False)
 
         self._preprocessing_class = preprocessing_settings
 
@@ -368,7 +367,8 @@ class ModularProjectConfig(ConfigFileWithProjectContext):
     def get_behavior_config(self) -> SubfolderConfigFile:
         if not self.has_valid_self_path:
             raise FileNotFoundError
-        fname = Path(self.project_dir).joinpath('behavior', 'behavior_config.yaml')
+        # This path already includes the project directory. Don't resolve it relative to the project a second time.
+        fname = Path(self.project_dir, 'behavior', 'behavior_config.yaml').absolute()
         if not fname.exists():
             raise FileNotFoundError
         return SubfolderConfigFile(**self._check_path_and_load_config(fname))
@@ -429,7 +429,7 @@ class ModularProjectConfig(ConfigFileWithProjectContext):
             except FileNotFoundError:
                 # Allow a hardcoded default... fragile, but necessary for projects with deleted raw data
                 cfg = default_raw_data_config()
-                self._logger.debug(f"Could not find file {fname}; "
+                self.logger.debug(f"Could not find file {fname}; "
                                 f"Using hardcoded default raw data config: {cfg}")
                 return SubfolderConfigFile(_self_path=None, _config=cfg, project_dir=self.project_dir)
 
@@ -673,14 +673,25 @@ class ModularProjectConfig(ConfigFileWithProjectContext):
     @property
     def is_single_channel(self) -> bool:
         """
-        True for recordings with only one fluorescence channel (dataset_params.single_channel).
+        True for recordings with only one fluorescence channel: dataset_params.single_channel_folder is set (the raw
+        channel folder used), or, for old projects and projects created from an NWB file, the bool
+        dataset_params.single_channel is true. See is_single_channel_from_dataset_params.
 
         Convention: the one channel is preprocessed once and stored under BOTH the red and green keys (same file), so
         structural code that reads "red" and activity code that reads "green" both work. Two-channel trace modes
         (ratio, dr_over_r_*, ...) are meaningless for such projects and must not be used; see
         docs/single_channel_design.md.
         """
-        return bool(self.config.get('dataset_params', {}).get('single_channel', False))
+        return is_single_channel_from_dataset_params(self.config.get('dataset_params', None))
+
+    @property
+    def single_channel_folder(self) -> Optional[str]:
+        """
+        dataset_params.single_channel_folder: the string (contained in the raw channel folder name) that chose the raw
+        channel of a single-channel project at creation; None for two-channel projects and old projects
+        """
+        dataset_params = self.config.get('dataset_params', None) or {}
+        return parse_single_channel_folder(dataset_params.get(SINGLE_CHANNEL_FOLDER_KEY, None))
 
     @property
     def num_frames(self):

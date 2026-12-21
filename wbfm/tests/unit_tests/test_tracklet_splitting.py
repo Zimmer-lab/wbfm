@@ -5,10 +5,38 @@ import pandas as pd
 from wbfm.utils.external.utils_pandas import check_if_fully_sparse, to_sparse_multiindex
 from wbfm.utils.projects.utils_consolidation import calc_split_dict_z_threshold
 from wbfm.utils.general.high_performance_pandas import get_names_from_df
-from wbfm.utils.tracklets.utils_tracklets import split_all_tracklets_at_once, split_tracklet_within_sparse_dataframe
+from wbfm.utils.tracklets.utils_tracklets import (build_tracklets_dfs, split_all_tracklets_at_once,
+                                                 split_tracklet_within_sparse_dataframe)
 
 
 class TestTrackletSplitting(unittest.TestCase):
+
+    def test_bipartite_stitching_preserves_last_z_plane(self):
+        from wbfm.utils.segmentation.util.utils_postprocessing import bipartite_stitching
+
+        # Local labels change between planes. The second object starts in the last pair.
+        planes = np.zeros((3, 10, 10), dtype=np.uint16)
+        planes[:, 1:4, 1:4] = np.array([3, 7, 2])[:, None, None]
+        planes[1:, 5:8, 5:8] = np.array([2, 9])[:, None, None]
+        stitched, _ = bipartite_stitching(planes)
+        np.testing.assert_array_equal(stitched > 0, planes > 0)
+        self.assertEqual(len(np.unique(stitched[:, 1:4, 1:4])), 1)
+        self.assertEqual(len(np.unique(stitched[1:, 5:8, 5:8])), 1)
+        self.assertNotEqual(stitched[-1, 1, 1], stitched[-1, 5, 5])
+
+    def test_last_pair_extends_and_starts_tracklets(self):
+        pairs = {(0, 1): [(0, 1, .9)], (1, 2): [(1, 2, .8), (0, 0, .7)]}
+        df = build_tracklets_dfs(pairs)
+        self.assertEqual(df.slice_ind.tolist(), [[0, 1, 2], [1, 2]])
+        self.assertEqual(df.all_ind_local.tolist(), [[0, 1, 2], [0, 0]])
+
+    def test_gaps_do_not_become_assigned_tracklets(self):
+        df = pd.DataFrame({(self.neuron_name, 'z'): [np.nan, 2., 2., np.nan, 3., 9., np.nan]})
+        for data in (df, df.astype(pd.SparseDtype(float, np.nan))):
+            splits = calc_split_dict_z_threshold(data, self.neuron_name, z_threshold=3)
+            self.assertEqual(splits[self.neuron_name], [4, 5])
+            _, pieces, _ = split_all_tracklets_at_once(data, splits, name_mode='neuron')
+            self.assertEqual([p.dropna().index.tolist() for p in pieces], [[1, 2], [4], [5]])
 
     def setUp(self) -> None:
         self.neuron_name = 'neuron_001'

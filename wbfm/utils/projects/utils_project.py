@@ -253,7 +253,7 @@ def refresh_snakemake_folder(project_dir_or_config, backup=True, verbose=1, alte
         Default: the default pipeline
     """
     from wbfm.utils.general.utils_filenames import get_location_of_new_project_defaults, \
-        get_location_of_alternative_project_defaults
+        get_location_of_alternative_project_defaults, get_project_template_file
 
     p = Path(str(project_dir_or_config))
     if p.suffix == '.yaml' or p.name == 'project_config.yaml':
@@ -271,7 +271,7 @@ def refresh_snakemake_folder(project_dir_or_config, backup=True, verbose=1, alte
         raise RuntimeError(f"Can't refresh the snakefile of {project_dir}: {unfinished_conversion}")
     target = project_dir / 'snakemake'
     src = Path(get_location_of_new_project_defaults()) / 'snakemake'
-    src_files = {fname: src / fname for fname in ['pipeline.smk', 'RUNME.sh']}
+    src_files = {fname: get_project_template_file(Path('snakemake') / fname) for fname in ['pipeline.smk', 'RUNME.sh']}
     if alternative_pipeline is not None:
         src_files['pipeline.smk'] = Path(get_location_of_alternative_project_defaults()) / alternative_pipeline / \
                                     'pipeline.smk'
@@ -309,7 +309,7 @@ def refresh_snakemake_folder(project_dir_or_config, backup=True, verbose=1, alte
     # created
     keys_with_system_defaults = _get_snakemake_config_keys_with_system_defaults()
     for fname, keys_to_skip in [('snakemake_config.yaml', keys_with_system_defaults), ('cluster_config.yaml', set())]:
-        dst_file, template_file = target / fname, src / fname
+        dst_file, template_file = target / fname, get_project_template_file(Path('snakemake') / fname)
         if not template_file.exists():
             continue
         template_config = load_config(template_file) or {}

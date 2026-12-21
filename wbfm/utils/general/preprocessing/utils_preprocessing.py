@@ -3,8 +3,10 @@ import concurrent.futures
 import dataclasses
 import logging
 import pickle
+import warnings
 from pathlib import Path
 import threading
+import zipfile
 from dataclasses import dataclass, field
 from typing import List, Optional
 from skimage.transform import resize
@@ -21,61 +23,54 @@ from scipy import ndimage as ndi
 from tifffile import tifffile
 from tqdm.auto import tqdm
 from types import SimpleNamespace
-from pathlib import Path
 
 from wbfm.utils.external.utils_zarr import zarr_reader_folder_or_zipstore
-from wbfm.utils.external.custom_errors import MustBeFiniteError, TiffFormatError
+from wbfm.utils.external.custom_errors import MustBeFiniteError, TiffFormatError, BackgroundSubtractionError
 from wbfm.utils.general.preprocessing.deconvolution import ImageScaler, CustomPSF, sharpen_volume_using_dog, \
     sharpen_volume_using_bilateral
 from wbfm.utils.external.utils_rigid_alignment import align_stack_to_middle_slice, \
     cumulative_alignment_of_stack, apply_alignment_matrix_to_stack, calculate_alignment_matrix_two_stacks, \
     estimate_camera_alignment_tiles, check_camera_alignment, CameraAlignmentFitError
 from wbfm.utils.projects.project_config_classes import ModularProjectConfig, ConfigFileWithProjectContext
-from wbfm.utils.general.utils_filenames import add_name_suffix
+from wbfm.utils.general.utils_filenames import find_background_for_channel, raw_channel_index_from_fname
 from wbfm.utils.external.utils_yaml import edit_config
 from wbfm.utils.general.video_and_data_conversion.import_video_as_array import get_single_volume
 from wbfm.utils.projects.utils_project import RawFluorescenceData
 
 
-def background_subtract_single_channel(raw_fname, background_fname, num_frames, num_slices, preprocessing_settings,
-                                       DEBUG=False):
-
-    raw_data = zarr_reader_folder_or_zipstore(raw_fname)
-    background_video_list = read_background(background_fname, num_frames, num_slices,
-                                            preprocessing_settings)
-    # Add a new truly constant background value, to keep anything from going negative
-    new_background = preprocessing_settings.reset_background_per_pixel
-    # Get a single image, because that's the physical camera
-    background_video_mean = np.mean(np.mean(background_video_list, axis=0), axis=0) - new_background
-    # Don't try to modify the data as read; it is read-only
-    fname_subtracted = add_name_suffix(raw_fname, '_background_subtracted')
-    logging.info(f"Creating data copy at {fname_subtracted}")
-    store = zarr.DirectoryStore(fname_subtracted)
-    background_subtracted = zarr.zeros_like(raw_data, store=store)
-    # Loop so that not all is loaded in memory... should I use dask?
-    for i, volume in enumerate(tqdm(raw_data)):
-        background_subtracted[i, ...] = np.array(np.maximum(volume - background_video_mean, 0), dtype=volume.dtype)
-        if DEBUG and i > 5:
-            break
-    # zarr.save_array(background_subtracted, fname_subtracted)
-
-    return fname_subtracted
+PREPROCESSED_ATTR_REMOVED_VOLUMES = 'num_raw_volumes_removed_at_start'
 
 
-def read_background(background_fname, num_frames, num_slices, preprocessing_settings=None):
+def read_background(background_fname, num_frames, num_slices) -> np.ndarray:
+    """
+    The first num_frames volumes of a background recording, as an array (..., y, x): a .btf file (num_slices planes
+    per volume) or an NDTiff folder (one channel)
+    """
+    if Path(background_fname).is_dir():
+        dat = da.squeeze(MicroscopeDataReader(str(background_fname), as_raw_tiff=False, verbose=0).dask_array)
+        if dat.ndim > 4:
+            raise BackgroundSubtractionError(f"expected a single-channel NDTiff background, got shape {dat.shape} in "
+                                             f"{background_fname}")
+        return np.asarray(dat[:num_frames] if dat.ndim >= 3 else dat, dtype='uint16')
     background_video_list = []
     with tifffile.TiffFile(background_fname) as background_tiff:
         for i in tqdm(range(num_frames)):
             try:
-                background_volume = get_single_volume(background_tiff, i, num_slices, dtype='uint16')
+                background_video_list.append(get_single_volume(background_tiff, i, num_slices, dtype='uint16'))
             except IndexError:
                 # The file should be found, but isn't long enough
                 break
-            # Note: this will do rigid rotation
-            background_volume = perform_preprocessing(background_volume, preprocessing_settings, i)
-            background_video_list.append(background_volume)
-    logging.info(f"Read background tiff file of shape: {background_video_list[0].shape}")
-    return background_video_list
+    return np.array(background_video_list)
+
+
+def warn_missing_background(reason: str):
+    banner = '!' * 80
+    message = (f"\n{banner}\nWARNING: the preprocessed data will NOT be background subtracted: {reason}\n"
+               f"Record a background for each channel in <day>/background/<...>background_Ch<i>, or set "
+               f"background_fname_red / background_fname_green in dat/preprocessing_config.yaml.\n"
+               f"To silence this warning, set do_background_subtraction: false in that file.\n{banner}")
+    logging.warning(message)
+    warnings.warn(message, RuntimeWarning)
 
 
 @dataclass
@@ -98,9 +93,12 @@ class PreprocessingSettings(RawFluorescenceData):
     do_filtering: bool = False
     filter_opt: List = field(default_factory=lambda: {'high_freq': 2.0, 'low_freq': 5000.0})
 
+    # See prepare_background_subtraction. background_subtraction_applied: written by the preprocessing step (None:
+    # preprocessed before this was recorded)
     do_background_subtraction: bool = True
     background_fname_red: str = None
     background_fname_green: str = None
+    background_subtraction_applied: bool = None
 
     reset_background: bool = True
     reset_background_per_pixel: int = 75
@@ -162,6 +160,7 @@ class PreprocessingSettings(RawFluorescenceData):
     preprocessed_green_fname: str = None
 
     verbose: int = 0
+    pad_to_align_with_original: bool = False  # Keep the first bigtiff_start_volume volumes
 
     def __post_init__(self):
         if not self.alpha_is_ready:
@@ -199,131 +198,140 @@ class PreprocessingSettings(RawFluorescenceData):
     def background_red(self):
         if self.background_fname_red is None:
             return None
-        try:
-            return self.load_background(self.background_fname_red)
-        except FileNotFoundError:
-            return None
+        return self.load_background(self.background_fname_red)
 
     @cached_property
     def background_green(self):
         if self.background_fname_green is None:
             return None
-        try:
-            return self.load_background(self.background_fname_green)
-        except FileNotFoundError:
-            return None
+        if self.background_fname_green == self.background_fname_red:
+            return self.background_red
+        return self.load_background(self.background_fname_green)
 
-    def find_background_files_from_raw_data_path(self, force_search=False):
-        if self.background_fname_red is not None:
-            logging.info(f"Already has background at {self.background_fname_red}")
-            if not force_search:
-                return
+    def prepare_background_subtraction(self):
+        """
+        Call before preprocessing (before anything is written). Sets do_background_subtraction to the value in the
+        preprocessing config: this object is cached, and readers turn subtraction off (e.g.
+        ProjectData.load_final_project_data). If it is on, uses background_fname_red / background_fname_green, or else
+        finds the backgrounds in the day's background folder (raw channel Ch0: red, Ch1: green; a single-channel project
+        uses the background of its raw channel for both), then loads them and checks them against the raw data.
 
-        folder_for_background = self.cfg_project.get_folder_with_background()
-        logging.info(f"Attempting to find new background files in parent folder {folder_for_background}")
-        if self.is_single_channel:
-            self._find_single_channel_background_file(folder_for_background)
+        If no background is found for a channel: a loud warning, and no channel is background subtracted.
+        Raises BackgroundSubtractionError if a configured background does not exist, or a background is ambiguous,
+        unreadable, the wrong shape, or brighter than the data
+        """
+        if self.cfg_project is not None:
+            self.do_background_subtraction = bool(self.cfg_preprocessing.config.get('do_background_subtraction', True))
+        if not self.do_background_subtraction:
+            logging.info("Background subtraction is off (do_background_subtraction: false)")
             return
-
-        for subfolder in folder_for_background.iterdir():
-
-            n = subfolder.name
-            if 'BH' in n:
-                # This is a behavior folder, which is not what we want
-                continue
-
-            subfolder_is_ch0 = ('background' in n and '_Ch0' in n) or ('background-channel-0' in n)
-            subfolder_is_ch1 = ('background' in n and '_Ch1' in n) or ('background-channel-1' in n)
-
-            if subfolder.is_dir() and subfolder_is_ch0:
-                # Red channel
-                for file in subfolder.iterdir():
-                    if file.is_file() and 'background' in file.name and file.name.endswith('.btf'):
-                        self.background_fname_red = str(file)
-                        logging.info(f"Found red channel background at: {file}")
-                        break
-                else:
-                    raise FileNotFoundError(f"Could not find red background file within {folder_for_background}")
-            elif subfolder.is_dir() and subfolder_is_ch1:
-                # Green channel
-                for file in subfolder.iterdir():
-                    if file.is_file() and 'background' in file.name and file.name.endswith('.btf'):
-                        self.background_fname_green = str(file)
-                        logging.info(f"Found green channel background at: {file}")
-                        break
-                else:
-                    raise FileNotFoundError(f"Could not find green background file within {folder_for_background}")
-
-        # Also update the preprocessing file on disk
-        if not self.background_fname_red or not self.background_fname_green:
-            raise FileNotFoundError(f"{self.background_fname_red} and {self.background_fname_green}")
+        if not self.reset_background:
+            raise BackgroundSubtractionError("reset_background: false is not supported, because the traces assume "
+                                             "that reset_background_per_pixel is kept in the subtracted data")
+        channels = ['red'] if self.is_single_channel else ['red', 'green']
+        fnames = {}
+        for channel in channels:
+            fname = getattr(self, f'background_fname_{channel}')
+            if fname is None:
+                fname = self._find_background(channel)
+            elif not Path(self._background_path(fname)).exists():
+                raise BackgroundSubtractionError(f"background_fname_{channel} {fname} does not exist")
+            fnames[channel] = fname
+        missing = [c for c in channels if fnames[c] is None]
+        if missing:
+            folder = self._background_folder() or 'the background folder of the day (not found)'
+            warn_missing_background(f"no {' or '.join(missing)} background found in {folder}")
+            self.do_background_subtraction = False
+            return
+        self.background_fname_red = fnames['red']
+        self.background_fname_green = fnames.get('green', fnames['red'])
+        # A background read before (e.g. before its filename was set) is cached
+        self.__dict__.pop('background_red', None)
+        self.__dict__.pop('background_green', None)
+        for channel in channels:
+            self._check_background_matches_data(channel)
         self.cfg_preprocessing.config['background_fname_red'] = self.background_fname_red
         self.cfg_preprocessing.config['background_fname_green'] = self.background_fname_green
         self.cfg_preprocessing.update_self_on_disk()
+        logging.info(f"Subtracting the backgrounds {self.background_fname_red}, {self.background_fname_green}")
 
-        # Actually load data
-        _, _ = self.background_red, self.background_green
+    def _background_path(self, fname):
+        """Resolve mounts and project-relative paths without rewriting the configured filename."""
+        if self.cfg_project is None:
+            return fname
+        try:
+            return self.cfg_project.resolve_relative_path(fname)
+        except OSError as e:
+            raise BackgroundSubtractionError(f"could not resolve background {fname}: {e}") from e
+
+    def _background_folder(self) -> Optional[Path]:
+        if self.cfg_project is None:
+            return None
+        try:
+            return self.cfg_project.get_folder_with_background()
+        except FileNotFoundError:
+            return None
+
+    def _find_background(self, channel: str) -> Optional[str]:
+        """The background of the raw channel in the day's background folder (see find_background_for_channel)"""
+        folder = self._background_folder()
+        if folder is None:
+            return None
+        index = self._single_channel_raw_index() if self.is_single_channel else {'red': 0, 'green': 1}[channel]
+        return find_background_for_channel(folder, index)
 
     def _single_channel_raw_index(self) -> int:
-        """Which raw channel (0 or 1) a single-channel project uses; read from the raw data name (default 0)"""
+        """
+        Which raw channel (Ch<i>) a single-channel project uses, i.e. whose background to use: read from the end of the
+        raw channel folder (or bigtiff) name. Raises BackgroundSubtractionError if the index is unknown.
+        """
         fname, is_btf = self.cfg_project.get_raw_data_fname(red_not_green=True)
-        if fname is None:
-            return 0
-        fname = Path(fname)
-        # ndtiff: the raw 'filename' is the channel folder; btf: the file is inside the channel folder
-        names = [fname.name, fname.parent.name] if is_btf else [fname.name]
-        for n in names:
-            if n.endswith('_Ch1') or '_Ch1bigtiff' in n or '_Ch1_bigtiff' in n:
-                return 1
-        return 0
+        index = raw_channel_index_from_fname(fname, is_btf) if fname is not None else None
+        if index is None:
+            raise BackgroundSubtractionError(f"cannot identify the background for raw channel {fname} of this "
+                                             f"single-channel project because its name does not end in _Ch<i>")
+        return index
 
-    def _find_single_channel_background_file(self, folder_for_background):
+    def _check_background_matches_data(self, channel: str, num_volumes: int = 3):
         """
-        Like the two-channel search in find_background_files_from_raw_data_path, but only requires the background of
-        the one raw channel, and stores it under both the red and green keys
+        The background must have the shape of the raw images, and must not be brighter than the data: after
+        subtracting it (which keeps reset_background_per_pixel), the 5th percentile of a few raw volumes (mostly empty
+        pixels) should be near reset_background_per_pixel, not below half of it
         """
-        channel_index = self._single_channel_raw_index()
-        background_fname = None
-        for subfolder in folder_for_background.iterdir():
-            n = subfolder.name
-            if 'BH' in n or not subfolder.is_dir():
-                continue
-            is_this_channel = ('background' in n and f'_Ch{channel_index}' in n) or \
-                              (f'background-channel-{channel_index}' in n)
-            if not is_this_channel:
-                continue
-            for file in subfolder.iterdir():
-                if file.is_file() and 'background' in file.name and file.name.endswith('.btf'):
-                    background_fname = str(file)
-                    logging.info(f"Found single-channel (Ch{channel_index}) background at: {file}")
-                    break
-            else:
-                raise FileNotFoundError(f"Could not find Ch{channel_index} background file within "
-                                        f"{folder_for_background}")
-        if background_fname is None:
-            raise FileNotFoundError(f"Could not find a Ch{channel_index} background folder in {folder_for_background}")
-
-        self.background_fname_red = background_fname
-        self.background_fname_green = background_fname
-        self.cfg_preprocessing.config['background_fname_red'] = background_fname
-        self.cfg_preprocessing.config['background_fname_green'] = background_fname
-        self.cfg_preprocessing.update_self_on_disk()
-
-        # Actually load data (only once; the green background is the same file)
-        _ = self.background_red
+        fname = getattr(self, f'background_fname_{channel}')
+        background = getattr(self, f'background_{channel}')
+        video = self.open_raw_data_as_4d_dask(red_not_green=(channel == 'red'))
+        if video is None:
+            raise BackgroundSubtractionError(f"could not open the {channel} raw data to check the background against")
+        if tuple(background.shape) != tuple(video.shape[-2:]):
+            raise BackgroundSubtractionError(f"the {channel} background {fname} has shape {background.shape}, but the "
+                                             f"raw volumes have shape {tuple(video.shape[1:])}")
+        times = np.unique(np.linspace(0, video.shape[0] - 1, num_volumes).astype(int))
+        level = np.median([np.percentile(np.asarray(video[t][:, ::4, ::4], dtype=float) - background[::4, ::4], 5)
+                           for t in times])
+        if level < self.reset_background_per_pixel / 2:
+            raise BackgroundSubtractionError(
+                f"the {channel} background {fname} is brighter than the data: after subtracting it, the empty pixels "
+                f"would be at {level:.0f} instead of about reset_background_per_pixel "
+                f"({self.reset_background_per_pixel}); was it recorded under other conditions?")
 
     def load_background(self, background_fname):
-        num_frames = 10
+        """
+        The mean image of the first 10 volumes of the background recording, minus reset_background_per_pixel (less if
+        the background is darker than that somewhere), so that this offset is kept in the subtracted data
+        """
         try:
-            background_video_list = read_background(background_fname, num_frames, self.raw_number_of_planes,
-                                                    preprocessing_settings=None)
-        except IndexError:
-            logging.warning(f"Found the background file at {background_fname}, but it was empty")
-            return None
+            background_video = read_background(self._background_path(background_fname), 10, self.raw_number_of_planes)
+        except BackgroundSubtractionError:
+            raise
+        except Exception as e:
+            raise BackgroundSubtractionError(f"could not read the background {background_fname} ({e!r})") from e
+        if background_video.size == 0:
+            raise BackgroundSubtractionError(f"the background {background_fname} is empty")
         # Add a new truly constant background value, to keep anything from going negative
         new_background = self.reset_background_per_pixel
         # Get a single image, because that's the physical camera
-        background_video_mean = np.mean(np.mean(background_video_list, axis=0), axis=0)
+        background_video_mean = np.mean(background_video.reshape((-1,) + background_video.shape[-2:]), axis=0)
         if self.reset_background:
             min_background_val = np.min(background_video_mean)
             if new_background > min_background_val:
@@ -670,7 +678,22 @@ class PreprocessingSettings(RawFluorescenceData):
         dat = self._open_raw_data(red_not_green, DEBUG=DEBUG)
         if dat is None:
             return None
-        dat_out = da.squeeze(dat.dask_array)
+        # The microscope reader normally returns PTCZYX. Squeezing all singleton
+        # dimensions would also remove T or Z for one-volume or one-plane recordings.
+        video = dat.dask_array
+        if video.ndim == 6 and video.shape[0] == video.shape[2] == 1:
+            return video[0, :, 0, ...]
+        # NDTiff writers can omit singleton axes. Keep Y and X intact and use
+        # the saved depth to distinguish a single stack from a time series.
+        singleton_axes = tuple(i for i, size in enumerate(video.shape[:-2]) if size == 1)
+        dat_out = da.squeeze(video, axis=singleton_axes)
+        if dat_out.ndim == 2 and self.num_slices == 1:
+            return dat_out[None, None, ...]
+        if dat_out.ndim == 3:
+            if self.num_slices == 1:
+                return dat_out[:, None, ...]
+            if self.num_slices == dat_out.shape[0]:
+                return dat_out[None, ...]
         if dat_out.ndim != 4:
             raise ValueError(f"Expected 4d data, got {dat_out.ndim}d data")
         return dat_out
@@ -692,7 +715,10 @@ class PreprocessingSettings(RawFluorescenceData):
 
     def get_num_slices_robust(self):
         """
-        Tries to read from the config file, but if that fails then read the raw data file
+        Tries to read from the config file, then the raw data file, then the preprocessed red data
+
+        The preprocessed data is only used if it was not rescaled in z (rescale_to_target_z), because otherwise it has
+        a different number of planes than the raw data. It is needed if the raw data was deleted after the pipeline ran
 
         Returns
         -------
@@ -700,8 +726,13 @@ class PreprocessingSettings(RawFluorescenceData):
         """
         num_slices = self.num_slices
         if num_slices is None:
-            dat = self.open_raw_data_as_4d_dask()
-            num_slices = dat.shape[1]
+            shape = self._shape_of_raw_data()
+            if shape is None and self.rescale_to_target_z is None:
+                shape = self.shape_of_preprocessed_data()
+            if shape is None:
+                raise FileNotFoundError("num_slices is not in the config, and neither the raw nor the (unrescaled) "
+                                        "preprocessed data could be opened")
+            num_slices = shape[1]
         return num_slices
 
     @property
@@ -723,19 +754,80 @@ class PreprocessingSettings(RawFluorescenceData):
 
     def get_num_frames_robust(self):
         """
-        Tries to read from the config file, but if that fails then read the raw data file
+        Tries to read from the config file, then the raw data file, then the preprocessed red data
 
-        If the raw data file is not found, then raises FileNotFoundError
+        Restore the leading volumes removed during preprocessing. Older stores lack the removal count, so we
+        assume their padding and bigtiff_start_volume settings have not changed. start_volume affects neither length.
+
+        If none of these are found, then raises FileNotFoundError
 
         Returns
         -------
 
         """
-        num_slices = self.num_frames
-        if num_slices is None:
+        num_frames = self.num_frames
+        if num_frames is None:
+            shape = self._shape_of_raw_data()
+            if shape is None:
+                shape = self.shape_of_preprocessed_data(include_removed_volumes=True)
+            if shape is None:
+                raise FileNotFoundError("num_frames is not in the config, and neither the raw nor the "
+                                        "preprocessed data could be opened")
+            num_frames = shape[0]
+        return num_frames
+
+    @property
+    def _configured_removed_volumes(self) -> int:
+        """Mirror the writer's trimming rule for stores without a recorded count."""
+        if self.pad_to_align_with_original:
+            return 0
+        deprecated = self.cfg_project.config.get('deprecated_dataset_params') or {}
+        return max(0, deprecated.get('bigtiff_start_volume') or 0)
+
+    def _shape_of_raw_data(self) -> Optional[tuple]:
+        """
+        Shape (time, z, y, x) of the raw red data, or None if it can't be opened
+
+        For example, it was deleted, or it is a (legacy) bigtiff and num_slices is not in the config: a bigtiff can't be
+        reshaped without it (TiffFormatError, raised before checking if the file exists)
+        """
+        try:
             dat = self.open_raw_data_as_4d_dask()
-            num_slices = dat.shape[0]
-        return num_slices
+        except (FileNotFoundError, TiffFormatError) as e:
+            logging.debug(f"Could not open the raw data: {e}")
+            return None
+        if dat is None:
+            return None
+        return tuple(dat.shape)
+
+    def shape_of_preprocessed_data(self, red_not_green=True, *, include_removed_volumes=False) -> Optional[tuple]:
+        """
+        Return the stored (time, z, y, x) shape, optionally restoring the original time dimension.
+
+        Missing or unreadable stores return None so ProjectData can still infer the length from traces.
+        """
+        if self.cfg_preprocessing is None:
+            return None
+        fname = self.get_path_to_preprocessed_data(red_not_green=red_not_green)
+        try:
+            if fname is None or not Path(fname).exists():
+                return None
+            dat = zarr_reader_folder_or_zipstore(fname)
+            if getattr(dat, 'ndim', None) != 4:
+                raise ValueError("Expected a four-dimensional video")
+            shape = tuple(dat.shape)
+            if not include_removed_volumes:
+                return shape
+            # Zarr loads attributes lazily, so reading them can fail even if the array opened.
+            removed = dat.attrs.get(PREPROCESSED_ATTR_REMOVED_VOLUMES)
+            if removed is not None and (not isinstance(removed, int) or removed < 0):
+                raise ValueError(f"Invalid removed volume count {removed!r}")
+        except (zipfile.BadZipFile, OSError, KeyError, ValueError, zarr.errors.MetadataError, NotImplementedError) as e:
+            logging.warning(f"Could not read the preprocessed data {fname}: {e!r}")
+            return None
+        if removed is None:
+            removed = self._configured_removed_volumes
+        return (shape[0] + removed, *shape[1:])
 
     def get_path_to_preprocessed_data(self, red_not_green=True, DEBUG=False) -> Optional[str]:
         """
@@ -827,29 +919,19 @@ def perform_preprocessing(single_volume_raw: np.ndarray,
     if s.final_dtype == 'uint8':
         logging.warning("This dtype should be uint16, not uint8. For now, it is ignored")
 
-    if which_channel == 'red':
-        alpha = s.alpha_red
-        background = s.background_red
-    elif which_channel == 'green':
-        alpha = s.alpha_green
-        background = s.background_green
-    else:
+    if which_channel not in ('red', 'green'):
         raise NotImplementedError(f"Unrecognized channel: {which_channel}")
 
     if s.starting_plane is not None:
         single_volume_raw = single_volume_raw[s.starting_plane:, ...]
 
     if s.do_background_subtraction:
-        try:
-            single_volume_raw = uint_safe_subtraction(single_volume_raw, background)
-        except ValueError:
-            logging.warning(f"The background {background.shape} was not the correct shape {single_volume_raw.shape}")
-
-        except TypeError:
-            logging.warning(f"Background was incorrect type: {background}")
-        finally:
-            logging.warning("Setting 'do_background_subtraction' to False")
-            s.do_background_subtraction = False
+        # Every volume: the settings object is shared by all volumes and both channels, so it must not be changed here
+        background = s.background_red if which_channel == 'red' else s.background_green
+        if background is None:
+            raise BackgroundSubtractionError(f"no {which_channel} background is loaded; call "
+                                             f"PreprocessingSettings.prepare_background_subtraction() first")
+        single_volume_raw = uint_safe_subtraction(single_volume_raw, background)
 
     if s.do_filtering:
         raise NotImplementedError
@@ -920,7 +1002,7 @@ def perform_preprocessing(single_volume_raw: np.ndarray,
 def preprocess_all_frames_using_config(config: ModularProjectConfig,
                                        preprocessing_settings: PreprocessingSettings = None, which_frames: list = None,
                                        which_channel: str = None, out_fname: str = None, verbose: int = 0,
-                                       DEBUG: bool = False) -> zarr.Array:
+                                       DEBUG: bool = False, *, backgrounds_prepared: bool = False) -> zarr.Array:
     """
     Preprocesses all frames that will be analyzed as per config
 
@@ -939,6 +1021,7 @@ def preprocess_all_frames_using_config(config: ModularProjectConfig,
     out_fname: filename of output video
     verbose
     DEBUG
+    backgrounds_prepared: step 0b already checked both channels before writing either one
 
     Returns
     -------
@@ -949,6 +1032,8 @@ def preprocess_all_frames_using_config(config: ModularProjectConfig,
     else:
         p = preprocessing_settings
 
+    if not backgrounds_prepared:
+        p.prepare_background_subtraction()
     video_dat_4d = p.open_raw_data_as_4d_dask(red_not_green=(which_channel == 'red'))
     return preprocess_all_frames(video_dat_4d, p, which_channel, out_fname, DEBUG=DEBUG)
 
@@ -970,11 +1055,13 @@ def preprocess_all_frames(video_dat_4d: da, p: PreprocessingSettings, which_chan
 
     """
 
-    total_sz = video_dat_4d.shape
-    if p.rescale_to_target_z is not None:
-        total_sz = list(total_sz)
-        total_sz[1] = p.rescale_to_target_z
-        total_sz = tuple(total_sz)
+    n_frames, raw_z, height, width = video_dat_4d.shape
+    first = 0 if p.starting_plane is None else p.starting_plane
+    if isinstance(first, bool) or not isinstance(first, (int, np.integer)) or not 0 <= first < raw_z:
+        raise ValueError(f"starting_plane must be an integer from 0 to {raw_z - 1} for {raw_z} saved planes")
+    # perform_preprocessing trims the leading planes before optional resampling.
+    output_z = raw_z - first if p.rescale_to_target_z is None else p.rescale_to_target_z
+    total_sz = (n_frames, output_z, height, width)
 
     chunk_sz = (1,) + total_sz[1:]
 

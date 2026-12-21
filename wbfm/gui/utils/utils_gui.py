@@ -428,6 +428,24 @@ class NeuronNameEditor(QWidget):
                         self.model.item(row, col).flags() | ~Qt.ItemIsEditable
                     )
 
+    def mark_neuron_invalid(self, neuron_name: str) -> bool:
+        """Mark the neuron's Notes in the editor, leaving persistence to the usual save action."""
+        if self.df is None or self.notes_column_name not in self.df:
+            return False
+        id_column = self.df.columns.get_loc(self.original_id_column_name)
+        matches = self.model.findItems(neuron_name, Qt.MatchExactly, id_column)
+        if len(matches) != 1:
+            return False
+
+        item = self.model.item(matches[0].row(), self.notes_column_idx)
+        notes = item.text()
+        if 'invalid' not in notes.lower():
+            # Replace standalone grid plot categories without changing free-form notes.
+            fields = [field for field in notes.split(';') if field.strip().lower() not in ('', 'good', 'custom')]
+            fields.append('Invalid')
+            item.setText(';'.join(fields))  # dataChanged also updates the dataframe.
+        return True
+
     def jump_focus_to_neuron(self, neuron_name, column_name=None, column_offset=0):
         """
         Select based on the 'Neuron ID' column in the table

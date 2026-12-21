@@ -154,6 +154,9 @@ def check_traces(project_config: ModularProjectConfig, verbose=0, require_matche
                 path = (traces_cfg.resolve_relative_path(configured) if configured else
                         traces_cfg.resolve_relative_path(f'{channel}_traces.h5', prepend_subfolder=True))
                 all_to_check.append(path)
+                # Mask intermediates alone do not mean seed fitting succeeded.
+                if configured == f'4-traces/{channel}_mask_traces.h5':
+                    all_to_check.append(traces_cfg.resolve_relative_path(f'4-traces/{channel}_traces.h5'))
             if require_matches:
                 matched = traces_cfg.config.get('all_matches')
                 all_to_check.append(traces_cfg.resolve_relative_path(matched) if matched else

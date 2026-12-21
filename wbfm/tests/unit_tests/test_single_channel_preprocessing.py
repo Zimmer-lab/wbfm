@@ -14,12 +14,13 @@ import tifffile
 import wbfm.pipeline.project_initialization as project_initialization
 from wbfm.pipeline.project_initialization import build_project_structure_from_config, preprocess_fluorescence_data, \
     zip_zarr_using_config
+from wbfm.utils.external.custom_errors import BackgroundSubtractionError
 from wbfm.utils.external.utils_zarr import zarr_reader_folder_or_zipstore
 from wbfm.utils.general.preprocessing.utils_preprocessing import PreprocessingSettings
 from wbfm.utils.general.utils_filenames import generate_output_data_names
 from wbfm.utils.projects.project_config_classes import ModularProjectConfig
-from wbfm.tests.unit_tests.test_single_channel_creation import make_raw_folder, make_config, WORKTREE_DEFAULTS, \
-    DATASET_NAME
+from wbfm.tests.unit_tests.test_single_channel_creation import make_raw_folder, make_config, create_from_parent, \
+    WORKTREE_DEFAULTS, DATASET_NAME
 
 NUM_VOLUMES, NUM_PLANES, SZ = 12, 5, 32  # Note: alpha is calculated from the first 10 volumes
 
@@ -70,9 +71,10 @@ def create_project(tmp_path, channels):
     config = make_config(parent, tmp_path)
     project_fname = build_project_structure_from_config(config)
     cfg = ModularProjectConfig(str(project_fname))
-    # Speed: no rigid alignment needed for the checks here, and no background folder exists anyway
+    # Skip rigid alignment and silence the missing-background warning for these synthetic videos.
     pre = cfg.get_preprocessing_config()
     pre.config['do_rigid_alignment'] = False
+    pre.config['do_background_subtraction'] = False
     pre.update_self_on_disk()
     return ModularProjectConfig(str(project_fname))
 
@@ -180,7 +182,42 @@ def test_path_to_preprocessed_data_unset_is_none(tmp_path):
     assert p.get_path_to_preprocessed_data(red_not_green=False) is None
 
 
-def test_single_channel_background_lookup(tmp_path):
+def test_step_0b_rejects_missing_channel_suffix_before_writing(tmp_path, fake_raw_data):
+    """ProjectData loads with subtraction off, but step 0b must honor the default in the preprocessing config."""
+    parent = make_raw_folder(tmp_path, channels=(0, 1))
+    (parent / f'{DATASET_NAME}_Ch1').rename(parent / f'{DATASET_NAME}_GCaMP')
+    background = parent.parent / 'background' / 'background_Ch0'
+    background.mkdir(parents=True)
+    tifffile.imwrite(str(background / 'background.btf'), np.full((44, SZ, SZ), 100, dtype='uint16'))
+    cfg = create_from_parent(parent, tmp_path, 'GCaMP')
+    assert cfg.get_preprocessing_config().config['do_background_subtraction'] is True
+    configs = [Path(cfg.absolute_self_path), Path(cfg.get_preprocessing_config_filename())]
+    before = [path.read_bytes() for path in configs]
+
+    with pytest.raises(BackgroundSubtractionError, match='GCaMP.*does not end in _Ch<i>'):
+        preprocess_fluorescence_data(cfg, to_zip_zarr_using_7z=False)
+
+    assert not list((Path(cfg.project_dir) / 'dat').glob('*.zarr*'))
+    assert [path.read_bytes() for path in configs] == before
+
+
+def test_step_0b_does_not_save_unreadable_single_channel_background(tmp_path, fake_raw_data):
+    parent = make_raw_folder(tmp_path, channels=(0, 2))
+    cfg = create_from_parent(parent, tmp_path, 'Ch2')
+    background = parent.parent / 'background' / 'background_Ch2'
+    background.mkdir(parents=True)
+    (background / 'NDTiff.index').touch()  # Discovered, but unreadable
+    config = Path(cfg.get_preprocessing_config_filename())
+    before = config.read_bytes()
+
+    with pytest.raises(BackgroundSubtractionError, match=str(background)):
+        preprocess_fluorescence_data(cfg, to_zip_zarr_using_7z=False)
+
+    assert config.read_bytes() == before
+    assert not list((Path(cfg.project_dir) / 'dat').glob('*.zarr*'))
+
+
+def test_single_channel_background_lookup(tmp_path, fake_raw_data):
     """Only the one channel's background is required, and it is stored under both keys"""
     # Layout: <day>/data/<dataset>/<channels>, and <day>/background/<background channel folders>
     day = tmp_path / 'day'
@@ -190,9 +227,9 @@ def test_single_channel_background_lookup(tmp_path):
     for c in (1,):
         sub = background / f'2026-01-01_background_Ch{c}'
         sub.mkdir(parents=True)
-        # Real (tiny) tiff, because the background is loaded right away: 2 volumes of the default 22 planes
+        # Two volumes of the default 22 planes
         tifffile.imwrite(str(sub / f'2026-01-01_background_Ch{c}bigtiff.btf'),
-                         np.full((44, 8, 8), 100, dtype='uint16'))
+                         np.full((44, SZ, SZ), 100, dtype='uint16'))
     cfg = ModularProjectConfig(str(build_project_structure_from_config(make_config(cfg_parent, tmp_path))))
     assert cfg.is_single_channel
 
@@ -200,13 +237,58 @@ def test_single_channel_background_lookup(tmp_path):
     p.cfg_preprocessing = cfg.get_preprocessing_config()
     p.cfg_project = cfg
     assert p._single_channel_raw_index() == 1
-    p.find_background_files_from_raw_data_path()
+    p.prepare_background_subtraction()
+    assert p.do_background_subtraction
     expected = str(background / '2026-01-01_background_Ch1' / '2026-01-01_background_Ch1bigtiff.btf')
     assert p.background_fname_red == expected
     assert p.background_fname_green == expected
     on_disk = cfg.get_preprocessing_config().config
     assert on_disk['background_fname_red'] == expected
     assert on_disk['background_fname_green'] == expected
+
+
+@pytest.mark.parametrize('prefix', ['2026-01-01_background_Ch', 'background-channel-'])
+def test_single_channel_background_matches_complete_index(tmp_path, prefix, fake_raw_data):
+    parent = make_raw_folder(tmp_path, channels=(0, 2))
+    cfg = create_from_parent(parent, tmp_path, 'Ch2')
+    background = parent.parent / 'background'
+    ch20 = background / f'{prefix}20'
+    ch20.mkdir(parents=True)
+    tifffile.imwrite(str(ch20 / 'background.btf'), np.full((44, SZ, SZ), 100, dtype='uint16'))
+
+    p = cfg.get_preprocessing_class()
+    with pytest.warns(RuntimeWarning, match='no red background') as caught:
+        p.prepare_background_subtraction()
+    assert str(background) in str(caught[0].message)
+    assert not p.do_background_subtraction
+    pre = cfg.get_preprocessing_config().config
+    assert pre['background_fname_red'] is pre['background_fname_green'] is None
+
+    ch2 = background / f'{prefix}2'
+    ch2.mkdir()
+    expected = ch2 / 'background.btf'
+    tifffile.imwrite(str(expected), np.full((44, SZ, SZ), 100, dtype='uint16'))
+    p.prepare_background_subtraction()
+    assert p.do_background_subtraction
+    assert p.background_fname_red == p.background_fname_green == str(expected)
+    assert p.background_green is p.background_red
+
+
+@pytest.mark.parametrize('separate_folders', [False, True])
+def test_ambiguous_single_channel_background_lists_candidates(tmp_path, separate_folders):
+    parent = make_raw_folder(tmp_path, channels=(1,))
+    cfg = create_from_parent(parent, tmp_path)
+    background = parent.parent / 'background'
+    first = background / 'background_Ch1'
+    second = background / 'background-channel-1' if separate_folders else first
+    first.mkdir(parents=True)
+    second.mkdir(exist_ok=True)
+    (first / 'background_a.btf').touch()
+    (second / 'background_b.btf').touch()
+    with pytest.raises(BackgroundSubtractionError, match='Ch1') as e:
+        cfg.get_preprocessing_class().prepare_background_subtraction()
+    candidates = [first.name, second.name] if separate_folders else ['background_a.btf', 'background_b.btf']
+    assert all(name in str(e.value) for name in candidates)
 
 
 @pytest.mark.parametrize('channels', [(0,), (0, 1)])

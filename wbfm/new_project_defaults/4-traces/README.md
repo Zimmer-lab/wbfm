@@ -1,7 +1,7 @@
 # Trace outputs
 
-`red_traces.h5` and `green_traces.h5` contain the raw fluorescence measurements. `paper_traces*.h5` contain processed traces. `all_matches.pickle` and the reindexed mask store connect segmentation labels to final neuron identities.
+The final fluorescence traces are `red_traces.h5` and `green_traces.h5`. For one channel, both files contain the same signal.
 
-Note that for the freely moving pipeline, these files are the raw traces, with no bleach correction or other preprocessing applied.
+The immobilized reference preset measures the neurons detected in the first run. Each row is a volume and each column is a neuron. Keep `red_mask_traces.h5` and `green_mask_traces.h5` for the trace explorer, manual corrections, paper traces and NWB export. Manual corrections update those mask measurements and leave the seed signals unchanged.
 
-Ordinary segmentation measures the sum over assigned mask voxels. Segmented reference propagation normally measures fixed shapes at subpixel placements and crossfades the runs. See `reference_traces` in `traces_config.yaml` for measurement options and `qc_blend.csv` for the mode used. Saved tracklet assignments are honored when rebuilding final tracks and rerunning step 4.
+Freely moving projects store the mask measurements directly in the final files. These measurements have no bleach correction. The `paper_traces*.h5` files contain processed mask signals.

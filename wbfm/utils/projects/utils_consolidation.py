@@ -98,9 +98,12 @@ def calc_split_dict_z_threshold(joined_tracklet, new_tracklet_name, z_threshold,
     df_this_tracklet = joined_tracklet[[(new_tracklet_name, 'z')]]
     df_diff = df_this_tracklet.diff().abs()
     split_list_dict = {new_tracklet_name: list(np.where(df_diff > z_threshold)[0])}
-    block_starts, _ = get_contiguous_blocks_from_column(joined_tracklet[(new_tracklet_name, 'z')])
-    if len(block_starts) > 0 and block_starts[0] == 0:
-        block_starts = block_starts[1:]
+    # Split only at the start of each subsequent run of detections.
+    # Splitting at both ends of a gap creates assigned, all-NaN tracklets
+    # in the correction GUI, especially when the first frames are empty.
+    present = joined_tracklet[(new_tracklet_name, 'z')].notna()
+    block_starts, _ = get_contiguous_blocks_from_column(present, already_boolean=True)
+    block_starts = block_starts[1:]
     if len(block_starts) > 0:
         split_list_dict[new_tracklet_name].extend(block_starts)
         split_list_dict[new_tracklet_name].sort()

@@ -9,7 +9,7 @@ from wbfm.utils.projects.utils_consolidation import consolidate_tracklets, save_
 from wbfm.utils.projects.utils_project import safe_cd
 from wbfm.utils.general.high_performance_pandas import get_names_from_df
 from wbfm.utils.tracklets.tracklet_pipeline import _unpack_config_frame2frame_matches, _save_matches_and_frames, \
-    build_frame_pairs_using_superglue, unpack_config_for_tracklets, postprocess_matches_to_tracklets, \
+    build_frame_pairs_using_superglue, matching_changes_frames, unpack_config_for_tracklets, postprocess_matches_to_tracklets, \
     filter_tracklets_using_volume, save_all_tracklets
 from wbfm.utils.tracklets.training_data_from_tracklets import convert_training_dataframe_to_scalar_format
 
@@ -23,8 +23,10 @@ def build_frame_pairs_using_superglue_using_config(project_cfg: ModularProjectCo
 
     all_frame_pairs = build_frame_pairs_using_superglue(all_frame_dict, frame_pair_options, project_data)
 
+    # Only re-save the frames if matching changed them: step 2a wrote them, and tracking (step 3) may be reading them
+    frames_to_save = all_frame_dict if matching_changes_frames(frame_pair_options) else None
     with safe_cd(project_cfg.project_dir):
-        _save_matches_and_frames(all_frame_dict, all_frame_pairs, project_cfg.get_training_config())
+        _save_matches_and_frames(frames_to_save, all_frame_pairs, project_cfg.get_training_config())
 
 
 def build_frame_objects_using_config(project_config: ModularProjectConfig,
@@ -118,9 +120,10 @@ def postprocess_matches_to_tracklets_using_config(project_config: ModularProject
     df_custom_format = postprocess_matches_to_tracklets(all_frame_dict, all_frame_pairs,
                                                         z_threshold, min_confidence,
                                                         logger=project_config.logger)
-    # Overwrite intermediate products, because the pair objects save the postprocessing options
+    # Overwrite the matches, because the pair objects save the postprocessing options. Postprocessing does not change
+    # the frames, so frame_dat.pickle is not re-saved (tracking may be reading it)
     with safe_cd(training_config.project_dir):
-        _save_matches_and_frames(all_frame_dict, all_frame_pairs, training_config)
+        _save_matches_and_frames(None, all_frame_pairs, training_config)
 
     # Convert to easier format and save
     min_length = postprocessing_params['min_length_to_save']
