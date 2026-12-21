@@ -1,84 +1,47 @@
-# Running the pipeline within the zimmer lab
+# Running the pipeline in the Zimmer lab
 
-Most of this information is only relevant to the Zimmer lab, and uses internal formatting and paths.
+For one immobilized worm, follow the [immobilized quick start](immobilized_reference_segmentation.md#quick-start).
 
-For nearly immobilized recordings, follow the [reference segmentation guide](immobilized_reference_segmentation.md).
+## Before creating a project
 
-## Legacy data preparation
+[Activate the wbfm environment](../README.md#running-the-full-pipeline-zimmer-lab) on the cluster. Start in the repository folder. For each NDTiff recording, keep `config.yaml` and the channel folders together in one [recording folder](data_folder_organization.md#ndtiff). The software counts the planes in each recording.
 
-See expected folder structure [here](data_folder_organization.md).
+For one freely moving worm, replace the paths and `worm13` below. Then follow the [freely moving workflow](running_the_pipeline.md#main-pipeline-workflow-via-snakemake).
 
-1. Red channel (tracking) as an ndtiff folder
-2. Green channel (signal) as an ndtiff folder
-3. 1 conda environment (see above for installation instructions, or use pre-installed versions on the cluster)
-
-An alternatives to ndtiff for raw data:
-1. bigtiff for the raw data, but is deprecated.
-
-
-### Legacy creating a single project (single recording)
-
-Most people will create multiple projects at once (next section), but for a single recording, see: [detailed pipeline steps](detailed_pipeline_steps.md).
+```bash
+python wbfm/scripts/0a-create_new_project.py with project_dir=/path/to/projects experimenter=worm13 parent_data_folder=/path/to/recording
+```
 
 ### Creating multiple projects
 
-Each recording will generate one project, and you can use the create_projects_from_folder.sh script.
+Put the recording folders directly under one parent folder. Their names must contain `worm` or `animal`. Use a new destination for each batch. Keep immobilized and freely moving recordings in separate batches.
 
-Important: the data folders must be organized in a specific way, see [here](data_folder_organization.md).
+**For immobilized worms**, create the projects with the same preset as in the quick start. **For freely moving worms**, omit `preset=immobilized_reference`.
 
-```commandline
-bash /PATH_TO_THIS_CODE/wbfm/scripts/cluster/create_multiple_projects_from_data_parent_folder.sh -t /path/to/parent/data/folder -p /path/to/projects/folder
+```bash
+bash wbfm/scripts/cluster/create_multiple_projects_from_data_parent_folder.sh \
+  -t /path/to/recordings \
+  -p /path/to/projects \
+  -b False preset=immobilized_reference
 ```
 
-Where "/path/to/parent/data/folder" contains subfolders with red, green, and (optionally) behavioral data, and "/path/to/projects/folder" is a folder where the new projects will be generated. 
-In principle "/path/to/projects/folder" should be empty, but this is not necessary.
+Wait for project creation to finish. With `-b False`, the script creates one project at a time and stops at the first error.
 
-As of September 2023, this is the proper path to this code on the cluster:
-```commandline
-ls /lisc/data/scratch/neurobiology/zimmer/wbfm/code/wbfm/wbfm/scripts/cluster
-```
-
-For running projects, you will most likely want to run them all simultaneously instead of one-by-one.
-See this [section](#running-the-rest-of-the-workflow-for-multiple-projects).
-
-#### *IMPORTANT*
-
-Creating and running the project on different operating systems will cause problems.
-See [Summary of common problems](#summary-of-common-problems) for more details.
-
-### Checklist of most important parameters to change or validate
-
-You should check that the correct files were found, and that the z-metadata is correct.
-
-1. project_config.yaml
-   1. red_fname
-   2. green_fname
-   3. behavior_fname (optional)
-2. dat/preprocessing_config.yaml
-   1. raw_number_of_planes (before any removal)
-   2. starting_plane (set 1 to remove a single plane)
-3. segment_config.yaml
-   1. For reference propagation, tune `reference_segmentation_params.max_number_of_objects` after inspecting the reference masks.
-
-For all other settings, the defaults should work well.
-
-
-## Running the rest of the workflow via snakemake
-
-### Running the rest of the workflow for single project
-
-Most people will run multiple projects at once (next section), but for a single recording, see: [detailed pipeline steps](detailed_pipeline_steps.md).
+## Run the workflow
 
 ### Running the rest of the workflow for multiple projects
 
-If you have many projects to run, you can use the run_all_projects_in_parent_folder.sh script.
-This is especially useful if you created the projects using the create_multiple_projects_from_data_parent_folder.sh script.
+Submit the batch from the repository folder.
 
-```commandline
-bash /PATH_TO_THIS_CODE/wbfm/scripts/cluster/run_all_projects_in_parent_folder.sh -t /path/to/projects/folder
+```bash
+bash wbfm/scripts/cluster/run_all_projects_in_parent_folder.sh -t /path/to/projects -s traces
 ```
 
-Note that you should run this script from a directory where you have permission to create files.
-Otherwise the log files will be created in the directory where you ran the script, which will crash silently due to permission errors.
+For freely moving recordings with behavior video, use `-s traces_and_behavior` to analyze behavior too.
 
-For more details on each step, see: [detailed pipeline steps](detailed_pipeline_steps.md).
+## Troubleshooting
+
+- To check which projects will run, add `-n` to the submission command. Each project has job logs in `snakemake/`.
+- If creation leaves `project_config.incomplete.yaml`, correct the input and recreate that recording in a fresh folder.
+- For unexpected depth or a timing warning, see [NDTiff planes and timing](immobilized_reference_segmentation.md#ndtiff-planes-and-timing). For older BigTIFF data, [check the plane count manually](detailed_pipeline_steps.md#segmentation).
+- For two channels with different labels, check [which channel locates the neurons](immobilized_reference_segmentation.md#which-channel-should-i-use) before submitting.

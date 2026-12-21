@@ -35,10 +35,17 @@ try:
         project_config.get_folders_for_behavior_pipeline()
 except (NoBehaviorDataError, RawDataFormatError, FileNotFoundError) as e:
     # Note: these strings can't be empty, otherwise snakemake can have weird issues
-    logging.warning(f"No behavior data found, behavior will not run. Only 'traces' can be processed. "
-                    f"Error message: {e}")
+    logging.warning(f"No raw behavior data found; only finished behavior outputs can be used. Error message: {e}")
     raw_data_dir = "NOTFOUND_raw_data_dir"
-    output_behavior_dir = "NOTFOUND_output_behavior_dir"
+    # The behavior outputs are in the project, so finished ones (e.g. after the raw data was deleted) are still found
+    try:
+        output_behavior_dir = project_config.get_behavior_config().absolute_subfolder or "NOTFOUND_output_behavior_dir"
+    except FileNotFoundError:
+        output_behavior_dir = "NOTFOUND_output_behavior_dir"
+    # The speed and figure rules only need the stage positions, which project creation copies to the behavior folder
+    if os.path.isdir(output_behavior_dir) and any(fname.endswith('-TablePosRecord.txt')
+                                                  for fname in os.listdir(output_behavior_dir)):
+        raw_data_dir = output_behavior_dir
     background_img = "NOTFOUND_background_img"
     background_video = "NOTFOUND_background_video"
     behavior_btf = "NOTFOUND_behavior_btf"
@@ -67,6 +74,18 @@ try:
 except FileNotFoundError:
     raw_data_config_fname = "NOTFOUND_raw_data_config_fname"
     worm_config = dict(ventral='NOTFOUND')
+
+# Rules that need missing raw data or a valid ventral side (left/right) get a placeholder (NOTFOUND_...) input: Snakemake
+# can't run them, so it keeps their finished outputs (e.g. after the raw data was deleted) instead of re-making them with
+# a placeholder, and fails if such an output is missing. Nothing is added if the data is there, so the recorded input
+# sets of finished projects don't change
+# Note: if ventral is changed in a project without its raw data (and without a copy of the stage positions), the
+# signed curvature is re-made, but the behavior figure is kept with the old side: rebuilding it is up to the user
+ventral = (worm_config or {}).get('ventral')
+if ventral not in ('left', 'right'):
+    ventral = 'NOTFOUND'
+missing_ventral = ["NOTFOUND_ventral_in_raw_data_config"] if ventral == 'NOTFOUND' else []
+missing_raw_data_dir = [] if os.path.isdir(raw_data_dir) else [raw_data_dir]
 
 # Additionally update the paths used for the behavior pipeline (note that this needs to be loaded even if behavior is not run)
 hardcoded_paths = load_hardcoded_neural_network_paths()
@@ -159,7 +178,12 @@ owns_segmentation = owns_segmentation_outputs(project_dir, segmentation_cfg)
 traces_cfg = project_config.get_traces_config()
 owns_traces = owns_trace_outputs(project_dir, traces_cfg)
 matches_path, red_path, green_path, reindexed_zip = trace_output_paths(traces_cfg)
-trace_inputs = green_path
+trace_inputs = [red_path, green_path] if reference_project else green_path
+if owns_traces and reference_project:
+    from wbfm.pipeline.seed_traces import seed_trace_options
+    if seed_trace_options(traces_cfg, segment_config)['enabled']:
+        # A standalone seed retry restores only the channels after Snakemake cleans up a failed job.
+        trace_inputs.extend([matches_path, reindexed_zip])
 if not owns_traces:
     # The source project supplies its selected traces and segmentation; the clone has no extraction rule.
     from wbfm.utils.external.utils_zarr import resolve_zarr_path
@@ -173,8 +197,8 @@ reference_outputs, local_reference_outputs = reference_tracking_outputs(project_
 
 onstart:
     # Snakemake 7.32 prepares jobs by deleting their declared outputs, before the run block.
+    scheduled = {job.rule.name for job in workflow.persistence.dag.needrun_jobs()}
     if reference_project:
-        scheduled = {job.rule.name for job in workflow.persistence.dag.needrun_jobs()}
         if 'restore_reference_tracks' in scheduled:
             from wbfm.utils.segmentation.util.utils_reference_segmentation import check_reference_step1_marker
             check_reference_step1_marker(refdir)
@@ -191,6 +215,9 @@ onstart:
         elif 'extract_full_traces' in scheduled:
             from wbfm.pipeline.traces import _check_reference_step1
             _check_reference_step1(project_data)
+    if 'extract_full_traces' in scheduled:
+        from wbfm.pipeline.seed_traces import check_trace_mode
+        check_trace_mode(traces_cfg, segment_config)
 
 
 def _choose_tracker():
@@ -739,9 +766,10 @@ rule create_centerline:
 # Benjamin-style rule that directly reads the config file
 rule invert_curvature_sign:
     input:
-        spline_K = f"{output_behavior_dir}/skeleton_spline_K__equi_dist_segment_2D_smoothed.csv"
+        spline_K = f"{output_behavior_dir}/skeleton_spline_K__equi_dist_segment_2D_smoothed.csv",
+        missing_ventral = missing_ventral
     params:
-        ventral = worm_config['ventral'],
+        ventral = ventral,
     output:
         spline_K_signed = f"{output_behavior_dir}/skeleton_spline_K__equi_dist_segment_2D_smoothed_signed.csv"
     run:
@@ -793,7 +821,9 @@ rule average_xy_coords:
 rule hilbert_transform_on_kymogram:
     input:
         spline_K = f"{output_behavior_dir}/skeleton_spline_K__equi_dist_segment_2D_smoothed_signed.csv",
-        output_path = f"{output_behavior_dir}/", # Ulises' functions expect the final slash
+        # ancient: any file written to the folder would re-run this rule. Not only a param: that would change the
+        # recorded input set of finished projects, which also re-runs it
+        output_path = ancient(f"{output_behavior_dir}/"), # Ulises' functions expect the final slash
     params:
         output_path = f"{output_behavior_dir}/", # Ulises' functions expect the final slash
         fs = config["sampling_frequency"],
@@ -926,7 +956,8 @@ rule self_touch:
 rule calculate_parameters:
     #So far it only calculates speed
     input:
-        curvature_file = f"{output_behavior_dir}/skeleton_spline_K__equi_dist_segment_2D_smoothed_signed.csv" #This is used as a parameter because it is only used to find the main dir
+        curvature_file = f"{output_behavior_dir}/skeleton_spline_K__equi_dist_segment_2D_smoothed_signed.csv", #This is used as a parameter because it is only used to find the main dir
+        missing_raw_data_dir = missing_raw_data_dir
     output:
         speed_file = f"{output_behavior_dir}/raw_worm_speed.csv" # This is never produced, so this will always run
     params:
@@ -962,7 +993,8 @@ rule make_behaviour_figure:
         pc_file = f"{output_behavior_dir}/principal_components.csv",
         beh_annotation_file = f"{output_behavior_dir}/beh_annotation.csv",
         speed_file = f"{output_behavior_dir}/signed_worm_speed.csv",
-        turns_annotation = f"{output_behavior_dir}/turns_annotation.csv"
+        turns_annotation = f"{output_behavior_dir}/turns_annotation.csv",
+        missing_raw_data_dir = missing_raw_data_dir
     output:
         figure = f"{output_behavior_dir}/behavioral_summary_figure.pdf" #This is never produced, so it will always run
     params:

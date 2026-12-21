@@ -14,6 +14,7 @@ from sacred import Experiment
 from sacred import SETTINGS
 from wbfm.utils.external.monkeypatch_json import using_monkeypatch
 from wbfm.utils.projects.project_config_classes import ModularProjectConfig
+from wbfm.utils.projects.utils_snakemake_compatibility import recording_curated_traces
 
 import cgitb
 cgitb.enable(format='text')
@@ -88,8 +89,11 @@ def main(_config, _run):
                                                  allow_hybrid_loading=True)
     if DEBUG:
         return
+    token = recording_curated_traces.set(str(Path(cfg.project_dir).resolve()))
     try:
         _record_curated_traces(cfg, selected)
     except Exception as e:
         cfg.logger.warning(f"Curated traces are complete. Could not record them in Snakemake: {e}. "
                            "Expect the next workflow run to repeat step 4.")
+    finally:
+        recording_curated_traces.reset(token)

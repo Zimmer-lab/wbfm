@@ -9,10 +9,12 @@ imports and runs while snakemake parses it.
 import os
 import shlex
 import sys
+from contextvars import ContextVar
 from typing import List, Optional, Tuple
 
 from wbfm.utils.external.utils_yaml import load_config
-from wbfm.utils.segmentation.util.utils_paths import owns_segmentation_outputs, segmentation_output_paths
+from wbfm.utils.segmentation.util.utils_paths import (
+    owns_segmentation_outputs, owns_trace_outputs, segmentation_output_paths)
 
 # The segmentation masks that old pipelines declare as an (unzipped) folder; new pipelines use masks.zarr.zip
 _RAW_MASKS_FOLDER_IN_SNAKEFILE = '1-segmentation/masks.zarr'
@@ -22,6 +24,10 @@ _RAW_MASKS_KEY_IN_SNAKEMAKE_CONFIG = 'output_1_dir'
 
 # Set on the snakemake workflow once it was checked, so that it is checked (and warns) only once
 _CHECKED_ATTRIBUTE = '_wbfm_checked_raw_masks_compatibility'
+
+# Step 3b only plans and touches the completed extraction. Old Snakefiles are
+# checked during parsing, even for these calls with Snakemake hooks disabled.
+recording_curated_traces = ContextVar('recording_curated_traces', default=None)
 
 
 class OutdatedSnakefileError(RuntimeError):
@@ -230,7 +236,25 @@ def _is_called_while_parsing(workflow) -> bool:
     return False
 
 
-def check_running_snakefile_is_compatible(project_dir_being_loaded: Optional[str]) -> None:
+def _check_old_trace_rule(project_cfg, snakefile):
+    """Older workflows lack the onstart check. Step 4 itself runs after Snakemake deletes the original tables."""
+    with open(snakefile) as f:
+        source = f.read()
+    if 'rule extract_full_traces:' not in source or 'check_trace_mode(' in source:
+        return
+    configs = project_cfg.config.get('subfolder_configs') or {}
+    if not configs.get('traces') or not configs.get('segmentation'):
+        return
+    segment = project_cfg.get_segmentation_config().config
+    if segment.get('segmentation_type') == 'reference_propagation':
+        from wbfm.pipeline.seed_traces import check_trace_mode
+        traces = project_cfg.get_traces_config()
+        if owns_trace_outputs(project_cfg.project_dir, traces):
+            recording = recording_curated_traces.get() == os.path.realpath(project_cfg.project_dir)
+            check_trace_mode(traces, segment, after_curation=recording)
+
+
+def check_running_snakefile_is_compatible(project_dir_being_loaded: Optional[str], project_cfg=None) -> None:
     """
     If called while snakemake parses a project's pipeline.smk, crashes snakemake if that snakefile is too old for this
     version of wbfm
@@ -267,6 +291,8 @@ def check_running_snakefile_is_compatible(project_dir_being_loaded: Optional[str
         return
     expected_folders = get_raw_masks_folders_expected_by_snakefile(snakefile, snakemake_config)
     if not expected_folders:
+        if project_cfg is not None:
+            _check_old_trace_rule(project_cfg, snakefile)
         return
 
     # Any run of an old snakefile may delete the segmentation: snakemake re-runs segmentation (deleting its outputs) not

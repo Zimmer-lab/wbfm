@@ -63,8 +63,22 @@ def match_all_adjacent_frames_using_config(project_config: ModularProjectConfig,
         all_matcher_dict = {k: PostprocessedFeatureSpaceTemplateMatcher(template_frame=v, postprocesser=umap.transform) for k, v in all_frame_dict.items()}
         all_frame_pairs = match_all_adjacent_frames(all_matcher_dict, start_volume, end_volume, frame_pair_options, use_tracker_class=True)
 
+    # Only re-save the frames if matching changed them: step 2a wrote them, and tracking (step 3) may be reading them
+    frames_to_save = all_frame_dict if matching_changes_frames(frame_pair_options) else None
     with safe_cd(project_config.project_dir):
-        _save_matches_and_frames(all_frame_dict, all_frame_pairs, training_config)
+        _save_matches_and_frames(frames_to_save, all_frame_pairs, training_config)
+
+
+def matching_changes_frames(frame_pair_options: FramePairOptions) -> bool:
+    """
+    True if pairwise matching modifies the Frame objects, so frame_dat.pickle must be saved again after matching
+
+    With the default options matching only reads the frames (it attaches raw data, which prep_for_pickle removes).
+    The one exception is the local affine matcher generating new keypoints: it overwrites the keypoint locations of
+    both frames of each pair.
+    """
+    return bool(frame_pair_options.add_affine_to_candidates and
+                frame_pair_options.affine_generate_additional_keypoints)
 
 
 def build_frame_pairs_using_superglue(all_frame_dict, frame_pair_options, project_data,

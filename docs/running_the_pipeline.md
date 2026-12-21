@@ -1,7 +1,8 @@
 # Running the full pipeline
 
-This file contains information for the recommended workflow is described (using .nwb files).
-If you are in the Zimmer lab and want to use lab-internal formats, see [Running the pipeline zimmer lab](running_the_pipeline_zimmer_lab.md).
+**For immobilized recordings**, start with the [reference segmentation quick start](immobilized_reference_segmentation.md#quick-start). It covers single-channel and two-channel recordings in NDTiff and NWB. This workflow skips the tracking setup below.
+
+For freely moving recordings, use the NWB steps below or the [Zimmer lab guide for NDTiff](running_the_pipeline_zimmer_lab.md).
 
 The following steps use the command line, and assume you have the helper scripts located in this repository (i.e., you have cloned it).
 
@@ -40,16 +41,10 @@ In addition, if raw data is found it will be converted to zarr format for stable
 ## Main pipeline workflow via snakemake
 
 The analysis steps are organized via snakemake, although they can be run step-by-step, see: [detailed pipeline steps](detailed_pipeline_steps.md). 
-Before anything, the parameters should be double-checked.
-Most do not matter for most people, so I will just highlight the main ones.
 
-Note that these yaml files are project-specific; in order to change project-wide or default parameters, see the [FAQ](faq.md#changing-defaults-for-new-projects)
-To change parameters of existing projects (also of many projects at once), or to update the snakemake folder of an old project, see [Updating and migrating existing projects](updating_existing_projects.md).
+Config files belong to each project. See [changing defaults for new projects](faq.md#changing-defaults-for-new-projects) or [updating existing projects](updating_existing_projects.md) for batch changes.
 
-
-For immobilized recordings, follow the production preset, launch and QC instructions in [Immobilized reference segmentation](immobilized_reference_segmentation.md).
-
-### Important parameters to check
+### Tracking settings for freely moving recordings
 
 The most important parameters are related to the tracking pipeline.
 In particular, if you are using the newer [BarlowTrack](https://github.com/Zimmer-lab/barlow_track/) method, you must set the path to the neural network within this file (inside the project you just made):

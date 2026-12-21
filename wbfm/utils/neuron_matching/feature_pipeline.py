@@ -3,7 +3,6 @@ import numpy as np
 from wbfm.utils.segmentation.util.utils_metadata import DetectedNeurons
 from tqdm.auto import tqdm
 
-from barlow_track.utils.utils_tracking import get_target_size_from_args
 from wbfm.utils.neuron_matching.class_frame_pair import FramePair, calc_FramePair_from_FeatureSpaceTemplates, calc_FramePair_from_Frames, \
     FramePairOptions
 from wbfm.utils.neuron_matching.class_reference_frame import ReferenceFrame, \
@@ -42,18 +41,14 @@ def calculate_frame_objects_full_video(video_data, frame_range, video_fname,
     if use_barlow_network:
         # Load the network
         from barlow_track.utils.barlow import load_barlow_model
-        network_path = encoder_opt.get('network_path', None)
-        del encoder_opt['network_path']
-        gpu, model, args = load_barlow_model(network_path)
-        encoder_opt['gpu'] = gpu
-        encoder_opt['model'] = model
-
-        # Load the neuron-crop generator
-        from barlow_track.utils.barlow import NeuronImageWithGTDataset
-        target_sz = get_target_size_from_args(args)
-        num_frames = project_data.num_frames
-        dataset = NeuronImageWithGTDataset(project_data, num_frames, target_sz, include_untracked=True)
-        encoder_opt['dataset'] = dataset
+        from barlow_track.utils.utils_tracking import get_target_size_from_args
+        encoder_opt = dict(encoder_opt)
+        gpu, model, args = load_barlow_model(encoder_opt.pop('network_path'))
+        if getattr(model, 'partial_load', None):
+            raise ValueError(f"Barlow checkpoint missing trained parameters: {model.partial_load}")
+        encoder_opt.update(gpu=gpu, model=model.eval(), target_sz=get_target_size_from_args(args))
+        # A position-aware forward holds all crops of a volume on the device.
+        max_workers = 1
 
     # Make sure the preprocessing is ready (if prior steps are from nwb it may not be)
     if not preprocessing_settings.alpha_is_ready:
@@ -68,6 +63,8 @@ def calculate_frame_objects_full_video(video_data, frame_range, video_fname,
                     '_raw_data': np.array(video_data[frame_ind, ...])}
         f = build_reference_frame_encoding(metadata=metadata, all_detected_neurons=all_detected_neurons,
                                            encoder_opt=encoder_opt, use_barlow_network=use_barlow_network)
+        if use_barlow_network:
+            f._raw_data = None  # otherwise retain the entire video until prep_for_pickle
         return f
 
     # Build all frames initially, then match

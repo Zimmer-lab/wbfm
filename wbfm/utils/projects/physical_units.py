@@ -5,6 +5,48 @@ import pandas as pd
 from wbfm.utils.external.custom_errors import IncompleteConfigFileError
 
 
+def discarded_flyback_planes(raw: dict) -> int:
+    """Only add exposures that are absent from the stored volume."""
+    saved = raw.get('flyback_saved', False)
+    if not isinstance(saved, bool):
+        raise IncompleteConfigFileError("flyback_saved must be true or false in the raw data config")
+    if saved:
+        return 0
+    count = raw.get('num_flyback_planes_discarded')
+    if not str(count).isdecimal():
+        raise IncompleteConfigFileError("Set num_flyback_planes_discarded to a non-negative integer in the "
+                                        "acquisition config, or flyback_saved to true if all planes were saved")
+    return int(count)
+
+
+def acquisition_plane_counts(project_cfg):
+    """Return saved and additional camera frames per volume, independent of later z cropping or resampling."""
+    planes = project_cfg.get_num_slices_robust()
+    if planes is None or planes < 1:
+        raise IncompleteConfigFileError("Expected a positive number of saved z planes")
+    units = project_cfg.config.get('physical_units', {})
+    if units.get('num_flyback_planes_discarded') is not None:
+        return planes, discarded_flyback_planes(units)
+
+    # Older projects did not record the flyback count in physical_units.
+    raw = project_cfg.get_raw_data_config()
+    if not raw.has_valid_self_path:
+        # Without metadata, retain the historical convention for projects cropped after acquisition.
+        original = project_cfg.get_preprocessing_config().config.get('raw_number_of_planes')
+        counts = (original, 0) if original and original != planes else (planes, 2)
+        logging.warning(f"No raw data config found. Assuming {sum(counts)} camera frames per volume.")
+        return counts
+    discarded = discarded_flyback_planes(raw.config)
+    if raw.config.get('flyback_saved'):
+        # Some older projects counted only the retained planes (e.g. 22 of 24).
+        original = raw.config.get('num_z_planes')
+        if original is None:
+            original = project_cfg.get_preprocessing_config().config.get('raw_number_of_planes')
+        if original is not None:
+            planes = max(int(original), planes)
+    return planes, discarded
+
+
 @dataclass
 class PhysicalUnitConversion:
     """Converts from pixels to micrometers, but also to Leifer-specific scaling"""
@@ -146,71 +188,31 @@ class PhysicalUnitConversion:
     @staticmethod
     def load_from_config(project_cfg, DEBUG=False, volume_only=False):
 
-        from wbfm.utils.general.postures.centerline_classes import get_behavior_fluorescence_fps_conversion
-        # First, load from the main project config file
-        if 'physical_units' in project_cfg.config:
-            if DEBUG:
-                print("Using physical unit conversions from project config")
-            # Main units
-            opt = project_cfg.config['physical_units'].copy()
-            if volume_only and opt.get('volumes_per_second') is not None:
-                # Paper traces use volume time and voxel spacing. Flyback only affects camera-frame time.
-                return PhysicalUnitConversion(**opt)
-            if 'volumes_per_second' not in opt:
-                project_cfg.logger.debug("Using hard coded camera fps; this depends on the exposure time")
-                camera_fps = opt.get('camera_fps', 1000)
-                exposure_time = opt.get('exposure_time')
-                if exposure_time is None or exposure_time == '':
-                    # Fall back to the raw data config (source of truth for microscope
-                    # settings), without modifying the project file on disk
-                    try:
-                        raw_cfg_for_exposure = project_cfg.get_raw_data_config()
-                        exposure_time = raw_cfg_for_exposure.config.get('exposure_time', None)
-                    except (AttributeError, FileNotFoundError, IncompleteConfigFileError):
-                        exposure_time = None
-                    if exposure_time is None or exposure_time == '':
-                        raise IncompleteConfigFileError(f"exposure_time not found in physical_units; this must be specified if volumes_per_second is not specified ({project_cfg.config.get('project_dir', '')})")
-                    opt['exposure_time'] = exposure_time
-                frames_per_volume = get_behavior_fluorescence_fps_conversion(project_cfg)
-                opt['volumes_per_second'] = camera_fps / exposure_time / frames_per_volume
-                if DEBUG:
-                    print(f"Calculated volumes_per_second: {opt['volumes_per_second']} "
-                          f"from camera_fps: {camera_fps}, exposure_time: {exposure_time}, "
-                          f"frames_per_volume: {frames_per_volume}")
-            else:
-                if DEBUG:
-                    print(f"Using volumes_per_second: {opt['volumes_per_second']} from project config")
-            # Additional dataset unit
-            num_slices = project_cfg.get_num_slices_robust()
-            if num_slices is not None:
-                opt['num_z_slices'] = num_slices
-            else:
-                # This is a very old parameter, and should be in all projects
-                raise ValueError("num_slices not found in dataset_params")
-        else:
+        if 'physical_units' not in project_cfg.config:
             project_cfg.logger.warning("Using default physical unit conversions")
-            opt = dict()
+            return PhysicalUnitConversion()
 
-        # Second, load from the raw data config file (only needed for flyback removal, i.e. data that isn't included)
-        raw_data_cfg = project_cfg.get_raw_data_config()
-        if not raw_data_cfg.has_valid_self_path:
-            # Default for Zimmer lab as of March 2026
-            opt['num_flyback_planes_discarded'] = 2
-            logging.warning(f"No raw data config found; assuming {opt['num_flyback_planes_discarded']} flyback planes discarded")
-        elif not raw_data_cfg.config.get('flyback_saved', False):
-            num_flyback_planes_discarded = raw_data_cfg.config.get('num_flyback_planes_discarded', None)
-            if num_flyback_planes_discarded is None:
-                raise IncompleteConfigFileError("num_flyback_planes_discarded not found in raw data config")
-            opt['num_flyback_planes_discarded'] = num_flyback_planes_discarded
-        else:
-            # Flyback was saved, so every camera frame of a volume is in the raw stack (num_z_planes in the raw config).
-            # num_z_slices may still be smaller (e.g. the project default of 22), so count the difference as frames
-            # outside of the saved slices; this keeps frames_per_volume equal to the true camera frames per volume
-            num_z_planes = raw_data_cfg.config.get('num_z_planes', None)
-            num_z_slices = opt.get('num_z_slices', None)
-            if num_z_planes is not None and num_z_slices is not None:
-                opt['num_flyback_planes_discarded'] = max(int(num_z_planes) - int(num_z_slices), 0)
-            else:
-                opt['num_flyback_planes_discarded'] = 0
+        opt = project_cfg.config['physical_units'].copy()
+        camera_fps = opt.pop('camera_fps', 1000)
+        if volume_only and opt.get('volumes_per_second') is not None:
+            # Paper traces use volume time and voxel spacing. Flyback only affects camera-frame time.
+            return PhysicalUnitConversion(**opt)
 
-        return PhysicalUnitConversion(**opt)
+        if opt.get('volumes_per_second') is None and opt.get('exposure_time') in (None, ''):
+            # Older projects may have an exposure only in the acquisition config.
+            try:
+                opt['exposure_time'] = project_cfg.get_raw_data_config().config.get('exposure_time')
+            except (AttributeError, FileNotFoundError, IncompleteConfigFileError):
+                pass
+            if opt.get('exposure_time') in (None, ''):
+                raise IncompleteConfigFileError("exposure_time is required when volumes_per_second is unspecified "
+                                                f"({project_cfg.config.get('project_dir', '')})")
+
+        opt['num_z_slices'], opt['num_flyback_planes_discarded'] = acquisition_plane_counts(project_cfg)
+        units = PhysicalUnitConversion(**opt)
+        if units.volumes_per_second is None:
+            units.volumes_per_second = camera_fps / units.exposure_time / units.frames_per_volume
+        if DEBUG:
+            print(f"Using {units.volumes_per_second} volumes per second and {units.frames_per_volume} "
+                  "camera frames per volume")
+        return units

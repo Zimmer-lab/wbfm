@@ -15,6 +15,7 @@ from PyQt5 import QtWidgets
 from PyQt5.QtCore import Qt, QSignalBlocker
 from backports.cached_property import cached_property
 from matplotlib import pyplot as plt
+from napari.utils.notifications import show_info, show_warning
 from numpy.linalg import LinAlgError
 from tqdm.auto import tqdm
 from PyQt5.QtWidgets import QApplication, QProgressDialog
@@ -285,6 +286,7 @@ class NapariTraceExplorer(QtWidgets.QWidget):
             self.manualNeuronNameEditor.multiple_annotations_updated.connect(update_func)
             self.manualNeuronNameEditor.setWindowTitle(f"Fluorescence Neuron Name Editor for project: {self.dat.project_dir}")
             self.manualNeuronNameEditor.show()
+        self.add_neuron_selection_callback()
 
         # Optional: add neuropal layer interactivity
         if self.dat.neuropal_manager.segmentation_succeeded:
@@ -298,8 +300,7 @@ class NapariTraceExplorer(QtWidgets.QWidget):
                 self.manualNeuropalNeuronNameEditor.setStyleSheet("background-color: lightblue;")
                 self.manualNeuropalNeuronNameEditor.show()
 
-                # Also add interactivity to the segmentation layer
-                self.add_neuropal_neuron_selection_callback()
+            self.add_neuron_selection_callback(neuropal=True)
         else:
             self.manualNeuropalNeuronNameEditor = None
 
@@ -603,7 +604,10 @@ class NapariTraceExplorer(QtWidgets.QWidget):
 
     @property
     def colored_seg_layer(self):
-        return self.viewer.layers['Colored segmentation']
+        try:
+            return self.viewer.layers['Colored segmentation']
+        except KeyError:
+            return None
 
     @property
     def neuropal_seg_layer(self):
@@ -891,46 +895,34 @@ class NapariTraceExplorer(QtWidgets.QWidget):
             )
             self.update_neuron_in_tracklet_annotator()
 
-        # Also add interactivity to the colored segmentation layer, for selecting neurons
-        self.add_neuron_selection_callback()
-
-    def add_neuron_selection_callback(self):
-        layer_to_add_callback = self.colored_seg_layer
-
-        @layer_to_add_callback.mouse_drag_callbacks.append
-        def on_click(layer, event):
-            if event.button in (1, 2, 3):
-                click_modifiers = [m.name.lower() for m in event.modifiers]
-                if 'shift' not in click_modifiers:
-                    neuron_name = self._get_info_of_clicked_on_neuron(layer, event)
-                    if neuron_name is None:
-                        return
-
-                    if event.button == 1:
-                        self.select_neuron(neuron_name)
-                    elif event.button == 2:
-                        self.changeReferenceTrace.setCurrentText(neuron_name)
-                    elif event.button == 3:
-                        # Jump to the clicked row in the external name editor gui
-                        if self.manualNeuronNameEditor is not None:
-                            self.manualNeuronNameEditor.jump_focus_to_neuron(neuron_name)
-
-    def add_neuropal_neuron_selection_callback(self):
-        layer_to_add_callback = self.neuropal_seg_layer
+    def add_neuron_selection_callback(self, neuropal=False):
+        layer_to_add_callback = self.neuropal_seg_layer if neuropal else self.colored_seg_layer
+        if layer_to_add_callback is None:
+            return
+        buttons = (3,) if neuropal else (1, 2, 3)
 
         @layer_to_add_callback.mouse_drag_callbacks.append
         def on_click(layer, event):
-            # Only interactivity for middle click
-            if event.button in (3, ):
-                click_modifiers = [m.name.lower() for m in event.modifiers]
-                if 'shift' not in click_modifiers:
-                    neuron_name = self._get_info_of_clicked_on_neuron(layer, event)
-                    if neuron_name is None:
-                        return
+            modifiers = {m.name.lower() for m in event.modifiers}
+            if event.button not in buttons or 'shift' in modifiers:
+                return
+            neuron_name = self._get_info_of_clicked_on_neuron(layer, event)
+            if neuron_name is None:
+                return
 
-                    # Jump to the clicked row in the external name editor gui
-                    if self.manualNeuropalNeuronNameEditor is not None:
-                        self.manualNeuropalNeuronNameEditor.jump_focus_to_neuron(neuron_name)
+            if event.button == 1:
+                self.select_neuron(neuron_name)
+            elif event.button == 2:
+                self.changeReferenceTrace.setCurrentText(neuron_name)
+            else:  # Middle click
+                editor = self.manualNeuropalNeuronNameEditor if neuropal else self.manualNeuronNameEditor
+                if modifiers == {'control'}:
+                    if editor is not None and editor.mark_neuron_invalid(neuron_name):
+                        show_info(f"Marked {neuron_name} invalid in {layer.name}.")
+                    else:
+                        show_warning(f"Cannot edit Notes for {neuron_name} in {layer.name}.")
+                elif editor is not None:
+                    editor.jump_focus_to_neuron(neuron_name)
 
     def _get_info_of_clicked_on_neuron(self, layer, event):
         # Get the index of the clicked segmentation
@@ -1319,7 +1311,9 @@ class NapariTraceExplorer(QtWidgets.QWidget):
         self._toggle_layer(self.raw_seg_layer)
 
     def toggle_colored_segmentation_layer(self):
-        self._toggle_layer(self.colored_seg_layer)
+        layer = self.colored_seg_layer
+        if layer is not None:
+            self._toggle_layer(layer)
 
     def toggle_neuropal_segmentation_layer(self):
         layer = self.neuropal_seg_layer
@@ -2399,6 +2393,9 @@ def napari_behavior_explorer_from_config(project_path, fluorescence_fps=True, DE
     except ValueError:
         print("Failed to open video as tiff; trying zarr format")
         print(video_fname)
+        return
+    if video_zarr is None:
+        print("No behavior video found (raw data or project copy); see the log for the searched locations")
         return
     # Subset video to be the same fps as the fluorescence
     if fluorescence_fps:

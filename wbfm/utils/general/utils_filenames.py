@@ -2,14 +2,15 @@ import logging
 import os
 import pickle
 import re
+import shutil
 from contextlib import contextmanager
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import Dict, Union
+from typing import Dict, List, Optional, Tuple, Union
 
 import numpy as np
 import pandas as pd
 
-from wbfm.utils.external.custom_errors import UnknownValueError, RawDataFormatError
+from wbfm.utils.external.custom_errors import UnknownValueError, RawDataFormatError, BackgroundSubtractionError
 
 
 @contextmanager
@@ -434,9 +435,48 @@ def get_location_of_installed_project():
 
 
 def get_location_of_new_project_defaults():
+    """Folder that is copied to make every new project. Site overrides: see get_site_project_defaults"""
     parent_folder = Path(get_location_of_installed_project())
     target_folder = parent_folder.joinpath('wbfm').joinpath('new_project_defaults').resolve()
     return str(target_folder)
+
+
+def get_site_project_defaults() -> Optional[Path]:
+    """
+    Folder of site-specific template files, from the environment variable WBFM_NEW_PROJECT_DEFAULTS, or None.
+
+    It holds only the files that differ at this site, e.g. snakemake/cluster_config.yaml and snakemake/RUNME.sh of
+    another cluster, at the same relative paths as in new_project_defaults. They are copied over the repo template
+    when a project is created or its snakemake folder is refreshed; all other files still come from the repo, so
+    they stay up to date.
+    """
+    folder = os.environ.get('WBFM_NEW_PROJECT_DEFAULTS')
+    if not folder:
+        return None
+    folder = Path(folder).resolve()
+    if not folder.is_dir():
+        raise FileNotFoundError(f"WBFM_NEW_PROJECT_DEFAULTS is set, but is not a folder: {folder}")
+    return folder
+
+
+def get_project_template_file(relative_path) -> Path:
+    """A file of the new project template: the site's copy (see get_site_project_defaults) if it has one"""
+    site_folder = get_site_project_defaults()
+    if site_folder is not None and (site_folder / relative_path).is_file():
+        return site_folder / relative_path
+    return Path(get_location_of_new_project_defaults()) / relative_path
+
+
+def copy_site_project_defaults(project_dir):
+    """Copy the site's template files (see get_site_project_defaults) over those of a newly created project"""
+    site_folder = get_site_project_defaults()
+    if site_folder is None:
+        return
+    for src_file in site_folder.rglob('*'):
+        if src_file.is_file():
+            dst_file = Path(project_dir) / src_file.relative_to(site_folder)
+            dst_file.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src_file, dst_file)
 
 
 def get_location_of_alternative_project_defaults():
@@ -445,10 +485,13 @@ def get_location_of_alternative_project_defaults():
     return str(target_folder)
 
 
+def _bigtiff_suffixes(channel):
+    return f'_Ch{channel}bigtiff.btf', f'_Ch{channel}_bigtiff.btf'
+
+
 def get_bigtiff_fname_from_folder(folder_fname, channel_to_check=0):
     fname = None
-    str_pattern = f'_Ch{channel_to_check}bigtiff.btf'
-    alt_str_pattern = f'_Ch{channel_to_check}_bigtiff.btf'
+    str_pattern, alt_str_pattern = _bigtiff_suffixes(channel_to_check)
     for item in Path(folder_fname).iterdir():
         if str(item).endswith(str_pattern) or str(item).endswith(alt_str_pattern):
             fname = str(item)
@@ -476,21 +519,188 @@ def get_both_bigtiff_fnames_from_parent_folder(parent_data_folder):
 
 def get_ndtiff_fnames_from_parent_folder(parent_data_folder):
     """Like get_both_bigtiff_fnames_from_parent_folder, but for ndtiffs, which reference the full folder"""
-    green_ndtiff_fname, red_ndtiff_fname = None, None
+    channels = {}
     for subfolder in Path(parent_data_folder).iterdir():
-        if subfolder.is_file():
+        if not subfolder.name.endswith(('_Ch0', '_Ch1')) or not subfolder.is_dir():
             continue
         if is_folder_ndtiff_format(subfolder):
-            if subfolder.name.endswith('_Ch0'):
-                red_ndtiff_fname = str(subfolder)
-            elif subfolder.name.endswith('_Ch1'):
-                green_ndtiff_fname = str(subfolder)
+            channel = subfolder.name[-3:]
+            if channel in channels:
+                raise RawDataFormatError(f"Multiple {channel} recordings in {parent_data_folder}. "
+                                         "Use a separate parent folder for each recording.")
+            channels[channel] = str(subfolder)
 
-    if green_ndtiff_fname is None or red_ndtiff_fname is None:
-        logging.warning(f"Did not find at least one of the ndtiff files: {(green_ndtiff_fname, red_ndtiff_fname)} in "
-                        f"{parent_data_folder}")
+    # Either channel alone is a valid acquisition. The caller handles missing or legacy input.
+    return channels.get('Ch1'), channels.get('Ch0')
 
-    return green_ndtiff_fname, red_ndtiff_fname
+
+# dataset_params keys for single-channel projects; see docs/single_channel_design.md
+SINGLE_CHANNEL_FOLDER_KEY = 'single_channel_folder'
+# Old projects (before 2026-12) only have a bool under this key; it is still read, but not accepted at creation
+LEGACY_SINGLE_CHANNEL_KEY = 'single_channel'
+
+SINGLE_CHANNEL_FOLDER_HELP = (f"dataset_params.{SINGLE_CHANNEL_FOLDER_KEY} must be null (two fluorescence channels) or "
+                              f"a non-empty string contained in the name of exactly one raw channel folder, e.g. 'Ch1'")
+
+
+def parse_single_channel_folder(value) -> Optional[str]:
+    """
+    Check the value of dataset_params.single_channel_folder: None (two channels) or a non-empty string, which is
+    contained in the name of the one raw channel folder used by a single-channel project (e.g. 'Ch1')
+
+    Raises TypeError for any other type (including bools), and ValueError for an empty string
+    """
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise TypeError(f"{SINGLE_CHANNEL_FOLDER_HELP}; got {value!r} (type {type(value).__name__})")
+    stripped = value.strip()
+    if not stripped:
+        raise ValueError(f"{SINGLE_CHANNEL_FOLDER_HELP}; got the empty string {value!r}")
+    return stripped
+
+
+def is_single_channel_from_dataset_params(dataset_params: Optional[dict]) -> bool:
+    """
+    Whether dataset_params describe a single-channel project (see ModularProjectConfig.is_single_channel)
+
+    - single_channel_folder: a string means single channel, null / absent means two channels
+    - old projects: the bool single_channel (also written for projects created from an NWB file, which have no raw
+      channel folder)
+
+    Wrong types raise TypeError, and contradicting keys (a folder, but single_channel: false) raise ValueError
+    """
+    dataset_params = dataset_params or {}
+    folder = parse_single_channel_folder(dataset_params.get(SINGLE_CHANNEL_FOLDER_KEY, None))
+    legacy = dataset_params.get(LEGACY_SINGLE_CHANNEL_KEY, None)
+    if legacy is not None and not isinstance(legacy, (bool, np.bool_)):
+        raise TypeError(f"dataset_params.{LEGACY_SINGLE_CHANNEL_KEY} (old projects) must be true or false; got "
+                        f"{legacy!r} (type {type(legacy).__name__}). To choose the raw channel, use "
+                        f"dataset_params.{SINGLE_CHANNEL_FOLDER_KEY} instead")
+    if folder is not None:
+        if legacy is not None and not legacy:
+            raise ValueError(f"Contradicting dataset_params: {SINGLE_CHANNEL_FOLDER_KEY}={folder!r} (single channel) "
+                             f"but {LEGACY_SINGLE_CHANNEL_KEY}=false; remove {LEGACY_SINGLE_CHANNEL_KEY}")
+        return True
+    return bool(legacy)
+
+
+def raw_channel_index_from_fname(fname, is_btf: bool) -> Optional[int]:
+    """
+    The raw channel index i of a raw data name ending in _Ch<i>: the NDTiff channel folder, or for bigtiffs the
+    channel folder or the '<...>_Ch<i>bigtiff.btf' / '<...>_Ch<i>_bigtiff.btf' file. None if there is no such suffix
+    """
+    fname = Path(fname)
+    names = [fname.name, fname.parent.name] if is_btf else [fname.name]
+    indices = set()
+    for n in names:
+        match = re.search(r'_Ch(\d+)(_?bigtiff\.btf)?$', n)
+        if match:
+            indices.add(int(match.group(1)))
+    if len(indices) == 1:
+        return indices.pop()
+    return None
+
+
+def find_background_for_channel(folder_for_background, channel_index: int) -> Optional[str]:
+    """
+    The background recording of raw channel Ch<channel_index> in the day's background folder: a .btf file with
+    'background' in its name, or the NDTiff folder itself, inside a (non-behavior) subfolder whose name contains
+    'background' and _Ch<i> or background-channel-<i>, e.g. 2025-06-18_16-06_background_Ch0. Ch2 never matches Ch20.
+
+    Returns None if there is no such recording; raises BackgroundSubtractionError if there are several
+    """
+    folder_for_background = Path(folder_for_background)
+    if not folder_for_background.is_dir():
+        return None
+    pattern = re.compile(rf'(?:_Ch|background-channel-){channel_index}(?!\d)')
+    found = []
+    for folder in sorted(folder_for_background.iterdir()):
+        name = folder.name
+        if not folder.is_dir() or is_behavior_folder_name(name) or 'background' not in name or not pattern.search(name):
+            continue
+        found.extend(str(f) for f in sorted(folder.iterdir())
+                     if f.is_file() and 'background' in f.name and f.name.endswith('.btf'))
+        if is_folder_ndtiff_format(folder):
+            found.append(str(folder))
+    if len(found) > 1:
+        raise BackgroundSubtractionError(f"several Ch{channel_index} backgrounds in {folder_for_background}: {found}; "
+                                         f"choose one with background_fname_red / background_fname_green")
+    return found[0] if found else None
+
+
+def is_behavior_folder_name(name: str) -> bool:
+    """
+    Raw behavior recording folders, which are never fluorescence channels: 'BH' in the name (e.g. ..._Ch0-BH), or a
+    name ending in 'behaviour' / 'behavior' (see ModularProjectConfig.get_behavior_raw_parent_folder_from_red_fname)
+    """
+    return 'BH' in name or name.lower().endswith(('behaviour', 'behavior'))
+
+
+def _raw_channel_folder_candidates(parent_data_folder) -> Dict[str, Tuple[List[Path], bool]]:
+    """
+    Fluorescence channel folders directly inside parent_data_folder, as {folder name: (raw data paths, is_btf)}
+
+    Keep the folder itself for NDTiff, or all matching bigtiffs until the user has selected a folder.
+    Behavior folders (is_behavior_folder_name) are never candidates. Paths are absolute.
+    """
+    candidates = {}
+    for subfolder in sorted(Path(parent_data_folder).absolute().iterdir()):
+        if not subfolder.is_dir() or is_behavior_folder_name(subfolder.name):
+            continue
+        if is_folder_ndtiff_format(subfolder):
+            candidates[subfolder.name] = ([subfolder], False)
+            continue
+        channel = re.search(r'_Ch(\d+)$', subfolder.name)
+        if channel:
+            # As in automatic discovery, only the channel suffix has to match (e.g. raw_Ch1bigtiff.btf).
+            suffixes = _bigtiff_suffixes(channel.group(1))
+            btf_fnames = [f for f in sorted(subfolder.iterdir()) if f.name.endswith(suffixes)]
+        else:
+            btf_fnames = [subfolder / f'{subfolder.name}{suffix}' for suffix in ('bigtiff.btf', '_bigtiff.btf')]
+        btf_fnames = [f for f in btf_fnames if f.is_file()]
+        if btf_fnames:
+            candidates[subfolder.name] = (btf_fnames, True)
+    return candidates
+
+
+def get_raw_channel_fname_matching_name(parent_data_folder, channel_name_pattern: str) -> Tuple[str, bool]:
+    """
+    The one raw fluorescence channel in parent_data_folder whose folder name contains channel_name_pattern
+
+    Used for single-channel projects (dataset_params.single_channel_folder, e.g. 'Ch1'). Behavior folders ('BH' in
+    the name, or ending in 'behaviour') are excluded. Works for NDTiff (returns the channel folder) and bigtiff (returns the btf file inside the
+    channel folder) layouts.
+
+    Raises
+    ------
+    FileNotFoundError: no raw channel folder at all
+    ValueError: no unique matching channel folder, or more than one bigtiff in the selected folder
+
+    Returns
+    -------
+    raw data filename, is_btf
+    """
+    parent_data_folder = Path(parent_data_folder).absolute()
+    key = f"dataset_params.{SINGLE_CHANNEL_FOLDER_KEY}={channel_name_pattern!r}"
+    candidates = _raw_channel_folder_candidates(parent_data_folder)
+    if not candidates:
+        all_subfolders = sorted(p.name for p in parent_data_folder.iterdir() if p.is_dir())
+        raise FileNotFoundError(f"{key}, but no raw fluorescence channel folder (NDTiff, or containing "
+                                f"a matching bigtiff.btf file; behavior folders excluded) was found in "
+                                f"{parent_data_folder}. Subfolders: {all_subfolders}")
+    matches = [name for name in candidates if channel_name_pattern in name]
+    if len(matches) == 0:
+        raise ValueError(f"{key} matches none of the raw channel folders in {parent_data_folder}: "
+                         f"{list(candidates)}")
+    if len(matches) > 1:
+        raise ValueError(f"{key} matches more than one raw channel folder in {parent_data_folder}: {matches} "
+                         f"(candidates: {list(candidates)}); use a string that is only in the wanted folder name")
+    paths, is_btf = candidates[matches[0]]
+    if len(paths) > 1:
+        raise ValueError(f"Raw channel folder {parent_data_folder / matches[0]} contains more than one raw bigtiff: "
+                         f"{[f.name for f in paths]}; remove one")
+    return str(paths[0]), is_btf
 
 
 def is_folder_ndtiff_format(folder):

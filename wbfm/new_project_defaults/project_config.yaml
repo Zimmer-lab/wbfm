@@ -21,7 +21,11 @@ dataset_params:
   # As of January 2022
   red_and_green_mirrored: False
   segment_and_track_on_green_channel: False  # Optional; may improve performance for dim red channels
-  single_channel: False  # True if only one fluorescence channel was recorded; see docs/single_channel_design.md
+  # Single-channel projects: a string contained in the name of exactly one raw channel folder (e.g. Ch1); that channel
+  # is used for both red and green. null: two channels, unless the raw data folder has only one channel folder (then
+  # its name is recorded here automatically). Old projects have the bool single_channel instead (still read).
+  # See docs/single_channel_design.md
+  single_channel_folder: null
 
 deprecated_dataset_params:
   # In time
@@ -29,13 +33,13 @@ deprecated_dataset_params:
   bigtiff_start_volume: 0 # The video itself should be changed
   num_frames: null # Should be set in the metadata of the ndtiff file
   # In z
-  num_slices: 22 # Should be set in the metadata of the ndtiff file
+  num_slices: 22 # NDTiff project creation fills the saved depth before cropping or resampling
 
 physical_units:
   zimmer_fluroscence_um_per_pixel_xy: 0.325
   zimmer_behavior_um_per_pixel_xy: 2.4
   zimmer_um_per_pixel_z: 1.5  # in um; CHANGE ME
-  exposure_time: null # Matters for physical time calculations and visualizations; CHANGE ME
+  exposure_time: null # Milliseconds per plane, filled from the NDTiff acquisition config
 
 ###################
 # Project status and steps

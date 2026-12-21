@@ -1,4 +1,7 @@
 """Seed traces in a project (wbfm/pipeline/seed_traces.py): options, files written, stitching, single channel."""
+import shutil
+from importlib import import_module
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -26,14 +29,20 @@ def test_seed_trace_options_defaults_and_validation():
             pst.seed_trace_options(_cfg(block))
 
 
-def test_default_traces_config_has_seed_traces_off():
-    from pathlib import Path
+def test_only_reference_preset_defaults_to_seeds():
     import yaml
     import wbfm
-    default = Path(wbfm.__file__).parent / 'new_project_defaults' / '4-traces' / 'traces_config.yaml'
-    cfg = yaml.safe_load(default.read_text())
-    assert cfg['seed_traces'] == {}
-    assert pst.seed_trace_options(SimpleNamespace(config=cfg))['enabled'] is False
+    root = Path(wbfm.__file__).parent
+    defaults = root / 'new_project_defaults'
+    traces = SimpleNamespace(config=yaml.safe_load((defaults / '4-traces/traces_config.yaml').read_text()))
+    moving = yaml.safe_load((defaults / '1-segmentation/segment_config.yaml').read_text())
+    preset = yaml.safe_load((root / 'alternative_project_defaults/immobilized_reference/segment_config.yaml').read_text())
+    assert not pst.seed_trace_options(traces, moving)['enabled']
+    assert pst.seed_trace_options(traces, preset)['enabled']
+    assert not pst.seed_trace_options(_cfg(dict(enabled=False)), preset)['enabled']
+    assert not pst.seed_trace_options(traces, dict(segmentation_type='reference_propagation'))['enabled']
+    with pytest.raises(ValueError, match='reference segmentation in runs'):
+        pst.seed_trace_options(_cfg(dict(enabled=True)), moving)
 
 
 def _stub_stages(monkeypatch, n_runs, gids, single_channel):
@@ -88,7 +97,8 @@ def test_calc_seed_traces_two_channels(tmp_path, monkeypatch):
     ref = _segments(tmp_path, 3)
     out = tmp_path / '4-traces'
     written = pst.calc_seed_traces(ref, dict(red='r.zarr', green='g.zarr'), out, n_volumes=610, single_channel=False)
-    assert set(written) == {'red', 'green'}
+    assert written == {c: out / f'{c}_traces.h5' for c in ('red', 'green')}
+    assert not list(out.glob('*_seed_traces.h5'))
     assert calls['means'] == [(k, ['green', 'red']) for k in range(3)]
     assert calls['solved'] == [(k, ['green', 'red'], ['green', 'red']) for k in range(3)]
     red, green = pd.read_hdf(written['red']), pd.read_hdf(written['green'])
@@ -132,3 +142,236 @@ def test_calc_seed_traces_using_config_needs_runs(monkeypatch):
     project = SimpleNamespace(get_traces_config=lambda: traces, get_segmentation_config=lambda: segment)
     with pytest.raises(ValueError, match='reference segmentation in runs'):
         pst.calc_seed_traces_using_config(project)
+
+
+def test_read_legacy_seed_pair_alongside_masks(tmp_path):
+    mask = pd.DataFrame({('neuron_001', 'area'): [8]})
+    seeds = pd.DataFrame({'neuron_001': [0.]})
+    for color in ('red', 'green'):
+        mask.to_hdf(tmp_path / f'{color}_traces.h5', key='df')
+        seeds.to_hdf(tmp_path / f'{color}_seed_traces.h5', key='df')
+    cfg = _cfg(dict(enabled=True))
+    cfg.absolute_subfolder = tmp_path
+    segment = dict(segmentation_type='reference_propagation')
+    assert not pst.check_trace_mode(cfg, segment, after_curation=True)
+    pd.testing.assert_frame_equal(pst.read_seed_traces(tmp_path)['green'], seeds)
+    with pytest.raises(ValueError, match='overwrite mask'):
+        pst.calc_seed_traces(tmp_path, {}, tmp_path, 1, True)
+    for color in ('red', 'green'):
+        (tmp_path / f'{color}_traces.h5').unlink()
+    with pytest.raises(ValueError, match='Legacy seed traces'):
+        pst.check_trace_mode(cfg, segment)
+    (tmp_path / 'green_seed_traces.h5').unlink()
+    with pytest.raises(FileNotFoundError, match='green seed traces'):
+        pst.read_seed_traces(tmp_path)
+
+
+def test_refuse_mixed_or_mismatched_traces(tmp_path):
+    pd.DataFrame({'neuron_001': [1.]}).to_hdf(tmp_path / 'red_traces.h5', key='df')
+    green = tmp_path / 'green_traces.h5'
+    pd.DataFrame({('neuron_001', 'area'): [3]}).to_hdf(green, key='df')
+    with pytest.raises(ValueError, match='Mixed'):
+        pst.read_seed_traces(tmp_path)
+    pd.DataFrame({'neuron_002': [1.]}).to_hdf(green, key='df', mode='w')
+    with pytest.raises(ValueError, match='different volumes or neuron names'):
+        pst.read_seed_traces(tmp_path)
+
+
+def test_refuse_ambiguous_destinations(tmp_path):
+    cfg = _cfg(dict(enabled=True))
+    cfg.absolute_subfolder = tmp_path
+    segment = dict(segmentation_type='reference_propagation')
+    red = tmp_path / 'red_traces.h5'
+    red.write_bytes(b'broken')
+    with pytest.raises(ValueError, match='Cannot identify.*red_traces.h5'):
+        pst.check_trace_mode(cfg, segment)
+    pd.DataFrame({'neuron_001': [0.]}).to_hdf(red, key='df', mode='w')
+    (tmp_path / 'red_mask_traces.h5').symlink_to(red)
+    with pytest.raises(ValueError, match='symlink'):
+        pst.check_trace_mode(cfg, segment)
+    shutil.copy(red, tmp_path / 'red_seed_traces.h5')
+    with pytest.raises(ValueError, match='both current and legacy'):
+        pst.read_seed_traces(tmp_path)
+
+
+def test_seed_publication_stages_both_channels(tmp_path, monkeypatch):
+    _, signal = _stub_stages(monkeypatch, 2, [1], single_channel=True)
+    ref = _segments(tmp_path, 2)
+    written = pst.calc_seed_traces(ref, dict(red='r'), tmp_path, 450, True)
+    previous = {p: p.read_bytes() for p in written.values()}
+    signal += 100  # A premature red replacement must differ from the first fit.
+    write = pd.DataFrame.to_hdf
+
+    def fail_green(df, path, **kwargs):
+        if path.name == 'green_traces.h5':
+            raise OSError('disk full')
+        write(df, path, **kwargs)
+
+    monkeypatch.setattr(pd.DataFrame, 'to_hdf', fail_green)
+    with pytest.raises(OSError, match='disk full'):
+        pst.calc_seed_traces(ref, dict(red='r'), tmp_path, 450, True)
+    assert all(p.read_bytes() == contents for p, contents in previous.items())
+
+
+@pytest.fixture
+def seed_project(tmp_path, monkeypatch):
+    from wbfm.pipeline import traces
+    from wbfm.tests.fixtures.reference_detector import install_synthetic_detector
+    from wbfm.tests.fixtures.synthetic_project import make_synthetic_project
+    from wbfm.utils.projects.project_config_classes import ModularProjectConfig
+    from wbfm.utils.segmentation.util import utils_reference_segmentation as ref
+
+    monkeypatch.setattr(traces, 'make_default_summary_plots_using_config', lambda _: None)
+    sp = make_synthetic_project(tmp_path, single_channel=True, num_frames=24)
+    cfg = ModularProjectConfig(str(sp.project_config_fname))
+    prep = cfg.get_preprocessing_config()
+    prep.config['bounding_boxes_fname'] = None
+    prep.update_self_on_disk()
+    preset = Path(__file__).parents[2] / 'alternative_project_defaults/immobilized_reference/segment_config.yaml'
+    shutil.copy(preset, sp.project_dir / '1-segmentation')
+    seg = cfg.get_segmentation_config()
+    seg.config['reference_segmentation_params'].update(n_workers=1, tile_size=32, tile_stride=16, z_block=4)
+    seg.update_self_on_disk()
+    tracking = cfg.get_tracking_config()
+    tracking.config['final_3d_tracks_df'] = None
+    tracking.update_self_on_disk()
+    with monkeypatch.context() as patch:
+        install_synthetic_detector(patch)
+        ref.segment_video_using_reference(prep, seg, cfg)
+    tc = cfg.get_traces_config()
+    tc.config['seed_traces'] = dict(device='cpu', n_workers=1, tracking=dict(iterations=2))
+    tc.update_self_on_disk()
+    monkeypatch.setenv('WBFM_CONFIG_PATH', str(Path(__file__).parents[2] / 'utils/projects/wbfm_config.yaml'))
+    return cfg
+
+
+def test_reference_preset_with_mask_traces_only(seed_project):
+    from wbfm.pipeline import traces
+
+    tc = seed_project.get_traces_config()
+    tc.config['seed_traces']['enabled'] = False
+    tc.update_self_on_disk()
+    traces.full_step_4_make_traces_from_config(seed_project, make_paper_traces=False)
+    folder = Path(seed_project.project_dir) / '4-traces'
+    assert not (folder / 'seed_traces').exists()
+    for channel in ('red', 'green'):
+        table = pd.read_hdf(folder / f'{channel}_traces.h5')
+        assert {'area', 'intensity_image'} <= set(table.columns.get_level_values(1))
+
+
+def test_step4_publishes_seeds_and_curation_keeps_them(seed_project, monkeypatch):
+    from snakemake.persistence import Persistence
+    from wbfm.pipeline import traces
+    from wbfm.tests.unit_tests.test_reference_workflow import _curate
+    from wbfm.utils.projects.finished_project_data import ProjectData
+
+    cfg = seed_project
+    folder = Path(cfg.project_dir) / '4-traces'
+    traces.full_step_4_make_traces_from_config(cfg, make_paper_traces=False)
+    seeds = pst.read_seed_traces(folder)
+    pd.testing.assert_frame_equal(seeds['red'], seeds['green'])
+    assert len(seeds['red']) == 24 and not seeds['red'].empty
+    original = {p: p.read_bytes() for p in (folder / 'red_traces.h5', folder / 'green_traces.h5')}
+    for color in ('red', 'green'):
+        assert cfg.get_traces_config().config['traces'][color] == f'4-traces/{color}_mask_traces.h5'
+    data = ProjectData.load_final_project_data(cfg, require_step4_traces=True)
+    assert 'area' in data.red_traces.columns.get_level_values(1)
+    monkeypatch.setattr(pst, 'calc_seed_traces', lambda *a: pytest.fail('curation refitted seeds'))
+    _curate(cfg)
+    monkeypatch.chdir(folder.parent / 'snakemake')
+    assert all(Persistence().rule(str(path)) == 'extract_full_traces' for path in original)
+    assert (folder / 'paper_traces.h5').is_file()
+    tc = cfg.get_traces_config()
+    tc.config['seed_traces']['enabled'] = False
+    tc.update_self_on_disk()
+    with pytest.raises(ValueError, match='overwrite seed'):
+        traces.full_step_4_make_traces_from_config(cfg, after_curation=True)
+    assert all(p.read_bytes() == before for p, before in original.items())
+
+
+def test_old_snakefile_preserves_legacy_masks_and_seeds(seed_project, monkeypatch):
+    from snakemake import snakemake
+    from snakemake.persistence import Persistence
+    from wbfm.tests.unit_tests.test_reference_workflow import _curate
+
+    cfg = seed_project
+    folder = Path(cfg.project_dir) / '4-traces'
+    tc = cfg.get_traces_config()
+    tc.config['seed_traces']['enabled'] = True
+    for channel in ('red', 'green'):
+        tc.config['traces'][channel] = f'4-traces/{channel}_traces.h5'
+        pd.DataFrame({('neuron_001', 'area'): [8]}).to_hdf(folder / f'{channel}_traces.h5', key='df')
+        pd.DataFrame({'neuron_001': [1.]}).to_hdf(folder / f'{channel}_seed_traces.h5', key='df')
+    tc.update_self_on_disk()
+    seeds = {p: p.read_bytes() for p in folder.glob('*_seed_traces.h5')}
+    monkeypatch.chdir(folder.parent / 'snakemake')
+    # Existing projects have the step-1 preflight but no trace-mode check in onstart.
+    workflow = Path('pipeline.smk')
+    source = workflow.read_text()
+    start = source.index("    if 'extract_full_traces' in scheduled:")
+    workflow.write_text(source[:start] + source[source.index('def _choose_tracker()'):])
+    rule = 'extract_full_traces'
+    _curate(cfg)
+    assert Persistence().rule(str(folder / 'green_traces.h5')) == rule
+    assert all(p.read_bytes() == data for p, data in seeds.items())
+
+    original = {p: p.read_bytes() for p in folder.iterdir() if p.is_file()}
+    messages = []
+    assert not snakemake(str(workflow), targets=[rule], allowed_rules=[rule], forcetargets=True,
+                         cores=1, force_use_threads=True, log_handler=[messages.append])
+    assert all(p.read_bytes() == data for p, data in original.items())
+    assert any('overwrite mask' in str(m) for m in messages)
+    assert pst.read_seed_traces(folder)['red'].iloc[0, 0] == 1.
+
+
+def test_seed_failure_fails_step4_without_publishing_masks_as_seeds(seed_project, monkeypatch):
+    from wbfm.pipeline import traces
+    from wbfm.utils.projects.utils_project_status import check_traces
+
+    cfg = seed_project
+    folder = Path(cfg.project_dir) / '4-traces'
+
+    def fail(*args):
+        raise RuntimeError('fit failed')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pst, 'calc_seed_traces', fail)
+        with pytest.raises(RuntimeError, match='fit failed'):
+            traces.full_step_4_make_traces_from_config(cfg)
+    assert not check_traces(cfg)
+    assert (folder / 'red_mask_traces.h5').is_file()
+    assert not (folder / 'red_traces.h5').exists() and not (folder / 'green_traces.h5').exists()
+    with pytest.raises(FileNotFoundError, match='seed traces'):
+        traces.full_step_4_make_traces_from_config(cfg, after_curation=True)
+    retry = import_module('wbfm.scripts.postprocessing.4+calc_seed_traces')
+    retry.ex.run(config_updates={'project_path': str(cfg.absolute_self_path)})
+    assert check_traces(cfg)
+    assert len(pst.read_seed_traces(folder)['green']) == 24
+
+
+def test_seed_retry_does_not_complete_missing_step4_products(seed_project, monkeypatch):
+    from snakemake import snakemake
+
+    cfg = seed_project
+    folder = Path(cfg.project_dir) / '4-traces'
+    monkeypatch.chdir(folder.parent / 'snakemake')
+    products = [folder / 'all_matches.pickle', folder / 'reindexed_masks.zarr.zip']
+
+    def fail(*args):
+        assert all(path.is_file() for path in products)
+        raise RuntimeError('fit failed')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pst, 'calc_seed_traces', fail)
+        messages = []
+        assert not snakemake('pipeline.smk', targets=['traces'], cores=1, force_use_threads=True,
+                             log_handler=[messages.append])
+        assert any('fit failed' in str(m) for m in messages)
+    assert not any(path.exists() for path in products)
+    pst.calc_seed_traces_using_config(cfg)
+    assert len(pst.read_seed_traces(folder)['red']) == 24
+    messages = []
+    assert snakemake('pipeline.smk', targets=['traces'], dryrun=True, cores=1, log_handler=[messages.append])
+    jobs = {m['name']: m for m in messages if m['level'] == 'job_info'}
+    assert 'extract_full_traces' in jobs
+    assert set(map(str, products)) <= set(jobs['traces']['input'])

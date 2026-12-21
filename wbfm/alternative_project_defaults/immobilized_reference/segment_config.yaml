@@ -6,6 +6,9 @@ self_path: 1-segmentation/segment_config.yaml
 segmentation_type: reference_propagation # '3d', '2d', or 'reference_propagation' (immobilized recordings: segment a motion-corrected
                       # reference once and propagate the masks; also writes identity tracks, so steps 2-3 can be skipped)
 
+# Step 4 follows the neurons detected in the first run.
+seed_traces_default: true
+
 # One reference per core interval, extended into the next core for linking and crossfading.
 reference_segmentation_params:
   segment_volumes: 150
