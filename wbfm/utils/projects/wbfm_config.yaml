@@ -20,6 +20,10 @@ tracking_paths:
     tracklet_model_name: superglue_neurons_5_datasets_adjacent_07_11_uint16.ckpt
 
 
+# Suggested neuron IDs (optional; see docs/red_channel_neuron_ids.md)
+neuron_id_paths:
+    red_channel_networks:
+
 # Behavior pipeline networks and PCA model (not needed if only analyzing traces)
 behavior_paths:
     # Unets
