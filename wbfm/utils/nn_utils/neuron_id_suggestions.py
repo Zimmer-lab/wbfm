@@ -26,8 +26,6 @@ ORIENTATIONS = ((1, 1, 1), (-1, -1, 1), (-1, 1, -1), (1, -1, -1))
 # Neurons further from the center of the head than this, along x or y of the head, get no ID
 HEAD_WINDOW_UM = 136.5
 MIN_NEURONS = 30  # in a volume, to use it
-# Neurons without a left / right partner whose name ends in L or R
-_UNPAIRED = frozenset(['ALA', 'AVL', 'AQR', 'RIS', 'RID', 'RIR', 'RIH', 'PQR', 'PVR', 'DVA'])
 
 
 class PositionClassifier(nn.Module):
@@ -146,7 +144,12 @@ def combine_predictions(*log_probabilities: np.ndarray) -> np.ndarray:
 
 
 def assign_names(probabilities: np.ndarray, min_confidence=0.5) -> np.ndarray:
-    """Index of the name of each neuron, or -1. Each name is given at most once, where it fits best overall"""
+    """
+    Index of the name of each neuron, or -1. Each name is given at most once, where it fits best overall
+
+    Names below min_confidence are only removed afterwards. Removing them before gives more names, but more wrong ones:
+    a name that also fits another neuron is less certain
+    """
     assigned = np.full(len(probabilities), -1)
     seen = np.flatnonzero(np.isfinite(probabilities).all(axis=1))
     if len(seen) == 0:
@@ -161,15 +164,15 @@ def assign_names(probabilities: np.ndarray, min_confidence=0.5) -> np.ndarray:
 
 
 def _partner(name: str) -> Optional[str]:
-    if name in _UNPAIRED or name[-1:] not in ('L', 'R'):
-        return None
-    return name[:-1] + {'L': 'R', 'R': 'L'}[name[-1]]
+    """AVAL -> AVAR. Also changes names without a partner (AQR -> AQL), so check that the result exists"""
+    return name[:-1] + {'L': 'R', 'R': 'L'}[name[-1]] if name[-1:] in ('L', 'R') else None
 
 
 class LyingSide(NamedTuple):
     """
-    left_minus_right_um: mean depth difference of left and right neurons. Positive: left is at the higher z planes
+    left_minus_right_um: median depth difference of left and right neurons. Positive: left is at the higher z planes
     agreement: from 0 (half of the pairs contradict the others) to 1 (all pairs agree)
+    num_pairs: number of pairs with some confidence in both names
     """
     left_minus_right_um: float
     agreement: float
@@ -184,8 +187,12 @@ def _side_from_pairs(differences, weights) -> Optional[LyingSide]:
     differences, weights = np.array(differences), np.array(weights)
     if len(differences) == 0 or weights.sum() == 0:
         return None
-    mean = np.average(differences, weights=weights)
-    return LyingSide(float(mean), float(abs(np.average(np.sign(differences), weights=weights))), len(differences))
+    # The weighted median has the sign of the majority, also if a few wrong names give large differences
+    order = np.argsort(differences)
+    cumulative = np.cumsum(weights[order])
+    median = differences[order][np.searchsorted(cumulative, cumulative[-1] / 2)]
+    agreement = np.average(np.sign(differences) * np.sign(median), weights=weights)
+    return LyingSide(float(median), float(max(agreement, 0)), int((weights >= 0.25).sum()))
 
 
 def lying_side(probabilities: np.ndarray, depth_um: np.ndarray, names: Sequence[str]) -> Optional[LyingSide]:
@@ -209,7 +216,8 @@ def lying_side(probabilities: np.ndarray, depth_um: np.ndarray, names: Sequence[
 
 def lying_side_from_ids(ids: Dict[int, str], depth_um: np.ndarray) -> Optional[LyingSide]:
     """The same as lying_side, from manual IDs (index of the neuron -> name)"""
-    row = {name: i for i, name in ids.items() if np.isfinite(depth_um[i])}
+    names = list(ids.values())
+    row = {name: i for i, name in ids.items() if np.isfinite(depth_um[i]) and names.count(name) == 1}
     pairs = [(row[n], row[_partner(n)]) for n in row if n.endswith('L') and _partner(n) in row]
     return _side_from_pairs([depth_um[left] - depth_um[right] for left, right in pairs], np.ones(len(pairs)))
 
@@ -241,6 +249,8 @@ def suggest_neuron_ids(project_data, networks: NeuronIdNetworks, num_volumes=8, 
     """
     logger = project_data.logger
     tracks = project_data.final_tracks
+    if tracks is None or 'raw_segmentation_id' not in tracks.columns.get_level_values(1):
+        raise ValueError("The project has no final tracks with the column raw_segmentation_id: finish tracking first")
     neurons = list(dict.fromkeys(tracks.columns.get_level_values(0)))
     labels_of = tracks.loc[:, (slice(None), 'raw_segmentation_id')].droplevel(1, axis=1)[neurons]
     units = project_data.physical_unit_conversion
@@ -248,24 +258,28 @@ def suggest_neuron_ids(project_data, networks: NeuronIdNetworks, num_volumes=8, 
     # The channel with the nuclei
     on_green = project_data.project_config.config['dataset_params'].get('segment_and_track_on_green_channel', False)
     video = project_data.green_data if on_green else project_data.red_data
+    segmentation = project_data.raw_segmentation
+    if video is None or segmentation is None:
+        raise ValueError("The preprocessed video or the segmentation (masks) of the project was not found")
 
-    volumes = np.unique(np.linspace(0, len(labels_of) - 1, num_volumes + 2).astype(int)[1:-1])
+    last_volume = min(len(video), len(segmentation), len(labels_of)) - 1
+    volumes = np.unique(np.linspace(0, last_volume, num_volumes + 2).astype(int)[1:-1])
     shape = (len(volumes), len(neurons), len(networks.names) + 1)
     from_position, from_image, depth = np.full(shape, np.nan), np.full(shape, np.nan), np.full(shape[:2], np.nan)
     for i, t in enumerate(volumes):
         logger.info(f"Predicting volume {t} ({i + 1} of {len(volumes)})")
-        prediction = predict_volume(networks, np.asarray(video[t]), np.asarray(project_data.raw_segmentation[t]),
-                                    voxel_size_um)
+        prediction = predict_volume(networks, np.asarray(video[t]), np.asarray(segmentation[t]), voxel_size_um)
         if prediction is None:
             logger.warning(f"Skipped volume {t}: fewer than {MIN_NEURONS} neurons")
             continue
         row = {label: k for k, label in enumerate(prediction[0])}
-        for j, label in enumerate(labels_of.iloc[t].to_numpy(dtype=float)):
+        for j, label in enumerate(labels_of.loc[t].to_numpy(dtype=float)):
             if np.isfinite(label) and int(label) in row:
                 k = row[int(label)]
                 depth[i, j], from_position[i, j], from_image[i, j] = [p[k] for p in prediction[1:]]
     if not np.isfinite(depth).any():
-        raise ValueError("No volume could be used: no tracked neuron matches the segmentation")
+        raise ValueError(f"No volume could be used: each had fewer than {MIN_NEURONS} neurons, or no tracked neuron "
+                         f"matches the segmentation")
 
     seen = np.isfinite(depth)
     mean_depth = np.where(seen.any(axis=0), np.nansum(depth, axis=0) / np.maximum(seen.sum(axis=0), 1), np.nan)

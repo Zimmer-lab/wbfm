@@ -9,9 +9,8 @@ The weights are CC0: https://doi.org/10.7910/DVN/8UE0H9 (AutoCellLabeler.tar.zst
 See docs/red_channel_neuron_ids.md
 """
 from pathlib import Path
-from typing import List, NamedTuple, Tuple, Union
+from typing import NamedTuple, Tuple, Union
 
-import h5py
 import numpy as np
 import torch
 from scipy import ndimage
@@ -22,11 +21,6 @@ from torch.nn import functional
 INPUT_SHAPE = (64, 120, 284)
 VOXEL_SIZE_UM = 0.54  # isotropic
 NUM_CLASSES = 185  # background (class 0) and 184 names
-
-# Classes with too few examples in the training data to be trusted, according to the authors
-UNRELIABLE_CLASSES = frozenset([
-    'glia', 'granule', 'RIFL', 'RIFR', 'AFDL', 'AFDR', 'RMFL', 'RMFR', 'SIADL', 'SIADR', 'VA01', 'VD01', 'AVG', 'DD01',
-    'SABVL', 'SABVR', 'SIBDL', 'SIBDR', 'ADFL', 'RIGL', 'RIGR', 'AVFL', 'DB02'])
 
 # Weight of the edge voxels of a neuron when its voxels are averaged
 _EDGE_WEIGHT = 0.01
@@ -84,12 +78,6 @@ def load_red_autocelllabeler(weights_fname: Union[str, Path], device=None) -> Re
     model = RedAutoCellLabeler(num_classes=state['final_conv.weight'].shape[0])
     model.load_state_dict(state)
     return model.eval().to(device)
-
-
-def load_class_names(fname: Union[str, Path]) -> List[str]:
-    """Names of all classes from the published extracted_neuron_ids file; class 0 is the background ('')"""
-    with h5py.File(fname, 'r') as f:
-        return [''] + [name.decode('utf-8') for name in f['neuron_ids'][:]]
 
 
 def predict_voxels(model: RedAutoCellLabeler, volume: np.ndarray, voxels: np.ndarray) -> np.ndarray:

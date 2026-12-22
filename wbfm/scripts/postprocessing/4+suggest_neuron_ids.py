@@ -1,6 +1,7 @@
 """Suggest an ID (e.g. AVAL) for each tracked neuron, and tell which side the worm is lying on.
 
-Writes 3-tracking/suggested_neuron_ids.xlsx. Never changes the manual annotation file.
+Writes 3-tracking/suggested_neuron_ids.xlsx, or suggested_neuron_ids-1.xlsx etc. if it exists. Never changes the
+manual annotation file.
 
 Run with: python 4+suggest_neuron_ids.py with project_path=/path/to/project_config.yaml [num_volumes=8]
        [min_confidence=0.5] [networks_path=/path/to/red_channel_neuron_ids.pt] [device=cuda]
@@ -14,6 +15,7 @@ from sacred import Experiment
 from sacred import SETTINGS
 # main function
 from wbfm.utils.external.monkeypatch_json import using_monkeypatch
+from wbfm.utils.general.utils_filenames import get_sequential_filename
 from wbfm.utils.general.utils_hardcoded import load_hardcoded_neural_network_paths
 from wbfm.utils.nn_utils.neuron_id_suggestions import describe_side, load_neuron_id_networks, suggest_neuron_ids
 from wbfm.utils.projects.finished_project_data import ProjectData
@@ -52,6 +54,7 @@ def main(_config, _run):
                                                   min_confidence=_config['min_confidence'])
     fname = project_data.project_config.get_tracking_config().resolve_relative_path(
         'suggested_neuron_ids.xlsx', prepend_subfolder=True)
+    fname = get_sequential_filename(fname, verbose=0)  # the user may have edited an earlier one
     table.to_excel(fname, index=False)
     print(f"Suggested IDs for {(table['ID1'] != '').sum()} of {len(table)} neurons: {fname}")
     for line in describe_side(side, manual_side):

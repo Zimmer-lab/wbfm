@@ -4,7 +4,7 @@ Suggests an ID (e.g. AVAL) for each tracked neuron, and tells which side the wor
 
 ## Quick start
 
-The project must be segmented and tracked. A GPU is recommended (about 1 minute per project).
+The project must be segmented and tracked. A GPU is recommended: it takes about 1 minute per project, and several minutes without.
 
 ```bash
 cd wbfm/scripts/postprocessing
@@ -13,10 +13,10 @@ python 4+suggest_neuron_ids.py with project_path=/path/to/project_config.yaml ne
 
 `networks_path` can be left out if `red_channel_networks` is set in the section `neuron_id_paths` of your wbfm config file (`~/.wbfm/config.yaml`).
 
-This writes `3-tracking/suggested_neuron_ids.xlsx`. **Your manual annotation file is never changed.** The script also prints the side, for example:
+This writes `3-tracking/suggested_neuron_ids.xlsx`, or `suggested_neuron_ids-1.xlsx` etc. if you run it again. **Your manual annotation file is never changed.** The script also prints the side, for example:
 
 ```
-The left side of the worm is at the higher z planes (27 left / right pairs, agreement 1.00)
+The left side of the worm is at the higher z planes (21 left / right pairs, agreement 1.00)
 WARNING: the manual IDs say right instead (12 pairs). Left and right may be swapped in the manual IDs
 ```
 
@@ -52,11 +52,12 @@ The manual IDs of the five recordings in `brenner/analyze/immobilized_wt` were u
 - **Often confused:** neighboring or similar neurons, e.g. IL1 / IL2, DB01 / DA01, VB03 / VA02, RMDD / SMDD, AUAR / RIMR. DB01 and VB03 are almost never right.
 - **Only names that were in the training data** (76 names, mostly in the head). The tail has only PQR.
 - **Strains with labeled muscles:** the side is right, but only about half of the names were (52 neurons in 5 recordings).
+- **Recordings segmented on the green channel** work, but were hardly tested: the networks were trained on the red channel.
 - **Mirrored images:** left and right, and the side, are exchanged if a microscope or export mirrors the image compared to our recordings.
 
 ## How it works
 
-Eight volumes are used by default (`num_volumes`); more do not help. In each volume, the head is found as the densest group of neurons. Two networks then give each neuron a probability for each name, and these are averaged:
+Eight volumes are used by default (`num_volumes`); more do not help. Names with less than 50% confidence are left out (`min_confidence`). In each volume, the head is found as the densest group of neurons. Two networks then give each neuron a probability for each name, and these are averaged:
 
 1. The red-channel AutoCellLabeler of [Atanas et al.](https://doi.org/10.7554/eLife.108159), retrained on our manual IDs. It sees the image of the head.
 2. A classifier that only sees the positions of all neurons.

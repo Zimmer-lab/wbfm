@@ -11,7 +11,8 @@ import pytest
 import torch
 
 from wbfm.utils.nn_utils.autocelllabeler import HeadPose, RedAutoCellLabeler
-from wbfm.utils.nn_utils.neuron_id_suggestions import LyingSide, NeuronIdNetworks, PositionClassifier, \
+from wbfm.utils.nn_utils import neuron_id_suggestions
+from wbfm.utils.nn_utils.neuron_id_suggestions import ORIENTATIONS, LyingSide, NeuronIdNetworks, PositionClassifier, \
     assign_names, combine_predictions, describe_side, load_neuron_id_networks, lying_side, lying_side_from_ids, \
     positions_in_head, predict_volume, suggest_neuron_ids
 
@@ -73,6 +74,41 @@ def test_predict_volume_with_few_neurons(networks, recording):
     assert predict_volume(networks, image, np.where(segmentation < 20, segmentation, 0), (1.5, 0.325, 0.325)) is None
 
 
+def test_orientations_are_rotations():
+    assert len(set(ORIENTATIONS)) == 4
+    # A mirror image would exchange left and right
+    assert all(np.prod(orientation) == 1 for orientation in ORIENTATIONS)
+
+
+def test_image_predictions_belong_to_the_right_neuron_and_name(networks, recording, monkeypatch):
+    """The labeler is replaced: neuron k gets class k % 5 + 1, in every orientation"""
+    frames = []
+    to_network_frame = neuron_id_suggestions.to_network_frame
+
+    def record_frame(*args, **kwargs):
+        frames.append(kwargs)
+        return to_network_frame(*args, **kwargs)
+
+    def labeler(model, image, segmentation):
+        labels = np.unique(segmentation)[1:]
+        p = np.full((len(labels), 7), 0.01)
+        p[np.arange(len(labels)), labels % 5 + 1] = 0.94
+        return labels, p
+
+    monkeypatch.setattr(neuron_id_suggestions, 'to_network_frame', record_frame)
+    monkeypatch.setattr(neuron_id_suggestions, 'predict_neurons', labeler)
+    image, segmentation = recording
+    # Labels with gaps, and the neurons at the ends, which the network does not see, have labels in the middle
+    segmentation = np.where(segmentation > 0, 3 * ((segmentation.astype(int) + 20) % 40 + 1), 0)
+    labels, _, _, from_image = predict_volume(networks, image, segmentation, (1.5, 0.325, 0.325))
+    seen = np.isfinite(from_image).all(axis=1)
+    assert seen.sum() > 30 and seen[-1] and not seen.all()
+    # Class i + 1 is name i
+    np.testing.assert_array_equal(from_image[seen].argmax(axis=1), labels[seen] % 5)
+    # Our images are mirrored compared to those of the paper
+    assert [frame['mirror'] for frame in frames] == [True, True]
+
+
 def test_combined_probabilities_skip_missing_volumes():
     p = np.array([0.7, 0.2, 0.1])
     first = np.log(np.stack([[p, p], [p, p]]))  # volumes, neurons, names
@@ -105,6 +141,25 @@ def test_lying_side(left_depth, higher):
     assert lying_side_from_ids({2: 'RID'}, depth) is None
 
 
+def test_one_wrong_pair_does_not_decide_the_side():
+    ids = {i: name for i, name in enumerate(f'N{k}{side}' for k in range(10) for side in 'LR')}
+    depth = np.tile([10., 12.], 10)
+    depth[0] = 36
+    side = lying_side_from_ids(ids, depth)
+    assert side.higher_side == 'right'
+    assert side.agreement == pytest.approx(0.8)
+
+
+def test_duplicate_manual_ids_are_not_used():
+    assert lying_side_from_ids({0: 'AVAL', 1: 'AVAR', 2: 'AVAL'}, np.array([1., 2., 3.])) is None
+
+
+def test_unlikely_pairs_are_not_counted():
+    p = np.full((6, 6), 0.02)
+    p[0, 0] = p[1, 1] = 0.9
+    assert lying_side(p, np.arange(6.), NAMES).num_pairs == 1
+
+
 def test_swapped_manual_ids_give_a_warning():
     left, right = LyingSide(11., 0.95, 25), LyingSide(-11., 1., 12)
     assert not any('WARNING' in line for line in describe_side(left, left))
@@ -113,8 +168,69 @@ def test_swapped_manual_ids_give_a_warning():
     assert 'by eye' in describe_side(left._replace(agreement=0.3), None)[-1]
 
 
+def _project(num_volumes=10, on_green=False, labels=None, **changes):
+    """Volume t of each array holds t, plus 100 in the channel that was not segmented and 1000 in the masks"""
+    neurons = [f'neuron_{i:03d}' for i in range(len(labels[0]))]
+    tracks = pd.DataFrame(labels, columns=pd.MultiIndex.from_product([neurons, ['raw_segmentation_id']]))
+    red, green, masks = [[np.full((1, 1, 1), t + offset) for t in range(num_volumes)]
+                         for offset in (100 * on_green, 100 * (not on_green), 1000)]
+    units = SimpleNamespace(zimmer_um_per_pixel_z=1.5, zimmer_fluroscence_um_per_pixel_xy=0.325)
+    config = dict(dataset_params=dict(segment_and_track_on_green_channel=on_green))
+    project = dict(final_tracks=tracks, raw_segmentation=masks, red_data=red, green_data=green,
+                   logger=SimpleNamespace(info=print, warning=print), physical_unit_conversion=units,
+                   project_config=SimpleNamespace(config=config), dict_numbers_to_neuron_names=lambda: {})
+    return SimpleNamespace(**{**project, **changes})
+
+
 @pytest.mark.parametrize('on_green', [False, True])
-def test_suggestions_for_a_project(networks, recording, on_green):
+def test_names_and_side_of_a_project(networks, monkeypatch, on_green):
+    """The label of each neuron changes over time; the network is replaced and knows the name of each label"""
+    used = []
+
+    def predict(_, image, segmentation, voxel_size_um):
+        t = image.item()
+        used.append(t)
+        assert segmentation.item() == 1000 + t
+        assert tuple(voxel_size_um) == (1.5, 0.325, 0.325)
+        # Label 10 + t + i is name i; label 5 is another cell
+        labels = np.r_[5, 10 + t + np.arange(5)]
+        p = np.full((6, 6), 0.02)
+        p[np.arange(6), [5, 0, 1, 2, 3, 4]] = 0.9
+        return labels, np.array([0., 20, 10, 15, 20, 10]), np.log(p), np.log(p)
+
+    monkeypatch.setattr(neuron_id_suggestions, 'predict_volume', predict)
+    # Neurons: RIMR, another cell, AVAL, RIML, never found, AVAR, RID
+    labels = np.array([[14 + t, 5, 10 + t, 13 + t, np.nan, 11 + t, 12 + t] for t in range(10)])
+    manual = {'neuron_002': ('AVAR ', 2), 'neuron_005': ('AVAL', 2), 'neuron_006': ('', 0)}
+    project = _project(on_green=on_green, labels=labels, dict_numbers_to_neuron_names=lambda: manual)
+    table, side, manual_side = suggest_neuron_ids(project, networks, num_volumes=3)
+    assert len(set(used)) == 3 and max(used) < 10
+    assert table['ID1'].tolist() == ['RIMR', '', 'AVAL', 'RIML', '', 'AVAR', 'RID']
+    assert table['Certainty'].tolist() == [1, 0, 1, 1, 0, 1, 1]
+    assert table['Manual ID'].tolist() == ['', '', 'AVAR', '', '', 'AVAL', '']
+    assert (side.higher_side, side.left_minus_right_um, side.num_pairs) == ('left', 10, 2)
+    assert manual_side.higher_side == 'right'
+
+
+def test_projects_that_can_not_be_used(networks):
+    labels = np.ones((10, 3))
+    with pytest.raises(ValueError, match='tracks'):
+        suggest_neuron_ids(_project(labels=labels, final_tracks=None), networks)
+    with pytest.raises(ValueError, match='video'):
+        suggest_neuron_ids(_project(labels=labels, red_data=None), networks)
+    with pytest.raises(ValueError, match='fewer than'):
+        suggest_neuron_ids(_project(labels=labels), networks)
+
+
+def test_video_shorter_than_the_tracks(networks, monkeypatch):
+    p = np.log(np.full((1, 6), 1 / 6))
+    monkeypatch.setattr(neuron_id_suggestions, 'predict_volume', lambda *_: (np.array([1]), np.zeros(1), p, p))
+    table, _, _ = suggest_neuron_ids(_project(num_volumes=5, labels=np.ones((10, 3))), networks, num_volumes=8)
+    assert len(table) == 3
+
+
+@pytest.mark.parametrize('on_green', [False, True])
+def test_whole_calculation_runs_for_a_project(networks, recording, on_green):
     image, segmentation = recording
     neurons = [f'neuron_{i:03d}' for i in range(1, 42)]
     labels = np.tile(np.r_[np.arange(1., 41), np.nan], (10, 1))  # the last neuron is never found
