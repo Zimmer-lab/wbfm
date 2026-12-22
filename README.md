@@ -95,6 +95,8 @@ Please also check (via search) the open and closed issues on github.
 
 [Known issues](docs/faq.md#known-issues-including-warnings)
 
+[Which side is the worm lying on? (left / right, check of IDs)](docs/lying_side.md)
+
 [Folder organization](docs/data_folder_organization.md)
 
 [Updating and migrating existing projects (config values, snakemake folder, old project formats)](docs/updating_existing_projects.md)
