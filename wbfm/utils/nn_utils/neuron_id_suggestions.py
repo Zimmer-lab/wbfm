@@ -26,6 +26,8 @@ ORIENTATIONS = ((1, 1, 1), (-1, -1, 1), (-1, 1, -1), (1, -1, -1))
 # Neurons further from the center of the head than this, along x or y of the head, get no ID
 HEAD_WINDOW_UM = 136.5
 MIN_NEURONS = 30  # in a volume, to use it
+CONFIDENT = 0.75
+MAX_CONFIDENCE_UNTESTED = 0.5
 
 
 class PositionClassifier(nn.Module):
@@ -50,6 +52,8 @@ class NeuronIdNetworks(NamedTuple):
     labeler: RedAutoCellLabeler
     labeler_classes: List[int]  # The class of each name
     position_classifier: PositionClassifier
+    # Names with hardly any manual IDs in worms without NeuroPAL, so their accuracy there is not known
+    untested_names: Sequence[str] = ()
 
 
 def load_neuron_id_networks(fname: Union[str, Path], device=None) -> NeuronIdNetworks:
@@ -61,7 +65,7 @@ def load_neuron_id_networks(fname: Union[str, Path], device=None) -> NeuronIdNet
     position_classifier = PositionClassifier(len(names))
     position_classifier.load_state_dict(saved['position_classifier'])
     return NeuronIdNetworks(names, labeler.eval().to(device), [classes.index(n) for n in names],
-                            position_classifier.eval().to(device))
+                            position_classifier.eval().to(device), saved.get('untested_names', ()))
 
 
 def positions_in_head(centroids_um: np.ndarray, pose: HeadPose, middle_z_um: float) -> Tuple[np.ndarray, np.ndarray]:
@@ -223,15 +227,21 @@ def lying_side_from_ids(ids: Dict[int, str], depth_um: np.ndarray) -> Optional[L
 
 
 def suggestions_table(neurons: Sequence[str], probabilities: np.ndarray, names: Sequence[str],
-                      manual_ids: Dict[str, str], min_confidence=0.5) -> pd.DataFrame:
-    """The columns of the manual annotation file that the GUI uses, and the alternatives and manual IDs to compare"""
+                      manual_ids: Dict[str, str], min_confidence=0.5, untested_names=()) -> pd.DataFrame:
+    """
+    The columns of the manual annotation file that the GUI uses, and the alternatives and manual IDs to compare
+
+    The confidence of untested_names is limited, so they are never shown as certain
+    """
     assigned = assign_names(probabilities, min_confidence)
+    limit = np.array([MAX_CONFIDENCE_UNTESTED if name in untested_names else 1. for name in names] + [1.])
     rows = []
     for neuron, p, i in zip(neurons, probabilities, assigned):
         best = [k for k in np.argsort(-p[:-1])[:3] if p[k] >= 0.05] if np.isfinite(p).all() else []
+        p = np.minimum(p, limit)
         rows.append({'Neuron ID': neuron, 'Finished?': False, 'ID1': names[i] if i >= 0 else '', 'ID2': '',
                      # 2 is left for IDs that were checked by a person
-                     'Certainty': 1 if i >= 0 and p[i] >= 0.75 else 0,
+                     'Certainty': 1 if i >= 0 and p[i] >= CONFIDENT else 0,
                      'Confidence': round(float(p[i]), 2) if i >= 0 else np.nan,
                      'Most likely': ', '.join(f'{names[k]} {p[k]:.2f}' for k in best),
                      'Manual ID': manual_ids.get(neuron, '')})
@@ -285,7 +295,8 @@ def suggest_neuron_ids(project_data, networks: NeuronIdNetworks, num_volumes=8, 
     mean_depth = np.where(seen.any(axis=0), np.nansum(depth, axis=0) / np.maximum(seen.sum(axis=0), 1), np.nan)
     probabilities = combine_predictions(from_position, from_image)
     manual_ids = {n: str(name).strip() for n, (name, _) in project_data.dict_numbers_to_neuron_names().items()}
-    table = suggestions_table(neurons, probabilities, networks.names, manual_ids, min_confidence)
+    table = suggestions_table(neurons, probabilities, networks.names, manual_ids, min_confidence,
+                              networks.untested_names)
     # The side only from the positions: more reliable in unusual recordings
     side = lying_side(combine_predictions(from_position), mean_depth, networks.names)
     manual_side = lying_side_from_ids({i: manual_ids[n] for i, n in enumerate(neurons) if manual_ids.get(n)},
@@ -311,8 +322,8 @@ def suggest_neuron_ids_using_config(project_config, networks_path: Union[str, Pa
 
 def describe_side(side: Optional[LyingSide], manual_side: Optional[LyingSide], min_pairs=3) -> List[str]:
     """Sentences for the user; the last one is a warning if the manual IDs contradict the side"""
-    if side is None:
-        return ["The side the worm is lying on could not be found"]
+    if side is None or side.num_pairs < min_pairs:
+        return ["The side the worm is lying on could not be found: too few left / right pairs"]
     text = [f"The {side.higher_side} side of the worm is at the higher z planes ({side.num_pairs} left / right pairs, "
             f"agreement {side.agreement:.2f})"]
     if side.agreement < 0.6:

@@ -1,6 +1,6 @@
 # Suggested neuron IDs from the red channel
 
-Suggests an ID (e.g. AVAL) for each tracked neuron, and tells which side the worm is lying on. Use it as a starting point for manual IDing, not as a replacement: about 1 in 5 suggested names is wrong.
+Suggests an ID (e.g. AVAL) for each tracked neuron, and tells which side the worm is lying on. Use it as a starting point for manual IDing, not as a replacement: about 1 in 4 suggested names is wrong.
 
 ## Quick start
 
@@ -33,7 +33,7 @@ python wbfm/gui/trace_explorer.py --project_path /path/to/your/project/project_c
 ```
 
 - **Table of neuron names:** the gray columns `Suggested ID`, `Confidence` and `Most likely IDs` are next to `ID1`. They are read-only.
-- **Layer `Suggested IDs`:** the names on the neurons, in yellow, below the manual IDs. Click the eye icon in the layer list to show it. A `?` after the name means less than 75% confident.
+- **Layer `Suggested IDs`:** the names on the neurons, in yellow, below the manual IDs. Click the eye icon in the layer list to show it. A `?` after the name means less than 75% confident, or a name that we could hardly test (see [Limits](#limits)).
 
 **To accept a suggestion,** select the layer `Colored segmentation` (Shift+S) and Ctrl+click the neuron, or type the name in `ID1`. Ctrl+click never replaces another ID. To undo it, delete the name in `ID1`.
 
@@ -45,7 +45,7 @@ Suggestions that you did not accept are never saved as manual IDs. If you ran th
 |---|---|
 | `ID1` | Suggested name; each name is given to one neuron at most. Empty if no name fits well |
 | `Certainty` | 1: at least 75% confident. 0: less. Never 2, which is for IDs checked by a person |
-| `Confidence` | Of the suggested name, 0 to 1 |
+| `Confidence` | Of the suggested name, 0 to 1. At most 0.5 for the 47 names that we could hardly test (see [Limits](#limits)) |
 | `Most likely` | The best three names (at least 5% likely). The right name is usually here, also if `ID1` is wrong |
 | `Manual ID` | The name in your manual annotation file, to compare |
 
@@ -53,14 +53,17 @@ Suggestions that you did not accept are never saved as manual IDs. If you ran th
 
 ## How good is it?
 
-Tested on 60 recordings with manual IDs, always with networks that were not trained on recordings from the same day:
+Tested on 70 recordings with manual IDs, always with networks that were not trained on the same recording:
 
-| | Freely moving (36) | Immobilized (24) |
-|---|---|---|
-| Most likely name is the manual ID | 84% | 78% |
-| `ID1` is right | 80% | 75% |
-| `ID1` is right, `Certainty` 1 | 88% | 84% |
-| Side the worm is lying on | 36 of 36 | 24 of 24 |
+| | Freely moving (36) | Immobilized (24) | NeuroPAL (10) |
+|---|---|---|---|
+| Most likely name is the manual ID | 85% | 79% | 60% |
+| `ID1` is right | 81% | 73% | 67% |
+| `ID1` is right, at least 75% confident | 87% | 81% | 79% |
+| Suggested names per worm | 70 | 65 | 48 |
+| Side the worm is lying on | 36 of 36 | 24 of 24 | 10 of 10 |
+
+For the freely moving and immobilized worms, the networks were also not trained on other recordings from the same day. For NeuroPAL (strain SWF1088) they were, because 8 of the 10 are from one day: expect fewer right names in other NeuroPAL recordings.
 
 The rows for `ID1` also count a name as wrong if it was given to a neuron without a manual ID, although another neuron has that name.
 
@@ -69,10 +72,11 @@ The manual IDs of five of the immobilized recordings were used with left and rig
 ## Limits
 
 - **Often confused:** neighboring or similar neurons, e.g. IL1 / IL2, DB01 / DA01, VB03 / VA02, RMDD / SMDD, AUAR / RIMR. DB01 and VB03 are almost never right.
-- **Only names that were in the training data** (76 names, mostly in the head). The tail has only PQR.
-- **NeuroPAL worms:** the side is right, but only about half of the names were (12 recordings, strain SWF1088). The networks were not trained on this strain.
+- **47 of the 123 names could hardly be tested in worms without NeuroPAL**, because people rarely ID these neurons there: ADA, ADE, AIML, AIN, AIZR, ASER, AVDR, AVJ, CEP, FLP, I1 to I6, IL1 and IL2 dorsal and ventral, the M neurons, MC, MI, NSM, OLL, RIC, RMGL and URAVL. They are always shown as uncertain. In the NeuroPAL worms, the most likely name was right for 180 of 282 of these neurons.
+- **Only names that were in the training data**, mostly in the head. The tail has only PQR.
 - **Strains with labeled muscles:** the side is right, but only about half of the names were (52 neurons in 5 recordings).
 - **Recordings segmented on the green channel** work, but were hardly tested: the networks were trained on the red channel.
+- **Hardly any suggestions?** Check `physical_units` in `project_config.yaml`. The networks need the right size of the worm: with a wrong voxel size, one recording from an NWB file had 1 suggested name instead of 27.
 - **Mirrored images:** left and right, and the side, are exchanged if a microscope or export mirrors the image compared to our recordings.
 
 ## How it works
@@ -81,5 +85,7 @@ Eight volumes are used by default (`num_volumes`); more do not help. Names with 
 
 1. The red-channel AutoCellLabeler of [Atanas et al.](https://doi.org/10.7554/eLife.108159), retrained on our manual IDs. It sees the image of the head.
 2. A classifier that only sees the positions of all neurons.
+
+The names come from the manual IDs of 60 recordings without and 10 with NeuroPAL.
 
 The side is the mean depth difference between the left and right neurons of all pairs.

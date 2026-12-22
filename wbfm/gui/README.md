@@ -129,7 +129,7 @@ The normal workflow is this:
 4. Middle-mouse click on the neuron, which will highlight the correct cell in excel-style table
 5. Type in the neuron name
 
-The pipeline can [suggest a name for each neuron](../../docs/red_channel_neuron_ids.md). About 1 in 5 is wrong. The
+The pipeline can [suggest a name for each neuron](../../docs/red_channel_neuron_ids.md). About 1 in 4 is wrong. The
 suggestions are shown next to **ID1** in the table (read-only), and in the layer **Suggested IDs**. To accept one,
 select **Colored segmentation** and **Ctrl+click** the neuron.
 

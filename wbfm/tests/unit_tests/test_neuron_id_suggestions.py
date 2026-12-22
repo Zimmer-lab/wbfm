@@ -14,7 +14,7 @@ from wbfm.utils.nn_utils.autocelllabeler import HeadPose, RedAutoCellLabeler
 from wbfm.utils.nn_utils import neuron_id_suggestions
 from wbfm.utils.nn_utils.neuron_id_suggestions import ORIENTATIONS, LyingSide, NeuronIdNetworks, PositionClassifier, \
     assign_names, combine_predictions, describe_side, load_neuron_id_networks, lying_side, lying_side_from_ids, \
-    positions_in_head, predict_volume, suggest_neuron_ids
+    positions_in_head, predict_volume, suggest_neuron_ids, suggestions_table
 
 NAMES = ['AVAL', 'AVAR', 'RID', 'RIML', 'RIMR']
 
@@ -43,6 +43,7 @@ def test_networks_round_trip(tmp_path):
     torch.save(dict(names=['n4', 'n2'], labeler_classes=names, labeler=labeler.half().state_dict(),
                     position_classifier=classifier.state_dict()), tmp_path / 'networks.pt')
     loaded = load_neuron_id_networks(tmp_path / 'networks.pt', device='cpu')
+    assert loaded.untested_names == ()  # Optional
     assert loaded.labeler_classes == [4, 2]
     assert next(loaded.labeler.parameters()).dtype == torch.float32
     torch.testing.assert_close(loaded.position_classifier.state_dict(), classifier.state_dict())
@@ -166,6 +167,8 @@ def test_swapped_manual_ids_give_a_warning():
     assert 'swapped' in describe_side(left, right)[-1]
     assert not any('WARNING' in line for line in describe_side(left, right._replace(num_pairs=1)))
     assert 'by eye' in describe_side(left._replace(agreement=0.3), None)[-1]
+    for unknown in (None, left._replace(num_pairs=2)):
+        assert ['could not be found' in line for line in describe_side(unknown, right)] == [True]
 
 
 def _project(num_volumes=10, on_green=False, labels=None, **changes):
@@ -210,6 +213,17 @@ def test_names_and_side_of_a_project(networks, monkeypatch, on_green):
     assert table['Manual ID'].tolist() == ['', '', 'AVAR', '', '', 'AVAL', '']
     assert (side.higher_side, side.left_minus_right_um, side.num_pairs) == ('left', 10, 2)
     assert manual_side.higher_side == 'right'
+
+
+def test_untested_names_are_never_certain():
+    p = np.array([[.9, .06, .04], [.05, .9, .05]])
+    table = suggestions_table(['a', 'b'], p, ['AVAL', 'I1L'], {}, untested_names=['I1L'])
+    # Still suggested, also with a high minimum
+    assert table['ID1'].tolist() == ['AVAL', 'I1L']
+    assert suggestions_table(['a', 'b'], p, ['AVAL', 'I1L'], {}, .8, ['I1L'])['ID1'].tolist() == ['AVAL', 'I1L']
+    assert table['Certainty'].tolist() == [1, 0]
+    assert table['Confidence'].tolist() == [.9, .5]
+    assert table['Most likely'].tolist() == ['AVAL 0.90, I1L 0.06', 'I1L 0.50, AVAL 0.05']
 
 
 def test_projects_that_can_not_be_used(networks):
