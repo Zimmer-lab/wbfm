@@ -293,6 +293,22 @@ def suggest_neuron_ids(project_data, networks: NeuronIdNetworks, num_volumes=8, 
     return table, side, manual_side
 
 
+def suggest_neuron_ids_using_config(project_config, networks_path: Union[str, Path], num_volumes=8,
+                                    min_confidence=0.5, device=None) -> Path:
+    """Writes 3-tracking/suggested_neuron_ids.xlsx (or -1.xlsx etc.), and logs the side the worm is lying on"""
+    from wbfm.utils.projects.finished_project_data import ProjectData
+
+    networks = load_neuron_id_networks(networks_path, device)
+    project_data = ProjectData.load_final_project_data(project_config, allow_hybrid_loading=True)
+    table, side, manual_side = suggest_neuron_ids(project_data, networks, num_volumes, min_confidence)
+    fname = project_data.get_suggested_ids_fname(new=True)  # the user may have edited an earlier one
+    table.to_excel(fname, index=False)
+    project_config.logger.info(f"Suggested IDs for {(table['ID1'] != '').sum()} of {len(table)} neurons: {fname}")
+    for line in describe_side(side, manual_side):
+        project_config.logger.info(line)
+    return fname
+
+
 def describe_side(side: Optional[LyingSide], manual_side: Optional[LyingSide], min_pairs=3) -> List[str]:
     """Sentences for the user; the last one is a warning if the manual IDs contradict the side"""
     if side is None:
