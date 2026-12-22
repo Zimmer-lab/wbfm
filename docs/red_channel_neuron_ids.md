@@ -13,12 +13,27 @@ python 4+suggest_neuron_ids.py with project_path=/path/to/project_config.yaml ne
 
 `networks_path` can be left out if `red_channel_networks` is set in the section `neuron_id_paths` of your wbfm config file (`~/.wbfm/config.yaml`).
 
-This writes `3-tracking/suggested_neuron_ids.xlsx`, or `suggested_neuron_ids-1.xlsx` etc. if you run it again. **Your manual annotation file is never changed.** The script also prints the side, for example:
+This writes `3-tracking/suggested_neuron_ids.xlsx`, or `suggested_neuron_ids-1.xlsx` etc. if you run it again. **Your manual annotation file is never changed.** To see the suggestions, open the project in the [trace explorer](#see-the-suggestions-in-the-gui).
+
+The script also prints the side, for example:
 
 ```
 The left side of the worm is at the higher z planes (21 left / right pairs, agreement 1.00)
 WARNING: the manual IDs say right instead (12 pairs). Left and right may be swapped in the manual IDs
 ```
+
+## See the suggestions in the GUI
+
+Open the project as usual, from the main folder of the repository (restart the GUI if it was open while you ran the script):
+
+```bash
+python wbfm/gui/trace_explorer.py --project_path /path/to/your/project/project_config.yaml
+```
+
+- **Table of neuron names:** the gray columns `Suggested ID`, `Confidence` and `Most likely IDs` are next to `ID1`. They are read-only. To accept a suggestion, type the name in `ID1`.
+- **Layer `Suggested IDs`:** the names on the neurons, in yellow, below the manual IDs. Click the eye icon in the layer list to show it. A `?` after the name means less than 75% confident.
+
+Suggestions are never saved as manual IDs. If you ran the script several times, the GUI shows the file with the highest number. Run the script again if you redo the tracking: the old suggestions no longer fit.
 
 ## The output file
 
@@ -45,7 +60,7 @@ Tested on 60 recordings with manual IDs, always with networks that were not trai
 
 The rows for `ID1` also count a name as wrong if it was given to a neuron without a manual ID, although another neuron has that name.
 
-The manual IDs of the five recordings in `brenner/analyze/immobilized_wt` were used with left and right exchanged: they have the opposite handedness of all other recordings.
+The manual IDs of five of the immobilized recordings were used with left and right exchanged: they have the opposite handedness of all other recordings.
 
 ## Limits
 

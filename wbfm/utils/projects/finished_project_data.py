@@ -32,6 +32,7 @@ from wbfm.utils.neuron_matching.matches_class import MatchesWithConfidence, get_
 from wbfm.utils.external.utils_neuron_names import int2name_neuron
 from wbfm.utils.general.utils_paper import behavior_name_mapping
 import os
+import re
 from dataclasses import dataclass
 from typing import Tuple, Dict, Union, List, Optional
 import numpy as np
@@ -2080,6 +2081,8 @@ class ProjectData:
             'Green data',
             'Raw segmentation',
             'Neuron IDs',
+            'Manual IDs',
+            'Suggested IDs' (only if there are any; see docs/red_channel_neuron_ids.md),
             'Intermediate global IDs']
 
         An additional option that is not added:
@@ -2183,6 +2186,45 @@ class ProjectData:
         self.df_manual_tracking_fname = fname
         return df_manual_tracking
 
+    def get_suggested_ids_fname(self, new=False) -> Optional[Path]:
+        """
+        The file of the latest suggested neuron IDs (None if there are none), or the name for new ones
+
+        suggested_neuron_ids.xlsx, then suggested_neuron_ids-1.xlsx, -2 etc.; the highest number is the latest
+        """
+        base = Path(self.project_config.get_tracking_config().resolve_relative_path('suggested_neuron_ids.xlsx',
+                                                                                    prepend_subfolder=True))
+        fnames = {}
+        for fname in base.parent.glob(f'{base.stem}*{base.suffix}'):
+            suffix = fname.stem[len(base.stem):]
+            if suffix == '' or re.fullmatch(r'-\d+', suffix):
+                fnames[int(suffix[1:] or 0)] = fname
+        if new:
+            return base.with_name(f'{base.stem}-{max(fnames) + 1}{base.suffix}') if fnames else base
+        return fnames[max(fnames)] if fnames else None
+
+    @cached_property
+    def df_suggested_ids(self) -> Optional[pd.DataFrame]:
+        """The latest suggested neuron IDs, not checked by a person; see docs/red_channel_neuron_ids.md"""
+        if self.project_config is None or not self.project_config.has_valid_self_path:
+            return None
+        fname = self.get_suggested_ids_fname()
+        if fname is None:
+            return None
+        try:
+            df = pd.read_excel(fname, na_filter=False)
+            missing = {'Neuron ID', 'ID1', 'Certainty', 'Confidence', 'Most likely'} - set(df.columns)
+            if missing:
+                raise ValueError(f"missing columns {sorted(missing)}")
+            # The user may have edited the file
+            df['ID1'] = df['ID1'].astype(str).str.strip()
+            df['Certainty'] = pd.to_numeric(df['Certainty'], errors='coerce').fillna(0)
+        except Exception as e:  # An unreadable optional file should not stop the GUI
+            self.logger.warning(f"Could not read the suggested neuron IDs ({fname}): {e}")
+            return None
+        self.logger.info(f"Found suggested neuron IDs: {fname}")
+        return df
+
     def get_default_manual_annotation_fname(self, neuropal_subproject=False) -> Optional[str]:
         if self.project_config is None:
             raise IncompleteConfigFileError("No project config found; cannot load or save manual annotations")
@@ -2263,7 +2305,8 @@ class ProjectData:
         # Actually build the class
         try:
             from wbfm.gui.utils.utils_gui import NeuronNameEditor
-            manual_neuron_name_editor = NeuronNameEditor(neurons_to_id=neurons_to_id)
+            manual_neuron_name_editor = NeuronNameEditor(
+                neurons_to_id=neurons_to_id, df_suggestions=None if neuropal_subproject else self.df_suggested_ids)
             manual_neuron_name_editor.import_dataframe(df, fname)
             # Create a backup excel file in the same folder, in case of corruption
             fname_backup = add_name_suffix(fname, '_backup')

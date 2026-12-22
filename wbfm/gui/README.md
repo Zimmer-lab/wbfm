@@ -127,6 +127,9 @@ The normal workflow is this:
 4. Middle-mouse click on the neuron, which will highlight the correct cell in excel-style table
 5. Type in the neuron name
 
+Optional: a script can [suggest a name for each neuron](../../docs/red_channel_neuron_ids.md). The suggestions are
+then shown next to **ID1** in the table (read-only), and in the layer **Suggested IDs**.
+
 To mark a neuron invalid, select **Colored segmentation** or **Neuropal segmentation** and
 **Ctrl+middle-click** the neuron. This adds `Invalid` to **Notes** in that layer's table.
 It replaces a `Good` or `Custom` tag and keeps other notes and the neuron name intact.

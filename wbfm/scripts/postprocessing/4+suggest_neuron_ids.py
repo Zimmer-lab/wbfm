@@ -15,7 +15,6 @@ from sacred import Experiment
 from sacred import SETTINGS
 # main function
 from wbfm.utils.external.monkeypatch_json import using_monkeypatch
-from wbfm.utils.general.utils_filenames import get_sequential_filename
 from wbfm.utils.general.utils_hardcoded import load_hardcoded_neural_network_paths
 from wbfm.utils.nn_utils.neuron_id_suggestions import describe_side, load_neuron_id_networks, suggest_neuron_ids
 from wbfm.utils.projects.finished_project_data import ProjectData
@@ -52,9 +51,7 @@ def main(_config, _run):
     project_data = ProjectData.load_final_project_data(_config['project_path'])
     table, side, manual_side = suggest_neuron_ids(project_data, networks, num_volumes=_config['num_volumes'],
                                                   min_confidence=_config['min_confidence'])
-    fname = project_data.project_config.get_tracking_config().resolve_relative_path(
-        'suggested_neuron_ids.xlsx', prepend_subfolder=True)
-    fname = get_sequential_filename(fname, verbose=0)  # the user may have edited an earlier one
+    fname = project_data.get_suggested_ids_fname(new=True)  # the user may have edited an earlier one
     table.to_excel(fname, index=False)
     print(f"Suggested IDs for {(table['ID1'] != '').sum()} of {len(table)} neurons: {fname}")
     for line in describe_side(side, manual_side):

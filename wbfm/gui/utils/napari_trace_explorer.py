@@ -2205,10 +2205,10 @@ class NapariTraceExplorer(QtWidgets.QWidget):
         self.logger.debug(f'Calculated correlation values: {val_to_plot}')
         self.dat.add_layers_to_viewer(self.viewer, which_layers=which_layers, heatmap_kwargs=heatmap_kwargs,
                                       layer_opt=dict(opacity=1.0))
-        # Move manual_ids to top, so they are not obscured
-        if 'Manual IDs' in self.viewer.layers:
-            i_manual_id_layer = self.viewer.layers.index(self.get_manual_id_layer())
-            self.viewer.layers.move(i_manual_id_layer, -1)
+        # Move the IDs to the top, so they are not obscured
+        for name in ('Suggested IDs', 'Manual IDs'):
+            if name in self.viewer.layers:
+                self.viewer.layers.move(self.viewer.layers.index(self.viewer.layers[name]), -1)
 
     def add_layer_colored_by_correlation_to_current_neuron(self):
         """
