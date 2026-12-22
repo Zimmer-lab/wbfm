@@ -51,6 +51,7 @@ The manual IDs of the five recordings in `brenner/analyze/immobilized_wt` were u
 
 - **Often confused:** neighboring or similar neurons, e.g. IL1 / IL2, DB01 / DA01, VB03 / VA02, RMDD / SMDD, AUAR / RIMR. DB01 and VB03 are almost never right.
 - **Only names that were in the training data** (76 names, mostly in the head). The tail has only PQR.
+- **NeuroPAL worms:** the side is right, but only about half of the names were (12 recordings, strain SWF1088). The networks were not trained on this strain.
 - **Strains with labeled muscles:** the side is right, but only about half of the names were (52 neurons in 5 recordings).
 - **Recordings segmented on the green channel** work, but were hardly tested: the networks were trained on the red channel.
 - **Mirrored images:** left and right, and the side, are exchanged if a microscope or export mirrors the image compared to our recordings.
