@@ -3,6 +3,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from typing import Tuple
 
 import napari
 import numpy as np
@@ -456,6 +457,32 @@ class NeuronNameEditor(QWidget):
             fields.append('Invalid')
             item.setText(';'.join(fields))  # dataChanged also updates the dataframe.
         return True
+
+    def accept_suggested_id(self, neuron_name: str) -> Tuple[bool, str]:
+        """
+        Use the suggested ID as the manual ID, as if the user had typed it. Does not replace another manual ID
+
+        Returns
+        -------
+        If the neuron has the suggested ID now, and a message for the user
+        """
+        suggested = (self.suggestions or {}).get(neuron_name, [''])[0]
+        id_column = self.df.columns.get_loc(self.original_id_column_name)
+        matches = self.model.findItems(neuron_name, Qt.MatchExactly, id_column)
+        if suggested == '' or len(matches) != 1:
+            return False, f"There is no suggested ID for {neuron_name}"
+        item = self.model.item(matches[0].row(), self.manual_id_column_idx)
+        current = item.text().strip()
+        if current == suggested:
+            return True, f"{neuron_name} already has the ID {suggested}"
+        if current not in ('', neuron_name):  # Neurons without an ID may have their own name
+            return False, f"{neuron_name} already has the ID {current}. To use {suggested}, delete {current} in the table"
+        others = [n for n, name in self.original2custom().items() if name.strip().rstrip('_?') == suggested]
+        item.setText(suggested)  # dataChanged also updates the dataframe and the layer
+        message = f"{neuron_name} has the ID {suggested} now"
+        if others:
+            message += f". Please check: {', '.join(others)} already had this ID"
+        return True, message
 
     def jump_focus_to_neuron(self, neuron_name, column_name=None, column_offset=0):
         """

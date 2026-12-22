@@ -642,8 +642,10 @@ def test_explorer_plots_channel_roi_memberships(tmp_path, monkeypatch, signal_ro
     ui = NapariTraceExplorer(project, app)
     try:
         # Build the controls and compute their plot without opening a napari window.
-        viewer = Mock(layers={}, dims=Mock(current_step=(0, 0, 0, 0)))
+        layers = type('Layers', (dict,), dict(events=Mock()))()
+        viewer = Mock(layers=layers, dims=Mock(current_step=(0, 0, 0, 0)))
         ui.setup_ui(viewer)
+        assert viewer.bind_key.called and ui.verticalLayout.indexOf(ui.showShortcutsButton) >= 0
         overlap = 1 in signal_rois
         assert ui.changeChannelDropdown.currentText() == ('ratio' if overlap else 'green')
         assert ('ratio' in ui.trace_channels) == overlap

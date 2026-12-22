@@ -120,6 +120,42 @@ def test_editing_still_works_with_suggestions(open_editor, manual, suggestions):
     assert not editor.model.item(1, len(manual.columns)).flags() & Qt.ItemIsEditable
 
 
+def test_accept_a_suggestion(open_editor, manual, suggestions):
+    editor = open_editor(manual.copy(), suggestions)
+    updates = []
+    editor.annotation_updated.connect(lambda *args: updates.append(args))
+    accepted, message = editor.accept_suggested_id('neuron_002')
+    assert accepted and message == 'neuron_002 has the ID AVAR now'
+    assert editor.df['ID1'].tolist() == ['RID', 'AVAR', 'AVAL']
+    assert updates == [('neuron_002', '', 'AVAR')]
+    # A second time: nothing changes
+    assert editor.accept_suggested_id('neuron_002')[0] and len(updates) == 1
+    # No suggestion, or not in the table
+    for neuron in ['neuron_003', 'neuron_999']:
+        assert editor.accept_suggested_id(neuron) == (False, f'There is no suggested ID for {neuron}')
+    assert editor.save_df_to_disk()
+    assert pd.read_excel(editor.filename, na_filter=False)['ID1'].tolist() == ['RID', 'AVAR', 'AVAL']
+
+
+def test_accepting_never_replaces_another_id(open_editor, manual, suggestions):
+    manual['ID1'] = ['AVAR_', 'RIML', 'neuron_001']
+    editor = open_editor(manual.copy(), suggestions)
+    accepted, message = editor.accept_suggested_id('neuron_002')
+    assert not accepted and 'already has the ID RIML' in message
+    assert editor.df['ID1'].tolist() == manual['ID1'].tolist()
+    # The own name of the neuron is not an ID
+    assert editor.accept_suggested_id('neuron_001')[0]
+    # The user should know if another neuron has the same (uncertain) ID
+    editor.model.item(1, editor.manual_id_column_idx).setText('')
+    accepted, message = editor.accept_suggested_id('neuron_002')
+    assert accepted and 'neuron_003 already had this ID' in message
+    assert editor.df['ID1'].tolist() == ['AVAR_', 'AVAR', 'AVAL']
+
+
+def test_accept_without_any_suggestions(open_editor, manual):
+    assert not open_editor(manual).accept_suggested_id('neuron_002')[0]
+
+
 def test_table_without_suggestions_is_unchanged(open_editor, manual):
     assert list(shown(open_editor(manual))) == list(manual.columns)
 

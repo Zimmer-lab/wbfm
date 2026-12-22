@@ -4,23 +4,25 @@ Suggests an ID (e.g. AVAL) for each tracked neuron, and tells which side the wor
 
 ## Quick start
 
-The project must be segmented and tracked. A GPU is recommended: it takes about 1 minute per project, and several minutes without.
+**New projects:** nothing to do. The pipeline suggests IDs at the end of step 4 (traces), if it runs on a GPU. Open the project in the [trace explorer](#see-the-suggestions-in-the-gui) to see them.
+
+**Finished projects, or after you corrected the tracking:** run the script. The project must be segmented and tracked. It takes about 1 minute per project with a GPU, and about 6 minutes without (on 16 CPU cores).
 
 ```bash
-cd wbfm/scripts/postprocessing
-python 4+suggest_neuron_ids.py with project_path=/path/to/project_config.yaml networks_path=/path/to/red_channel_neuron_ids.pt
+cd /path/to/this/repo/wbfm/scripts/postprocessing
+python 4+suggest_neuron_ids.py with project_path=/path/to/your/project/project_config.yaml
 ```
 
-`networks_path` can be left out if `red_channel_networks` is set in the section `neuron_id_paths` of your wbfm config file (`~/.wbfm/config.yaml`).
-
-This writes `3-tracking/suggested_neuron_ids.xlsx`, or `suggested_neuron_ids-1.xlsx` etc. if you run it again. **Your manual annotation file is never changed.** To see the suggestions, open the project in the [trace explorer](#see-the-suggestions-in-the-gui).
-
-The script also prints the side, for example:
+Both write `3-tracking/suggested_neuron_ids.xlsx`, or `suggested_neuron_ids-1.xlsx` etc. if there is one already. **Your manual annotation file is never changed.** They also write the side to the log (`log/step_4*.log` in the project), for example:
 
 ```
 The left side of the worm is at the higher z planes (21 left / right pairs, agreement 1.00)
 WARNING: the manual IDs say right instead (12 pairs). Left and right may be swapped in the manual IDs
 ```
+
+**No suggestions?** Look for `suggest neuron IDs` in the newest `log/step_4*.log` in the project. It tells you the reason. The traces are not affected.
+
+**Outside the Zimmer lab:** the networks are not part of this repository. Set the path of the file as `red_channel_networks` in the section `neuron_id_paths` of your wbfm config file (`~/.wbfm/config.yaml`), or pass it to the script with `networks_path=`. Without it, the pipeline does not suggest IDs.
 
 ## See the suggestions in the GUI
 
@@ -30,10 +32,12 @@ Open the project as usual, from the main folder of the repository (restart the G
 python wbfm/gui/trace_explorer.py --project_path /path/to/your/project/project_config.yaml
 ```
 
-- **Table of neuron names:** the gray columns `Suggested ID`, `Confidence` and `Most likely IDs` are next to `ID1`. They are read-only. To accept a suggestion, type the name in `ID1`.
+- **Table of neuron names:** the gray columns `Suggested ID`, `Confidence` and `Most likely IDs` are next to `ID1`. They are read-only.
 - **Layer `Suggested IDs`:** the names on the neurons, in yellow, below the manual IDs. Click the eye icon in the layer list to show it. A `?` after the name means less than 75% confident.
 
-Suggestions are never saved as manual IDs. If you ran the script several times, the GUI shows the file with the highest number. Run the script again if you redo the tracking: the old suggestions no longer fit.
+**To accept a suggestion,** select the layer `Colored segmentation` (Shift+S) and Ctrl+click the neuron, or type the name in `ID1`. Ctrl+click never replaces another ID. To undo it, delete the name in `ID1`.
+
+Suggestions that you did not accept are never saved as manual IDs. If you ran the script several times, the GUI shows the file with the highest number. If you change the tracking, run the script again: the old suggestions no longer fit.
 
 ## The output file
 

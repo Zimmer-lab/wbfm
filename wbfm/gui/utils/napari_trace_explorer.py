@@ -103,6 +103,78 @@ class NapariTraceExplorer(QtWidgets.QWidget):
     use_track_of_point: bool = False
     _track_path_visible = False
     manualNeuronNameEditor: NeuronNameEditor = None
+    shortcutsWindow: QtWidgets.QDialog = None
+
+    # All shortcuts, which are also shown in the GUI (button "Show all shortcuts"), except for _unavailable_shortcuts
+    # Title -> (key, description, name of the method, keyword arguments of the method)
+    keyboard_shortcuts = {
+        "Time": [
+            ('d', "Next time point", 'zoom_next', {}),
+            ('a', "Previous time point", 'zoom_previous', {}),
+            ('Shift-d', "5 time points forward", 'zoom_next', dict(dt=5)),
+            ('Shift-a', "5 time points back", 'zoom_previous', dict(dt=5)),
+            ('Shift-z', "Return to where you were before the last change of time", 'zoom_last_time_point', {}),
+            ('f', "Jump to just before the next gap in the plot", 'zoom_to_next_nan', {}),
+            *[(f'Ctrl-{i}', "Remember this time point as number 1 to 4", 'save_time_as_shortcut', dict(i=i))
+              for i in range(1, 5)],
+            *[(f'{i}', "Jump to the remembered time point", 'jump_time_using_shortcut', dict(i=i))
+              for i in range(1, 5)],
+        ],
+        "Show or hide layers": [
+            ('Shift-s', "Colored segmentation (also selects it, so that you can click on neurons)",
+             'toggle_colored_segmentation_layer', {}),
+            ('s', "Raw segmentation (also selects it)", 'toggle_raw_segmentation_layer', {}),
+            ('Shift-q', "Neuropal segmentation (also selects it)", 'toggle_neuropal_segmentation_layer', {}),
+            ('Shift-e', "Manual IDs", 'toggle_manual_ids', {}),
+            ('Shift-w', "Neuron IDs (the numbers)", 'toggle_neuron_ids', {}),
+        ],
+        "Tracklets": [
+            ('j', "Jump to the end of the current tracklet", 'zoom_to_end_of_current_tracklet', {}),
+            ('h', "Jump to the start of the current tracklet", 'zoom_to_start_of_current_tracklet', {}),
+            ('g', "Jump to the next conflict of the current tracklet", 'zoom_to_next_conflict', {}),
+            ('q', "Split the current tracklet and keep the past (only if the plot shows tracklets)", 'split_current_tracklet_keep_left', {}),
+            ('e', "Split the current tracklet and keep the future (only if the plot shows tracklets)", 'split_current_tracklet_keep_right', {}),
+            ('c', "Save the current tracklet to the neuron, if there is no conflict (only if the plot shows tracklets)",
+             'save_current_tracklet_to_neuron', {}),
+            ('w', "Clear the current tracklet", 'clear_current_tracklet', {}),
+            ('Shift-c', "Select the tracklet that the neuron has at this time point",
+             'change_tracklet_to_currently_attached_tracklet', {}),
+            ('x', "Save the selected segmentation to the current tracklet", 'save_segmentation_to_tracklet', {}),
+            ('r', "Clear the selected segmentations", 'clear_current_segmentations', {}),
+            ('v', "Print the tracklets of the neuron in the terminal", 'print_tracklets', {}),
+            ('Shift-t', "Remove the layers of all tracklets", 'remove_all_tracklet_napari_layers', {}),
+            ('Shift-f', "Jump to the next difference to the ground truth", 'zoom_to_next_ground_truth_conflict', {}),
+            ('Shift-Alt-Ctrl-t', "Careful: remove all tracklets of the neuron after this time point",
+             'remove_all_tracklets_after_current_time', {}),
+        ],
+        "Rarely needed": [
+            ('Shift-r', "Draw the plot again", 'update_trace_or_tracklet_subplot', {}),
+            ('Shift-p', "Add the default layers that are missing", 'refresh_default_napari_layers', {}),
+            ('Shift-u', "Careful: calculate the segmentation metadata of this time point again",
+             'refresh_segmentation_metadata', {}),
+        ],
+    }
+    # Title -> (click, description); see add_neuron_selection_callback and connect_tracklet_clicking_callback
+    mouse_shortcuts = {
+        "Click on a neuron in the layer Colored segmentation (select the layer first)": [
+            ("Click", "Show the trace of the neuron"),
+            ("Right-click", "Use the neuron as the reference trace"),
+            ("Middle-click", "Go to the neuron in the table of neuron names, to type an ID"),
+            ("Ctrl + click", "Accept the suggested ID (never replaces another ID)"),
+            ("Ctrl + middle-click", "Mark the neuron as invalid, in the column Notes"),
+        ],
+        "Click on a neuron in the layer Neuropal segmentation": [
+            ("Middle-click", "Go to the neuron in the (blue) Neuropal table of neuron names"),
+            ("Ctrl + middle-click", "Mark the neuron as invalid, in the column Notes"),
+        ],
+        "Click on a neuron in the layer Raw segmentation (turn on interactivity first)": [
+            ("Click", "Select the tracklet"),
+            ("Ctrl + click", "Select the segmentation"),
+        ],
+        "Click on the plot": [
+            ("Click", "Jump to this time point"),
+        ],
+    }
 
     logger: logging.Logger = None
     custom_timeseries: pd.DataFrame = None
@@ -248,6 +320,10 @@ class NapariTraceExplorer(QtWidgets.QWidget):
         if self.load_tracklets:
             msg = f"Masks, Tracklets, and {msg}"
         self.formlayout7.addRow(msg, self.mainSaveButton)
+
+        self.showShortcutsButton = QtWidgets.QPushButton("Show all shortcuts")
+        self.showShortcutsButton.pressed.connect(self.show_all_shortcuts)
+        self.verticalLayout.addWidget(self.showShortcutsButton)
 
         self.verticalLayout.addWidget(self.groupBox1NeuronSelection)
         self.verticalLayout.addWidget(self.groupBox2TraceCalculation)
@@ -910,7 +986,13 @@ class NapariTraceExplorer(QtWidgets.QWidget):
             if neuron_name is None:
                 return
 
-            if event.button == 1:
+            if event.button == 1 and modifiers == {'control'}:
+                if self.manualNeuronNameEditor is None:
+                    show_warning("The table of neuron names is not open, so IDs can't be changed.")
+                    return
+                accepted, message = self.manualNeuronNameEditor.accept_suggested_id(neuron_name)
+                (show_info if accepted else show_warning)(message)
+            elif event.button == 1:
                 self.select_neuron(neuron_name)
             elif event.button == 2:
                 self.changeReferenceTrace.setCurrentText(neuron_name)
@@ -953,162 +1035,66 @@ class NapariTraceExplorer(QtWidgets.QWidget):
             self.time_changed_callbacks()
 
     def initialize_shortcuts(self):
-        viewer = self.viewer
+        """Binds all keys in keyboard_shortcuts, also in each layer: napari would use its own shortcuts of the selected
+        layer first (e.g. 1 to erase in a segmentation)"""
+        def make_shortcut(method_name, kwargs, description):
+            def shortcut(viewer):
+                getattr(self, method_name)(**kwargs)
+            shortcut.__doc__ = description
+            return shortcut
 
-        @viewer.bind_key('r', overwrite=True)
-        def clear_segmentation(viewer):
-            self.clear_current_segmentations()
+        shortcuts = {key: make_shortcut(method_name, kwargs, description) for rows in self.keyboard_shortcuts.values()
+                     for key, description, method_name, kwargs in rows}
 
-        @viewer.bind_key('Shift-r', overwrite=True)
-        def refresh_subplot(viewer):
-            self.update_trace_or_tracklet_subplot()
+        def bind_all(viewer_or_layer):
+            for key, shortcut in shortcuts.items():
+                viewer_or_layer.bind_key(key, shortcut, overwrite=True)
 
-        @viewer.bind_key('Shift-t', overwrite=True)
-        def remove_tracklets(viewer):
-            self.remove_all_tracklet_napari_layers()
+        for target in [self.viewer, *self.viewer.layers]:
+            bind_all(target)
+        self.viewer.layers.events.inserted.connect(lambda event: bind_all(event.value))
 
-        @viewer.bind_key('d', overwrite=True)
-        def zoom_next(viewer):
-            self.zoom_next()
+    def show_all_shortcuts(self):
+        """Opens a window with all shortcuts. The user can keep it open while working"""
+        if self.shortcutsWindow is None:
+            self.shortcutsWindow = QtWidgets.QDialog(self)
+            self.shortcutsWindow.setWindowTitle("Keyboard and mouse shortcuts")
+            text = QtWidgets.QTextBrowser()
+            text.setHtml(self._shortcuts_as_html())
+            QtWidgets.QVBoxLayout(self.shortcutsWindow).addWidget(text)
+            self.shortcutsWindow.resize(750, 900)
+        self.shortcutsWindow.show()
+        self.shortcutsWindow.raise_()
 
-        @viewer.bind_key('Shift-d', overwrite=True)
-        def zoom_previous(viewer):
-            self.zoom_next(dt=5)
+    def _unavailable_shortcuts(self) -> List[str]:
+        """Parts of the titles and descriptions of shortcuts that do nothing in this project, or as the GUI was opened"""
+        unavailable = []
+        if not self.load_tracklets:
+            unavailable += ["Tracklets", "layer Raw segmentation"]
+        if self.neuropal_seg_layer is None:
+            unavailable.append("Neuropal segmentation")
+        if self.manualNeuronNameEditor is None or self.manualNeuronNameEditor.suggestions is None:
+            unavailable.append("Accept the suggested ID")
+        return unavailable
 
-        @viewer.bind_key('a', overwrite=True)
-        def zoom_previous(viewer):
-            self.zoom_previous()
-
-        @viewer.bind_key('Shift-a', overwrite=True)
-        def zoom_previous(viewer):
-            self.zoom_previous(dt=5)
-
-        @viewer.bind_key('Shift-z', overwrite=True)
-        def zoom_last_time_point(viewer):
-            self.zoom_last_time_point()
-
-        @viewer.bind_key('Ctrl-1', overwrite=True)
-        def save_time1(viewer):
-            self.save_time_as_shortcut(1)
-
-        @viewer.bind_key('1', overwrite=True)
-        def jump_time1(viewer):
-            self.jump_time_using_shortcut(1)
-
-        @viewer.bind_key('Ctrl-2', overwrite=True)
-        def save_time2(viewer):
-            self.save_time_as_shortcut(2)
-
-        @viewer.bind_key('2', overwrite=True)
-        def jump_time2(viewer):
-            self.jump_time_using_shortcut(2)
-
-        @viewer.bind_key('Ctrl-3', overwrite=True)
-        def save_time3(viewer):
-            self.save_time_as_shortcut(3)
-
-        @viewer.bind_key('3', overwrite=True)
-        def jump_time3(viewer):
-            self.jump_time_using_shortcut(3)
-
-        @viewer.bind_key('Ctrl-4', overwrite=True)
-        def save_time4(viewer):
-            self.save_time_as_shortcut(4)
-
-        @viewer.bind_key('4', overwrite=True)
-        def jump_time4(viewer):
-            self.jump_time_using_shortcut(4)
-
-        @viewer.bind_key('f', overwrite=True)
-        def zoom_to_next_nan(viewer):
-            self.zoom_to_next_nan()
-
-        @viewer.bind_key('shift-f', overwrite=True)
-        def zoom_to_next_ground_truth_conflict(viewer):
-            self.zoom_to_next_ground_truth_conflict()
-
-        # @viewer.bind_key('shift-w', overwrite=True)
-        # def resolve_current_ground_truth_conflict(viewer):
-        #     self.resolve_current_ground_truth_conflict()
-
-        @viewer.bind_key('Shift-e', overwrite=True)
-        def toggle_manual_ids(viewer):
-            self.toggle_manual_ids()
-
-        @viewer.bind_key('g', overwrite=True)
-        def zoom_to_next_nan(viewer):
-            self.zoom_to_next_conflict()
-
-        @viewer.bind_key('j', overwrite=True)
-        def zoom_to_tracklet_end(viewer):
-            self.zoom_to_end_of_current_tracklet()
-
-        @viewer.bind_key('h', overwrite=True)
-        def zoom_to_tracklet_end(viewer):
-            self.zoom_to_start_of_current_tracklet()
-
-        @viewer.bind_key('e', overwrite=True)
-        def split_current_tracklet(viewer):
-            self.split_current_tracklet_keep_right()
-
-        @viewer.bind_key('q', overwrite=True)
-        def split_current_tracklet(viewer):
-            self.split_current_tracklet_keep_left()
-
-        @viewer.bind_key('w', overwrite=True)
-        def clear_current_tracklet(viewer):
-            self.clear_current_tracklet()
-
-        @viewer.bind_key('Shift-w', overwrite=True)
-        def toggle_neuron_ids(viewer):
-            self.toggle_neuron_ids()
-
-        @viewer.bind_key('s', overwrite=True)
-        def toggle_seg(viewer):
-            self.toggle_raw_segmentation_layer()
-
-        @viewer.bind_key('Shift-s', overwrite=True)
-        def toggle_neuron_ids(viewer):
-            self.toggle_colored_segmentation_layer()
-
-        @viewer.bind_key('Shift-q', overwrite=True)
-        def toggle_neuron_ids(viewer):
-            self.toggle_neuropal_segmentation_layer()
-
-        @viewer.bind_key('c', overwrite=True)
-        def save_tracklet(viewer):
-            self.save_current_tracklet_to_neuron()
-
-        @viewer.bind_key('Shift-c', overwrite=True)
-        def change_tracklet_to_currently_attached_tracklet(viewer):
-            self.change_tracklet_to_currently_attached_tracklet()
-
-        @viewer.bind_key('v', overwrite=True)
-        def print_tracklet_status(viewer):
-            self.print_tracklets()
-
-        # @viewer.bind_key('z', overwrite=True)
-        # def remove_conflict(viewer):
-        #     pass
-            # self.remove_time_conflicts()
-
-        @viewer.bind_key('x', overwrite=True)
-        def remove_tracklet(viewer):
-            self.save_segmentation_to_tracklet()
-            
-        # Undocumented shortcuts just for my use
-        @viewer.bind_key('Shift-p', overwrite=True)
-        def refresh_napari(viewer):
-            self.refresh_default_napari_layers()
-
-        @viewer.bind_key('Shift-u', overwrite=True)
-        def refresh_napari(viewer):
-            self.refresh_segmentation_metadata()
-
-        # DANGER
-        @viewer.bind_key('Shift-Alt-Ctrl-t', overwrite=True)
-        def refresh_napari(viewer):
-            self.remove_all_tracklets_after_current_time()
+    def _shortcuts_as_html(self) -> str:
+        html = ["<p>The keyboard shortcuts work in the napari window, not in the table of neuron names. "
+                "On a Mac, use Cmd instead of Ctrl.</p>"]
+        tables = {title: [(key.replace('-', ' + ').title(), description) for key, description, _, _ in shortcuts]
+                  for title, shortcuts in self.keyboard_shortcuts.items()}
+        unavailable = self._unavailable_shortcuts()
+        for title, rows in [*self.mouse_shortcuts.items(), *tables.items()]:
+            if any(text in title for text in unavailable):
+                continue
+            rows = [row for row in rows if not any(text in row[1] for text in unavailable)]
+            # One row for keys that do the same, e.g. 1 to 4
+            keys = {}
+            for key, description in rows:
+                keys.setdefault(description, []).append(key)
+            cells = [f"<tr><td width='200'><b>{', '.join(k)}</b></td><td>{description}</td></tr>"
+                     for description, k in keys.items()]
+            html.append(f"<h3>{title}</h3><table cellpadding='3'>{''.join(cells)}</table>")
+        return ''.join(html)
 
     @property
     def max_time(self):
@@ -1386,7 +1372,7 @@ class NapariTraceExplorer(QtWidgets.QWidget):
             self.viewer.layers.remove(layer_name)
 
     def print_tracklets(self):
-        self.dat.tracklet_annotator.print_current_status()
+        print(self.dat.tracklet_annotator.current_status_string())
 
     def remove_time_conflicts(self):
         conflicting_names = self.dat.tracklet_annotator.remove_tracklets_with_time_conflicts()
