@@ -1336,7 +1336,8 @@ class NapariTraceExplorer(QtWidgets.QWidget):
         self.get_manual_id_layer().visible = not self.get_manual_id_layer().visible
 
     def _toggle_layer(self, layer):
-        if self.viewer.layers.selection.active == layer:
+        # The layer can be hidden although it is selected, e.g. after selecting a tracklet
+        if self.viewer.layers.selection.active == layer and layer.visible:
             self.viewer.layers.selection.clear()
             layer.visible = False
         else:

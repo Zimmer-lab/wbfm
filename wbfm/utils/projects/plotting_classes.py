@@ -938,6 +938,7 @@ class TrackletAndSegmentationAnnotator:
     def remove_tracklets_with_time_conflicts(self):
         tracklet_name = self.current_tracklet_name
         all_overlap_dict = self.get_dict_of_tracklet_time_conflicts(tracklet_name)
+        conflicting_names = []
         if all_overlap_dict is not None:
             with self.saving_lock:
                 conflicting_names = list(all_overlap_dict.keys())
@@ -955,7 +956,8 @@ class TrackletAndSegmentationAnnotator:
         self.logger.warning(f"Removing all tracklets attached to {self.current_neuron} after t={t}")
         conflicting_names = []
         with self.saving_lock:
-            for tracklet_name in self.combined_global2tracklet_dict[self.current_neuron]:
+            # A copy, because this removes entries from the list
+            for tracklet_name in list(self.combined_global2tracklet_dict[self.current_neuron]):
                 t_start = self.df_tracklet_obj.df_tracklets_zxy[tracklet_name].first_valid_index()
                 if t_start > t:
                     self.remove_tracklet_from_neuron(tracklet_name, self.current_neuron)

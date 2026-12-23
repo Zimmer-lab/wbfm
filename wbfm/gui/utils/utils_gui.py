@@ -71,7 +71,9 @@ def zoom_using_viewer(tzxy, viewer, zoom):
             viewer.camera.center = tzxy[1:]
         # Center around the neuron in z
         if is_positive and is_finite:
-            step = (tzxy[0], tzxy[1], 0, 0)
+            # Not the same as the position: napari starts half a plane before the first one
+            z_start, _, z_step = viewer.dims.range[1]
+            step = (tzxy[0], round((tzxy[1] - z_start) / z_step), 0, 0)
             if viewer.dims.ndisplay == 3 and tzxy[0] == viewer.dims.current_step[0]:
                 # All planes are visible in 3D, so only stop napari from loading the same volume again
                 with viewer.dims.events.current_step.blocker(viewer._update_layers):
@@ -103,15 +105,15 @@ def get_zxy_from_multi_neuron_layer(layer, t, ind_within_layer=None):
     ind = dat[:, 0] == t
 
     if len(np.where(ind)[0]) == 0:
-        fake_dat = np.zeros_like(layer.data[0, :])
+        fake_dat = np.zeros_like(dat[0, :])
         fake_dat[0] = t
         # logging.warning(f"Time {t} not found in layer: {layer.data[:, 0]}")
         return fake_dat
     else:
         if ind_within_layer is not None:
-            return layer.data[ind, :][ind_within_layer, :]
+            return dat[ind, :][ind_within_layer, :]
         else:
-            return layer.data[ind, :]
+            return dat[ind, :]
 
 
 def change_viewer_time_point(viewer: napari.Viewer,
