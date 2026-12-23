@@ -127,3 +127,32 @@ def test_path_of_the_networks(monkeypatch, config, expected):
     """Config files made before this step existed don't have this section"""
     monkeypatch.setattr(utils_hardcoded, 'load_hardcoded_neural_network_paths', lambda: config)
     assert neuron_id_networks_path() == expected
+
+
+def test_activity_is_only_used_if_asked(project, networks, monkeypatch, tmp_path):
+    used = []
+    suggest = neuron_id_suggestions.suggest_neuron_ids
+
+    def record(project_data, networks, num_volumes, min_confidence, patterns):
+        used.append(patterns)
+        table, *sides = suggest(project_data, networks)
+        return (table if patterns is None else table.assign(**{'ID1 without activity': ['AVAR', '']}), *sides)
+
+    monkeypatch.setattr(neuron_id_suggestions, 'suggest_neuron_ids', record)
+    monkeypatch.setattr(neuron_id_suggestions, 'load_activity_patterns', lambda path: path)
+    monkeypatch.setattr(script, 'neuron_id_activity_patterns_path', lambda: 'from the config file')
+    _run(step_4, project)
+    _run(script, project)
+    assert used == [None, None]
+    _run(script, project, use_activity=True)
+    _run(script, project, use_activity=True, activity_patterns_path='from the user')
+    assert used[2:] == ['from the config file', 'from the user']
+    # It is visible in the file
+    columns = [list(pd.read_excel(project.project_dir / '3-tracking' / name).columns) for name in
+               ('suggested_neuron_ids.xlsx', 'suggested_neuron_ids-2.xlsx')]
+    assert columns[1] == columns[0] + ['ID1 without activity']
+    with pytest.raises(ValueError, match='use_activity=True'):
+        _run(script, project, activity_patterns_path='from the user')
+    monkeypatch.setattr(script, 'neuron_id_activity_patterns_path', lambda: None)
+    with pytest.raises(ValueError, match='activity_patterns_path'):
+        _run(script, project, use_activity=True)

@@ -12,6 +12,7 @@ import torch
 
 from wbfm.utils.nn_utils.autocelllabeler import HeadPose, RedAutoCellLabeler
 from wbfm.utils.nn_utils import neuron_id_suggestions
+from wbfm.utils.nn_utils.neuron_id_activity import ActivityPatterns
 from wbfm.utils.nn_utils.neuron_id_suggestions import ORIENTATIONS, LyingSide, NeuronIdNetworks, PositionClassifier, \
     assign_names, combine_predictions, describe_side, load_neuron_id_networks, lying_side, lying_side_from_ids, \
     positions_in_head, predict_volume, suggest_neuron_ids, suggestions_table
@@ -271,3 +272,28 @@ def test_certainty_agrees_with_the_shown_confidence():
     table = suggestions_table(['a', 'b'], np.array([[.747, .1, .153], [.1, .744, .156]]), ['AVAL', 'AVAR'], {})
     assert table['Confidence'].tolist() == [.75, .74]
     assert table['Certainty'].tolist() == [1, 0]
+
+
+def test_activity_is_optional_and_shown_in_the_table(networks, monkeypatch):
+    """Two neurons look the same, so only the activity can tell which one is RIML"""
+    p = np.full((3, 6), .01)
+    p[0, 0], p[1:, 3], p[1, 4], p[2, 4] = .95, .55, .41, .41
+    monkeypatch.setattr(neuron_id_suggestions, 'predict_volume',
+                        lambda *_: (np.array([1, 2, 3]), np.zeros(3), np.log(p), np.log(p)))
+    correlations = np.array([[np.nan, -1, 1], [-1, np.nan, -.5], [1, -.5, np.nan]])
+    monkeypatch.setattr(neuron_id_suggestions, 'activity_correlations', lambda project_data, neurons: correlations)
+    # RIML is correlated with AVAL, RIMR is anticorrelated (not true, but easy to test)
+    mean = np.zeros((5, 5))
+    mean[[3, 0], [0, 3]], mean[[4, 0], [0, 4]] = 1, -1
+    known = mean != 0
+    patterns = ActivityPatterns(NAMES, np.arange(5), mean, np.full((5, 5), .5), np.zeros(5), np.ones(5), known, .3)
+    project = _project(labels=np.tile([1, 2, 3], (10, 1)))
+
+    without, *sides_without = suggest_neuron_ids(project, networks, num_volumes=2)
+    table, *sides = suggest_neuron_ids(project, networks, num_volumes=2, activity_patterns=patterns)
+    assert table['ID1'].tolist() == ['AVAL', 'RIMR', 'RIML']
+    assert table['ID1 without activity'].tolist() == without['ID1'].tolist() != table['ID1'].tolist()
+    assert 'ID1 without activity' not in without
+    assert sides == sides_without
+    with pytest.raises(ValueError, match='other networks'):
+        suggest_neuron_ids(project, networks, activity_patterns=patterns._replace(names=NAMES[::-1]))

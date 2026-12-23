@@ -5,7 +5,7 @@ import re
 import shutil
 from contextlib import contextmanager
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import pandas as pd
@@ -312,6 +312,27 @@ def load_file_according_to_precedence(fname_precedence: list,
         data = None
         fname = None
     return data, fname
+
+
+def load_newest_readable_file(fnames: Sequence[Union[str, Path]], reader_func: Callable = read_if_exists, **kwargs) \
+        -> Tuple[Any, Optional[str]]:
+    """
+    Loads the most recently modified file. If it can't be read, e.g. because it is empty, uses the next one
+
+    Returns
+    -------
+    data and name of the file; None, None if there is no readable file
+    """
+    fnames = [str(f) for f in fnames if f is not None and os.path.exists(f)]
+    for fname in sorted(fnames, key=os.path.getmtime, reverse=True):
+        try:
+            data = reader_func(fname, **kwargs)
+        except Exception as e:
+            logging.error(f"Could not read {fname}; trying other versions of this file. Full error: {e}")
+            continue
+        if data is not None:
+            return data, fname
+    return None, None
 
 
 def get_most_recently_modified(possible_fnames: Dict[str, str]) -> str:

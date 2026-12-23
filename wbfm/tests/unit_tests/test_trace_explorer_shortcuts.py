@@ -126,6 +126,8 @@ EXPECTED = {
     'Shift-r': ('update_trace_or_tracklet_subplot', {}), 'Shift-p': ('refresh_default_napari_layers', {}),
     'Shift-u': ('refresh_segmentation_metadata', {}),
     'Shift-Alt-Ctrl-t': ('remove_all_tracklets_after_current_time', {}),
+    'n': ('go_to_next_suggested_id', {}), 'Shift-n': ('go_to_next_suggested_id', dict(step=-1)),
+    'y': ('accept_suggested_id_of_current_neuron', {}),
 }
 
 
@@ -133,6 +135,7 @@ EXPECTED = {
 def test_keys_call_the_right_function(explorer, selected):
     """Also if napari has another shortcut for the key in the selected layer, e.g. 1 to erase in a segmentation"""
     viewer = explorer.viewer = ViewerModel()
+    explorer.load_tracklets = True
     viewer.add_labels(np.zeros((2, 2), dtype=int), name='segmentation')
     viewer.add_points([[0, 1]], name='points')
     explorer.initialize_shortcuts()
@@ -153,6 +156,22 @@ def _shown_shortcuts(explorer):
     text = explorer.shortcutsWindow.findChild(QTextBrowser).toPlainText()
     keys = {description: key for rows in explorer.keyboard_shortcuts.values() for key, description, *_ in rows}
     return text, {key for description, key in keys.items() if description in text}
+
+
+def test_tracklet_keys_need_tracklets(explorer, monkeypatch):
+    warn = Mock()
+    monkeypatch.setattr('wbfm.gui.utils.napari_trace_explorer.show_warning', warn)
+    viewer = explorer.viewer = ViewerModel()
+    explorer.load_tracklets = False
+    explorer.clear_current_segmentations = explorer.zoom_next = Mock()
+    explorer.initialize_shortcuts()
+    handler = KeymapHandler()
+    handler.keymap_providers = [viewer]
+    handler.press_key('R')
+    assert '--load_tracklets' in warn.call_args[0][0] and not explorer.zoom_next.called
+    handler.press_key('D')
+    explorer.zoom_next.assert_called_once()
+    warn.assert_called_once()
 
 
 def test_window_with_all_shortcuts(explorer):
@@ -178,7 +197,7 @@ def test_window_only_shows_what_can_be_used(explorer):
     text, keys = _shown_shortcuts(explorer)
     tracklet_keys = {key for key, *_ in explorer.keyboard_shortcuts['Tracklets']}
     assert len(tracklet_keys) == 14
-    assert keys == {key for key in EXPECTED if key[-1] not in '123'} - tracklet_keys - {'Shift-q'}
+    assert keys == {key for key in EXPECTED if key[-1] not in '123'} - tracklet_keys - {'Shift-q', 'n', 'Shift-n', 'y'}
     for hidden in ['racklet', 'europal', 'uggested', 'layer Raw segmentation']:
         assert hidden not in text
     assert 'Ctrl + middle-click' in text  # Mark as invalid

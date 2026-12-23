@@ -1072,7 +1072,8 @@ def test_explorer_with_slider_for_suggested_ids(tmp_path, open_explorer, with_su
         return
     # Last in the panel
     layout = ui.verticalLayout
-    assert layout.itemAt(layout.count() - 1).widget().isAncestorOf(ui.suggestedIdSlider)
+    widgets = [layout.itemAt(i).widget() for i in range(layout.count()) if layout.itemAt(i).widget() is not None]
+    assert widgets[-1].isAncestorOf(ui.suggestedIdSlider)
     assert ui.suggestedIdSlider.focusPolicy() == Qt.NoFocus
     layer = ui.viewer.layers['Suggested IDs']
     both = {'AVAL', 'AVAR?'}
