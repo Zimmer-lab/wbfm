@@ -9,6 +9,7 @@ from tqdm.auto import tqdm
 import dask.array as da
 
 from wbfm.gui.utils.utils_gui import change_viewer_time_point
+from wbfm.utils.external.utils_zarr import read_ahead_if_zarr
 from wbfm.utils.projects.utils_project_status import available_trace_table
 from wbfm.utils.external.custom_errors import MissingAnalysisError, NoBehaviorAnnotationsError
 from wbfm.utils.neuron_matching.class_frame_pair import FramePair
@@ -200,7 +201,7 @@ class NapariLayerInitializer:
         if 'Red data' in which_layers and project_data.red_data is not None:
             layer_name = 'Red data'
             contrast_high = NapariLayerInitializer._get_contrast_limits(project_data, red_not_green=True)
-            viewer.add_image(project_data.red_data, name=layer_name, opacity=0.5, colormap='PiYG',
+            viewer.add_image(read_ahead_if_zarr(project_data.red_data), name=layer_name, opacity=0.5, colormap='PiYG',
                              contrast_limits=[0, contrast_high],
                              scale=scale,
                              experimental_clipping_planes=clipping_list)
@@ -208,7 +209,7 @@ class NapariLayerInitializer:
         if 'Green data' in which_layers and project_data.green_data is not None:
             layer_name = 'Green data'
             contrast_high = NapariLayerInitializer._get_contrast_limits(project_data, red_not_green=False)
-            viewer.add_image(project_data.green_data, name=layer_name, opacity=0.5, colormap='green',
+            viewer.add_image(read_ahead_if_zarr(project_data.green_data), name=layer_name, opacity=0.5, colormap='green',
                              visible=force_all_visible,
                              contrast_limits=[0, contrast_high],
                              scale=scale,
@@ -217,7 +218,7 @@ class NapariLayerInitializer:
         if 'Raw segmentation' in which_layers:
             if project_data.raw_segmentation is not None:
                 layer_name = 'Raw segmentation'
-                layer = viewer.add_labels(project_data.raw_segmentation, name=layer_name,
+                layer = viewer.add_labels(read_ahead_if_zarr(project_data.raw_segmentation), name=layer_name,
                                           scale=scale, opacity=0.8, visible=force_all_visible,
                                           rendering='translucent')
                 layer.editable = False
@@ -229,7 +230,7 @@ class NapariLayerInitializer:
             if project_data.segmentation is None:
                 project_data.logger.warning("Colored segmentation requested but not available, skipping")
             else:
-                viewer.add_labels(project_data.segmentation, name=layer_name,
+                viewer.add_labels(read_ahead_if_zarr(project_data.segmentation), name=layer_name,
                                   scale=scale, opacity=0.4, visible=force_all_visible)
                 layers_actually_added.append(layer_name)
                 viewer.layers[layer_name].blending = 'translucent_no_depth'
