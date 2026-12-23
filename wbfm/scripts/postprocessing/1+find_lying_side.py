@@ -32,7 +32,7 @@ ex.add_config(project_path=None, num_volumes=NUM_VOLUMES, DEBUG=False)
 @ex.config
 def cfg(project_path, DEBUG):
     # Manually load yaml files
-    cfg = ModularProjectConfig(project_path)
+    cfg = ModularProjectConfig(project_path, log_to_file=True)
     cfg.setup_logger('step_1_lying_side.log')
 
     if not DEBUG:

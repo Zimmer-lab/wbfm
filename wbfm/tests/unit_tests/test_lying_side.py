@@ -143,6 +143,8 @@ def test_script_writes_result_and_warnings(worm_project):
     assert result['ids_look_mirrored'] is True
     assert result['num_id_pairs'] == 3 and result['disagreeing_id_pairs'] == ['AVA', 'AVE', 'RIV']
     assert len(result['warnings']) == 2
+    log = (sp.project_dir / 'log' / 'step_1_lying_side.log').read_text()
+    assert all(warning in log for warning in result['warnings'])
     assert excel.read_bytes() == before
 
 
