@@ -1,13 +1,17 @@
 import logging
 import os
+import re
+import shutil
 import subprocess
 import sys
+from datetime import datetime
 from pathlib import Path
-from typing import Tuple
+from typing import Callable, List, Optional, Tuple, Union
 
 import napari
 import numpy as np
 import pandas as pd
+from PyQt5.QtCore import QTimer
 from PyQt5 import QtGui
 from PyQt5.QtCore import pyqtSignal, Qt, QItemSelectionModel
 from PyQt5.QtWidgets import QComboBox, QVBoxLayout, QMessageBox, QStyledItemDelegate
@@ -277,16 +281,59 @@ def on_close(self, event, widget, callbacks):
         "Regardless, please do NOT kill the terminal until you see the message: 'Saving successful!'",
         QMessageBox.Yes | QMessageBox.No,
     )
-    # To be used for auto-saving
-    for callback in callbacks:
-        callback()
+    # To be used for auto-saving. If something can't be saved, the callback asks if the user wants to quit anyway
+    is_closing = choice == QMessageBox.Yes
+    can_close = all([callback(is_closing=is_closing) for callback in callbacks])
 
-    if choice == QMessageBox.Yes:
+    if is_closing and can_close:
         event.accept()
         # Call the main quit function
         widget.main_window.quit()
     else:
         event.ignore()
+
+
+def overwrite_safely(fname: Union[str, Path], write: Callable[[Path], None]):
+    """
+    If the new file can't be written completely, e.g. because the disk is full, the old file is not changed
+
+    Does not replace the file itself, because its owner and permissions are important in shared folders
+
+    Parameters
+    ----------
+    fname
+    write: function that writes the file with the given name
+    """
+    fname = Path(fname)
+    if not os.access(fname.parent, os.W_OK):  # But maybe the file itself can be changed
+        write(fname)
+        return
+    temporary = fname.with_name(f'{fname.stem}_temporary{fname.suffix}')
+    try:
+        write(temporary)
+        shutil.copyfile(temporary, fname)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def name_without_uncertain_mark(name: str) -> str:
+    """AVAL_ -> AVAL. In our annotations, _ or ? at the end mean that the ID is uncertain"""
+    return str(name).strip().rstrip("_?' ")
+
+
+def swap_left_right(name: str) -> str:
+    """
+    AVAL -> AVAR; also if the name is uncertain (AVAL_), if there are several (RMDVL_AVAL), or for AVA_L
+
+    Does not change neurons without a partner (AVL, RIR)
+    """
+    def swap(match):
+        part = match.group()
+        has_side = len(part) > 3 or re.fullmatch('(I1|I2|M2|M3|MC|D|V|)[LR]', part)
+        if part[-1] not in 'LR' or not has_side:
+            return part
+        return part[:-1] + {'L': 'R', 'R': 'L'}[part[-1]]
+    return re.sub('[A-Za-z0-9]+', swap, name)
 
 
 class NonEditableDelegate(QStyledItemDelegate):
@@ -305,6 +352,9 @@ class NeuronNameEditor(QWidget):
 
     If there are suggested IDs, they are shown next to the manual IDs. They are read-only and never saved: only the
     table has these columns, not the dataframe (self.df)
+
+    The user saves the table, or closes the GUI. Until then, there is a copy of the changed table next to the file, in case
+    the GUI crashes: see offer_to_restore_unsaved_changes
 
     """
 
@@ -382,13 +432,9 @@ class NeuronNameEditor(QWidget):
 
         self.setLayout(layout)
 
-        # Set up dummy data, if using
-        if DEBUG:
-            self.set_up_dummy_data()
-        else:
-            self.df = None
-            self.df_datatypes = None
-            self.filename = None
+        self.df = None
+        self.df_datatypes = None
+        self.filename = None
 
         # Set up signal
 
@@ -396,12 +442,25 @@ class NeuronNameEditor(QWidget):
         self.model.dataChanged.connect(self.update_dataframe_range_from_table)
         self.model.dataChanged.connect(self.update_all_widgets)
 
+        # Shortly after the first change, so that there is one copy if several cells change together
+        self._saved_at = None  # When the table was saved before this session
+        self._time_of_own_copy = None  # If this session wrote the unsaved copy
+        self.has_unsaved_changes = False
+        self._unsaved_copy_timer = QTimer(self)
+        self._unsaved_copy_timer.setSingleShot(True)
+        self._unsaved_copy_timer.setInterval(2000)
+        self._unsaved_copy_timer.timeout.connect(self.write_unsaved_copy)
+        self.model.dataChanged.connect(self._remember_unsaved_changes)
+        self.multiple_annotations_updated.connect(self._remember_unsaved_changes)
+
         # Set custom delegate to prevent editing of first column
         non_editable_delegate = NonEditableDelegate()
         self.tableView.setItemDelegateForColumn(0, non_editable_delegate)
 
-        # Remove the close button, if part of a larger gui (default)
-        if not DEBUG:
+        if DEBUG:
+            self.set_up_dummy_data()
+        else:
+            # Remove the close button, if part of a larger gui (default)
             self.setWindowFlag(Qt.WindowCloseButtonHint, False)
 
     def set_up_dummy_data(self):
@@ -477,7 +536,7 @@ class NeuronNameEditor(QWidget):
             return True, f"{neuron_name} already has the ID {suggested}"
         if current not in ('', neuron_name):  # Neurons without an ID may have their own name
             return False, f"{neuron_name} already has the ID {current}. To use {suggested}, delete {current} in the table"
-        others = [n for n, name in self.original2custom().items() if name.strip().rstrip('_?') == suggested]
+        others = [n for n, name in self.original2custom().items() if name_without_uncertain_mark(name) == suggested]
         item.setText(suggested)  # dataChanged also updates the dataframe and the layer
         message = f"{neuron_name} has the ID {suggested} now"
         if others:
@@ -566,7 +625,6 @@ class NeuronNameEditor(QWidget):
                 self.update_dataframe_cell_from_table(col, row)
 
     def update_dataframe_cell_from_table(self, col, row, emit_signal=True):
-        dtype = self.df_datatypes[col]
         string_data = self.model.item(row, col).text()
         # Also emit a signal if this is the "ID1" column
         # print(f"Updating dataframe cell: {row}, {col} to {string_data}")
@@ -578,6 +636,10 @@ class NeuronNameEditor(QWidget):
                 logging.info(f"Changing neuron name: {old_name} -> {new_name}")
                 self.annotation_updated.emit(original_name, old_name, new_name)
 
+        self._set_dataframe_cell(row, col, string_data)
+
+    def _set_dataframe_cell(self, row, col, string_data):
+        dtype = self.df_datatypes[col]
         if dtype == np.int64:
             self.df.iat[row, col] = int(string_data)
         elif dtype == np.float64:
@@ -623,12 +685,28 @@ class NeuronNameEditor(QWidget):
 
         # Set up filename, which will be used to save the dataframe
         self.filename = filename
-        self.save_df_to_disk(also_save_h5=True)  # Save initial version as .h5
+        # Setting up the table counts as a change
+        self.has_unsaved_changes = False
+        self._unsaved_copy_timer.stop()
+        if filename is None:
+            return
+        # Before saving it again
+        times = [f.stat().st_mtime for f in (Path(filename), Path(filename).with_suffix('.h5')) if f.exists()]
+        self._saved_at = max(times, default=None)
+        # Save initial version as .h5. If the .xlsx can't be saved, the names may only be in the .h5
+        self.has_unsaved_changes = not self.save_df_to_disk(also_save_h5=True)
 
     def update_all_widgets(self):
         self.update_duplicates_list()
         self.update_not_ided_list()
         self.update_custom_ided_list()
+
+    def _dataframe_to_save(self) -> pd.DataFrame:
+        """Does not contain 'ID1' column values that are the same as the original name"""
+        df = self.df.copy()
+        id_col = self.manual_id_column_name
+        df[id_col] = df[id_col].where(df[id_col] != df[self.original_id_column_name], '')
+        return df
 
     def save_df_to_disk(self, also_save_h5=True):
         """
@@ -636,55 +714,177 @@ class NeuronNameEditor(QWidget):
 
         In principle the .h5 version would be used as a backup, but the .xlsx version is actually read
 
+        Returns
+        -------
+        If the .xlsx file was saved
         """
         if self.filename is None:
             logging.warning("No filename set; not saving")
             return False
-        df = self.df.copy()
-        # Do not save 'ID1' column values that are the same as the original name
-        id_col = self.manual_id_column_name
-        df[id_col] = df[id_col].where(df[id_col] != df[self.original_id_column_name], '')
-
-        # Save
+        df = self._dataframe_to_save()
         if also_save_h5:
-            fname = str(Path(self.filename).with_suffix('.h5'))
-            df.to_hdf(fname, key='df_with_missing', mode='w')
+            overwrite_safely(Path(self.filename).with_suffix('.h5'),
+                             lambda fname: df.to_hdf(fname, key='df_with_missing', mode='w'))
 
         fname = self.filename
         try:
             if not fname.endswith(".xlsx"):
                 raise FileNotFoundError(f"Filename must end with .xlsx; found {fname}")
-            df.to_excel(fname, index=False)
+            overwrite_safely(fname, lambda temporary: df.to_excel(temporary, index=False))
         except (PermissionError, FileNotFoundError):
             logging.warning(f"Error when saving {fname}; "
                             f"Do you have the file open in another program?")
             return False
 
+        self.has_unsaved_changes = False
+        self._unsaved_copy_timer.stop()
+        if self._time_of_own_copy is not None and self._time_of_own_copy == self._time_of_unsaved_copy():
+            self._delete_unsaved_copy()  # Not if it is from another session, which may still have unsaved changes
+        self._time_of_own_copy = None
         return True
 
+    @property
+    def unsaved_filename(self) -> Path:
+        """Copy of the table, only while there are unsaved changes. Must not be a name that is loaded with the project"""
+        fname = Path(self.filename)
+        return fname.with_name(f'{fname.stem}_unsaved.csv')
+
+    def _remember_unsaved_changes(self, *_):
+        self.has_unsaved_changes = True
+        # Do not start again: otherwise there is no copy while the user is typing quickly
+        if self.filename is not None and not self._unsaved_copy_timer.isActive():
+            self._unsaved_copy_timer.start()
+
+    def write_unsaved_copy(self) -> bool:
+        """Written to a temporary file first, so that a crash does not destroy the last copy. Returns if it worked"""
+        temporary = self.unsaved_filename.with_suffix('.tmp')
+        try:
+            self._dataframe_to_save().astype(str).to_csv(temporary, index=False)
+            os.replace(temporary, self.unsaved_filename)
+            self._time_of_own_copy = self._time_of_unsaved_copy()
+            return True
+        except OSError as e:
+            logging.warning(f"Could not write a copy of the unsaved neuron names ({self.unsaved_filename}): {e}")
+            return False
+
+    def warn_that_saving_failed(self):
+        """If there is no main window that asks whether to close"""
+        message = f"The neuron names could not be saved in\n{self.filename}\nIs it open in another program, e.g. Excel?\n\n"
+        if self.write_unsaved_copy():
+            message += f"They are in {self.unsaved_filename.name}. You can restore them the next time you open this table."
+        else:
+            message += "They could not be saved in another file either."
+        QMessageBox.warning(self, "The neuron names were not saved", message)
+
+    def _time_of_unsaved_copy(self) -> Optional[int]:
+        return self.unsaved_filename.stat().st_mtime_ns if self.unsaved_filename.exists() else None
+
+    def _delete_unsaved_copy(self):
+        try:
+            self.unsaved_filename.unlink(missing_ok=True)
+        except OSError as e:
+            logging.warning(f"Could not delete {self.unsaved_filename}: {e}")
+
+    def find_unsaved_changes(self) -> Optional[List[Tuple[int, int, str]]]:
+        """
+        Compares the table with the copy that an earlier session left, i.e. that was not closed normally
+
+        Returns
+        -------
+        Row, column and text of each cell that is different in the copy. None if there is no copy
+        """
+        if self.filename is None or not self.unsaved_filename.exists():
+            return None
+        try:
+            copy = pd.read_csv(self.unsaved_filename, dtype=str, na_filter=False)
+            copy = copy.drop_duplicates(self.original_id_column_name).set_index(self.original_id_column_name)
+        except (OSError, ValueError, KeyError) as e:
+            logging.warning(f"Could not read the unsaved neuron names ({self.unsaved_filename}): {e}")
+            return None
+        # The file could have changed since then, so do not rely on the order of the rows and columns
+        df = self._dataframe_to_save().astype(str)
+        return [(row, col, copy.at[neuron, column]) for row, neuron in enumerate(df[self.original_id_column_name])
+                for col, column in enumerate(df.columns)
+                if neuron in copy.index and column in copy.columns and copy.at[neuron, column] != df.iat[row, col]]
+
+    def offer_to_restore_unsaved_changes(self):
+        """If the GUI crashed in an earlier session, or could not save, ask the user if the changes should be used"""
+        changes = self.find_unsaved_changes()
+        if changes is not None:
+            copied_at = self.unsaved_filename.stat().st_mtime
+            is_saved_table_newer = self._saved_at is not None and self._saved_at > copied_at
+            if is_saved_table_newer:
+                # Somebody worked on the saved table since then: do not delete what they added
+                changes = [(row, col, text) for row, col, text in changes if text != '']
+            if len(changes) > 0:
+                self._ask_to_restore(changes, datetime.fromtimestamp(copied_at), is_saved_table_newer)
+            elif not self.has_unsaved_changes:
+                # Everything was saved. Otherwise the old names would be offered after somebody edits the saved file
+                self._delete_unsaved_copy()
+        if self.has_unsaved_changes:
+            self._remember_unsaved_changes()  # Only now: this overwrites the copy
+
+    def _ask_to_restore(self, changes: List[Tuple[int, int, str]], copied_at: datetime, is_saved_table_newer: bool):
+        df = self._dataframe_to_save()
+        examples = [f"{df.at[row, self.original_id_column_name]}: {text or 'no name'} "
+                    f"(saved: {df.iat[row, col] or 'no name'})"
+                    for row, col, text in changes if col == self.manual_id_column_idx]
+        if len(examples) > 8:
+            examples = examples[:8] + [f'... and {len(examples) - 8} more']
+        # With the time, to keep all of them
+        declined = self.unsaved_filename.with_name(
+            f'{Path(self.filename).stem}_not_restored_{copied_at:%Y-%m-%d_%H-%M-%S}.csv')
+        message = [f"The table of neuron names has changes from {copied_at:%Y-%m-%d %H:%M} that were not saved, probably "
+                   f"because the trace explorer crashed. Neurons with changes: {len({row for row, _, _ in changes})}."]
+        if len(examples) > 0:
+            message.append('\n'.join(examples))
+        if is_saved_table_newer:
+            saved_at = datetime.fromtimestamp(self._saved_at)
+            message.append(f"Careful: the saved table was changed later ({saved_at:%Y-%m-%d %H:%M}). "
+                           f"If a neuron has different names, restoring uses the older one.")
+        message += ["Do you want to restore them?",
+                    f"If somebody else has this project open right now, choose No: these are their changes.\n"
+                    f"If you choose No, they are kept in {declined.name}."]
+        choice = QMessageBox.question(self, self.windowTitle() or "Unsaved neuron names", '\n\n'.join(message),
+                                      QMessageBox.Yes | QMessageBox.No,
+                                      QMessageBox.No if is_saved_table_newer else QMessageBox.Yes)
+        if choice == QMessageBox.Yes:
+            self._time_of_own_copy = self._time_of_unsaved_copy()
+            self._restore(changes)
+        else:
+            try:
+                os.replace(self.unsaved_filename, declined)
+            except OSError as e:
+                logging.warning(f"Could not rename {self.unsaved_filename}: {e}")
+
+    def _restore(self, changes: List[Tuple[int, int, str]]):
+        original_names, old_names, new_names = [], [], []
+        for row, col, text in changes:
+            old = str(self.df.iat[row, col])
+            try:
+                self._set_dataframe_cell(row, col, text)
+            except ValueError:
+                logging.warning(f"Could not restore {self.df.columns[col]}: {text} is not a number")
+                continue
+            if col == self.manual_id_column_idx:
+                original_names.append(str(self.df.at[row, self.original_id_column_name]))
+                old_names.append(old)
+                new_names.append(text)
+        self.update_table_from_dataframe()
+        self.update_all_widgets()
+        # Also if no names changed (e.g. only notes): the changes are still not saved
+        self.multiple_annotations_updated.emit(original_names, old_names, new_names)
+
     def update_duplicates_list(self):
-        # Clear the duplicate list
+        """Names that are used several times. AVAL and AVAL_ (uncertain) are the same name"""
         self.duplicatesList.clear()
-
-        # Get all duplicates of any Manual Annotation
-        df = self.df
-
-        custom_name_counts = df[self.manual_id_column_name].value_counts()
-        duplicate_series = custom_name_counts[custom_name_counts > 1]
-        duplicate_names = list(duplicate_series.index)
-        # Remove the name 'nan'
-        if 'nan' in duplicate_names:
-            duplicate_names.remove('nan')
-        elif np.nan in duplicate_names:
-            duplicate_names.remove(np.nan)
-        elif '' in duplicate_names:
-            duplicate_names.remove('')
-
-        for name in duplicate_names:
-            # Get the original name as well
-            original_name_list = df[df[self.manual_id_column_name] == name][self.original_id_column_name]
-            str_to_add = f"{name} ({', '.join(original_name_list)})"
-            self.duplicatesList.addItem(str_to_add)
+        neurons = {}
+        for neuron, name in zip(self.df[self.original_id_column_name], self.df[self.manual_id_column_name].astype(str)):
+            neurons.setdefault(name_without_uncertain_mark(name), []).append((neuron, name))
+        for name, same_name in neurons.items():
+            if len(same_name) > 1 and name not in ('', 'nan'):
+                shown = [neuron if original == name else f"{neuron} as {original}" for neuron, original in same_name]
+                self.duplicatesList.addItem(f"{name} ({', '.join(shown)})")
 
     def update_not_ided_list(self):
         self.notIdedList.clear()
@@ -737,9 +937,7 @@ class NeuronNameEditor(QWidget):
 
     def swap_left_right_annotations(self):
         """
-        Swap the ID'ed neurons that are left/right
-
-        Specifically, swap all suffixes that are 'L' and 'R' AND are in a neuron that has more than 3 characters
+        Swap the ID'ed neurons that are left/right, also if they are uncertain; see swap_left_right
         """
         df = self.df
         id_col = self.manual_id_column_name
@@ -749,20 +947,14 @@ class NeuronNameEditor(QWidget):
         all_new_names = []
 
         for i, row in df.iterrows():
-            starting_id = row[id_col]
-            did_swap = False
-            if isinstance(starting_id, str) and len(starting_id) > 3:
-                if starting_id.endswith('L'):
-                    df.at[i, id_col] = starting_id[:-1] + 'R'
-                    did_swap = True
-                elif starting_id.endswith('R'):
-                    df.at[i, id_col] = starting_id[:-1] + 'L'
-                    did_swap = True
-                if did_swap:
-                    logging.info(f"Swapping {starting_id} to {df.at[i, id_col]}")
-                    all_original_names.append(str(row[self.original_id_column_name]))
-                    all_old_names.append(str(starting_id))
-                    all_new_names.append(str(df.at[i, id_col]))
+            starting_id = str(row[id_col])
+            new_id = swap_left_right(starting_id)
+            if new_id != starting_id:
+                df.at[i, id_col] = new_id
+                logging.info(f"Swapping {starting_id} to {new_id}")
+                all_original_names.append(str(row[self.original_id_column_name]))
+                all_old_names.append(starting_id)
+                all_new_names.append(new_id)
 
         # Update these GUI elements
         self.update_table_from_dataframe()

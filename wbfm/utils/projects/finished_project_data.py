@@ -24,7 +24,7 @@ from wbfm.utils.general.utils_behavior_annotation import BehaviorCodes
 from wbfm.utils.external.utils_jupyter import executing_in_notebook
 from wbfm.utils.external.utils_zarr import get_unzipped_zarr_path, resolve_zarr_path, zarr_reader_folder_or_zipstore
 from wbfm.utils.external.custom_errors import NoMatchesError, NoNeuronsError, NoBehaviorAnnotationsError, \
-    IncompleteConfigFileError, DataSynchronizationError, MissingAnalysisError
+    IncompleteConfigFileError, MissingAnalysisError
 from wbfm.utils.general.postprocessing.utils_imputation import impute_missing_values_in_dataframe
 from wbfm.utils.general.postures.centerline_classes import WormFullVideoPosture
 from wbfm.utils.neuron_matching.class_reference_frame import ReferenceFrame
@@ -62,7 +62,7 @@ from wbfm.utils.segmentation.util.utils_metadata import DetectedNeurons
 from wbfm.utils.projects.project_config_classes import ModularProjectConfig, SubfolderConfigFile
 from wbfm.utils.nwb.nwb_names import UNTRACKED_SEGMENTATION_NAME
 from wbfm.utils.general.utils_filenames import add_name_suffix, read_if_exists, pickle_load_binary, \
-    load_file_according_to_precedence, pandas_read_any_filetype, get_sequential_filename, atomic_output_path
+    load_file_according_to_precedence, load_newest_readable_file, pandas_read_any_filetype, get_sequential_filename, atomic_output_path
 from wbfm.utils.projects.utils_project import safe_cd
 # from functools import cached_property # Only from python>=3.8
 from backports.cached_property import cached_property
@@ -2152,37 +2152,16 @@ class ProjectData:
         except ValueError:
             self.df_manual_tracking_fname = ''
             return None
-        possible_fnames = {k: str(v) for k, v in possible_fnames.items()}
-        # fname_precedence = ['excel', 'csv', 'h5']  # This precedence is used because humans may have added things
-        fname_precedence = ['newest']
-        try:
-            df_manual_tracking, fname = load_file_according_to_precedence(fname_precedence, possible_fnames,
-                                                                          reader_func=read_if_exists, na_filter=False)
-        except ValueError:
-            # Then the file was corrupted... try to load from the h5 file (don't worry about other file types)
-            fname = possible_fnames['h5_backup']
-            if Path(fname).exists():
-                df_manual_tracking = pd.read_hdf(fname)
-                # Confirm that the excel file exists but was corrupt
-                if Path(excel_fname).exists():
-                    try:
-                        _ = pd.read_excel(excel_fname)
-                        raise DataSynchronizationError("Corrupt excel file, but was able to read it the second time")
-                    except ValueError:
-                        # This is expected from the first read, and we want to fix the file
-                        df_manual_tracking.to_excel(excel_fname, index=False)
-                        self.logger.warning(
-                            f"Found corrupted manual annotation file ({excel_fname}), overwriting from h5 file")
-
-                        # And then actually read this file, so we don't touch the backup
-                        df_manual_tracking, fname = load_file_according_to_precedence(fname_precedence, possible_fnames,
-                                                                                      reader_func=read_if_exists, na_filter=False)
-            else:
-                self.logger.warning(
-                    f"Found corrupted manual annotation file ({excel_fname}), with no backup h5 file; returning None")
-
-                fname = ''
-                df_manual_tracking = None
+        # The newest, because humans may have added things
+        df_manual_tracking, fname = load_newest_readable_file(list(possible_fnames.values()), na_filter=False)
+        if df_manual_tracking is None and any(Path(f).exists() for f in possible_fnames.values()):
+            # There are files, but they can't be read. The backup is from the last time the GUI was opened
+            df_manual_tracking, backup_fname = load_newest_readable_file([add_name_suffix(excel_fname, '_backup')],
+                                                                         na_filter=False)
+            if df_manual_tracking is not None:
+                fname = excel_fname
+                self.logger.warning(f"Could not read the manual annotation file ({excel_fname}), so using the older "
+                                    f"names in {backup_fname}")
         self.df_manual_tracking_fname = fname
         return df_manual_tracking
 
@@ -2262,6 +2241,20 @@ class ProjectData:
                 fname = self.get_default_manual_annotation_fname(neuropal_subproject=neuropal_subproject)
             except IncompleteConfigFileError:
                 return None
+            # If there are files, they could not be read. Do not overwrite them with an empty table: maybe somebody can
+            # repair them, or it was only a problem with the connection
+            unreadable_fnames = [f for f in (fname, str(Path(fname).with_suffix('.h5'))) if Path(f).exists()]
+            if len(unreadable_fnames) > 0:
+                unreadable_fnames.append(add_name_suffix(fname, '_backup'))
+            for unreadable in unreadable_fnames:
+                if Path(unreadable).exists():
+                    renamed = get_sequential_filename(add_name_suffix(unreadable, '_unreadable'), verbose=0)
+                    self.logger.error(f"Could not read the manual annotation file {unreadable}: renaming it to {renamed}")
+                    try:
+                        os.rename(unreadable, renamed)
+                    except OSError as e:
+                        self.logger.error(f"Could not rename it, so the table of neuron names will not be opened: {e}")
+                        return None
         else:
             # Ensure formatting of output name
             if neuropal_subproject:
@@ -2304,15 +2297,17 @@ class ProjectData:
 
         # Actually build the class
         try:
-            from wbfm.gui.utils.utils_gui import NeuronNameEditor
+            from wbfm.gui.utils.utils_gui import NeuronNameEditor, overwrite_safely
             manual_neuron_name_editor = NeuronNameEditor(
                 neurons_to_id=neurons_to_id, df_suggestions=None if neuropal_subproject else self.df_suggested_ids)
             manual_neuron_name_editor.import_dataframe(df, fname)
-            # Create a backup excel file in the same folder, in case of corruption
-            fname_backup = add_name_suffix(fname, '_backup')
-            df.to_excel(fname_backup, index=False)
+            try:
+                # Create a backup excel file in the same folder, in case of corruption
+                overwrite_safely(add_name_suffix(fname, '_backup'), lambda name: df.to_excel(name, index=False))
+            except OSError as e:
+                self.logger.warning(f"Could not write the backup of the manual annotation file: {e}")
 
-        except (PermissionError, tables.exceptions.HDF5ExtError):
+        except (OSError, tables.exceptions.HDF5ExtError):
             self.logger.warning(f"Could not open manual annotation file at ({fname}); "
                                 f"will not be able to save, thus this GUI will not be opened")
             manual_neuron_name_editor = None

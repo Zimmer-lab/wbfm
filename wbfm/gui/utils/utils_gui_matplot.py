@@ -119,6 +119,7 @@ class ClickableGridPlot:
             if editor is not None:
                 editor.setWindowTitle(f"Neuron Name Editor for project: {self.project_data.project_dir}")
                 editor.show()
+                editor.offer_to_restore_unsaved_changes()
         
         if editor is None:
             project_data.logger.warning("No editor available; grid plot will operate without editor integration (metadata syncing to Notes column will be disabled)")
@@ -422,9 +423,9 @@ class ClickableGridPlot:
         if self.editor is not None:
             try:
                 print("Saving editor annotations...")
-                self.editor.save_df_to_disk(also_save_h5=True)
-                print("Editor annotations saved successfully")
-                editor_saved_successfully = True
+                editor_saved_successfully = self.editor.save_df_to_disk(also_save_h5=True)
+                if editor_saved_successfully:
+                    print("Editor annotations saved successfully")
             except PermissionError as e:
                 print(f"Warning: Failed to save editor annotations (file may be open in another program): {e}")
                 editor_saved_successfully = False
@@ -432,6 +433,8 @@ class ClickableGridPlot:
                 print(f"Warning: Failed to save editor annotations: {e}")
                 editor_saved_successfully = False
             finally:
+                if not editor_saved_successfully:
+                    self.editor.warn_that_saving_failed()
                 # Close the editor window after saving
                 self.editor.close()
         
