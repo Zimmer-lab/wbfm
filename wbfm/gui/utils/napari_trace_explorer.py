@@ -25,8 +25,8 @@ from wbfm.utils.general.postures.centerline_classes import WormFullVideoPosture
 from wbfm.utils.general.utils_behavior_annotation import BehaviorCodes
 from wbfm.utils.general.utils_paper import channel_mode_requires_two_channels
 from wbfm.utils.external.utils_neuron_names import int2name_neuron
-from wbfm.gui.utils.utils_gui import zoom_using_layer_in_viewer, change_viewer_time_point, \
-    zoom_using_viewer, add_fps_printer, on_close, NeuronNameEditor, ScrollablePanel
+from wbfm.gui.utils.utils_gui import ScrollablePanel, zoom_using_layer_in_viewer, change_viewer_time_point, \
+    zoom_using_viewer, add_fps_printer, on_close, NeuronNameEditor
 from wbfm.utils.external.utils_pandas import build_tracks_from_dataframe
 from wbfm.utils.external.custom_errors import NoNeuronsError
 from wbfm.utils.projects.finished_project_data import ProjectData

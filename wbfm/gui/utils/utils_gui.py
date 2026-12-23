@@ -9,9 +9,11 @@ import napari
 import numpy as np
 import pandas as pd
 from PyQt5 import QtGui
-from PyQt5.QtCore import pyqtSignal, Qt, QEvent, QItemSelectionModel, QSize
-from PyQt5.QtWidgets import QComboBox, QVBoxLayout, QMessageBox, QStyledItemDelegate, QScrollArea, QFrame, QSlider, QAbstractSpinBox
+from PyQt5.QtCore import pyqtSignal, Qt, QItemSelectionModel
+from PyQt5.QtWidgets import QComboBox, QVBoxLayout, QMessageBox, QStyledItemDelegate
 from PyQt5.QtWidgets import QApplication, QWidget, QGridLayout, QTableView, QAbstractItemView, QListWidget, QLabel, QPushButton
+from PyQt5.QtCore import QEvent, QSize
+from PyQt5.QtWidgets import QScrollArea, QFrame, QSlider, QAbstractSpinBox
 from PyQt5.QtGui import QStandardItemModel, QStandardItem
 
 
@@ -289,6 +291,11 @@ def on_close(self, event, widget, callbacks):
         event.ignore()
 
 
+class NonEditableDelegate(QStyledItemDelegate):
+    def createEditor(self, parent, option, index):
+        return None  # Disable editing
+
+
 class ScrollablePanel(QScrollArea):
     """Shows the content with scroll bars, if it does not fit in the window"""
     _changed_by_mouse_wheel = (QComboBox, QSlider, QAbstractSpinBox)
@@ -317,11 +324,6 @@ class ScrollablePanel(QScrollArea):
             bar.setValue(bar.value() - round(steps * bar.singleStep()))
             return True
         return super().eventFilter(watched, event)
-
-
-class NonEditableDelegate(QStyledItemDelegate):
-    def createEditor(self, parent, option, index):
-        return None  # Disable editing
 
 
 class NeuronNameEditor(QWidget):
