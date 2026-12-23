@@ -141,7 +141,13 @@ Repeating the shortcut leaves the neuron marked invalid. To undo, remove `Invali
 Use **Save all to disk** to save changes during a session.
 
 At the end of a session, you can simply close the GUI. 
-This will save everything by default.
+This will save everything by default. If something can't be saved, e.g. because the table is open in Excel, you get a
+warning before the GUI closes.
+
+If the GUI crashes, open the project again: it offers to restore the neuron names that were not saved yet.
+
+If left and right are exchanged in the whole worm, use **Swap L/R** below the table. It also changes uncertain names
+(`AVAL_` or `AVAL?`). **Duplicated IDs** next to the table treats `AVAL` and `AVAL_` as the same name.
 
 #### Updating traces with IDs
 

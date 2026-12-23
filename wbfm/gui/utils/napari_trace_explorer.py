@@ -114,6 +114,7 @@ class NapariTraceExplorer(QtWidgets.QWidget):
     use_track_of_point: bool = False
     _track_path_visible = False
     manualNeuronNameEditor: NeuronNameEditor = None
+    manualNeuropalNeuronNameEditor: NeuronNameEditor = None
     shortcutsWindow: QtWidgets.QDialog = None
     suggestedIdSlider: QtWidgets.QSlider = None  # Only if there are suggested IDs
 
@@ -377,6 +378,7 @@ class NapariTraceExplorer(QtWidgets.QWidget):
             self.manualNeuronNameEditor.multiple_annotations_updated.connect(update_func)
             self.manualNeuronNameEditor.setWindowTitle(f"Fluorescence Neuron Name Editor for project: {self.dat.project_dir}")
             self.manualNeuronNameEditor.show()
+            self.manualNeuronNameEditor.offer_to_restore_unsaved_changes()
         self.add_neuron_selection_callback()
 
         # Optional: add neuropal layer interactivity
@@ -390,6 +392,7 @@ class NapariTraceExplorer(QtWidgets.QWidget):
                 # Change the background to light blue to differentiate from the other window
                 self.manualNeuropalNeuronNameEditor.setStyleSheet("background-color: lightblue;")
                 self.manualNeuropalNeuronNameEditor.show()
+                self.manualNeuropalNeuronNameEditor.offer_to_restore_unsaved_changes()
 
             self.add_neuron_selection_callback(neuropal=True)
         else:
@@ -955,13 +958,19 @@ class NapariTraceExplorer(QtWidgets.QWidget):
         for widget in self.list_of_gt_correction_widgets:
             widget.setEnabled(to_be_interactive)
 
-    def save_everything_to_disk(self):
+    def save_everything_to_disk(self, is_closing=False) -> bool:
         """
         Saves the tracklet dataframe, segmentation metadata, and manual IDs (the segmentation itself is read-only)
+
+        If something can't be saved, the user sees a warning. If is_closing, it asks whether to quit anyway
+
+        Returns
+        -------
+        If everything was saved, or the user wants to quit anyway
         """
         # For some reason the progress bar doesn't show up until after the first segmentation_metadata call,
         # ... even if I add sleep and etc.
-        if self.dat.segmentation_metadata is not None:
+        if self.load_tracklets and self.dat.segmentation_metadata is not None:
             dict_of_saving_callbacks = {
                 'segmentation_metadata': self.dat.segmentation_metadata.overwrite_original_detection_file,
                 'tracklets': self.dat.tracklet_annotator.save_manual_matches_to_disk,
@@ -983,8 +992,8 @@ class NapariTraceExplorer(QtWidgets.QWidget):
             progress.setValue(i)
             try:
                 flag = callback()
-            except PermissionError as e:
-                self.logger.warning(f"Failed to save {name} to disk (other steps should succeed): {e}")
+            except Exception as e:  # The other steps should still be saved
+                self.logger.error(f"Failed to save {name} to disk (other steps should succeed): {e}", exc_info=True)
                 flag = False
             all_flags[name] = flag
             # Sleep to make sure that the progress bar is updated
@@ -993,7 +1002,7 @@ class NapariTraceExplorer(QtWidgets.QWidget):
         if len(all_flags) == 0:
             self.logger.error("No saving steps were attempted!")
             self.logger.error("If this is a NWB project, then modifications cannot be saved yet!")
-            return
+            return True
 
         with self.dat.tracklet_annotator.saving_lock:
             # Set any None values to True; this means nothing was done
@@ -1007,6 +1016,33 @@ class NapariTraceExplorer(QtWidgets.QWidget):
                 self.logger.info("Saving successful!")
                 self.logger.info("================================================================")
             progress.setValue(len(all_flags))
+        failed = [name for name, flag in all_flags.items() if not flag]
+        return len(failed) == 0 or self._warn_about_failed_saving(failed, is_closing)
+
+    def _warn_about_failed_saving(self, failed: List[str], is_closing: bool) -> bool:
+        """Returns True if the user wants to quit without saving"""
+        editors = {'manual_ids': self.manualNeuronNameEditor, 'neuropal_ids': self.manualNeuropalNeuronNameEditor}
+        message = ["Not everything was saved!"]
+        for name in failed:
+            if name not in editors:
+                message.append(f"The {name.replace('_', ' ')} could not be saved: see the terminal for the reason.")
+                continue
+            editor = editors[name]
+            message.append(f"The neuron names could not be saved in\n{editor.filename}\n"
+                           f"Is this file open in another program, e.g. Excel? Close it there, and save again.")
+            if editor.has_unsaved_changes:
+                editor.write_unsaved_copy()
+                if editor.unsaved_filename.exists():
+                    message.append(f"Your changes are also in {editor.unsaved_filename.name}. If you quit now, you can "
+                                   f"restore them the next time you open this project.")
+        if not is_closing:
+            QtWidgets.QMessageBox.warning(self, "Not everything was saved", '\n\n'.join(message))
+            return False
+        message.append("Do you want to quit anyway?")
+        options = QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No
+        choice = QtWidgets.QMessageBox.warning(self, "Not everything was saved", '\n\n'.join(message), options,
+                                               QtWidgets.QMessageBox.No)
+        return choice == QtWidgets.QMessageBox.Yes
 
     def clear_current_segmentations(self):
         self.remove_layer_of_candidate_segmentation()
