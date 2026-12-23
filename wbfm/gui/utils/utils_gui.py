@@ -313,14 +313,18 @@ class ScrollablePanel(QScrollArea):
 
     def set_up_wheel_and_keys(self):
         """
-        Call this after adding all widgets. Changes two things:
+        Call this after adding all widgets. Changes three things:
         - The mouse wheel scrolls the panel, and not e.g. the dropdown with the neurons, if the mouse is over it
         - The keys always work in napari. Otherwise a dropdown gets them after it was used, e.g. "n" for the next entry
+        - A dropdown with a long entry does not make the panel wider. The opened list still shows it completely
         """
         for widget in self.widget().findChildren(self._changed_by_mouse_wheel):
             widget.installEventFilter(self)
         for widget in self.widget().findChildren((QComboBox, QSlider, QAbstractButton)):
             widget.setFocusPolicy(Qt.NoFocus)
+        for dropdown in self.widget().findChildren(QComboBox):
+            dropdown.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+            dropdown.setMinimumContentsLength(25)
 
     def eventFilter(self, watched, event):
         # Qt also uses this function for other widgets, e.g. the scroll bars
@@ -375,18 +379,12 @@ class NeuronNameEditor(QWidget):
         self.tableView.setSelectionMode(QAbstractItemView.SingleSelection)
         self.tableView.setSelectionBehavior(QAbstractItemView.SelectItems)
 
-        # Set the initial size of the widget window, rows, and columns
-        screen = QApplication.desktop().screenGeometry()
-        fraction_of_screen_width = 0.4
-        fraction_of_screen_height = 1.0
-        initial_width = int(screen.width() * fraction_of_screen_width)
-        initial_height = int(screen.height() * fraction_of_screen_height)
-        self.resize(initial_width, initial_height)
+        # Set the initial size of the widget window. The width is also changed in _set_initial_width
+        screen = QApplication.primaryScreen().availableGeometry()
+        self.resize(int(screen.width() * 0.4), screen.height() - 40)  # Space for the title bar
 
         # The titles (top) and buttons (bottom) should be small
-        layout.setRowStretch(0, 1)
-        layout.setRowStretch(1, 8)
-        layout.setRowStretch(2, 1)
+        layout.setRowStretch(1, 1)
 
         # The first column should be the largest
         layout.setColumnStretch(0, 7)
@@ -409,11 +407,11 @@ class NeuronNameEditor(QWidget):
         # Set up each column in proper location
         layout.addWidget(QLabel("Editable table of neuron names"), 0, 0)
         layout.addWidget(self.tableView, 1, 0, 2, 1)
-        layout.addWidget(QLabel("Duplicated IDs (please fix!)"), 0, 1)
+        layout.addWidget(QLabel("Duplicated IDs\n(please fix!)"), 0, 1)
         layout.addWidget(self.duplicatesList, 1, 1, 2, 1)
         layout.addWidget(QLabel("Neurons to ID"), 0, 2)
         layout.addWidget(self.notIdedList, 1, 2, 2, 1)
-        layout.addWidget(QLabel("Custom (non-list) IDs"), 0, 3)
+        layout.addWidget(QLabel("Custom\n(non-list) IDs"), 0, 3)
         layout.addWidget(self.customIdedList, 1, 3, 2, 1)
 
         layout.addWidget(self.swapLRButton, 3, 0)
@@ -588,7 +586,32 @@ class NeuronNameEditor(QWidget):
         header = self.tableView.horizontalHeader()
         for i in range(len(titles)):
             header.moveSection(header.visualIndex(len(self.df.columns) + i), self.manual_id_column_idx + 1 + i)
-            self.tableView.resizeColumnToContents(len(self.df.columns) + i)
+        self._set_column_widths()
+        if not self.isVisible():
+            self._set_initial_width()  # Later, the user may have changed it
+
+    def _set_column_widths(self):
+        """As wide as the text, so that as many columns as possible are visible, but with space to type a name"""
+        self.tableView.resizeColumnsToContents()
+        for column in range(self.model.columnCount()):
+            self.tableView.setColumnWidth(column, min(max(self.tableView.columnWidth(column), 75), 350))
+
+    def _set_initial_width(self):
+        """Make the window wide enough to show the suggested IDs without scrolling, or all columns if there are none"""
+        header = self.tableView.horizontalHeader()
+        last_column = self.model.columnCount() - 1  # The suggestions are added last, but shown after the manual ID
+        width_of_columns = header.sectionPosition(last_column) + header.sectionSize(last_column)
+        scroll_bar = self.tableView.verticalScrollBar().sizeHint().width()
+        width_of_table = self.tableView.verticalHeader().sizeHint().width() + width_of_columns + scroll_bar + 4
+        # The lists next to the table are 1/7 as wide as the table (setColumnStretch), but not narrower than their titles
+        layout = self.layout()
+        width = width_of_table + layout.contentsMargins().left() + layout.contentsMargins().right()
+        for column in range(1, layout.columnCount()):
+            items = [layout.itemAtPosition(row, column) for row in range(layout.rowCount())]
+            title_width = max(item.minimumSize().width() for item in items if item is not None)
+            width += layout.horizontalSpacing() + max(title_width, width_of_table // 7 + 1)
+        max_width = int(QApplication.primaryScreen().availableGeometry().width() * 0.9)
+        self.resize(min(max(self.width(), width), max_width), self.height())
 
     def update_dataframe_from_table(self):
         """

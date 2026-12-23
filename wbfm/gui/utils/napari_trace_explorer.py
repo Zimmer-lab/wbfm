@@ -117,6 +117,7 @@ class NapariTraceExplorer(QtWidgets.QWidget):
     shortcutsWindow: QtWidgets.QDialog = None
     suggestedIdSlider: QtWidgets.QSlider = None  # Only if there are suggested IDs
     _last_suggested_neuron: str = None
+    plot_dock: QtWidgets.QDockWidget = None  # Around the plot, below the 3D view
 
     # All shortcuts, which are also shown in the GUI (button "Show all shortcuts"), except for _unavailable_shortcuts
     # Title -> (key, description, name of the method, keyword arguments of the method)
@@ -1206,7 +1207,7 @@ class NapariTraceExplorer(QtWidgets.QWidget):
             text = QtWidgets.QTextBrowser()
             text.setHtml(self._shortcuts_as_html())
             QtWidgets.QVBoxLayout(self.shortcutsWindow).addWidget(text)
-            self.shortcutsWindow.resize(750, 900)
+            self.shortcutsWindow.resize(750, min(900, QApplication.primaryScreen().availableGeometry().height() - 40))
         self.shortcutsWindow.show()
         self.shortcutsWindow.raise_()
 
@@ -1761,7 +1762,7 @@ class NapariTraceExplorer(QtWidgets.QWidget):
         if not self.subplot_is_initialized:
             self.init_subplot_post_clear()
             # Finally, add the traces to napari
-            self.viewer.window.add_dock_widget(self.mpl_widget, area='bottom')
+            self.plot_dock = self.viewer.window.add_dock_widget(self.mpl_widget, area='bottom')
         # Additional annotations
         self.add_or_remove_tracking_outliers()
         self.finish_subplot_update_and_draw()
@@ -2385,26 +2386,79 @@ def show_project_sanity_problems(problems: List[str], parent=None, fatal: bool =
         logging.error("Failed to show problem dialog: %s", e)
 
 
-def fit_viewer_window_to_screen(viewer: napari.Viewer):
+def fit_viewer_window_to_screen(viewer: napari.Viewer, min_width: int = 0, min_height: int = 0):
     """
     Resize/reposition the napari window so it fits on the current screen.
 
     On smaller displays (e.g. standard 14" laptops) the default window geometry can
     place the bottom trace plot dock off-screen, so traces appear "missing" until the
     window is dragged up.
+
+    If the window is smaller than min_width or min_height, it is made larger, as far as the screen allows.
     """
     try:
-        screen = QApplication.primaryScreen().availableGeometry()
         qt_window = viewer.window._qt_window
-        new_width = min(qt_window.width(), screen.width())
-        new_height = min(qt_window.height(), screen.height())
+        if qt_window.isMaximized() or qt_window.isFullScreen():
+            return
+        screen = qt_window.screen().availableGeometry()
+        # The title bar and borders also need space, but are not part of the window size
+        frame = qt_window.frameGeometry().size() - qt_window.size()
+        max_width, max_height = screen.width() - frame.width(), screen.height() - frame.height()
+        new_width = min(max(qt_window.width(), min_width), max_width)
+        new_height = min(max(qt_window.height(), min_height), max_height)
         qt_window.resize(new_width, new_height)
         # Clamp position so the whole window is on-screen
-        x = min(max(qt_window.x(), screen.x()), screen.x() + screen.width() - new_width)
-        y = min(max(qt_window.y(), screen.y()), screen.y() + screen.height() - new_height)
+        x = min(max(qt_window.x(), screen.x()), screen.x() + max_width - new_width)
+        y = min(max(qt_window.y(), screen.y()), screen.y() + max_height - new_height)
         qt_window.move(x, y)
     except Exception as e:
         logging.warning("Could not fit napari window to screen: %s", e)
+
+
+def set_initial_sizes(viewer: napari.Viewer, plot_dock: QtWidgets.QDockWidget,
+                      panel_dock: QtWidgets.QDockWidget = None):
+    """
+    Give the napari window and our panels a useful size when the GUI opens, so that nobody has to drag them larger
+
+    The default window of napari is too small for our panels: the plot was only 50 pixels high. If the panels fit into
+    the window (napari remembers the last size), its size is not changed.
+    """
+    def set_sizes():
+        qt_window = viewer.window._qt_window
+        if qt_window.width() < 1200 or qt_window.height() < 800:
+            fit_viewer_window_to_screen(viewer, min_width=1500, min_height=1000)
+        else:
+            fit_viewer_window_to_screen(viewer)
+        _set_initial_panel_sizes(viewer, plot_dock, panel_dock)
+
+    set_sizes()
+    # Again after the window has its final size: maximizing and the title bar take a moment after the program is running
+    # The timers are deleted with the window, i.e. they never run after closing it
+    when_running, after_a_moment = QTimer(viewer.window._qt_window), QTimer(viewer.window._qt_window)
+    for timer in (when_running, after_a_moment):
+        timer.setSingleShot(True)
+    when_running.timeout.connect(lambda: after_a_moment.start(200))
+    after_a_moment.timeout.connect(set_sizes)
+    when_running.start(0)
+
+
+def _set_initial_panel_sizes(viewer, plot_dock, panel_dock):
+    try:
+        qt_window = viewer.window._qt_window
+        height = qt_window.height()
+        plot_height = int(min(max(plot_dock.sizeHint().height(), 0.3 * height), 0.45 * height))
+        # On small screens, the layer lists on the left need the full height, so the plot starts to the right of them
+        layer_docks = [viewer.window._qt_viewer.dockLayerControls, viewer.window._qt_viewer.dockLayerList]
+        height_of_layers = sum(dock.minimumSizeHint().height() for dock in layer_docks if dock.isVisible())
+        height_of_bars = qt_window.menuBar().height() + qt_window.statusBar().height()
+        has_space_below_layers = height_of_layers + plot_height + height_of_bars <= height
+        qt_window.setCorner(Qt.BottomLeftCorner,
+                            Qt.BottomDockWidgetArea if has_space_below_layers else Qt.LeftDockWidgetArea)
+        qt_window.resizeDocks([plot_dock], [plot_height], Qt.Vertical)
+        if panel_dock is not None:
+            qt_window.resizeDocks([panel_dock], [panel_dock.sizeHint().width()], Qt.Horizontal)
+    except Exception as e:
+        logging.warning("Could not set the initial size of the panels: %s", e)
 
 
 def napari_trace_explorer_from_config(project_path: str, app=None,
@@ -2478,13 +2532,13 @@ def napari_trace_explorer(project_data: ProjectData,
 
     # Actually dock my additional gui elements
     ui.setup_ui(viewer)
-    viewer.window.add_dock_widget(ui)
+    panel_dock = viewer.window.add_dock_widget(ui)
     ui.show()
     change_viewer_time_point(viewer, t_target=10)
 
-    # On small displays (e.g. 14" laptops) the default geometry can push the bottom
-    # trace-plot dock off-screen; clamp the window so traces are visible on open
-    fit_viewer_window_to_screen(viewer)
+    set_initial_sizes(viewer, plot_dock=ui.plot_dock, panel_dock=panel_dock)
+    # Napari would remember the size when closing, but the trace explorer replaces that function (see on_close)
+    QApplication.instance().aboutToQuit.connect(viewer.window._qt_window._save_current_window_settings)
 
     if to_print_fps:
         add_fps_printer(viewer)
@@ -2544,7 +2598,8 @@ def napari_behavior_explorer_from_config(project_path, fluorescence_fps=True, DE
         vmin = np.nanquantile(df_kymo.values, 0.01)
         vmax = np.nanquantile(df_kymo.values, 0.99)
         static_ax.imshow(df_kymo.T, aspect=aspect, vmin=vmin, vmax=vmax, cmap='RdBu')
-    viewer.window.add_dock_widget(mpl_widget, area='bottom')
+    plot_dock = viewer.window.add_dock_widget(mpl_widget, area='bottom')
+    set_initial_sizes(viewer, plot_dock=plot_dock)
 
     # Callback: click on the kymograph to change the viewer time
     def on_subplot_click(event):

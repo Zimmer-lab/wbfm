@@ -1,17 +1,18 @@
-"""Going through the neurons with a suggested ID in the trace explorer, and the panel with all buttons"""
+"""Going through the neurons with a suggested ID in the trace explorer, and the sizes of the panels and windows"""
 from unittest.mock import Mock
 
 import numpy as np
 import pandas as pd
 import pytest
 from napari.components import ViewerModel
-from PyQt5.QtCore import QPoint, QPointF, Qt
+from PyQt5.QtCore import QPoint, QPointF, QRect, QSize, Qt
 from PyQt5.QtGui import QWheelEvent
 from PyQt5.QtTest import QTest
-from PyQt5.QtWidgets import QApplication, QComboBox, QLabel, QLineEdit, QVBoxLayout, QWidget
+from PyQt5.QtWidgets import (QApplication, QComboBox, QDockWidget, QLabel, QLineEdit, QMainWindow, QVBoxLayout,
+                             QWidget)
 
 from wbfm.gui.utils import napari_trace_explorer
-from wbfm.gui.utils.napari_trace_explorer import NapariTraceExplorer
+from wbfm.gui.utils.napari_trace_explorer import NapariTraceExplorer, set_initial_sizes
 from wbfm.gui.utils.utils_gui import NeuronNameEditor, ScrollablePanel
 from wbfm.utils.projects.finished_project_data import ProjectData
 from wbfm.utils.projects.project_config_classes import ModularProjectConfig
@@ -276,6 +277,21 @@ def test_panel_scrolls_if_the_window_is_too_small(monkeypatch):
     panel.close()
 
 
+def test_long_entries_do_not_make_the_panel_wider(open_explorer):
+    ui = open_explorer()
+    width = ui.sizeHint().width()
+    ui.changeReferenceTrace.addItem('A very long name of a trace, e.g. of a custom time series ' * 3)
+    ui.resize(ui.sizeHint())
+    ui.show()
+    QTest.qWait(1)
+    assert ui.sizeHint().width() == width
+    # But the opened list shows them completely
+    QTest.mousePress(ui.changeReferenceTrace, Qt.LeftButton)
+    opened_list = ui.changeReferenceTrace.view()
+    assert opened_list.isVisible() and opened_list.width() > width
+    ui.changeReferenceTrace.hidePopup()
+
+
 def test_all_buttons_can_be_reached_in_a_small_window(open_explorer):
     ui = open_explorer()
     ui.resize(ui.sizeHint().width(), 300)
@@ -290,3 +306,157 @@ def test_all_buttons_can_be_reached_in_a_small_window(open_explorer):
     bar.setValue(bar.maximum())
     slider = ui.suggestedIdSlider
     assert ui.panel.viewport().rect().contains(slider.mapTo(ui.panel.viewport(), slider.rect().center()))
+
+
+@pytest.fixture
+def set_screen(monkeypatch):
+    monkeypatch.setenv('QT_QPA_PLATFORM', 'offscreen')
+    app = QApplication.instance() or QApplication([])
+
+    def _set(width, height, x=0):
+        screen = Mock(availableGeometry=lambda: QRect(x, 0, width, height))
+        monkeypatch.setattr(QApplication, 'primaryScreen', lambda: screen)
+        monkeypatch.setattr(QMainWindow, 'screen', lambda self: screen)
+
+    yield _set
+    del app
+
+
+@pytest.fixture
+def open_window(set_screen):
+    """A window with the same panels as napari, which has no window in unit tests"""
+    windows = []
+
+    def _open(width, height):
+        window = QMainWindow()
+        windows.append(window)
+        window.setCentralWidget(QWidget())
+        window.statusBar(), window.menuBar().addMenu('File')
+
+        def add_dock(area, minimum, preferred):
+            content = QWidget()
+            content.sizeHint = lambda: QSize(*preferred)
+            content.setMinimumSize(*minimum)
+            dock = QDockWidget()
+            dock.setWidget(content)
+            window.addDockWidget(area, dock)
+            return dock
+
+        qt_viewer = Mock(dockLayerControls=add_dock(Qt.LeftDockWidgetArea, (370, 370), (370, 380)),
+                         dockLayerList=add_dock(Qt.LeftDockWidgetArea, (260, 150), (270, 270)))
+        plot_dock = add_dock(Qt.BottomDockWidgetArea, (80, 30), (1000, 330))
+        panel_dock = add_dock(Qt.RightDockWidgetArea, (60, 60), (550, 1200))
+        window.resize(width, height)
+        window.show()
+        return Mock(window=Mock(_qt_window=window, _qt_viewer=qt_viewer)), plot_dock, panel_dock
+
+    yield _open
+    for window in windows:
+        window.close()
+
+
+@pytest.mark.parametrize('screen, window, expected_window', [
+    ((3840, 1600), (1086, 681), (1500, 1000)),
+    ((3840, 1600), (1885, 1536), (1885, 1536)),  # Not changed if the panels fit
+    ((3840, 1600), (1250, 850), (1250, 850)),
+    ((1920, 1080), (1086, 681), (1500, 1000)),
+    ((1366, 740), (1086, 681), None),  # As large as the screen
+    ((1366, 740), (1885, 1536), None),
+])
+def test_initial_size_of_the_panels(set_screen, open_window, screen, window, expected_window):
+    set_screen(*screen)
+    viewer, plot_dock, panel_dock = open_window(*window)
+    qt_window = viewer.window._qt_window
+    set_initial_sizes(viewer, plot_dock, panel_dock)
+    for milliseconds in (1, 300):  # Directly, and after the timer
+        QTest.qWait(milliseconds)
+        size = qt_window.size() if expected_window is not None else qt_window.frameGeometry().size()
+        assert (size.width(), size.height()) == (expected_window or screen)
+        assert QRect(0, 0, *screen).contains(qt_window.frameGeometry())
+        assert panel_dock.width() >= 550
+        assert .29 * qt_window.height() < plot_dock.height() < .46 * qt_window.height()
+        assert plot_dock.height() > 300
+        assert qt_window.centralWidget().width() > 300 and qt_window.centralWidget().height() > 200
+
+    # The user can still change them
+    qt_window.resizeDocks([plot_dock], [200], Qt.Vertical)
+    QTest.qWait(300)
+    assert plot_dock.height() == 200
+
+
+def test_window_stays_on_the_second_monitor(set_screen, open_window):
+    set_screen(1920, 1080, x=1366)
+    viewer, plot_dock, panel_dock = open_window(1600, 950)
+    viewer.window._qt_window.move(1500, 20)
+    set_initial_sizes(viewer, plot_dock, panel_dock)
+    QTest.qWait(300)
+    qt_window = viewer.window._qt_window
+    assert (qt_window.x(), qt_window.y(), qt_window.width(), qt_window.height()) == (1500, 20, 1600, 950)
+
+
+def test_maximized_window_is_not_changed(set_screen, open_window):
+    set_screen(3840, 1600)
+    viewer, plot_dock, panel_dock = open_window(1086, 681)
+    qt_window = viewer.window._qt_window
+    qt_window.showMaximized()
+    QTest.qWait(1)
+    width = qt_window.width()
+    assert width < 1200  # The screen of the test is small, so the window would be made larger
+    set_initial_sizes(viewer, plot_dock, panel_dock)
+    QTest.qWait(300)
+    assert qt_window.isMaximized() and qt_window.width() == width
+
+
+def test_explorer_sets_the_initial_sizes(open_explorer, monkeypatch):
+    ui = open_explorer()
+    set_sizes, about_to_quit = Mock(), Mock()
+    monkeypatch.setattr(napari_trace_explorer, 'set_initial_sizes', set_sizes)
+    monkeypatch.setattr(napari_trace_explorer, 'change_viewer_time_point', Mock())
+    monkeypatch.setattr(napari_trace_explorer, 'check_traces_and_segmentation_sanity', lambda project: [])
+    monkeypatch.setattr(napari_trace_explorer, 'QApplication', Mock(instance=lambda: about_to_quit))
+    monkeypatch.setattr(ProjectData, 'add_layers_to_viewer', Mock())
+    monkeypatch.setattr(ProjectData, 'neuropal_manager', Mock(has_complete_neuropal=False), raising=False)
+    docks = {}
+    ui.viewer.window.add_dock_widget = lambda widget, area='right': docks.setdefault(area, Mock())
+    new_ui, viewer = napari_trace_explorer.napari_trace_explorer(ui.dat, ui.main_window, viewer=ui.viewer)
+    set_sizes.assert_called_once_with(viewer, plot_dock=docks['bottom'], panel_dock=docks['right'])
+    # The window size is saved when closing
+    about_to_quit.aboutToQuit.connect.assert_called_once_with(viewer.window._qt_window._save_current_window_settings)
+    new_ui.close()
+
+
+def test_initial_size_if_the_window_gets_larger_while_opening(set_screen, open_window):
+    set_screen(1920, 1080)
+    viewer, plot_dock, panel_dock = open_window(1086, 681)
+    qt_window = viewer.window._qt_window
+    set_screen(1366, 740)
+    set_initial_sizes(viewer, plot_dock, panel_dock)
+    QTest.qWait(1)
+    assert plot_dock.width() < qt_window.width()  # Next to the lists of layers, because there is no space below them
+    set_screen(1920, 1080)
+    qt_window.resize(1900, 1060)
+    QTest.qWait(300)
+    assert plot_dock.width() == qt_window.width()
+    assert plot_dock.height() > 300
+
+
+@pytest.mark.parametrize('screen_width, all_visible', [(3840, True), (1920, True), (900, False)])
+def test_suggested_ids_are_visible_without_scrolling(set_screen, tmp_path, screen_width, all_visible):
+    set_screen(screen_width, 740)
+    suggestions = pd.DataFrame({'Neuron ID': NEURONS, 'ID1': 'RMDVL', 'Confidence': .91,
+                                'Most likely': 'RMDVL 0.91, SMDVL 0.05, RMDDL 0.04'})
+    editor = NeuronNameEditor(df_suggestions=suggestions)
+    columns = ['Neuron ID', 'Finished?', 'ID1', 'ID2', 'Certainty', 'does_activity_match_ID', 'paired_neuron', 'Notes']
+    editor.import_dataframe(pd.DataFrame({'Neuron ID': NEURONS}, columns=columns).fillna(''), str(tmp_path / 'ids.xlsx'))
+    editor.show()
+    QTest.qWait(1)
+    header = editor.tableView.horizontalHeader()
+    titles = [editor.model.horizontalHeaderItem(i).text() for i in range(editor.model.columnCount())]
+    end = {title: header.sectionViewportPosition(i) + header.sectionSize(i) for i, title in enumerate(titles)}
+    assert max(end['ID1'], end['Suggested ID'], end['Confidence']) < end['Most likely IDs']
+    assert (end['Most likely IDs'] <= editor.tableView.viewport().width()) == all_visible
+    assert editor.width() <= screen_width * .9 and editor.height() <= 740
+    # The text is not cut off
+    assert header.sectionSize(titles.index('Most likely IDs')) >= editor.tableView.sizeHintForColumn(
+        titles.index('Most likely IDs'))
+    editor.close()
