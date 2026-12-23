@@ -82,6 +82,12 @@ def press(ui, key):
     return ui.changeNeuronDropdown.currentText()
 
 
+def name_in_title(ui, name):
+    """The complete name, e.g. not only AVAL if it is AVAL (suggested ...)"""
+    title = ui.static_ax.get_title()
+    return title.endswith(f'for {name}') or title.startswith(f'{name}: ')
+
+
 def manual_id(ui, neuron):
     return ui.manualNeuronNameEditor.original2custom()[neuron]
 
@@ -92,20 +98,20 @@ def test_go_through_the_suggested_ids(open_explorer):
     # The most confident one first. Not the neurons without a suggestion or with a manual ID
     assert press(ui, 'n') == 'neuron_003'
     assert ui.final_track_layer.visible
-    assert ui.static_ax.get_title().endswith('for neuron_003 (suggested ID: RIS, 95% confident)')
+    assert name_in_title(ui, 'neuron_003 (suggested ID: RIS, 95% confident)')
     assert [press(ui, 'n') for _ in range(4)] == ['neuron_004', 'neuron_001', 'neuron_006', 'neuron_003']
     assert [press(ui, 'Shift-n') for _ in range(3)] == ['neuron_006', 'neuron_001', 'neuron_004']
 
     # Accepted: the neuron stays selected, and is left out later
     assert press(ui, 'y') == 'neuron_004'
     assert manual_id(ui, 'neuron_004') == 'AVAR'
-    assert ui.static_ax.get_title().endswith('for AVAR')
+    assert name_in_title(ui, 'AVAR')
     assert press(ui, 'n') == 'neuron_001'
     assert press(ui, 'Shift-n') == 'neuron_003'
 
     # Continues from the last suggestion, also if the user looks at another neuron
     ui.select_neuron('neuron_002')
-    assert ui.static_ax.get_title().endswith('for neuron_002')
+    assert name_in_title(ui, 'neuron_002')
     ui.final_track_layer.visible = False
     assert press(ui, 'n') == 'neuron_001'
     assert not ui.final_track_layer.visible  # The user has hidden it
@@ -114,12 +120,12 @@ def test_go_through_the_suggested_ids(open_explorer):
 def test_title_shows_the_suggestion_directly_after_opening(open_explorer):
     """Y accepts it, so the user must see it"""
     ui = open_explorer()
-    assert ui.static_ax.get_title().endswith('for neuron_001 (suggested ID: AVAL, 70% confident)')
+    assert name_in_title(ui, 'neuron_001 (suggested ID: AVAL, 70% confident)')
     press(ui, 'y')
-    assert ui.static_ax.get_title().endswith('for AVAL')
+    assert name_in_title(ui, 'AVAL')
     ui.manualNeuronNameEditor.swapLRButton.click()
     QTest.qWait(1)
-    assert ui.static_ax.get_title().endswith('for AVAR')
+    assert name_in_title(ui, 'AVAR')
 
 
 def test_marker_of_the_selected_neuron(open_explorer):
@@ -192,7 +198,7 @@ def test_project_without_suggestions(open_explorer, messages):
         messages.reset_mock()
         assert press(ui, key) == 'neuron_001'
         messages.warning.assert_called_once()
-    assert ui.static_ax.get_title().endswith('for neuron_001')
+    assert name_in_title(ui, 'neuron_001')
     assert 'suggested ID' not in ui._shortcuts_as_html()
 
 
