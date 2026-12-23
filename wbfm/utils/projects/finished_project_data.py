@@ -1719,10 +1719,10 @@ class ProjectData:
         -------
 
         """
-        # Initialize the trace calculator class and get the initial dataframe
-        _ = self.calculate_traces(neuron_name=neuron_names[0], **opt)
+        # The first call also initializes the trace calculator class with these options
+        _, y = self.calculate_traces(neuron_name=neuron_names[0], **opt)
         # Threads would be slower, because this is mostly python code
-        df = pd.DataFrame({n: self._trace_plotter.calculate_traces(n) for n in neuron_names})
+        df = pd.DataFrame({neuron_names[0]: y, **{n: self._trace_plotter.calculate_traces(n) for n in neuron_names[1:]}})
         df = df.reindex(sorted(df.columns), axis=1)
         return df
 

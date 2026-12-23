@@ -8,7 +8,6 @@ import pandas as pd
 import pytest
 from PyQt5.QtWidgets import QApplication
 
-from wbfm.gui.utils.napari_trace_explorer import NapariTraceExplorer
 from wbfm.gui.utils.utils_gui import NeuronNameEditor
 from wbfm.utils.external.utils_self_collision import calculate_self_collision_using_pairwise_distances
 from wbfm.utils.general.postures.centerline_classes import WormFullVideoPosture
@@ -112,18 +111,3 @@ def test_matches_are_not_loaded_without_ground_truth():
     annotator = SimpleNamespace(gt_mismatches=None, logger=Mock())
     TrackletAndSegmentationAnnotator.initialize_gt_model_mismatches(annotator, project)
     assert annotator.gt_mismatches is None
-
-
-@pytest.mark.parametrize('residual_mode, calculated', [('none', ('neuron_002',)), ('pca', ('neuron_001', 'neuron_002'))])
-def test_only_the_shown_trace_is_calculated(residual_mode, calculated):
-    names = ['neuron_001', 'neuron_002']
-    dat = SimpleNamespace(x_for_plots=[0, 1], calc_default_traces=Mock(
-        side_effect=lambda neuron_names, **_: pd.DataFrame({n: [names.index(n)] * 2 for n in neuron_names})))
-    dropdown = lambda text: SimpleNamespace(currentText=lambda: text, findText=names.index)
-    ui = NapariTraceExplorer.__new__(NapariTraceExplorer)
-    ui.__dict__.update(dat=dat, neurons_by_channel={'red': names}, current_neuron_name='neuron_002',
-                       changeNeuronDropdown=dropdown('neuron_002'), changeChannelDropdown=dropdown('red'),
-                       changeResidualModeDropdown=dropdown(residual_mode), get_trace_opt=lambda: dict(channel_mode='red'))
-    _, y = ui.calculate_trace()
-    assert y.tolist() == [1, 1]
-    assert dat.calc_default_traces.call_args[1]['neuron_names'] == calculated

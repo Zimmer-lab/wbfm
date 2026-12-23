@@ -18,7 +18,16 @@ try:
     from napari.utils.colormaps import DirectLabelColormap
 except ImportError:
     # napari < 0.4.19
-    DirectLabelColormap = None
+    DirectLabelColormap = LabelColors = None
+else:
+    class LabelColors(DirectLabelColormap):
+        """Same colors as DirectLabelColormap, which first compiles code (2 s) and then loops over all 65536 labels"""
+        def _map_without_cache(self, values: np.ndarray) -> np.ndarray:
+            mapped = np.full(values.shape + (4,), self.default_color, dtype=np.float32)
+            for label, color in self.color_dict.items():
+                if label is not None:
+                    mapped[values == label] = color
+            return mapped
 
 from wbfm.utils.general.utils_filenames import get_sequential_filename
 from wbfm.utils.visualization.utils_napari import napari_labels_from_traces_dataframe, NapariPropertyHeatMapper, \
@@ -34,7 +43,7 @@ def _set_direct_label_colormap(layer, color_dict):
     background = layer.colormap.background_value
     color[background] = color.get(background, 'transparent')
     color[None] = color.get(None, 'black')
-    layer.colormap = DirectLabelColormap(color_dict=color)
+    layer.colormap = LabelColors(color_dict=color)
 
 
 @dataclass
@@ -380,7 +389,7 @@ class NapariLayerInitializer:
                 continue
             label_table = available_trace_table(project_data)
             num_frames = len(label_table)
-            if project_data.worm_posture_class.has_full_kymograph:
+            if 'corrcoef_kymo' in layer_tuple and project_data.worm_posture_class.has_full_kymograph:
                 try:
                     curvature = project_data.worm_posture_class.curvature(fluorescence_fps=True).iloc[0:num_frames]
                 except NoBehaviorAnnotationsError:

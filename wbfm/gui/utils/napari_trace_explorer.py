@@ -6,6 +6,7 @@ import signal
 import warnings
 import logging
 import sys
+from collections import defaultdict
 from functools import partial
 from typing import List, Tuple, Union
 
@@ -13,7 +14,7 @@ import napari
 import numpy as np
 import pandas as pd
 from PyQt5 import QtWidgets
-from PyQt5.QtCore import Qt, QSignalBlocker
+from PyQt5.QtCore import Qt, QSignalBlocker, QTimer
 from backports.cached_property import cached_property
 from matplotlib import pyplot as plt
 from napari.utils.notifications import show_info, show_warning
@@ -28,7 +29,7 @@ from wbfm.utils.general.utils_paper import channel_mode_requires_two_channels
 from wbfm.utils.external.utils_neuron_names import int2name_neuron
 from wbfm.gui.utils.utils_gui import zoom_using_layer_in_viewer, change_viewer_time_point, \
     zoom_using_viewer, add_fps_printer, on_close, NeuronNameEditor
-from wbfm.utils.external.utils_pandas import build_tracks_from_dataframe
+from wbfm.utils.external.utils_pandas import build_tracks_from_dataframe, correlate_columns
 from wbfm.utils.external.custom_errors import NoNeuronsError
 from wbfm.utils.projects.finished_project_data import ProjectData
 from wbfm.utils.projects.utils_project_status import (available_trace_table, check_traces_and_segmentation_sanity,
@@ -162,6 +163,12 @@ class NapariTraceExplorer(QtWidgets.QWidget):
 
         self.dict_of_saved_times = dict()
         self.list_of_gt_correction_widgets = []
+
+        # Traces that were already calculated: {options: {neuron name: trace}}
+        self._calculated_traces = defaultdict(dict)
+        self._idle_timer = QTimer(self)
+        self._idle_timer.setSingleShot(True)
+        self._idle_timer.timeout.connect(self._calculate_other_traces)
 
         # Load custom timeseries if available
         self._load_custom_timeseries()
@@ -1935,6 +1942,8 @@ class NapariTraceExplorer(QtWidgets.QWidget):
         # Check to make sure there was actually a change
         if self.current_time_point_before_callback != self.t:
             self.last_time_point = self.current_time_point_before_callback
+            if self._idle_timer.isActive():
+                self._idle_timer.start(1000)  # Not idle
             self.current_time_point_before_callback = self.t
             self.zoom_using_current_neuron_or_tracklet()
         self.set_segmentation_layer_do_not_show_selected_label()
@@ -2013,6 +2022,7 @@ class NapariTraceExplorer(QtWidgets.QWidget):
         t, y = self.calculate_trace()
         self.y_trace_mode: pd.Series = y
         self.tspan = t
+        self._idle_timer.start(1000)
 
     def calculate_trace(self, trace_name=None) -> Tuple[List, pd.Series]:
         """
@@ -2032,10 +2042,7 @@ class NapariTraceExplorer(QtWidgets.QWidget):
             trace_name = self.current_neuron_name
 
         if self.changeNeuronDropdown.findText(trace_name) >= 0:
-            if self.changeResidualModeDropdown.currentText() == 'none':
-                y = self._calculate_current_traces(names=[trace_name])[trace_name]
-            else:
-                y = self.df_of_current_traces[trace_name]  # The modes to remove are calculated from all neurons
+            y = self._calculate_current_traces([trace_name])[trace_name]
             t = self.dat.x_for_plots
             # t, y = self.dat.calculate_traces(neuron_name=trace_name, **trace_opt)
         elif trace_name.startswith("custom:"):
@@ -2081,17 +2088,45 @@ class NapariTraceExplorer(QtWidgets.QWidget):
     @property
     def df_of_current_traces(self):
         """
-        Dataframe of traces with current options
+        Dataframe of the traces of all neurons with current options
 
-        Note that the project data class caches these dataframes, so they should only be slow once
+        Note that the traces are remembered, so they should only be slow once; see also _calculate_other_traces
         """
-        return self._calculate_current_traces()
+        return self._calculate_current_traces(self.neurons_by_channel[self.get_trace_opt()['channel_mode']])
 
-    def _calculate_current_traces(self, names=None):
+    def _calculate_current_traces(self, names) -> pd.DataFrame:
         trace_opt = self.get_trace_opt()
-        if names is None:
-            names = self.neurons_by_channel[trace_opt['channel_mode']]
-        return self.dat.calc_default_traces(**trace_opt, neuron_names=tuple(names), min_nonnan=None)
+        calculated = self._calculated_traces[tuple(trace_opt.items())]
+        missing = [name for name in names if name not in calculated]
+        if missing:
+            if trace_opt['residual_mode'] != 'none':
+                # The modes to subtract are calculated from all neurons; otherwise the neurons are independent
+                missing = self.neurons_by_channel[trace_opt['channel_mode']]
+            calculated.update(self.dat.calc_default_traces(**trace_opt, neuron_names=tuple(missing), min_nonnan=None))
+        return pd.DataFrame({name: calculated[name] for name in sorted(names)})
+
+    def _calculate_other_traces(self):
+        """
+        While the user does nothing: calculate the traces of all neurons, one by one so that the GUI still reacts
+
+        They are only needed for the correlation layers, but would take several seconds then
+        """
+        trace_opt = self.get_trace_opt()
+        # Removing PPCA outliers may need a slow fit (~20 s) for each call, if the result can not be saved
+        if self.changeTraceTrackletDropdown.currentText() != 'traces' or trace_opt['nan_using_ppca_manifold']:
+            return
+        calculated = self._calculated_traces[tuple(trace_opt.items())]
+        missing = [name for name in self.neurons_by_channel[trace_opt['channel_mode']] if name not in calculated]
+        if missing:
+            try:
+                with warnings.catch_warnings():
+                    warnings.simplefilter('ignore')  # Napari would show them, but the user did not ask for this neuron
+                    self._calculate_current_traces(missing[:1])
+            except Exception as e:
+                # The user gets this error when the trace is needed
+                self.logger.debug(f"Could not calculate the trace of {missing[0]} in advance: {e}")
+                return
+            self._idle_timer.start(5)
 
     def update_stored_tracklets_for_plotting(self):
         name = self.current_neuron_name
@@ -2210,7 +2245,7 @@ class NapariTraceExplorer(QtWidgets.QWidget):
         if not trace_tables_share_neuron_ids(traces, available_trace_table(self.dat)):
             self.logger.warning("No corresponding segmentation labels for this ROI table")
             return
-        val_to_plot = df.corrwith(y)
+        val_to_plot = correlate_columns(df, y)
         # Square but keep the sign; de-emphasizes very small correlations
         val_to_plot = val_to_plot * np.abs(val_to_plot)
         which_layers = [('heatmap', 'custom_val_to_plot', layer_name)]

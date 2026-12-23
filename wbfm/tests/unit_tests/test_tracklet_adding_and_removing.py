@@ -7,11 +7,13 @@ neurons one.
 """
 import copy
 import logging
+import time
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import numpy as np
 import pytest
+from matplotlib import pyplot as plt
 
 from wbfm.tests.fixtures.reference_tracklet_project import _load_like_gui, make_reference_tracklet_project
 
@@ -153,7 +155,7 @@ def test_corrections_without_new_matches_are_saved(tmp_path, correction):
     np.testing.assert_array_equal(reopened.to_numpy(dtype=float), expected.to_numpy(dtype=float))
 
 
-def test_plot_and_masks_in_the_complete_gui(tracklet_project, monkeypatch):
+def test_complete_gui(tracklet_project, monkeypatch):
     monkeypatch.setenv('QT_QPA_PLATFORM', 'offscreen')
     from PyQt5.QtWidgets import QApplication
     from wbfm.gui.utils import napari_trace_explorer as gui
@@ -178,6 +180,23 @@ def test_plot_and_masks_in_the_complete_gui(tracklet_project, monkeypatch):
         ui.zoom_next()
         assert not ui.raw_seg_layer.show_selected_label
         assert ui.time_line.get_xdata()[0] == viewer.dims.current_step[0]
+
+        # The traces of the other neurons are calculated while the user does nothing
+        ui.changeTraceTrackletDropdown.setCurrentText('traces')
+        def calculated_traces():
+            return ui._calculated_traces[tuple(ui.get_trace_opt().items())]
+        ui._idle_timer.start(300)
+        ui.zoom_next()
+        assert ui._idle_timer.remainingTime() > 300  # Waits longer after a time step
+        assert len(calculated_traces()) < len(ui.dat.neuron_names)
+        start = time.time()
+        while ui._idle_timer.isActive() and time.time() - start < 30:
+            app.processEvents()
+        assert set(calculated_traces()) == set(ui.dat.neuron_names)
+        assert not ui._idle_timer.isActive()
+        ui.add_layer_colored_by_correlation_to_current_neuron()
+        layer = viewer.layers[f'correlation_to_neuron_003_at_t_{ui.t}']
+        assert np.allclose(layer.get_color(3), plt.cm.RdBu(1.), atol=.01)  # With itself: blue
     finally:
         ui.close()
         viewer.window._qt_window.deleteLater()

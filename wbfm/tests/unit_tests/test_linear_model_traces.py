@@ -25,5 +25,6 @@ def test_neurons_are_not_mixed_up(request):
         in_threads = pd.DataFrame(dict(zip(names, executor.map(plotter.calculate_traces, names))))
     pd.testing.assert_frame_equal(in_threads, expected)
 
-    project = SimpleNamespace(_trace_plotter=plotter, calculate_traces=lambda **kwargs: None)
+    project = SimpleNamespace(_trace_plotter=plotter,
+                              calculate_traces=lambda neuron_name: (None, plotter.calculate_traces(neuron_name)))
     pd.testing.assert_frame_equal(ProjectData.calc_raw_traces.__wrapped__(project, tuple(names)), expected)
