@@ -36,7 +36,11 @@ def calculate_self_collision_using_pairwise_distances(X_centerline, Y_centerline
 
         # Average several quantiles (0.1 to 0.2) to get a time series
         quantiles = np.arange(0.1, 0.2, 0.01)
-        all_dist_quantiles = np.nanquantile(all_dist, quantiles, axis=1)
+        # Nearly all time points have no gaps; use nanquantile only for the others, because it is a python loop
+        has_gap = np.isnan(all_dist).any(axis=1)
+        all_dist_quantiles = np.empty((len(quantiles), len(all_dist)))
+        all_dist_quantiles[:, ~has_gap] = np.quantile(all_dist[~has_gap], quantiles, axis=1)
+        all_dist_quantiles[:, has_gap] = np.nanquantile(all_dist[has_gap], quantiles, axis=1)
         all_dist_quantiles = np.nanmean(all_dist_quantiles, axis=0)
 
         # z-score and smooth

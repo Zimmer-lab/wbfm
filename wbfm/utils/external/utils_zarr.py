@@ -2,8 +2,11 @@ import logging
 import os
 import shutil
 import zipfile
+from collections import OrderedDict
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
+from threading import Lock
 from typing import Union
 
 import numpy as np
@@ -134,6 +137,58 @@ class _SummedZarrArray:
 
     def __getitem__(self, index):
         return np.add(self.red[index], self.green[index], dtype=self.dtype)
+
+
+class ReadAheadVolumes:
+    """
+    A (time, z, x, y) zarr array for a napari layer: remembers the last volumes, and reads the next one in the background
+
+    Reading a volume from a network drive takes 0.05 - 0.3 s, also if only one plane is needed, and stops the GUI. Only
+    for data that do not change, i.e. are not edited in the GUI
+    """
+    def __init__(self, data: zarr.Array, num_volumes: int = 10):
+        self.data, self.num_volumes = data, num_volumes
+        self._volumes = OrderedDict()  # Time point: array, or Future if read in the background; last used at the end
+        self._last_t = 0
+        self._lock = Lock()  # napari may ask from several threads
+        self._reader = ThreadPoolExecutor(max_workers=1)
+
+    def __getitem__(self, index):
+        if not (isinstance(index, tuple) and isinstance(index[0], (int, np.integer))):
+            return self.data[index]
+        t = int(index[0])
+        with self._lock:
+            volume = self._volumes.pop(t, None)
+            if isinstance(volume, Future):
+                # If reading in the background failed, e.g. because of the network drive, try again
+                volume = None if volume.exception() else volume.result()
+            if volume is None:
+                volume = self.data[t]
+            self._volumes[t] = volume
+
+            next_t = t - 1 if t < self._last_t else t + 1
+            if 0 <= next_t < self.shape[0] and next_t not in self._volumes:
+                self._volumes[next_t] = self._reader.submit(self.data.__getitem__, next_t)
+            self._last_t = t
+            while len(self._volumes) > self.num_volumes:
+                self._volumes.popitem(last=False)
+        return volume[index[1:]]
+
+    def __array__(self, dtype=None):
+        return np.asarray(self.data, dtype)
+
+    def __getattr__(self, name):
+        # Everything else like the original array, e.g. shape and dtype, or astype to convert a layer
+        if name.startswith('_') or name == 'data':
+            raise AttributeError(name)
+        return getattr(self.data, name)
+
+    def __deepcopy__(self, memo):  # To duplicate a layer
+        return ReadAheadVolumes(self.data, self.num_volumes)
+
+
+def read_ahead_if_zarr(data):
+    return ReadAheadVolumes(data) if isinstance(data, zarr.Array) else data
 
 
 def zarr_reader_folder_or_zipstore(fname: ZarrVideoSource, depth: int = 0):

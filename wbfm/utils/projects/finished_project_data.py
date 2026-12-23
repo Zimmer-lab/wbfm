@@ -476,7 +476,12 @@ class ProjectData:
             # if not check_if_fully_sparse(df_all_tracklets):
             self.logger.warning("Casting tracklets as sparse, may take a minute")
             # df_all_tracklets = to_sparse_multiindex(df_all_tracklets)
-            df_all_tracklets = df_all_tracklets.astype(pd.SparseDtype("float", np.nan))
+            # Same result as df_all_tracklets.astype(dtype), which is several times slower for this many columns
+            dtype, columns = pd.SparseDtype("float", np.nan), df_all_tracklets.columns
+            df_all_tracklets = pd.DataFrame({i: col.array.astype(dtype)
+                                             for i, (_, col) in enumerate(df_all_tracklets.items())},
+                                            index=df_all_tracklets.index)
+            df_all_tracklets.columns = columns
             # if True:
             #     self.logger.warning("Casting tracklets as sparse, may take a minute")
             #     # df_all_tracklets = to_sparse_multiindex(df_all_tracklets)
@@ -622,7 +627,6 @@ class ProjectData:
     def load_tracklet_related_properties(self):
         """Helper function for loading cached properties"""
         _ = self.df_all_tracklets
-        _ = self.tracked_worm_class
 
     def load_interactive_properties(self):
         """Helper function for loading cached properties"""
@@ -1704,7 +1708,7 @@ class ProjectData:
     @lru_cache(maxsize=16)
     def calc_raw_traces(self, neuron_names: tuple, **opt: dict):
         """
-        Calculates traces for a list of neurons in parallel
+        Calculates traces for a list of neurons
         Similar to calc_default_traces, but does not do any post-processing
 
         Parameters
@@ -1716,15 +1720,10 @@ class ProjectData:
         -------
 
         """
-        # Initialize the trace calculator class and get the initial dataframe
-        _ = self.calculate_traces(neuron_name=neuron_names[0], **opt)
-        trace_dict = dict()
-        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as executor:
-            futures = {executor.submit(self._trace_plotter.calculate_traces, n): n for n in neuron_names}
-            for future in concurrent.futures.as_completed(futures):
-                name = futures[future]
-                trace_dict[name] = future.result()
-        df = pd.DataFrame(trace_dict)
+        # The first call also initializes the trace calculator class with these options
+        _, y = self.calculate_traces(neuron_name=neuron_names[0], **opt)
+        # Threads would be slower, because this is mostly python code
+        df = pd.DataFrame({neuron_names[0]: y, **{n: self._trace_plotter.calculate_traces(n) for n in neuron_names[1:]}})
         df = df.reindex(sorted(df.columns), axis=1)
         return df
 

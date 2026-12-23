@@ -1,10 +1,12 @@
 # Display more informative error messages
 # https://www.tutorialexample.com/fix-pyqt-gui-application-crashed-while-no-error-message-displayed-a-beginner-guide-pyqt-tutorial/
+import gc
 import os
 import signal
 import warnings
 import logging
 import sys
+from collections import defaultdict
 from functools import partial
 from typing import List, Tuple, Union
 
@@ -12,7 +14,7 @@ import napari
 import numpy as np
 import pandas as pd
 from PyQt5 import QtWidgets
-from PyQt5.QtCore import Qt, QSignalBlocker
+from PyQt5.QtCore import Qt, QSignalBlocker, QTimer
 from backports.cached_property import cached_property
 from matplotlib import pyplot as plt
 from napari.utils.notifications import show_info, show_warning
@@ -28,7 +30,7 @@ from wbfm.utils.visualization.napari_from_project_data_class import image_layer_
 from wbfm.utils.external.utils_neuron_names import int2name_neuron
 from wbfm.gui.utils.utils_gui import zoom_using_layer_in_viewer, change_viewer_time_point, \
     zoom_using_viewer, add_fps_printer, on_close, NeuronNameEditor
-from wbfm.utils.external.utils_pandas import build_tracks_from_dataframe
+from wbfm.utils.external.utils_pandas import build_tracks_from_dataframe, correlate_columns
 from wbfm.utils.external.custom_errors import NoNeuronsError
 from wbfm.utils.projects.finished_project_data import ProjectData
 from wbfm.utils.projects.utils_project_status import (available_trace_table, check_traces_and_segmentation_sanity,
@@ -246,6 +248,12 @@ class NapariTraceExplorer(QtWidgets.QWidget):
 
         self.dict_of_saved_times = dict()
         self.list_of_gt_correction_widgets = []
+
+        # Traces that were already calculated: {options: {neuron name: trace}}
+        self._calculated_traces = defaultdict(dict)
+        self._idle_timer = QTimer(self)
+        self._idle_timer.setSingleShot(True)
+        self._idle_timer.timeout.connect(self._calculate_other_traces)
 
         # Load custom timeseries if available
         self._load_custom_timeseries()
@@ -1399,7 +1407,8 @@ class NapariTraceExplorer(QtWidgets.QWidget):
         self.get_manual_id_layer().visible = not self.get_manual_id_layer().visible
 
     def _toggle_layer(self, layer):
-        if self.viewer.layers.selection.active == layer:
+        # The layer can be hidden although it is selected, e.g. after selecting a tracklet
+        if self.viewer.layers.selection.active == layer and layer.visible:
             self.viewer.layers.selection.clear()
             layer.visible = False
         else:
@@ -1420,12 +1429,9 @@ class NapariTraceExplorer(QtWidgets.QWidget):
             print(f"{self.changeTraceTrackletDropdown.currentText()} mode, so this option didn't do anything")
 
     def save_segmentation_to_tracklet(self):
+        # If successful, this also calls the tracklet callbacks, i.e. updates the plot and hides the segmentation
         flag = self.dat.tracklet_annotator.attach_current_segmentation_to_current_tracklet()
         self.logger.debug(f"USER: save single segmentation with outcome: {flag}")
-        if flag:
-            # Do callbacks because the tracklet annotator assumes I'm changing tracklets
-            self.modify_current_tracklet()
-            self.set_segmentation_layer_invisible()
 
     def delete_segmentation_from_tracklet(self):
         flag = self.dat.tracklet_annotator.delete_current_segmentation_from_tracklet()
@@ -1526,7 +1532,8 @@ class NapariTraceExplorer(QtWidgets.QWidget):
         if self.time_line is not None:
             self.time_line.remove()
             del self.time_line
-        time_line_options = self.calculate_time_line_options()
+        # Animated: can be moved without drawing the entire plot, see PlotQWidget
+        time_line_options = dict(self.calculate_time_line_options(), animated=True)
         self.logger.debug(f"Initializing subplot post clear with time line: {time_line_options}")
         try:
             self.time_line = self.static_ax.axvline(**time_line_options)
@@ -1554,8 +1561,6 @@ class NapariTraceExplorer(QtWidgets.QWidget):
         else:
             self.static_ax.set_xlim(self.main_subplot_xlim)
         self.subplot_is_initialized = True
-        # Add additional annotations
-        self.color_using_behavior()
 
     def initialize_trace_subplot(self):
         self.update_stored_trace_time_series()
@@ -1577,7 +1582,7 @@ class NapariTraceExplorer(QtWidgets.QWidget):
         self.update_stored_tracklets_for_plotting()
         marker_opt = self.get_marker_opt()
         for name, y in self.y_tracklets_dict.items():
-            new_line = y[field_to_plot].plot(ax=self.static_ax, **marker_opt).lines[0]
+            new_line = self._plot_tracklet_line(y[field_to_plot], **marker_opt)
             self.add_tracklet_to_cache(new_line, name)
         self.update_neuron_in_tracklet_annotator()
         self.invalidate_y_min_max_on_plot()
@@ -1853,15 +1858,17 @@ class NapariTraceExplorer(QtWidgets.QWidget):
 
         field_to_plot = self.changeTraceCalculationDropdown.currentText()
         if which_tracklets_to_update is None:
-            # Replot ALL tracklets; takes time
-            self.static_ax.clear()
-            self.tracklet_lines = {}  # Remove references to old lines
+            # Replot ALL tracklets, but keep the behavior shading, which takes longer to calculate
+            for line in self.tracklet_lines.values():
+                line.remove()
+            self.tracklet_lines = {}
+            self.static_ax.set_prop_cycle(None)  # Start with the first color again
             for name, y in tqdm(self.y_tracklets_dict.items(), leave=False):
-                new_line = y[field_to_plot].plot(ax=self.static_ax, **marker_opt).lines[-1]
+                new_line = self._plot_tracklet_line(y[field_to_plot], **marker_opt)
                 self.add_tracklet_to_cache(new_line, name)
             if self.current_tracklet is not None:
                 y = self.current_tracklet[field_to_plot]
-                new_line = y.plot(ax=self.static_ax, **current_tracklet_opt, **marker_opt).lines[-1]
+                new_line = self._plot_tracklet_line(y, **current_tracklet_opt, **marker_opt)
                 line_name = f"{self.current_tracklet_name}_current"
                 self.add_tracklet_to_cache(new_line, line_name)
             # Not a clear in the other branch
@@ -1895,7 +1902,7 @@ class NapariTraceExplorer(QtWidgets.QWidget):
                         self.logger.debug(f"Tried to plot {tracklet_name}, but it wasn't found")
                         continue
 
-                    new_line = y[field_to_plot].plot(ax=self.static_ax, **extra_opt, **marker_opt).lines[-1]
+                    new_line = self._plot_tracklet_line(y[field_to_plot], **extra_opt, **marker_opt)
                     self.add_tracklet_to_cache(new_line, tracklet_name)
         self.invalidate_y_min_max_on_plot()
         self.add_or_remove_tracking_outliers()
@@ -1905,6 +1912,10 @@ class NapariTraceExplorer(QtWidgets.QWidget):
         # print(self.static_ax.lines)
 
         self.finish_subplot_update_and_draw(preserve_xlims=preserve_xlims)
+
+    def _plot_tracklet_line(self, y: pd.Series, **opt):
+        # Same line as y.plot(ax=self.static_ax), which also recalculates all axis ticks for every single line
+        return self.static_ax.plot(y.index, y.to_numpy(), label=y.name, **opt)[0]
 
     def add_tracklet_to_cache(self, new_line, tracklet_name):
         self.tracklet_lines[tracklet_name] = new_line
@@ -1986,6 +1997,8 @@ class NapariTraceExplorer(QtWidgets.QWidget):
         # Check to make sure there was actually a change
         if self.current_time_point_before_callback != self.t:
             self.last_time_point = self.current_time_point_before_callback
+            if self._idle_timer.isActive():
+                self._idle_timer.start(1000)  # Not idle
             self.current_time_point_before_callback = self.t
             self.zoom_using_current_neuron_or_tracklet()
         self.set_segmentation_layer_do_not_show_selected_label()
@@ -2036,7 +2049,7 @@ class NapariTraceExplorer(QtWidgets.QWidget):
             # Sometimes a graphics error causes the time line to fail to be initialized; if so just ignore it
             self.logger.warning("Failed to update time line; probably a graphics error; ignoring it")
             self.logger.debug(f"Error when updating time line: {e}")
-        self.mpl_widget.draw()
+        self.mpl_widget.draw_animated_artists()
 
     @property
     def t(self):
@@ -2064,6 +2077,7 @@ class NapariTraceExplorer(QtWidgets.QWidget):
         t, y = self.calculate_trace()
         self.y_trace_mode: pd.Series = y
         self.tspan = t
+        self._idle_timer.start(1000)
 
     def calculate_trace(self, trace_name=None) -> Tuple[List, pd.Series]:
         """
@@ -2083,8 +2097,7 @@ class NapariTraceExplorer(QtWidgets.QWidget):
             trace_name = self.current_neuron_name
 
         if self.changeNeuronDropdown.findText(trace_name) >= 0:
-            # Calculate the entire dataframe, because some options require it
-            y = self.df_of_current_traces[trace_name]
+            y = self._calculate_current_traces([trace_name])[trace_name]
             t = self.dat.x_for_plots
             # t, y = self.dat.calculate_traces(neuron_name=trace_name, **trace_opt)
         elif trace_name.startswith("custom:"):
@@ -2130,13 +2143,45 @@ class NapariTraceExplorer(QtWidgets.QWidget):
     @property
     def df_of_current_traces(self):
         """
-        Dataframe of traces with current options
+        Dataframe of the traces of all neurons with current options
 
-        Note that the project data class caches these dataframes, so they should only be slow once
+        Note that the traces are remembered, so they should only be slow once; see also _calculate_other_traces
+        """
+        return self._calculate_current_traces(self.neurons_by_channel[self.get_trace_opt()['channel_mode']])
+
+    def _calculate_current_traces(self, names) -> pd.DataFrame:
+        trace_opt = self.get_trace_opt()
+        calculated = self._calculated_traces[tuple(trace_opt.items())]
+        missing = [name for name in names if name not in calculated]
+        if missing:
+            if trace_opt['residual_mode'] != 'none':
+                # The modes to subtract are calculated from all neurons; otherwise the neurons are independent
+                missing = self.neurons_by_channel[trace_opt['channel_mode']]
+            calculated.update(self.dat.calc_default_traces(**trace_opt, neuron_names=tuple(missing), min_nonnan=None))
+        return pd.DataFrame({name: calculated[name] for name in sorted(names)})
+
+    def _calculate_other_traces(self):
+        """
+        While the user does nothing: calculate the traces of all neurons, one by one so that the GUI still reacts
+
+        They are only needed for the correlation layers, but would take several seconds then
         """
         trace_opt = self.get_trace_opt()
-        names = self.neurons_by_channel[trace_opt['channel_mode']]
-        return self.dat.calc_default_traces(**trace_opt, neuron_names=tuple(names), min_nonnan=None)
+        # Removing PPCA outliers may need a slow fit (~20 s) for each call, if the result can not be saved
+        if self.changeTraceTrackletDropdown.currentText() != 'traces' or trace_opt['nan_using_ppca_manifold']:
+            return
+        calculated = self._calculated_traces[tuple(trace_opt.items())]
+        missing = [name for name in self.neurons_by_channel[trace_opt['channel_mode']] if name not in calculated]
+        if missing:
+            try:
+                with warnings.catch_warnings():
+                    warnings.simplefilter('ignore')  # Napari would show them, but the user did not ask for this neuron
+                    self._calculate_current_traces(missing[:1])
+            except Exception as e:
+                # The user gets this error when the trace is needed
+                self.logger.debug(f"Could not calculate the trace of {missing[0]} in advance: {e}")
+                return
+            self._idle_timer.start(5)
 
     def update_stored_tracklets_for_plotting(self):
         name = self.current_neuron_name
@@ -2153,6 +2198,10 @@ class NapariTraceExplorer(QtWidgets.QWidget):
         return self.build_tracks_from_name()
 
     def color_using_behavior(self):
+        # The shading is the same for all neurons and options, so it stays until the axis is cleared or
+        # update_behavior_shading removes it
+        if self.static_ax.patches:
+            return
         if self.dat.worm_posture_class.has_beh_annotation:
             additional_shaded_state = self.changeSubplotShading.currentText()
             # Convert to BehaviorCodes, if valid
@@ -2251,7 +2300,7 @@ class NapariTraceExplorer(QtWidgets.QWidget):
         if not trace_tables_share_neuron_ids(traces, available_trace_table(self.dat)):
             self.logger.warning("No corresponding segmentation labels for this ROI table")
             return
-        val_to_plot = df.corrwith(y)
+        val_to_plot = correlate_columns(df, y)
         # Square but keep the sign; de-emphasizes very small correlations
         val_to_plot = val_to_plot * np.abs(val_to_plot)
         which_layers = [('heatmap', 'custom_val_to_plot', layer_name)]
@@ -2360,7 +2409,6 @@ def napari_trace_explorer_from_config(project_path: str, app=None,
                                                        to_load_tracklets=load_tracklets,
                                                        to_load_interactivity=load_tracklets,
                                                        to_load_segmentation_metadata=True,
-                                                       to_load_frames=load_tracklets,  # This is used for ground truth comparison, which requires tracklets
                                                        initialization_kwargs=initialization_kwargs, allow_hybrid_loading=True)
     if DEBUG:
         logging.debug(project_data)
@@ -2369,6 +2417,9 @@ def napari_trace_explorer_from_config(project_path: str, app=None,
     # project_data.load_interactive_properties()
     ui, viewer = napari_trace_explorer(project_data, app=app, load_tracklets=load_tracklets, start_time=start_time,
                                        **kwargs)
+
+    # Python's garbage collector would otherwise check all of the loaded data regularly, which stops the gui for 1-2 s
+    gc.freeze()
 
     # Note: don't use this in jupyter
     napari.run()

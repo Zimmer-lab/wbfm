@@ -9,6 +9,7 @@ from tqdm.auto import tqdm
 import dask.array as da
 
 from wbfm.gui.utils.utils_gui import change_viewer_time_point
+from wbfm.utils.external.utils_zarr import read_ahead_if_zarr
 from wbfm.utils.projects.utils_project_status import available_trace_table
 from wbfm.utils.external.custom_errors import MissingAnalysisError, NoBehaviorAnnotationsError
 from wbfm.utils.neuron_matching.class_frame_pair import FramePair
@@ -17,7 +18,16 @@ try:
     from napari.utils.colormaps import DirectLabelColormap
 except ImportError:
     # napari < 0.4.19
-    DirectLabelColormap = None
+    DirectLabelColormap = LabelColors = None
+else:
+    class LabelColors(DirectLabelColormap):
+        """Same colors as DirectLabelColormap, which first compiles code (2 s) and then loops over all 65536 labels"""
+        def _map_without_cache(self, values: np.ndarray) -> np.ndarray:
+            mapped = np.full(values.shape + (4,), self.default_color, dtype=np.float32)
+            for label, color in self.color_dict.items():
+                if label is not None:
+                    mapped[values == label] = color
+            return mapped
 
 from wbfm.utils.general.utils_filenames import get_sequential_filename
 from wbfm.utils.visualization.utils_napari import napari_labels_from_traces_dataframe, NapariPropertyHeatMapper, \
@@ -33,7 +43,7 @@ def _set_direct_label_colormap(layer, color_dict):
     background = layer.colormap.background_value
     color[background] = color.get(background, 'transparent')
     color[None] = color.get(None, 'black')
-    layer.colormap = DirectLabelColormap(color_dict=color)
+    layer.colormap = LabelColors(color_dict=color)
 
 
 @dataclass
@@ -204,7 +214,7 @@ class NapariLayerInitializer:
         if 'Red data' in which_layers and project_data.red_data is not None:
             layer_name = layer_names['Red data']
             contrast_high = NapariLayerInitializer._get_contrast_limits(project_data, red_not_green=True)
-            viewer.add_image(project_data.red_data, name=layer_name, opacity=0.5, colormap='PiYG',
+            viewer.add_image(read_ahead_if_zarr(project_data.red_data), name=layer_name, opacity=0.5, colormap='PiYG',
                              contrast_limits=[0, contrast_high],
                              scale=scale,
                              experimental_clipping_planes=clipping_list)
@@ -212,7 +222,7 @@ class NapariLayerInitializer:
         if 'Green data' in which_layers and project_data.green_data is not None:
             layer_name = layer_names['Green data']
             contrast_high = NapariLayerInitializer._get_contrast_limits(project_data, red_not_green=False)
-            viewer.add_image(project_data.green_data, name=layer_name, opacity=0.5, colormap='green',
+            viewer.add_image(read_ahead_if_zarr(project_data.green_data), name=layer_name, opacity=0.5, colormap='green',
                              visible=force_all_visible,
                              contrast_limits=[0, contrast_high],
                              scale=scale,
@@ -221,7 +231,7 @@ class NapariLayerInitializer:
         if 'Raw segmentation' in which_layers:
             if project_data.raw_segmentation is not None:
                 layer_name = 'Raw segmentation'
-                layer = viewer.add_labels(project_data.raw_segmentation, name=layer_name,
+                layer = viewer.add_labels(read_ahead_if_zarr(project_data.raw_segmentation), name=layer_name,
                                           scale=scale, opacity=0.8, visible=force_all_visible,
                                           rendering='translucent')
                 layer.editable = False
@@ -233,7 +243,7 @@ class NapariLayerInitializer:
             if project_data.segmentation is None:
                 project_data.logger.warning("Colored segmentation requested but not available, skipping")
             else:
-                viewer.add_labels(project_data.segmentation, name=layer_name,
+                viewer.add_labels(read_ahead_if_zarr(project_data.segmentation), name=layer_name,
                                   scale=scale, opacity=0.4, visible=force_all_visible)
                 layers_actually_added.append(layer_name)
                 viewer.layers[layer_name].blending = 'translucent_no_depth'
@@ -403,7 +413,7 @@ class NapariLayerInitializer:
                 continue
             label_table = available_trace_table(project_data)
             num_frames = len(label_table)
-            if project_data.worm_posture_class.has_full_kymograph:
+            if 'corrcoef_kymo' in layer_tuple and project_data.worm_posture_class.has_full_kymograph:
                 try:
                     curvature = project_data.worm_posture_class.curvature(fluorescence_fps=True).iloc[0:num_frames]
                 except NoBehaviorAnnotationsError:

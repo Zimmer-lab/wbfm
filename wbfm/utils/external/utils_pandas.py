@@ -1600,3 +1600,20 @@ def drop_if_present(df, names_to_drop, warn_missing=True):
     if warn_missing and missing:
         logging.warning("drop_if_present: expected columns not found: %s", missing)
     return df.drop(columns=names_to_drop)
+
+
+def correlate_columns(df: pd.DataFrame, y: pd.Series) -> pd.Series:
+    """
+    Same as df.corrwith(y), i.e. ignores gaps, but much faster because the columns are calculated together
+
+    Always nan for constant columns, for which pandas returns nan or nearly 0, depending on rounding errors
+    """
+    x, y = df.to_numpy(dtype=float), y.reindex(df.index).to_numpy(dtype=float)[:, np.newaxis]
+    valid = ~(np.isnan(x) | np.isnan(y))
+    with np.errstate(divide='ignore', invalid='ignore'):
+        # Remove the mean, and set the gaps to 0 so that they do not change the sums
+        dx, dy = (np.where(valid, v - np.where(valid, v, 0).sum(axis=0) / valid.sum(axis=0), 0) for v in (x, y))
+        r = (dx * dy).sum(axis=0) / np.sqrt((dx ** 2).sum(axis=0) * (dy ** 2).sum(axis=0))
+    is_constant = np.any([np.where(valid, v, np.inf).min(axis=0) == np.where(valid, v, -np.inf).max(axis=0)
+                          for v in (x, y)], axis=0)
+    return pd.Series(np.where(is_constant, np.nan, r.clip(-1, 1)), index=df.columns)

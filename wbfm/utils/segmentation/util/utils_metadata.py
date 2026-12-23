@@ -123,6 +123,8 @@ class DetectedNeurons:
     _brightnesses_cache: dict = None
     _volumes_cache: dict = None
 
+    _is_modified: bool = False  # Whether there is anything to save
+
     def __post_init__(self):
         if self._brightnesses_cache is None:
             self._brightnesses_cache = {}
@@ -210,6 +212,7 @@ class DetectedNeurons:
 
     def modify_segmentation_metadata(self, i_volume, new_masks, red_volume):
         self.segmentation_metadata[i_volume] = get_metadata_dictionary(new_masks, red_volume)
+        self._is_modified = True
 
         self._volumes_cache.pop(i_volume, None)
         self._brightnesses_cache.pop(i_volume, None)
@@ -287,6 +290,10 @@ class DetectedNeurons:
             return row_data, column_names
 
     def overwrite_original_detection_file(self):
+        if not self._is_modified:
+            logging.info("No segmentation metadata changes to save")
+            return None
+
         backup_fname = Path(self.detection_fname).with_name("backup_metadata.pickle")
         try:
             if not backup_fname.exists():
@@ -301,6 +308,7 @@ class DetectedNeurons:
             with open(self.detection_fname, 'wb') as f:
                 # Note: dict of dataframes
                 pickle.dump(self._segmentation_metadata, f)
+            self._is_modified = False
             logging.warning(f"Overwriting original file; backup saved at {backup_fname}")
         except (PermissionError, OSError) as e:
             logging.warning("Could not overwrite original file; if you want to save changes to segmentation, "
