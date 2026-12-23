@@ -1,5 +1,6 @@
 from dataclasses import dataclass
 from functools import cached_property
+from pathlib import Path
 from typing import Optional, List
 
 import pandas as pd
@@ -8,7 +9,7 @@ from dask import array as da
 from imutils import MicroscopeDataReader
 
 from wbfm.utils.external.custom_errors import IncompleteConfigFileError
-from wbfm.utils.general.utils_filenames import load_file_according_to_precedence, read_if_exists
+from wbfm.utils.general.utils_filenames import add_name_suffix, load_newest_readable_file
 from wbfm.utils.projects.project_config_classes import SubfolderConfigFile
 from wbfm.utils.segmentation.util.utils_metadata import DetectedNeurons
 
@@ -91,24 +92,12 @@ class NeuropalManager:
             return None
         # Manual annotations take precedence by default
         excel_fname = self.get_default_manual_annotation_fname()
-        try:
-            possible_fnames = dict(excel=excel_fname)
-        except ValueError:
-            self.df_id_fname = ''
-            return None
-        possible_fnames = {k: str(v) for k, v in possible_fnames.items()}
-        fname_precedence = ['newest']
-        try:
-            df_neuropal_id, fname = load_file_according_to_precedence(fname_precedence, possible_fnames,
-                                                                      reader_func=read_if_exists,
-                                                                      na_filter=False)
-        except ValueError:
-            # Then the file was corrupted... try to load from the h5 file (don't worry about other file types)
-            self.logger.warning(f"Found corrupted neuropal annotation file ({excel_fname}), "
-                                f"with no backup h5 file; returning None")
-            fname = ''
-            df_neuropal_id = None
-        self.df_id_fname = fname
+        # The others are only used if the Excel file can't be read
+        for fname in (excel_fname, str(Path(excel_fname).with_suffix('.h5')), add_name_suffix(excel_fname, '_backup')):
+            df_neuropal_id, _ = load_newest_readable_file([fname], na_filter=False)
+            if df_neuropal_id is not None or not Path(excel_fname).exists():
+                break
+        self.df_id_fname = None if df_neuropal_id is None else excel_fname
         return df_neuropal_id
 
     def get_default_manual_annotation_fname(self) -> Optional[str]:

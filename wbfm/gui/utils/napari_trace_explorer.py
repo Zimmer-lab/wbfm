@@ -6,7 +6,7 @@ import warnings
 import logging
 import sys
 from functools import partial
-from typing import List, Tuple, Union
+from typing import Dict, List, Optional, Tuple, Union
 
 import napari
 import numpy as np
@@ -970,7 +970,7 @@ class NapariTraceExplorer(QtWidgets.QWidget):
         """
         # For some reason the progress bar doesn't show up until after the first segmentation_metadata call,
         # ... even if I add sleep and etc.
-        if self.load_tracklets and self.dat.segmentation_metadata is not None:
+        if self.dat.segmentation_metadata is not None:
             dict_of_saving_callbacks = {
                 'segmentation_metadata': self.dat.segmentation_metadata.overwrite_original_detection_file,
                 'tracklets': self.dat.tracklet_annotator.save_manual_matches_to_disk,
@@ -987,7 +987,7 @@ class NapariTraceExplorer(QtWidgets.QWidget):
         progress.setWindowModality(Qt.WindowModal)
 
         import time
-        all_flags = {}
+        all_flags, errors = {}, {}
         for i, (name, callback) in enumerate(dict_of_saving_callbacks.items()):
             progress.setValue(i)
             try:
@@ -995,6 +995,7 @@ class NapariTraceExplorer(QtWidgets.QWidget):
             except Exception as e:  # The other steps should still be saved
                 self.logger.error(f"Failed to save {name} to disk (other steps should succeed): {e}", exc_info=True)
                 flag = False
+                errors[name] = e
             all_flags[name] = flag
             # Sleep to make sure that the progress bar is updated
             time.sleep(0.1)
@@ -1016,25 +1017,40 @@ class NapariTraceExplorer(QtWidgets.QWidget):
                 self.logger.info("Saving successful!")
                 self.logger.info("================================================================")
             progress.setValue(len(all_flags))
-        failed = [name for name, flag in all_flags.items() if not flag]
+        failed = {name: errors.get(name) for name, flag in all_flags.items() if not flag}
+        if not self.load_tracklets:
+            # Is written each time, also if there are no changes: often only the owner of the project can do that
+            failed.pop('segmentation_metadata', None)
         return len(failed) == 0 or self._warn_about_failed_saving(failed, is_closing)
 
-    def _warn_about_failed_saving(self, failed: List[str], is_closing: bool) -> bool:
-        """Returns True if the user wants to quit without saving"""
+    def _warn_about_failed_saving(self, failed: Dict[str, Optional[Exception]], is_closing: bool) -> bool:
+        """
+        Parameters
+        ----------
+        failed: name of the step -> error, if known
+        is_closing: if the user should decide whether to quit without saving
+
+        Returns
+        -------
+        True if the user wants to quit
+        """
         editors = {'manual_ids': self.manualNeuronNameEditor, 'neuropal_ids': self.manualNeuropalNeuronNameEditor}
         message = ["Not everything was saved!"]
-        for name in failed:
+        for name, error in failed.items():
             if name not in editors:
-                message.append(f"The {name.replace('_', ' ')} could not be saved: see the terminal for the reason.")
+                message.append(f"The {name.replace('_', ' ')} could not be saved: {error or 'see the terminal'}")
                 continue
             editor = editors[name]
-            message.append(f"The neuron names could not be saved in\n{editor.filename}\n"
-                           f"Is this file open in another program, e.g. Excel? Close it there, and save again.")
-            if editor.has_unsaved_changes:
-                editor.write_unsaved_copy()
-                if editor.unsaved_filename.exists():
-                    message.append(f"Your changes are also in {editor.unsaved_filename.name}. If you quit now, you can "
-                                   f"restore them the next time you open this project.")
+            message.append(f"The neuron names could not be saved in\n{editor.filename}")
+            if error is None or isinstance(error, PermissionError):
+                message.append("Is this file open in another program, e.g. Excel? Close it there, and save again.")
+            else:
+                message.append(f"The reason is: {error}")
+            if editor.write_unsaved_copy():
+                message.append(f"The names are also in {editor.unsaved_filename.name}. If you quit now, you can restore "
+                               f"them the next time you open this project.")
+            else:
+                message.append("They could not be saved in another file either. If you quit now, your changes are lost!")
         if not is_closing:
             QtWidgets.QMessageBox.warning(self, "Not everything was saved", '\n\n'.join(message))
             return False

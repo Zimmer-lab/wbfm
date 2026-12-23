@@ -433,6 +433,8 @@ class ClickableGridPlot:
                 print(f"Warning: Failed to save editor annotations: {e}")
                 editor_saved_successfully = False
             finally:
+                if not editor_saved_successfully:
+                    self.editor.warn_that_saving_failed()
                 # Close the editor window after saving
                 self.editor.close()
         

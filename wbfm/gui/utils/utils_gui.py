@@ -1,11 +1,12 @@
 import logging
 import os
 import re
+import shutil
 import subprocess
 import sys
 from datetime import datetime
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Callable, List, Optional, Tuple, Union
 
 import napari
 import numpy as np
@@ -292,6 +293,29 @@ def on_close(self, event, widget, callbacks):
         event.ignore()
 
 
+def overwrite_safely(fname: Union[str, Path], write: Callable[[Path], None]):
+    """
+    If the new file can't be written completely, e.g. because the disk is full, the old file is not changed
+
+    Does not replace the file itself, because its owner and permissions are important in shared folders
+
+    Parameters
+    ----------
+    fname
+    write: function that writes the file with the given name
+    """
+    fname = Path(fname)
+    if not os.access(fname.parent, os.W_OK):  # But maybe the file itself can be changed
+        write(fname)
+        return
+    temporary = fname.with_name(f'{fname.stem}_temporary{fname.suffix}')
+    try:
+        write(temporary)
+        shutil.copyfile(temporary, fname)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 def name_without_uncertain_mark(name: str) -> str:
     """AVAL_ -> AVAL. In our annotations, _ or ? at the end mean that the ID is uncertain"""
     return str(name).strip().rstrip("_?' ")
@@ -408,13 +432,9 @@ class NeuronNameEditor(QWidget):
 
         self.setLayout(layout)
 
-        # Set up dummy data, if using
-        if DEBUG:
-            self.set_up_dummy_data()
-        else:
-            self.df = None
-            self.df_datatypes = None
-            self.filename = None
+        self.df = None
+        self.df_datatypes = None
+        self.filename = None
 
         # Set up signal
 
@@ -423,6 +443,8 @@ class NeuronNameEditor(QWidget):
         self.model.dataChanged.connect(self.update_all_widgets)
 
         # Shortly after the first change, so that there is one copy if several cells change together
+        self._saved_at = None  # When the table was saved before this session
+        self._time_of_own_copy = None  # If this session wrote the unsaved copy
         self.has_unsaved_changes = False
         self._unsaved_copy_timer = QTimer(self)
         self._unsaved_copy_timer.setSingleShot(True)
@@ -435,8 +457,10 @@ class NeuronNameEditor(QWidget):
         non_editable_delegate = NonEditableDelegate()
         self.tableView.setItemDelegateForColumn(0, non_editable_delegate)
 
-        # Remove the close button, if part of a larger gui (default)
-        if not DEBUG:
+        if DEBUG:
+            self.set_up_dummy_data()
+        else:
+            # Remove the close button, if part of a larger gui (default)
             self.setWindowFlag(Qt.WindowCloseButtonHint, False)
 
     def set_up_dummy_data(self):
@@ -661,10 +685,16 @@ class NeuronNameEditor(QWidget):
 
         # Set up filename, which will be used to save the dataframe
         self.filename = filename
-        # Setting up the table counts as a change, but saving must not delete the copy of an earlier session here
+        # Setting up the table counts as a change
         self.has_unsaved_changes = False
         self._unsaved_copy_timer.stop()
-        self.save_df_to_disk(also_save_h5=True)  # Save initial version as .h5
+        if filename is None:
+            return
+        # Before saving it again
+        times = [f.stat().st_mtime for f in (Path(filename), Path(filename).with_suffix('.h5')) if f.exists()]
+        self._saved_at = max(times, default=None)
+        # Save initial version as .h5. If the .xlsx can't be saved, the names may only be in the .h5
+        self.has_unsaved_changes = not self.save_df_to_disk(also_save_h5=True)
 
     def update_all_widgets(self):
         self.update_duplicates_list()
@@ -693,23 +723,24 @@ class NeuronNameEditor(QWidget):
             return False
         df = self._dataframe_to_save()
         if also_save_h5:
-            fname = str(Path(self.filename).with_suffix('.h5'))
-            df.to_hdf(fname, key='df_with_missing', mode='w')
+            overwrite_safely(Path(self.filename).with_suffix('.h5'),
+                             lambda fname: df.to_hdf(fname, key='df_with_missing', mode='w'))
 
         fname = self.filename
         try:
             if not fname.endswith(".xlsx"):
                 raise FileNotFoundError(f"Filename must end with .xlsx; found {fname}")
-            df.to_excel(fname, index=False)
+            overwrite_safely(fname, lambda temporary: df.to_excel(temporary, index=False))
         except (PermissionError, FileNotFoundError):
             logging.warning(f"Error when saving {fname}; "
                             f"Do you have the file open in another program?")
             return False
 
-        if self.has_unsaved_changes:
-            self.has_unsaved_changes = False
-            self._unsaved_copy_timer.stop()
-            self._delete_unsaved_copy()
+        self.has_unsaved_changes = False
+        self._unsaved_copy_timer.stop()
+        if self._time_of_own_copy is not None and self._time_of_own_copy == self._time_of_unsaved_copy():
+            self._delete_unsaved_copy()  # Not if it is from another session, which may still have unsaved changes
+        self._time_of_own_copy = None
         return True
 
     @property
@@ -724,14 +755,29 @@ class NeuronNameEditor(QWidget):
         if self.filename is not None and not self._unsaved_copy_timer.isActive():
             self._unsaved_copy_timer.start()
 
-    def write_unsaved_copy(self):
-        """Written to a temporary file first, so that a crash does not destroy the last copy"""
+    def write_unsaved_copy(self) -> bool:
+        """Written to a temporary file first, so that a crash does not destroy the last copy. Returns if it worked"""
         temporary = self.unsaved_filename.with_suffix('.tmp')
         try:
             self._dataframe_to_save().astype(str).to_csv(temporary, index=False)
             os.replace(temporary, self.unsaved_filename)
+            self._time_of_own_copy = self._time_of_unsaved_copy()
+            return True
         except OSError as e:
             logging.warning(f"Could not write a copy of the unsaved neuron names ({self.unsaved_filename}): {e}")
+            return False
+
+    def warn_that_saving_failed(self):
+        """If there is no main window that asks whether to close"""
+        message = f"The neuron names could not be saved in\n{self.filename}\nIs it open in another program, e.g. Excel?\n\n"
+        if self.write_unsaved_copy():
+            message += f"They are in {self.unsaved_filename.name}. You can restore them the next time you open this table."
+        else:
+            message += "They could not be saved in another file either."
+        QMessageBox.warning(self, "The neuron names were not saved", message)
+
+    def _time_of_unsaved_copy(self) -> Optional[int]:
+        return self.unsaved_filename.stat().st_mtime_ns if self.unsaved_filename.exists() else None
 
     def _delete_unsaved_copy(self):
         try:
@@ -762,31 +808,48 @@ class NeuronNameEditor(QWidget):
                 if neuron in copy.index and column in copy.columns and copy.at[neuron, column] != df.iat[row, col]]
 
     def offer_to_restore_unsaved_changes(self):
-        """If the GUI crashed in an earlier session, ask the user if the changes should be used"""
+        """If the GUI crashed in an earlier session, or could not save, ask the user if the changes should be used"""
         changes = self.find_unsaved_changes()
-        if changes is None:
-            return
-        if len(changes) == 0:
-            # Everything was saved. Without this, the old names would be offered after somebody edits the saved file
-            self._delete_unsaved_copy()
-            return
+        if changes is not None:
+            copied_at = self.unsaved_filename.stat().st_mtime
+            is_saved_table_newer = self._saved_at is not None and self._saved_at > copied_at
+            if is_saved_table_newer:
+                # Somebody worked on the saved table since then: do not delete what they added
+                changes = [(row, col, text) for row, col, text in changes if text != '']
+            if len(changes) > 0:
+                self._ask_to_restore(changes, datetime.fromtimestamp(copied_at), is_saved_table_newer)
+            elif not self.has_unsaved_changes:
+                # Everything was saved. Otherwise the old names would be offered after somebody edits the saved file
+                self._delete_unsaved_copy()
+        if self.has_unsaved_changes:
+            self._remember_unsaved_changes()  # Only now: this overwrites the copy
+
+    def _ask_to_restore(self, changes: List[Tuple[int, int, str]], copied_at: datetime, is_saved_table_newer: bool):
         df = self._dataframe_to_save()
         examples = [f"{df.at[row, self.original_id_column_name]}: {text or 'no name'} "
                     f"(saved: {df.iat[row, col] or 'no name'})"
                     for row, col, text in changes if col == self.manual_id_column_idx]
         if len(examples) > 8:
             examples = examples[:8] + [f'... and {len(examples) - 8} more']
-        changed_at = datetime.fromtimestamp(self.unsaved_filename.stat().st_mtime)
-        declined = self.unsaved_filename.with_name(f'{Path(self.filename).stem}_not_restored.csv')
-        message = [f"The table of neuron names has changes from {changed_at:%Y-%m-%d %H:%M} that were not saved, probably "
-                   f"because the trace explorer crashed. Neurons with changes: {len({row for row, _, _ in changes})}.",
-                   *(['\n'.join(examples)] if examples else []),
-                   "Do you want to restore them?",
-                   f"If somebody else has this project open right now, choose No: these are their changes.\n"
-                   f"If you choose No, they are kept in {declined.name}."]
+        # With the time, to keep all of them
+        declined = self.unsaved_filename.with_name(
+            f'{Path(self.filename).stem}_not_restored_{copied_at:%Y-%m-%d_%H-%M-%S}.csv')
+        message = [f"The table of neuron names has changes from {copied_at:%Y-%m-%d %H:%M} that were not saved, probably "
+                   f"because the trace explorer crashed. Neurons with changes: {len({row for row, _, _ in changes})}."]
+        if len(examples) > 0:
+            message.append('\n'.join(examples))
+        if is_saved_table_newer:
+            saved_at = datetime.fromtimestamp(self._saved_at)
+            message.append(f"Careful: the saved table was changed later ({saved_at:%Y-%m-%d %H:%M}). "
+                           f"If a neuron has different names, restoring uses the older one.")
+        message += ["Do you want to restore them?",
+                    f"If somebody else has this project open right now, choose No: these are their changes.\n"
+                    f"If you choose No, they are kept in {declined.name}."]
         choice = QMessageBox.question(self, self.windowTitle() or "Unsaved neuron names", '\n\n'.join(message),
-                                      QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes)
+                                      QMessageBox.Yes | QMessageBox.No,
+                                      QMessageBox.No if is_saved_table_newer else QMessageBox.Yes)
         if choice == QMessageBox.Yes:
+            self._time_of_own_copy = self._time_of_unsaved_copy()
             self._restore(changes)
         else:
             try:
