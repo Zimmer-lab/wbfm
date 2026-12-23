@@ -170,7 +170,7 @@ The trace explorer and dashboard support loading user-defined timeseries for cor
 
 **Trace Explorer (napari):**
 - Select a custom timeseries from the **Reference trace** dropdown to overlay it on the subplot
-- Click **Add Layer** next to **Correlation to reference trace** to create a colored heatmap layer showing per-neuron correlations (red = positive, blue = negative)
+- Click **Add Layer** next to **Correlation to reference trace** to create a colored heatmap layer showing per-neuron correlations (blue = positive, red = negative)
 
 #### Notes
 
