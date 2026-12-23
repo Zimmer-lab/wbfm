@@ -1455,7 +1455,8 @@ class NapariTraceExplorer(QtWidgets.QWidget):
         if self.time_line is not None:
             self.time_line.remove()
             del self.time_line
-        time_line_options = self.calculate_time_line_options()
+        # Animated: can be moved without drawing the entire plot, see PlotQWidget
+        time_line_options = dict(self.calculate_time_line_options(), animated=True)
         self.logger.debug(f"Initializing subplot post clear with time line: {time_line_options}")
         try:
             self.time_line = self.static_ax.axvline(**time_line_options)
@@ -1480,8 +1481,6 @@ class NapariTraceExplorer(QtWidgets.QWidget):
         else:
             self.static_ax.set_xlim(self.main_subplot_xlim)
         self.subplot_is_initialized = True
-        # Add additional annotations
-        self.color_using_behavior()
 
     def initialize_trace_subplot(self):
         self.update_stored_trace_time_series()
@@ -1982,7 +1981,7 @@ class NapariTraceExplorer(QtWidgets.QWidget):
             # Sometimes a graphics error causes the time line to fail to be initialized; if so just ignore it
             self.logger.warning("Failed to update time line; probably a graphics error; ignoring it")
             self.logger.debug(f"Error when updating time line: {e}")
-        self.mpl_widget.draw()
+        self.mpl_widget.draw_animated_artists()
 
     @property
     def t(self):
@@ -2029,8 +2028,10 @@ class NapariTraceExplorer(QtWidgets.QWidget):
             trace_name = self.current_neuron_name
 
         if self.changeNeuronDropdown.findText(trace_name) >= 0:
-            # Calculate the entire dataframe, because some options require it
-            y = self.df_of_current_traces[trace_name]
+            if self.changeResidualModeDropdown.currentText() == 'none':
+                y = self._calculate_current_traces(names=[trace_name])[trace_name]
+            else:
+                y = self.df_of_current_traces[trace_name]  # The modes to remove are calculated from all neurons
             t = self.dat.x_for_plots
             # t, y = self.dat.calculate_traces(neuron_name=trace_name, **trace_opt)
         elif trace_name.startswith("custom:"):
@@ -2080,8 +2081,12 @@ class NapariTraceExplorer(QtWidgets.QWidget):
 
         Note that the project data class caches these dataframes, so they should only be slow once
         """
+        return self._calculate_current_traces()
+
+    def _calculate_current_traces(self, names=None):
         trace_opt = self.get_trace_opt()
-        names = self.neurons_by_channel[trace_opt['channel_mode']]
+        if names is None:
+            names = self.neurons_by_channel[trace_opt['channel_mode']]
         return self.dat.calc_default_traces(**trace_opt, neuron_names=tuple(names), min_nonnan=None)
 
     def update_stored_tracklets_for_plotting(self):
@@ -2099,6 +2104,10 @@ class NapariTraceExplorer(QtWidgets.QWidget):
         return self.build_tracks_from_name()
 
     def color_using_behavior(self):
+        # The shading is the same for all neurons and options, so it stays until the axis is cleared or
+        # update_behavior_shading removes it
+        if self.static_ax.patches:
+            return
         if self.dat.worm_posture_class.has_beh_annotation:
             additional_shaded_state = self.changeSubplotShading.currentText()
             # Convert to BehaviorCodes, if valid

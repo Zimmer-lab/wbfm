@@ -166,7 +166,7 @@ class TracePlotter:
 
         elif self.channel_mode in ['red', 'green', 'df_over_f_20', 'df_over_f_50']:
             # Second: use a single traces dataframe (red OR green)
-            df = self.get_single_dataframe_for_traces()
+            df = self.get_single_dataframe_for_traces(neuron_name)
 
             if self.channel_mode in ['red', 'green']:
                 def calc_y(i) -> pd.Series:
@@ -185,7 +185,8 @@ class TracePlotter:
             # Third: use both traces dataframes (red AND green)
             if not trace_tables_share_neuron_ids(self.red_traces, self.green_traces):
                 raise ValueError(f"{self.channel_mode} requires corresponding red and green ROIs")
-            df_red, df_green = self.get_two_dataframes_for_traces()
+            # tmac needs all neurons at the same time
+            df_red, df_green = self.get_two_dataframes_for_traces(None if self.channel_mode == 'tmac' else neuron_name)
 
             if self.channel_mode == 'ratio':
                 def calc_y(i) -> pd.Series:
@@ -408,8 +409,8 @@ class TracePlotter:
 
         return df_red_full, df_green_full
 
-    def get_single_dataframe_for_traces(self):
-        """If the trace uses only a single dataframe, this switches between which base"""
+    def get_single_dataframe_for_traces(self, neuron_name: str):
+        """If the trace uses only a single dataframe, this switches between which base. Only copies one neuron"""
         if self.alternate_dataframe_mode is None:
             if self.channel_mode == 'red':
                 df = self.red_traces
@@ -421,14 +422,20 @@ class TracePlotter:
                 df = df_red
             else:
                 df = df_green
-        return df.copy()
+        return df[[neuron_name]].copy()
 
-    def get_two_dataframes_for_traces(self):
-        """If the trace uses both dataframes, this switches between which base"""
+    def get_two_dataframes_for_traces(self, neuron_name: str = None):
+        """
+        If the trace uses both dataframes, this switches between which base
+
+        Copying all neurons is slow, so pass the neuron_name if only one is needed
+        """
         if self.alternate_dataframe_mode is None:
             df_red, df_green = self.red_traces, self.green_traces
         else:
             df_red, df_green = self.alternate_dataframes
+        if neuron_name is not None:
+            df_red, df_green = df_red[[neuron_name]], df_green[[neuron_name]]
         return df_red.copy(), df_green.copy()
 
 

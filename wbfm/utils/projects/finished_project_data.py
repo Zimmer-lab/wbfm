@@ -1703,7 +1703,7 @@ class ProjectData:
     @lru_cache(maxsize=16)
     def calc_raw_traces(self, neuron_names: tuple, **opt: dict):
         """
-        Calculates traces for a list of neurons in parallel
+        Calculates traces for a list of neurons
         Similar to calc_default_traces, but does not do any post-processing
 
         Parameters
@@ -1717,13 +1717,8 @@ class ProjectData:
         """
         # Initialize the trace calculator class and get the initial dataframe
         _ = self.calculate_traces(neuron_name=neuron_names[0], **opt)
-        trace_dict = dict()
-        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as executor:
-            futures = {executor.submit(self._trace_plotter.calculate_traces, n): n for n in neuron_names}
-            for future in concurrent.futures.as_completed(futures):
-                name = futures[future]
-                trace_dict[name] = future.result()
-        df = pd.DataFrame(trace_dict)
+        # Threads would be slower, because this is mostly python code
+        df = pd.DataFrame({n: self._trace_plotter.calculate_traces(n) for n in neuron_names})
         df = df.reindex(sorted(df.columns), axis=1)
         return df
 

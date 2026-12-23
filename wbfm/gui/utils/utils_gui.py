@@ -71,7 +71,13 @@ def zoom_using_viewer(tzxy, viewer, zoom):
             viewer.camera.center = tzxy[1:]
         # Center around the neuron in z
         if is_positive and is_finite:
-            viewer.dims.current_step = (tzxy[0], tzxy[1], 0, 0)
+            step = (tzxy[0], tzxy[1], 0, 0)
+            if viewer.dims.ndisplay == 3 and tzxy[0] == viewer.dims.current_step[0]:
+                # All planes are visible in 3D, so only stop napari from loading the same volume again
+                with viewer.dims.events.current_step.blocker(viewer._update_layers):
+                    viewer.dims.current_step = step
+            else:
+                viewer.dims.current_step = step
     except IndexError:
         logging.warning("Index error in zooming; skipping")
         return
