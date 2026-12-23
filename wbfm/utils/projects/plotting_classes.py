@@ -31,7 +31,7 @@ from wbfm.utils.visualization.filtering_traces import trace_from_dataframe_facto
     filter_trace_using_mode
 from wbfm.utils.external.bleach_correction import bleach_correct_gaussian_moving_average
 from wbfm.utils.visualization.filtering_traces import correct_trace_using_linear_model
-from wbfm.utils.general.utils_paper import raise_if_two_channel_mode_on_single_channel
+from wbfm.utils.general.utils_paper import raise_if_two_channel_mode_on_single_channel, INVERTED_TRACE_MODES
 
 
 @dataclass
@@ -118,7 +118,7 @@ class TracePlotter:
                        'green_rolling_ransac', 'ratio_rolling_ransac',
                        'top_pixels_10_percent',
                        'linear_model_only_fast', 'linear_model_fast_and_slow',
-                       'tmac']
+                       'tmac'] + list(INVERTED_TRACE_MODES)
         assert (self.channel_mode in valid_modes), \
             f"Unknown channel mode {self.channel_mode}, must be one of {valid_modes}"
         if self.calculation_mode != 'likelihood':
@@ -179,6 +179,20 @@ class TracePlotter:
                     return calc_single_df_over_f(i, df, quantile=0.5)
             else:
                 raise NotImplementedError
+
+        elif self.channel_mode in INVERTED_TRACE_MODES:
+            # The same ratio with the channels swapped: red over green
+            if not trace_tables_share_neuron_ids(self.red_traces, self.green_traces):
+                raise ValueError(f"{self.channel_mode} requires corresponding red and green ROIs")
+            df_red, df_green = self.get_two_dataframes_for_traces()
+            quantile = {'ratio': None, 'dr_over_r_20': 0.2, 'dr_over_r_50': 0.5}[INVERTED_TRACE_MODES[self.channel_mode]]
+
+            def calc_y(i) -> pd.Series:
+                ratio = single_trace_preprocessed(i, df_red) / single_trace_preprocessed(i, df_green)
+                if quantile is None:
+                    return ratio
+                r0 = np.nanquantile(ratio, quantile)
+                return pd.Series((ratio - r0) / r0)
 
         elif self.channel_mode in ['ratio', 'tmac'] or \
                 'linear_model' in self.channel_mode or 'ransac' in self.channel_mode or '_over_' in self.channel_mode:

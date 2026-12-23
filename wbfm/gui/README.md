@@ -207,11 +207,19 @@ First I will explain the Napari layers:
 #### Top level - entire body
 
 The following layers below to this level:
-1. Red data - Raw mscarlet layer
-2. Green data - Raw gcamp layer
+1. Reference (Ch0) - the reference channel (usually mScarlet), used for segmentation and tracking
+2. Signal (Ch1) - the activity channel (usually GCaMP)
 3. Neuron IDs - Numbers displayed on top of the neurons
 4. Colored segmentation - Segmentation as colored by tracks. This is a subset of the next layer (Raw segmentation) 
 5. Raw segmentation - Original segmentation, before tracking. Note that this layer can be interactive
+
+The channel in brackets is the raw channel folder (`..._Ch0`, `..._Ch1`) that the layer shows; it is left out if it is
+not known, e.g. for a project made from an NWB file. In a single-channel project both layers show the same recording,
+e.g. `Signal (Ch0)` and `Reference (Ch0, same data as signal)`.
+
+The "Trace calculation mode" dropdown also says what each trace shows, e.g. `Ratio: signal / reference (Ch1 / Ch0)`,
+or `Fluorescence (Ch0)` for a single-channel project. For neurons whose activity indicator is in the reference
+channel and whose reference is in the signal channel, use `Inverted ratio` or `Inverted dR/R` (reference / signal).
 
 #### Detailed level - Single neuron
 

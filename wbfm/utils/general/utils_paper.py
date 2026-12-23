@@ -35,6 +35,41 @@ SINGLE_CHANNEL_TRACE_MODES = ('red', 'green', 'df_over_f_20', 'df_over_f_50')
 # Single-channel equivalents of two-channel modes, used only to replace hard-coded defaults (see channel_mode_for_project)
 _SINGLE_CHANNEL_EQUIVALENTS = {'dr_over_r_20': 'df_over_f_20', 'dr_over_r_50': 'df_over_f_50',
                                'ratio_df_over_f_20': 'df_over_f_20'}
+# Ratios with red over green, for neurons whose activity indicator is in the red channel (Ch0) and reference in green
+# (#1163). Each one is the mode it maps to, with the two channels swapped.
+INVERTED_TRACE_MODES = {'inverted_ratio': 'ratio', 'inverted_dr_over_r_20': 'dr_over_r_20',
+                        'inverted_dr_over_r_50': 'dr_over_r_50'}
+
+
+def trace_mode_label(channel_mode: str, red_channel: str = None, green_channel: str = None,
+                     single_channel: bool = False) -> str:
+    """
+    What a trace mode shows, for the GUI, e.g. 'Ratio: signal / reference (Ch1 / Ch0)'
+
+    red_channel and green_channel name the raw channels stored as red (reference) and green (signal), e.g. 'Ch0';
+    None if unknown. Modes without a label are returned unchanged.
+    """
+    def ch(*names):
+        return f" ({' / '.join(names)})" if all(names) else ''
+
+    f0 = {'20': 'F0 = 20th percentile', '50': 'F0 = median'}
+    if single_channel:
+        # The pipeline reads the one channel as red; an old project may have a copy of it as its green channel
+        channel = red_channel or green_channel
+        labels = {'red': f"Fluorescence{ch(channel)}", 'green': f"Fluorescence{ch(channel)}"}
+        labels.update({f'df_over_f_{q}': f"dF/F{ch(channel)}, {text}" for q, text in f0.items()})
+    else:
+        labels = {'red': f"Reference{ch(red_channel)}", 'green': f"Signal{ch(green_channel)}",
+                  'ratio': f"Ratio: signal / reference{ch(green_channel, red_channel)}",
+                  'inverted_ratio': f"Inverted ratio: reference / signal{ch(red_channel, green_channel)}",
+                  'linear_model': f"Signal corrected by reference (linear model){ch(green_channel, red_channel)}"}
+        labels.update({f'df_over_f_{q}': f"dF/F of signal{ch(green_channel)}, {text}" for q, text in f0.items()})
+        labels.update({f'dr_over_r_{q}': f"dR/R: signal / reference{ch(green_channel, red_channel)}, "
+                                         f"{text.replace('F0', 'R0')}" for q, text in f0.items()})
+        labels.update({f'inverted_dr_over_r_{q}': f"Inverted dR/R: reference / signal{ch(red_channel, green_channel)}, "
+                                                  f"{text.replace('F0', 'R0')}" for q, text in f0.items()})
+    labels['SignalDFoF'] = "dF/F stored in the NWB file"
+    return labels.get(channel_mode, channel_mode)
 
 
 def channel_mode_requires_two_channels(channel_mode: str) -> bool:
