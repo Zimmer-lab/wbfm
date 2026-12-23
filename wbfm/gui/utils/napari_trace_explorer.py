@@ -1172,14 +1172,18 @@ class NapariTraceExplorer(QtWidgets.QWidget):
     def initialize_shortcuts(self):
         """Binds all keys in keyboard_shortcuts, also in each layer: napari would use its own shortcuts of the selected
         layer first (e.g. 1 to erase in a segmentation)"""
-        def make_shortcut(method_name, kwargs, description):
+        def make_shortcut(method_name, kwargs, description, is_available):
             def shortcut(viewer):
-                getattr(self, method_name)(**kwargs)
+                if is_available:
+                    getattr(self, method_name)(**kwargs)
+                else:
+                    show_warning("This key only works for correcting tracklets. To use it, open the trace explorer with "
+                                 "--load_tracklets")
             shortcut.__doc__ = description
             return shortcut
 
-        shortcuts = {key: make_shortcut(method_name, kwargs, description) for rows in self.keyboard_shortcuts.values()
-                     for key, description, method_name, kwargs in rows}
+        shortcuts = {key: make_shortcut(method_name, kwargs, description, self.load_tracklets or title != "Tracklets")
+                     for title, rows in self.keyboard_shortcuts.items() for key, description, method_name, kwargs in rows}
 
         def bind_all(viewer_or_layer):
             for key, shortcut in shortcuts.items():

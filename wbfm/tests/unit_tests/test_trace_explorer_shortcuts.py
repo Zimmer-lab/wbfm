@@ -135,6 +135,7 @@ EXPECTED = {
 def test_keys_call_the_right_function(explorer, selected):
     """Also if napari has another shortcut for the key in the selected layer, e.g. 1 to erase in a segmentation"""
     viewer = explorer.viewer = ViewerModel()
+    explorer.load_tracklets = True
     viewer.add_labels(np.zeros((2, 2), dtype=int), name='segmentation')
     viewer.add_points([[0, 1]], name='points')
     explorer.initialize_shortcuts()
