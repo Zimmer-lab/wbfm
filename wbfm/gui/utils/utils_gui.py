@@ -14,6 +14,8 @@ from PyQt5.QtWidgets import QComboBox, QVBoxLayout, QMessageBox, QStyledItemDele
 from PyQt5.QtWidgets import QApplication, QWidget, QGridLayout, QTableView, QAbstractItemView, QListWidget, QLabel, QPushButton
 from PyQt5.QtGui import QStandardItemModel, QStandardItem
 
+from wbfm.utils.general.utils_hardcoded import SUGGESTED_ID_WITHOUT_ACTIVITY
+
 
 def _fix_dimension_for_plt(crop_sz, dat_crop):
     # Final output should be XYC
@@ -322,6 +324,9 @@ class NeuronNameEditor(QWidget):
         # Shown in the table: neuron -> one string per suggestion column
         self.suggestions = None
         if df_suggestions is not None:
+            if SUGGESTED_ID_WITHOUT_ACTIVITY in df_suggestions:
+                # Important for the user: these IDs should not be used to analyze the activity
+                self.suggestion_columns = {**self.suggestion_columns, 'ID1': 'Suggested ID (uses activity)'}
             shown = df_suggestions[list(self.suggestion_columns)].fillna('').astype(str)
             self.suggestions = dict(zip(df_suggestions['Neuron ID'].astype(str), shown.values.tolist()))
 

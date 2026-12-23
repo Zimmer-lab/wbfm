@@ -89,6 +89,10 @@ def neuron_id_networks_path() -> Optional[str]:
     return (load_hardcoded_neural_network_paths().get('neuron_id_paths') or {}).get('red_channel_networks')
 
 
+# This column is only in the table of suggested neuron IDs if the activity was used
+SUGGESTED_ID_WITHOUT_ACTIVITY = 'ID1 without activity'
+
+
 def neuron_id_activity_patterns_path() -> Optional[str]:
     """Typical correlations between neurons, to also use the activity; None if not set in the config file"""
     return (load_hardcoded_neural_network_paths().get('neuron_id_paths') or {}).get('activity_patterns')

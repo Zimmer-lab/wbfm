@@ -19,6 +19,7 @@ from scipy import ndimage
 from scipy.optimize import linear_sum_assignment
 from torch import nn
 
+from wbfm.utils.general.utils_hardcoded import SUGGESTED_ID_WITHOUT_ACTIVITY as WITHOUT_ACTIVITY
 from wbfm.utils.nn_utils.autocelllabeler import HeadPose, RedAutoCellLabeler, find_head_pose, predict_neurons, \
     to_network_frame
 from wbfm.utils.nn_utils.neuron_id_activity import ActivityPatterns, activity_correlations, add_activity, \
@@ -32,7 +33,6 @@ HEAD_WINDOW_UM = 136.5
 MIN_NEURONS = 30  # in a volume, to use it
 CONFIDENT = 0.75
 MAX_CONFIDENCE_UNTESTED = 0.5
-WITHOUT_ACTIVITY = 'ID1 without activity'  # This column is only in the table if the activity was used
 
 
 class PositionClassifier(nn.Module):

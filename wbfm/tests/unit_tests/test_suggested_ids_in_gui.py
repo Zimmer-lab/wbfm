@@ -63,6 +63,12 @@ def shown(editor):
             for c in columns}
 
 
+def test_table_says_if_the_activity_was_used(open_editor, manual, suggestions):
+    table = shown(open_editor(manual, suggestions.assign(**{'ID1 without activity': ''})))
+    assert 'Suggested ID (uses activity)' in table and 'Suggested ID' not in table
+    assert 'Suggested ID' in shown(open_editor(manual, suggestions))  # Not remembered for other projects
+
+
 def test_table_shows_suggestions_next_to_the_manual_ids(open_editor, manual, suggestions):
     table = shown(open_editor(manual, suggestions))
     assert list(table) == ['Neuron ID', 'Finished?', 'ID1'] + TITLES + ['ID2', 'Certainty', 'Notes']
