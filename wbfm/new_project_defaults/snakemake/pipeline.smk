@@ -309,7 +309,9 @@ rule preprocessing:
         os.path.join(project_dir, "dat/bounding_boxes.pickle")
     run:
         try:
-            shell("ml p7zip")  # Needed on the cluster as of May 2025
+            # Not needed anymore: no step uses 7z, so ignore messages about ml or p7zip. This line is only still here because
+            # snakemake would repeat this step in finished projects if the code of the rule changed
+            shell("ml p7zip")
         except:
             # Then we are running locally, so ignore
             pass
@@ -506,7 +508,9 @@ if owns_traces:
         threads: 56
         run:
             try:
-                shell("ml p7zip")  # Needed on the cluster as of May 2025
+                # Not needed anymore: no step uses 7z, so ignore messages about ml or p7zip. This line is only still here because
+                # snakemake would repeat this step in finished projects if the code of the rule changed
+                shell("ml p7zip")
             except:
                 # Then we are running locally, so ignore
                 pass
