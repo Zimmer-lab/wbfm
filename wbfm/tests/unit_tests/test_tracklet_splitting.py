@@ -4,7 +4,7 @@ import numpy as np
 import pandas as pd
 from wbfm.utils.external.utils_pandas import check_if_fully_sparse, to_sparse_multiindex
 from wbfm.utils.projects.utils_consolidation import calc_split_dict_z_threshold
-from wbfm.utils.general.high_performance_pandas import get_names_from_df
+from wbfm.utils.general.high_performance_pandas import get_names_from_df, insert_value_in_sparse_df
 from wbfm.utils.tracklets.utils_tracklets import (build_tracklets_dfs, get_time_overlap_of_candidate_tracklet,
                                                  split_all_tracklets_at_once,
                                                  split_tracklet_within_sparse_dataframe)
@@ -45,6 +45,26 @@ class TestTrackletSplitting(unittest.TestCase):
         tmp_df = pd.DataFrame({(self.neuron_name, 'z'): list(range(20)),
                               (self.neuron_name, 'x'): 10*np.array(list(range(20)))})
         self.df = tmp_df
+
+    def test_split_with_sparse_and_dense_columns(self):
+        """E.g. if only some columns of a tracklet were changed"""
+        sparse = self.df.astype(float).astype(pd.SparseDtype(float, np.nan))
+        for dense_columns in ([], self.cols[:1], self.cols):
+            df = sparse.copy()
+            for col in dense_columns:
+                df[col] = df[col].sparse.to_dense()
+            success, df_split, old_name, new_name = split_tracklet_within_sparse_dataframe(
+                df, 11, self.neuron_name, name_mode='neuron', verbose=0)
+            self.assertTrue(success)
+            self.assertTrue(check_if_fully_sparse(df_split))
+            self.assertEqual(df_split[old_name].dropna()['x'].tolist(), [10 * i for i in range(11)])
+            self.assertEqual(df_split[new_name].dropna()['x'].tolist(), [10 * i for i in range(11, 20)])
+
+            columns = pd.MultiIndex.from_tuples(self.cols)
+            df = insert_value_in_sparse_df(df, 3, columns, [-1., np.nan])
+            self.assertEqual(df.iloc[3].to_numpy(dtype=float).tolist()[0], -1)
+            self.assertTrue(np.isnan(df.iloc[3, 1]))
+            self.assertEqual(df.iloc[4].to_numpy(dtype=float).tolist(), [4, 40])
 
     def test_single_split(self):
 

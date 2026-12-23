@@ -104,6 +104,33 @@ def test_move_tracklet_to_another_neuron(annotator):
     assert annotator.get_tracklet_attached_at_time(5, 'neuron_001') is None
 
 
+def test_remove_all_tracklets_after_a_time(annotator):
+    annotator.current_neuron = 'neuron_003'
+    for t in (8, 12, 16, 20):
+        annotator.set_current_tracklet(annotator.get_tracklet_attached_at_time(t, 'neuron_003'))
+        assert annotator.split_current_tracklet(t, verbose=0)
+        assert annotator.save_current_tracklet_to_current_neuron()
+    other_matches = {neuron: names for neuron, names in _matches(annotator).items() if neuron != 'neuron_003'}
+
+    def start_times():
+        table = annotator.df_tracklet_obj.df_tracklets_zxy
+        return sorted(table[name]['z'].first_valid_index() for name in _matches(annotator)['neuron_003'])
+
+    assert start_times() == [0, 8, 12, 16, 20]
+    assert len(annotator.remove_all_tracklets_after_time(8)) == 3
+    assert start_times() == [0, 8]
+    assert {neuron: names for neuron, names in _matches(annotator).items() if neuron != 'neuron_003'} == other_matches
+
+
+def test_remove_time_conflicts_without_conflicts(annotator):
+    annotator.current_neuron = 'neuron_003'
+    annotator.set_current_tracklet(annotator.get_tracklet_attached_at_time(5, 'neuron_003'))
+    annotator.remove_tracklet_from_all_matches()
+    before = _matches(annotator)
+    assert annotator.remove_tracklets_with_time_conflicts() == []
+    assert _matches(annotator) == before
+
+
 def test_attaching_a_mask_updates_the_plot_once(annotator):
     from wbfm.gui.utils.napari_trace_explorer import NapariTraceExplorer
 
@@ -180,6 +207,26 @@ def test_complete_gui(tracklet_project, monkeypatch):
         ui.zoom_next()
         assert not ui.raw_seg_layer.show_selected_label
         assert ui.time_line.get_xdata()[0] == viewer.dims.current_step[0]
+
+        # The key for the layer always works the first time, also if it was hidden while it was selected
+        for _ in range(2):
+            ui.set_segmentation_layer_invisible()
+            ui.toggle_raw_segmentation_layer()
+            assert ui.raw_seg_layer.visible and viewer.layers.selection.active is ui.raw_seg_layer
+        ui.toggle_raw_segmentation_layer()
+        assert not ui.raw_seg_layer.visible
+
+        # In 2D, the plane of the neuron is shown, also with a selected tracklet
+        viewer.dims.ndisplay = 2
+        for select in (lambda: None, ui.change_tracklet_to_currently_attached_tracklet):
+            select()
+            viewer.dims.set_current_step(1, 0)
+            ui.zoom_next()
+            z = ui.final_track_layer.data[ui.t, 1]
+            assert z > 1 and abs(viewer.dims.point[1] - z) <= .5
+        assert ui.zoom_opt['layer_name'] != 'final_track'
+        ui.clear_current_tracklet()
+        viewer.dims.ndisplay = 3
 
         # The traces of the other neurons are calculated while the user does nothing
         ui.changeTraceTrackletDropdown.setCurrentText('traces')
