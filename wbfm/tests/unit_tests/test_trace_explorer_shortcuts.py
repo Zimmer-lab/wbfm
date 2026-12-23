@@ -158,6 +158,22 @@ def _shown_shortcuts(explorer):
     return text, {key for description, key in keys.items() if description in text}
 
 
+def test_tracklet_keys_need_tracklets(explorer, monkeypatch):
+    warn = Mock()
+    monkeypatch.setattr('wbfm.gui.utils.napari_trace_explorer.show_warning', warn)
+    viewer = explorer.viewer = ViewerModel()
+    explorer.load_tracklets = False
+    explorer.clear_current_segmentations = explorer.zoom_next = Mock()
+    explorer.initialize_shortcuts()
+    handler = KeymapHandler()
+    handler.keymap_providers = [viewer]
+    handler.press_key('R')
+    assert '--load_tracklets' in warn.call_args[0][0] and not explorer.zoom_next.called
+    handler.press_key('D')
+    explorer.zoom_next.assert_called_once()
+    warn.assert_called_once()
+
+
 def test_window_with_all_shortcuts(explorer):
     assert sorted(key for rows in explorer.keyboard_shortcuts.values() for key, *_ in rows) == sorted(EXPECTED)
     explorer.load_tracklets = True
