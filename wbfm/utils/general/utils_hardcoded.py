@@ -1,87 +1,94 @@
 import logging
 import os
+import shutil
 from pathlib import Path
 from typing import Optional, Union, Tuple
-import pkgutil
 import pandas as pd
 from collections import defaultdict
 
 from wbfm.utils.external.custom_errors import IncompleteConfigFileError
 from wbfm.utils.general.utils_filenames import pickle_load_binary
 from wbfm.utils.external.utils_yaml import load_config
-from ruamel.yaml import YAML
 
 
 ##
 ## Code for loading various neural networks and things needed for a new user
 ##
 
+def default_wbfm_config_path() -> Path:
+    return Path.home() / '.wbfm' / 'config.yaml'
+
+
+def find_wbfm_config_file() -> Optional[Path]:
+    """
+    The file with the paths of the neural networks, or None if there is none yet. The first of these:
+    1. The environment variable WBFM_CONFIG_PATH
+    2. ~/.wbfm/config.yaml
+    3. The file in this package, whose paths only exist in the Zimmer lab
+    """
+    if os.environ.get('WBFM_CONFIG_PATH'):
+        config_path = Path(os.environ['WBFM_CONFIG_PATH'])
+        if not config_path.is_file():
+            raise IncompleteConfigFileError(f"The environment variable WBFM_CONFIG_PATH is set to {config_path}, "
+                                            f"but there is no such file")
+        return config_path
+    if default_wbfm_config_path().is_file():
+        return default_wbfm_config_path()
+    if is_zimmer_lab():
+        return Path(__file__).parents[1] / 'projects' / 'wbfm_config.yaml'
+    return None
+
+
 def load_hardcoded_neural_network_paths() -> dict:
     """
-    Loads everything that might be needed for a new user. Note that the paths are not defined here, but rather in a
-    config file, which may be in one of several places.
+    Loads the paths of the neural networks from a config file (see find_wbfm_config_file)
 
-    Tries to read from a config file that is stored in the user's home directory. If that file does not
-    exist, it will then search for a environment variable that contains the path to the config file. If that does not
-    exist, it will then try to create the config file using defaults... but this will be empty and throw an error.
-    Specifically, the order is this:
-    1. Look in ~/.wbfm/config.yaml
-    2. Look in the environment variable WBFM_CONFIG_PATH, which should point to a .yaml
-    3. Load from the package, which has defaults that only work for the zimmer lab (tries to check if this is the zimmer lab)
-    4. Create a default config file in ~/.wbfm/config.yaml, and raise IncompleteConfigFileError
-
+    If there is no such file, creates ~/.wbfm/config.yaml with the paths of the Zimmer lab as an example, and raises an
+    error, because the user has to change the paths first
     """
-    # First, try to load from the config file
-    which_method_worked = None
-    default_config_path = Path.home().joinpath('.wbfm/config.yaml')
+    config_path = find_wbfm_config_file()
+    if config_path is not None:
+        logging.debug(f"Loading the paths of the neural networks from {config_path}")
+        return load_config(config_path)
+
+    new_path = default_wbfm_config_path()
     try:
-        config = load_config(default_config_path)
-        which_method_worked = default_config_path
-    except FileNotFoundError:
-        logging.debug(f"Could not find config file at {default_config_path}; continuing search")
+        new_path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(Path(__file__).parents[1] / 'projects' / 'wbfm_config.yaml', new_path)
+    except OSError as e:
+        raise IncompleteConfigFileError(f"Could not create {new_path} ({e}). Please create a config file with the paths "
+                                        f"of the neural networks, and set the environment variable WBFM_CONFIG_PATH "
+                                        f"to this file. {_HOW_TO_GET_THE_NETWORKS}")
+    raise IncompleteConfigFileError(f"Created {new_path}. Please change the paths of the neural networks in this file: "
+                                    f"they are examples from the Zimmer lab. {_HOW_TO_GET_THE_NETWORKS}")
 
-    # If that didn't work, try to load from the environment variable
-    if which_method_worked is None:
-        try:
-            config_path = Path(os.environ['WBFM_CONFIG_PATH'])
-            config = load_config(config_path)
-            which_method_worked = "WBFM_CONFIG_PATH"
-        except (KeyError, FileNotFoundError):
-            logging.debug("Could not find WBFM_CONFIG_PATH in environment variables; continuing search")
 
-    # If that didn't work, load from the zimmer-lab defaults
-    if which_method_worked is None and is_zimmer_lab():
-        try:
-            config_dict_str = pkgutil.get_data('wbfm', 'utils/projects/wbfm_config.yaml')
-            config = YAML().load(config_dict_str)
-            which_method_worked = "defaults imported from package"
-        except FileNotFoundError as e:
-            logging.error("Could not find config file within package... is the code properly installed?")
-            # If we are in the zimmer lab and this fails, then it may be installed by normal pip, not editable mode
+_HOW_TO_GET_THE_NETWORKS = "The networks are not part of the code of wbfm: see docs/other_clusters.md"
 
-    # If that didn't work, try to create a default config file
-    if which_method_worked is None:
-        try:
-            config_dict_str = pkgutil.get_data('wbfm', 'utils/projects/wbfm_config.yaml')
-            # Create folder if needed, then make sure this is a valid yaml file
-            default_config_path.parent.mkdir(parents=True, exist_ok=True)
-            config_dict = YAML().load(config_dict_str)
-            with open(default_config_path, "w") as f:
-                YAML().dump(config_dict, f)
-            which_method_worked = "new intialization"
-            raise IncompleteConfigFileError(f"Created new config file at: {default_config_path}. "
-                                            f"Please fill this out with the correct paths. ")
-        except PermissionError:
-            raise IncompleteConfigFileError(f"Could not create a default config file at {default_config_path}. "
-                                            f"Please make sure you have permissions there, or create one manually. "
-                                            f"Note: either way, this config file will have to be filled out manually.")
 
-    if which_method_worked is None:
-        raise IncompleteConfigFileError("Could not find a valid config file for hardcoded paths. "
-                                        "Tried default location, environment variable, and package defaults.")
-    logging.debug(f"Loaded config file from {which_method_worked}")
+def check_network_exists(path, purpose: str, setting: str):
+    """
+    Raises an error that explains what to do, if a neural network is missing or empty (e.g. not completely copied)
 
-    return config
+    Parameters
+    ----------
+    path
+    purpose: what the network is for, e.g. "segmentation"
+    setting: where the user can change the path
+    """
+    path = Path(path)
+    if any(path.iterdir()) if path.is_dir() else (path.is_file() and path.stat().st_size > 0):
+        return
+    raise FileNotFoundError(f"Did not find the neural network for {purpose}, or it is empty: {path}. "
+                            f"Please change the path in {setting}. {_HOW_TO_GET_THE_NETWORKS}")
+
+
+def get_tracking_network_path(name_key: str = 'global_tracking_model_name') -> str:
+    """name_key: global_tracking_model_name, or tracklet_model_name for adjacent volumes"""
+    paths = load_hardcoded_neural_network_paths()['tracking_paths']
+    path = os.path.join(paths['model_parent_folder'], paths[name_key])
+    check_network_exists(path, 'tracking', f"{find_wbfm_config_file()} (tracking_paths: model_parent_folder, {name_key})")
+    return path
 
 
 def neuron_id_networks_path() -> Optional[str]:

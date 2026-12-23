@@ -1,5 +1,4 @@
 import logging
-import os.path
 from dataclasses import dataclass
 from abc import ABC, abstractmethod
 from re import Match
@@ -17,7 +16,7 @@ from wbfm.utils.neuron_matching.matches_class import MatchesWithConfidence
 from wbfm.utils.nn_utils.model_image_classifier import NeuronEmbeddingModel
 from wbfm.utils.nn_utils.superglue import SuperGlueModel, SuperGlueUnpackerWithTemplate
 from wbfm.utils.projects.finished_project_data import ProjectData, template_matches_to_dataframe
-from wbfm.utils.general.utils_hardcoded import load_hardcoded_neural_network_paths
+from wbfm.utils.general.utils_hardcoded import get_tracking_network_path
 
 
 # TODO: also save hyperparameters (doesn't work in jupyter notebooks)
@@ -164,15 +163,7 @@ class SuperglueFeatureSpaceTemplateMatcher(FeatureSpaceTemplateMatcher):
     def __post_init__(self):
         if self.path_to_model is None:
             # Load hardcoded path to model
-            path_dict = load_hardcoded_neural_network_paths()
-            superglue_parent_folder = path_dict['tracking_paths']['model_parent_folder']
-            superglue_model_name = path_dict['tracking_paths']['global_tracking_model_name']
-            superglue_path = os.path.join(superglue_parent_folder, superglue_model_name)
-
-            if os.path.exists(superglue_path):
-                self.path_to_model = superglue_path
-            else:
-                raise FileNotFoundError(superglue_path)
+            self.path_to_model = get_tracking_network_path()
 
         if self.hparams is None:
             self.hparams = HPARAMS
@@ -242,15 +233,7 @@ class SuperGlueFullVideoTrackerWithTemplate(FrameMatcher):
     def __post_init__(self):
         if self.path_to_model is None:
             # Load hardcoded path to model
-            path_dict = load_hardcoded_neural_network_paths()
-            superglue_parent_folder = path_dict['tracking_paths']['model_parent_folder']
-            superglue_model_name = path_dict['tracking_paths']['global_tracking_model_name']
-            superglue_path = os.path.join(superglue_parent_folder, superglue_model_name)
-
-            if os.path.exists(superglue_path):
-                self.path_to_model = superglue_path
-            else:
-                raise FileNotFoundError(superglue_path)
+            self.path_to_model = get_tracking_network_path()
         if self.model is None:
             self.model = SuperGlueModel.load_from_checkpoint(checkpoint_path=self.path_to_model)
         self.model.eval()
