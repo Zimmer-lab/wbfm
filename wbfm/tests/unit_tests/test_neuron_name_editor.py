@@ -203,6 +203,7 @@ def test_names_stay_in_the_copy_until_the_table_can_be_saved(open_editor, questi
             session = open_editor(df=pd.read_hdf(str(first.filename).replace('.xlsx', '.h5')))
             assert names_of(session) == ['AVAL', 'AVAR']
             session.offer_to_restore_unsaved_changes()
+            assert session.unsaved_filename.exists()
             QTest.qWait(100)
             assert not session.save_df_to_disk()
             assert session.unsaved_filename.exists()
