@@ -659,7 +659,12 @@ class WormFullVideoPosture:
         if self.filename_table_position is None:
             raise NoBehaviorAnnotationsError("stage_position; may be missing in immobilized recordings")
         df = pd.read_csv(self.filename_table_position, index_col='time')
-        df.index = pd.DatetimeIndex(df.index)
+        if df.index.astype(str).str.fullmatch(r'\d+:[\d:.]+').all():
+            # Only the time of day. Same result as pd.DatetimeIndex(df.index), which adds the date of today and drops
+            # milliseconds, but in a slow python loop over the rows
+            df.index = pd.DatetimeIndex(f'{pd.Timestamp.today().date()} ' + df.index).floor('s')
+        else:
+            df.index = pd.DatetimeIndex(df.index)
         return df
 
     # @lru_cache(maxsize=8)

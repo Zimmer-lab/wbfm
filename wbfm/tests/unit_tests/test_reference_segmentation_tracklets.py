@@ -217,7 +217,7 @@ def test_gui_backend_and_corrections_flow_to_traces(refseg_project):
     seg_ids_before = p.final_tracks.xs('raw_segmentation_id', axis=1, level=1).copy()
 
     ann = p.tracklet_annotator
-    assert ann.gt_mismatches is None  # No frame pairs for reference segmentation
+    assert ann.gt_mismatches is None  # No ground truth
     tracklet_obj = ann.df_tracklet_obj
     assert tracklet_obj.interactive_mode
     # Clicking a mask in the GUI finds its tracklet via (time, label)

@@ -217,15 +217,30 @@ def read_if_exists(filename: str, reader=pandas_read_any_filetype, raise_warning
     return output
 
 
+class _OldPandasUnpickler(pickle.Unpickler):
+    """
+    Also reads pickles from before pandas 2.0, which removed the numeric index classes
+
+    Same replacement as pandas.read_pickle, which however needs three passes and an unpickler in pure python
+    """
+    def find_class(self, module, name):
+        try:
+            return super().find_class(module, name)
+        except ModuleNotFoundError:
+            if module == 'pandas.core.indexes.numeric':
+                return pd.Index
+            raise
+
+
 def pickle_load_binary(fname, verbose=0):
     with open(fname, 'rb') as f:
         try:
-            dat = pickle.load(f)
+            dat = _OldPandasUnpickler(f).load()
         except (ValueError, AttributeError):
             # Pickle saved in 3.8 has a new protocol
             import pickle5
             dat = pickle5.load(f)
-        except ModuleNotFoundError:
+        except (ModuleNotFoundError, TypeError):
             # Pandas 2.0.0 can break compatibility
             # https://stackoverflow.com/questions/75953279/modulenotfounderror-no-module-named-pandas-core-indexes-numeric-using-metaflo
             dat = pd.read_pickle(fname)

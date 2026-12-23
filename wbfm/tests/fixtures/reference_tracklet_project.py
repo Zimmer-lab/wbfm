@@ -89,7 +89,7 @@ def _load_like_gui(sp) -> ProjectData:
                                  set_up_tracklet_interactivity=True)
     return ProjectData.load_final_project_data(str(sp.project_config_fname), to_load_tracklets=True,
                                                to_load_interactivity=True, to_load_segmentation_metadata=True,
-                                               to_load_frames=True, initialization_kwargs=initialization_kwargs,
+                                               initialization_kwargs=initialization_kwargs,
                                                allow_hybrid_loading=True, verbose=0)
 
 

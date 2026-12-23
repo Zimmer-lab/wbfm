@@ -7,7 +7,6 @@ import pandas as pd
 from matplotlib import colors as mcolors
 from matplotlib import pyplot as plt
 
-from wbfm.utils.external.utils_pandas import cast_int_or_nan
 from wbfm.utils.general.high_performance_pandas import get_names_from_df
 from wbfm.utils.external.utils_neuron_names import name2int_neuron_and_tracklet
 
@@ -55,14 +54,12 @@ def napari_labels_from_traces_dataframe(df, neuron_name_dict=None, label_using_c
     all_neurons = get_names_from_df(df)
     t_vec = np.expand_dims(np.array(list(df.index), dtype=int), axis=1)
     # label_vec = np.ones(len(df.index), dtype=int)
-    if include_time:
-        all_t_zxy = np.array([[0, 0, 0, 0]], dtype=int)
-    else:
-        all_t_zxy = np.array([[0, 0, 0]], dtype=int)
+    all_t_zxy = [np.empty((0, 4 if include_time else 3))]
     properties = dict(automatic_label=[], custom_label=[])
     for n in all_neurons:
         coords = ['z', 'x', 'y']
-        zxy = np.array(df[n][coords]).astype(float)
+        df_neuron = df[n]
+        zxy = np.array(df_neuron[coords]).astype(float)
         # Note that this messes up the 2d view, because z values will be in-between real planes
         zxy[:, 0] *= z_to_xy_ratio
         if include_time:
@@ -82,38 +79,35 @@ def napari_labels_from_traces_dataframe(df, neuron_name_dict=None, label_using_c
         # Get the index from the dataframe, or try to convert the column name into a label
         if label_using_column_name:
             label_vec = [name2int_neuron_and_tracklet(n) for _ in range(t_vec.shape[0])]
-        elif 'i_reindexed_segmentation' in df[n]:
+        elif 'i_reindexed_segmentation' in df_neuron:
             # For old style
-            label_vec = list(map(int, df[n]['i_reindexed_segmentation']))
-        elif 'label' in df[n]:
+            label_vec = list(map(int, df_neuron['i_reindexed_segmentation']))
+        elif 'label' in df_neuron:
             # For traces dataframe
-            label_vec = [i for i in df[n]['label']]
-        elif 'raw_neuron_ind_in_list' in df[n]:
+            label_vec = df_neuron['label'].tolist()
+        elif 'raw_neuron_ind_in_list' in df_neuron:
             # For tracks dataframe
-            label_vec = [i for i in df[n]['raw_neuron_ind_in_list']]
+            label_vec = df_neuron['raw_neuron_ind_in_list'].tolist()
         else:
             label_vec = [name2int_neuron_and_tracklet(n) for _ in range(t_vec.shape[0])]
             # raise ValueError("Could not find a label column in the dataframe, and label_using_column_name is False")
         properties['automatic_label'].extend(label_vec)
 
         # This should synchronize with any label fields
-        all_t_zxy = np.vstack([all_t_zxy, t_zxy])
+        all_t_zxy.append(t_zxy)
 
     # Remove invalid positions
     # Some points are negative instead of nan
-    all_t_zxy = np.where(all_t_zxy < 0, np.nan, all_t_zxy)
-    to_keep = ~np.isnan(all_t_zxy).any(axis=1)
+    all_t_zxy = np.vstack(all_t_zxy)
+    to_keep = (all_t_zxy >= 0).all(axis=1)  # Also False for nan
     all_t_zxy = all_t_zxy[to_keep, :]
-    all_t_zxy = all_t_zxy[1:, :]  # Remove dummy starter point
     for key in properties.keys():
-        properties[key] = [p for p, good in zip(properties[key], to_keep[1:]) if good]
-    # properties['automatic_label'] = [p for p, good in zip(properties['automatic_label'], to_keep[1:]) if good]
-    # properties['custom_label'] = [p for p, good in zip(properties['custom_label'], to_keep[1:]) if good]
+        properties[key] = [p for p, good in zip(properties[key], to_keep) if good]
     # Additionally remove invalid names
     try:
-        to_keep = np.array([not np.isnan(p) for p in properties['automatic_label']])
+        to_keep = ~np.isnan(properties['automatic_label'])
         all_t_zxy = all_t_zxy[to_keep, :]
-        properties['automatic_label'] = [cast_int_or_nan(p) for p, good in zip(properties['automatic_label'], to_keep) if good]
+        properties['automatic_label'] = np.array(properties['automatic_label'])[to_keep].astype(int).tolist()
         properties['custom_label'] = [p for p, good in zip(properties['custom_label'], to_keep) if good]
     except (TypeError, IndexError):
         # Then the user is passing a non-int custom name, so just skip this
@@ -126,6 +120,7 @@ def napari_labels_from_traces_dataframe(df, neuron_name_dict=None, label_using_c
     options = {'data': all_t_zxy, 'face_color': 'transparent', 'edge_color': 'transparent',
                'text': text,  # Can add color or size here
                'properties': properties, 'name': 'Neuron IDs', 'blending': 'additive',
+               'symbol': 'disc',  # The default, but its alias 'o' is slow: napari compares every point in python
                'visible': False}
     return options
 

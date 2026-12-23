@@ -576,6 +576,8 @@ class TrackletAndSegmentationAnnotator:
     def initialize_gt_model_mismatches(self, project_data):
         """Used to visualize mismatches between the ground truth and the model, if ground truth exists"""
         from wbfm.utils.projects.finished_project_data import calc_all_mismatches_between_ground_truth_and_pairs
+        if not project_data.finished_neuron_names():
+            return  # No ground truth; do not load the matches (~1 GB)
         try:
             self.gt_mismatches = calc_all_mismatches_between_ground_truth_and_pairs(project_data, minimum_confidence=0.7)
         except ModuleNotFoundError:

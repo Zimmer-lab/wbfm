@@ -8,7 +8,7 @@ import napari
 import numpy as np
 import pandas as pd
 from PyQt5 import QtGui
-from PyQt5.QtCore import pyqtSignal, Qt, QItemSelectionModel
+from PyQt5.QtCore import pyqtSignal, Qt, QItemSelectionModel, QSignalBlocker
 from PyQt5.QtWidgets import QComboBox, QVBoxLayout, QMessageBox, QStyledItemDelegate
 from PyQt5.QtWidgets import QApplication, QWidget, QGridLayout, QTableView, QAbstractItemView, QListWidget, QLabel, QPushButton
 from PyQt5.QtGui import QStandardItemModel, QStandardItem
@@ -572,9 +572,11 @@ class NeuronNameEditor(QWidget):
         # Set up data table
         self.df = df
         self.update_table_from_dataframe()
-        self.update_all_widgets()
         self.df_datatypes = df.dtypes
-        self._set_column_edit_flags()
+        with QSignalBlocker(self.model):  # Otherwise the dataframe and all lists are updated after every cell
+            self._set_column_edit_flags()
+        self.update_dataframe_from_table()
+        self.update_all_widgets()
 
         # Set up filename, which will be used to save the dataframe
         self.filename = filename

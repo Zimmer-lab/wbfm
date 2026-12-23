@@ -475,7 +475,12 @@ class ProjectData:
             # if not check_if_fully_sparse(df_all_tracklets):
             self.logger.warning("Casting tracklets as sparse, may take a minute")
             # df_all_tracklets = to_sparse_multiindex(df_all_tracklets)
-            df_all_tracklets = df_all_tracklets.astype(pd.SparseDtype("float", np.nan))
+            # Same result as df_all_tracklets.astype(dtype), which is several times slower for this many columns
+            dtype, columns = pd.SparseDtype("float", np.nan), df_all_tracklets.columns
+            df_all_tracklets = pd.DataFrame({i: col.array.astype(dtype)
+                                             for i, (_, col) in enumerate(df_all_tracklets.items())},
+                                            index=df_all_tracklets.index)
+            df_all_tracklets.columns = columns
             # if True:
             #     self.logger.warning("Casting tracklets as sparse, may take a minute")
             #     # df_all_tracklets = to_sparse_multiindex(df_all_tracklets)
@@ -621,7 +626,6 @@ class ProjectData:
     def load_tracklet_related_properties(self):
         """Helper function for loading cached properties"""
         _ = self.df_all_tracklets
-        _ = self.tracked_worm_class
 
     def load_interactive_properties(self):
         """Helper function for loading cached properties"""
