@@ -124,7 +124,8 @@ Rarely, it simply won't open; if it takes longer than 5 minutes, quit it and try
 Neurons can be identified using the additional excel-style table that opens with the trace_explorer GUI.
 The normal workflow is this:
 1. Identify a neuron (how to do this is outside the scope of this repo)
-2. Select the **Colored segmentation** layer in napari with **Shift+S**
+2. Make sure that the layer **Colored segmentation** is shown and selected in napari. It is when you open the GUI;
+   **Shift+S** hides it or brings it back
 3. If the neuron was not tracked at the current time point, change time points to find it
 4. Middle-mouse click on the neuron, which will highlight the correct cell in excel-style table
 5. Type in the neuron name
@@ -133,6 +134,13 @@ The pipeline can [suggest a name for each neuron](../../docs/red_channel_neuron_
 suggestions are shown next to **ID1** in the table (read-only), and in the layer **Suggested IDs**. To accept one,
 select **Colored segmentation** and **Ctrl+click** the neuron. The slider **Suggested IDs** hides the less confident names
 in the layer.
+
+To go through the suggestions quickly, use these keys in the napari window:
+
+- **N**: go to the next neuron that has a suggested ID, but no name yet. It is in the center, in 3D with a white ring around it
+  (layer **final_track**). It starts with the most confident name, and leaves out the names that are hidden by the
+  slider. **Shift+N** goes back.
+- **Y**: accept the suggested ID. The title of the plot shows which one it is.
 
 To mark a neuron invalid, select **Colored segmentation** or **Neuropal segmentation** and
 **Ctrl+middle-click** the neuron. This adds `Invalid` to **Notes** in that layer's table.
