@@ -1,7 +1,7 @@
 import logging
 import os
 from pathlib import Path
-from typing import Union, Tuple
+from typing import Optional, Union, Tuple
 import pkgutil
 import pandas as pd
 from collections import defaultdict
@@ -82,6 +82,11 @@ def load_hardcoded_neural_network_paths() -> dict:
     logging.debug(f"Loaded config file from {which_method_worked}")
 
     return config
+
+
+def neuron_id_networks_path() -> Optional[str]:
+    """The networks that suggest neuron IDs (see docs/red_channel_neuron_ids.md); None if not set in the config file"""
+    return (load_hardcoded_neural_network_paths().get('neuron_id_paths') or {}).get('red_channel_networks')
 
 
 def is_zimmer_lab():

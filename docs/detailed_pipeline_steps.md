@@ -160,6 +160,8 @@ Command:
 python scripts/4-make_final_traces.py with project_path=PATH-TO-YOUR-PROJECT
 ```
 
+This step also suggests a name for each neuron, in `3-tracking/suggested_neuron_ids.xlsx`. See [Suggested neuron IDs](red_channel_neuron_ids.md)
+
 Look in `4-traces/` for the following files.
 
 1. all_matches.pickle, the matches between the DLC tracking and the original segmentation

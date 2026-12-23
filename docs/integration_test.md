@@ -77,6 +77,9 @@ The project's own `log/` folder has the detailed wbfm logs.
 The test passed when every controller job finished without an error, i.e. each controller log ends with `100%`
 done, and `sacct -u "$USER" -S today --format JobID,JobName,State` shows no `FAILED`, `TIMEOUT` or `OUT_OF_MEMORY`.
 
+Step 4 also suggests neuron IDs, but an error there is only logged. Check that every project has
+`3-tracking/suggested_neuron_ids.xlsx`. If not, look for `suggest neuron IDs` in `log/step_4*.log`.
+
 A failed seed fit now fails step 4. For `immobilized_reference_seed` and `immobilized_single_channel`, check the two standard files in `4-traces/`, `red_traces.h5` and `green_traces.h5`. Each should have one column per seed. The two tables should be identical for the green-only fixture. Exclude its last row from quantitative analysis because that volume is incomplete.
 
 ## Running it locally

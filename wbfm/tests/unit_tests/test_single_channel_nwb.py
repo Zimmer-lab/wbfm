@@ -642,8 +642,10 @@ def test_explorer_plots_channel_roi_memberships(tmp_path, monkeypatch, signal_ro
     ui = NapariTraceExplorer(project, app)
     try:
         # Build the controls and compute their plot without opening a napari window.
-        viewer = Mock(layers={}, dims=Mock(current_step=(0, 0, 0, 0)))
+        layers = type('Layers', (dict,), dict(events=Mock()))()
+        viewer = Mock(layers=layers, dims=Mock(current_step=(0, 0, 0, 0)))
         ui.setup_ui(viewer)
+        assert viewer.bind_key.called and ui.verticalLayout.indexOf(ui.showShortcutsButton) >= 0
         overlap = 1 in signal_rois
         assert ui.current_trace_channel == ('ratio' if overlap else 'green')
         assert ('ratio' in ui.trace_channels) == overlap
@@ -1033,8 +1035,10 @@ def open_explorer():
     app = QApplication.instance() or QApplication([])
     windows = []
 
-    def open_ui(project, **kwargs):
+    def open_ui(project, layers=(), **kwargs):
         model = ViewerModel()
+        if layers:
+            project.add_layers_to_viewer(model, which_layers=layers)
         viewer = Mock(wraps=model, window=Mock())
         viewer.layers, viewer.dims = model.layers, model.dims
         ui = NapariTraceExplorer(project, app, **kwargs)
@@ -1048,6 +1052,33 @@ def open_explorer():
     yield open_ui
     for ui in windows:
         ui.close()
+
+
+@pytest.mark.parametrize('with_suggestions', [True, False])
+def test_explorer_with_slider_for_suggested_ids(tmp_path, open_explorer, with_suggestions):
+    from PyQt5.QtCore import Qt
+
+    p, _, _ = _roi_project(tmp_path)
+    p.physical_unit_conversion = None
+    p.red_traces = pd.concat({n: pd.DataFrame({'z': 1., 'x': 5., 'y': 5., 'label': i + 1, 'intensity_image': 1.},
+                                              index=range(T)) for i, n in enumerate(NEURONS[:2])}, axis=1)
+    # Not in the order of the neurons, and with a row that the user added
+    p.df_suggested_ids = None if not with_suggestions else pd.DataFrame(
+        {'Neuron ID': ['', NEURONS[1], NEURONS[0]], 'ID1': ['my notes', 'AVAR', 'AVAL'], 'Certainty': [0, 0, 1],
+         'Confidence': ['', .58, .91], 'Most likely': ''})
+    ui = open_explorer(p, layers=['Neuron IDs', 'Suggested IDs'])
+    assert (ui.suggestedIdSlider is not None) == with_suggestions
+    if not with_suggestions:
+        return
+    # Last in the panel
+    layout = ui.verticalLayout
+    assert layout.itemAt(layout.count() - 1).widget().isAncestorOf(ui.suggestedIdSlider)
+    assert ui.suggestedIdSlider.focusPolicy() == Qt.NoFocus
+    layer = ui.viewer.layers['Suggested IDs']
+    both = {'AVAL', 'AVAR?'}
+    for threshold, names in [(58, both), (59, {'AVAL'}), (91, {'AVAL'}), (92, set()), (58, both)]:
+        ui.suggestedIdSlider.setValue(threshold)
+        assert {text.strip() for text in layer.text.values[layer.shown]} - {''} == names
 
 
 @pytest.mark.parametrize('control', ['predictors', 'measurements'])

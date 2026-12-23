@@ -105,4 +105,6 @@ Please also check (via search) the open and closed issues on github.
 
 [Paper datasets (GCaMP, GFP, mutant, immobilized; FAQ and Excel summaries)](docs/paper_datasets.md)
 
+[Suggested neuron IDs from the red channel, and the side the worm is lying on](docs/red_channel_neuron_ids.md)
+
 If you would like to contribute, see [how to contribute](docs/how_to_contribute.md) and the [integration test](docs/integration_test.md)

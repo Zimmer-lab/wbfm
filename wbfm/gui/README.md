@@ -105,6 +105,8 @@ See the main [README](../../README.md) file for instructions, or use a pre-gener
 
 ## Trace_explorer GUI: two workflows
 
+The button **Show all shortcuts** (top right) lists all keyboard and mouse shortcuts that you can use in the current project.
+
 First, open the trace explorer gui:
 
 ```commandline
@@ -126,6 +128,11 @@ The normal workflow is this:
 3. If the neuron was not tracked at the current time point, change time points to find it
 4. Middle-mouse click on the neuron, which will highlight the correct cell in excel-style table
 5. Type in the neuron name
+
+The pipeline can [suggest a name for each neuron](../../docs/red_channel_neuron_ids.md). About 1 in 4 is wrong. The
+suggestions are shown next to **ID1** in the table (read-only), and in the layer **Suggested IDs**. To accept one,
+select **Colored segmentation** and **Ctrl+click** the neuron. The slider **Suggested IDs** hides the less confident names
+in the layer.
 
 To mark a neuron invalid, select **Colored segmentation** or **Neuropal segmentation** and
 **Ctrl+middle-click** the neuron. This adds `Invalid` to **Notes** in that layer's table.

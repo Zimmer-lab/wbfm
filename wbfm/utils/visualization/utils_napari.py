@@ -119,8 +119,9 @@ def napari_labels_from_traces_dataframe(df, neuron_name_dict=None, label_using_c
         # Then the user is passing a non-int custom name, so just skip this
         pass
     # More info on text: https://github.com/napari/napari/blob/main/examples/add_points_with_text.py
-    # If additional properties are added, can be accessed with fstring syntax
-    label_str = '{automatic_label}' if automatic_label_by_default else '{custom_label}'
+    # If additional properties are added, can be accessed with fstring syntax. But the name of one property is much faster
+    # than an fstring: there is one label per neuron and time point, and all are redone if the user changes an ID
+    label_str = 'automatic_label' if automatic_label_by_default else 'custom_label'
     text = {'string': label_str}
     # Final package
     options = {'data': all_t_zxy, 'face_color': 'transparent', 'edge_color': 'transparent',

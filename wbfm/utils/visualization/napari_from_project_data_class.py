@@ -161,6 +161,8 @@ class NapariLayerInitializer:
 
         basic_valid_layers = ['Red data', 'Green data', 'Raw segmentation',
                               'Colored segmentation', 'Neuron IDs', 'Manual IDs', 'Intermediate global IDs']
+        if which_layers == 'all' and project_data.df_suggested_ids is not None:
+            basic_valid_layers.append('Suggested IDs')
         if which_layers == 'all':
             which_layers = basic_valid_layers
         layer_names = image_layer_names(project_data)
@@ -268,6 +270,26 @@ class NapariLayerInitializer:
             except (KeyError, AttributeError):
                 # Some nwb files may not have xyz information
                 project_data.logger.warning("Could not add neuron IDs; no xyz information available")
+
+        # Text overlay with suggested IDs, which are not checked by a person
+        if 'Suggested IDs' in which_layers and project_data.df_suggested_ids is not None:
+            df = project_data.red_traces if project_data.red_traces is not None else project_data.green_traces
+            suggestions = project_data.df_suggested_ids
+            suggestions = suggestions[suggestions['ID1'] != '']
+            names = {neuron: name if certainty >= 1 else f'{name}?' for neuron, name, certainty in
+                     zip(suggestions['Neuron ID'], suggestions['ID1'], suggestions['Certainty'])}
+            try:
+                options = napari_labels_from_traces_dataframe(df, z_to_xy_ratio=z_to_xy_ratio, neuron_name_dict=names,
+                                                              automatic_label_by_default=False)
+                options['visible'] = force_all_visible
+                options['name'] = 'Suggested IDs'
+                # Two blank lines move it below the manual ID: napari ignores the text anchor in 3d. The spaces are
+                # needed, because vispy shifts the first letter after a completely empty line
+                options['text'].update(string=' \n \n{custom_label}', color='yellow')
+                viewer.add_points(**options)
+                layers_actually_added.append(options['name'])
+            except (KeyError, AttributeError):
+                project_data.logger.warning("Could not add suggested IDs; no xyz information available")
 
         if 'GT IDs' in which_layers:
             # Not added by default!

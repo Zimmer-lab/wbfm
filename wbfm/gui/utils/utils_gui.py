@@ -3,6 +3,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from typing import Tuple
 
 import napari
 import numpy as np
@@ -302,16 +303,27 @@ class NeuronNameEditor(QWidget):
     - A list of which neurons are "targeted" for manual annotation, which updates as neurons are named
     - A list of neurons that have been manually annotated, but are not on the "targeted" list
 
+    If there are suggested IDs, they are shown next to the manual IDs. They are read-only and never saved: only the
+    table has these columns, not the dataframe (self.df)
+
     """
+
+    # Column of the suggestions -> title in the table
+    suggestion_columns = {'ID1': 'Suggested ID', 'Confidence': 'Confidence', 'Most likely': 'Most likely IDs'}
 
     annotation_updated = pyqtSignal(str, str, str)
     multiple_annotations_updated = pyqtSignal(list, list, list)
 
-    def __init__(self, neurons_to_id=None, DEBUG=False):
+    def __init__(self, neurons_to_id=None, df_suggestions=None, DEBUG=False):
         super().__init__()
 
         # Save options
         self.neurons_to_id = neurons_to_id
+        # Shown in the table: neuron -> one string per suggestion column
+        self.suggestions = None
+        if df_suggestions is not None:
+            shown = df_suggestions[list(self.suggestion_columns)].fillna('').astype(str)
+            self.suggestions = dict(zip(df_suggestions['Neuron ID'].astype(str), shown.values.tolist()))
 
         # Set up the GUI
         layout = QGridLayout()
@@ -418,7 +430,7 @@ class NeuronNameEditor(QWidget):
     def _set_column_edit_flags(self):
         # Set all columns to be editable, except the first one (the original names)
         for row in range(self.model.rowCount()):
-            for col in range(self.model.columnCount()):
+            for col in range(len(self.df.columns)):
                 if col > 0:
                     self.model.item(row, col).setFlags(
                         self.model.item(row, col).flags() | Qt.ItemIsEditable
@@ -445,6 +457,32 @@ class NeuronNameEditor(QWidget):
             fields.append('Invalid')
             item.setText(';'.join(fields))  # dataChanged also updates the dataframe.
         return True
+
+    def accept_suggested_id(self, neuron_name: str) -> Tuple[bool, str]:
+        """
+        Use the suggested ID as the manual ID, as if the user had typed it. Does not replace another manual ID
+
+        Returns
+        -------
+        If the neuron has the suggested ID now, and a message for the user
+        """
+        suggested = (self.suggestions or {}).get(neuron_name, [''])[0]
+        id_column = self.df.columns.get_loc(self.original_id_column_name)
+        matches = self.model.findItems(neuron_name, Qt.MatchExactly, id_column)
+        if suggested == '' or len(matches) != 1:
+            return False, f"There is no suggested ID for {neuron_name}"
+        item = self.model.item(matches[0].row(), self.manual_id_column_idx)
+        current = item.text().strip()
+        if current == suggested:
+            return True, f"{neuron_name} already has the ID {suggested}"
+        if current not in ('', neuron_name):  # Neurons without an ID may have their own name
+            return False, f"{neuron_name} already has the ID {current}. To use {suggested}, delete {current} in the table"
+        others = [n for n, name in self.original2custom().items() if name.strip().rstrip('_?') == suggested]
+        item.setText(suggested)  # dataChanged also updates the dataframe and the layer
+        message = f"{neuron_name} has the ID {suggested} now"
+        if others:
+            message += f". Please check: {', '.join(others)} already had this ID"
+        return True, message
 
     def jump_focus_to_neuron(self, neuron_name, column_name=None, column_offset=0):
         """
@@ -495,10 +533,23 @@ class NeuronNameEditor(QWidget):
 
         """
         self.model.clear()
-        self.model.setHorizontalHeaderLabels(list(self.df.columns))
-        for row in self.df.values:
+        titles = [] if self.suggestions is None else list(self.suggestion_columns.values())
+        self.model.setHorizontalHeaderLabels(list(self.df.columns) + titles)
+        for neuron, row in zip(self.df[self.original_id_column_name], self.df.values):
             row_items = [QStandardItem(str(item)) for item in row]
+            if titles:
+                for text in self.suggestions.get(str(neuron), [''] * len(titles)):
+                    item = QStandardItem(text)
+                    # Fully disabled, not only read-only: Tab should go from ID1 to ID2, as without suggestions
+                    item.setFlags(Qt.NoItemFlags)
+                    item.setForeground(Qt.darkGray)
+                    row_items.append(item)
             self.model.appendRow(row_items)
+        # They are the last columns, but are shown directly after the manual ID
+        header = self.tableView.horizontalHeader()
+        for i in range(len(titles)):
+            header.moveSection(header.visualIndex(len(self.df.columns) + i), self.manual_id_column_idx + 1 + i)
+            self.tableView.resizeColumnToContents(len(self.df.columns) + i)
 
     def update_dataframe_from_table(self):
         """
@@ -511,7 +562,7 @@ class NeuronNameEditor(QWidget):
 
         """
         for row in range(self.model.rowCount()):
-            for col in range(self.model.columnCount()):
+            for col in range(len(self.df.columns)):
                 self.update_dataframe_cell_from_table(col, row)
 
     def update_dataframe_cell_from_table(self, col, row, emit_signal=True):
@@ -557,7 +608,7 @@ class NeuronNameEditor(QWidget):
 
     def update_dataframe_range_from_table(self, top_left, bottom_right):
         for row in range(top_left.row(), bottom_right.row() + 1):
-            for column in range(top_left.column(), bottom_right.column() + 1):
+            for column in range(top_left.column(), min(bottom_right.column() + 1, len(self.df.columns))):
                 item = self.model.item(row, column)
                 if item:
                     self.update_dataframe_cell_from_table(column, row)
