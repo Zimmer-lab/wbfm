@@ -58,7 +58,7 @@ Tested on 70 recordings with manual IDs, always with networks that were not trai
 
 | | Freely moving (36) | Immobilized (24) | NeuroPAL (10) |
 |---|---|---|---|
-| Most likely name is the manual ID | 85% | 79% | 60% |
+| Most likely name is the manual ID | 84% | 77% | 60% |
 | `ID1` is right | 81% | 73% | 67% |
 | `ID1` is right, at least 75% confident | 87% | 81% | 75% |
 | `ID1` is right, at least 90% confident | 93% | 88% | 83% |

@@ -112,6 +112,7 @@ def test_error_does_not_stop_step_4(project, networks, monkeypatch):
 def test_script_needs_the_networks(project, networks, monkeypatch):
     _run(script, project)
     assert _tables(project) == ['suggested_neuron_ids.xlsx']
+    assert 'Suggested IDs for 1 of 2' in (project.project_dir / 'log' / 'step_4_suggest_neuron_ids.log').read_text()
     monkeypatch.setattr(script, 'neuron_id_networks_path', lambda: None)
     with pytest.raises(ValueError, match='red_channel_networks'):
         _run(script, project)

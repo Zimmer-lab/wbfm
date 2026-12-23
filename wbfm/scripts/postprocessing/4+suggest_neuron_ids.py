@@ -34,7 +34,7 @@ ex.add_config(project_path=None, networks_path=None, num_volumes=8, min_confiden
 @ex.config
 def cfg(project_path, DEBUG):
     # Manually load yaml files
-    cfg = ModularProjectConfig(project_path)
+    cfg = ModularProjectConfig(project_path, log_to_file=True)
     cfg.setup_logger('step_4_suggest_neuron_ids.log')
 
     if not DEBUG:
