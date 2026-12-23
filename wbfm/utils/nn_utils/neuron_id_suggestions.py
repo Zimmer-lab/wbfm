@@ -238,11 +238,11 @@ def suggestions_table(neurons: Sequence[str], probabilities: np.ndarray, names: 
     rows = []
     for neuron, p, i in zip(neurons, probabilities, assigned):
         best = [k for k in np.argsort(-p[:-1])[:3] if p[k] >= 0.05] if np.isfinite(p).all() else []
-        p = np.minimum(p, limit)
+        p = np.minimum(p, limit).round(2)
         rows.append({'Neuron ID': neuron, 'Finished?': False, 'ID1': names[i] if i >= 0 else '', 'ID2': '',
                      # 2 is left for IDs that were checked by a person
                      'Certainty': 1 if i >= 0 and p[i] >= CONFIDENT else 0,
-                     'Confidence': round(float(p[i]), 2) if i >= 0 else np.nan,
+                     'Confidence': float(p[i]) if i >= 0 else np.nan,
                      'Most likely': ', '.join(f'{names[k]} {p[k]:.2f}' for k in best),
                      'Manual ID': manual_ids.get(neuron, '')})
     return pd.DataFrame(rows)

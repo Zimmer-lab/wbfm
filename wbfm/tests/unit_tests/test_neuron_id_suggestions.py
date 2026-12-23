@@ -264,3 +264,10 @@ def test_whole_calculation_runs_for_a_project(networks, recording, on_green):
     assert table['Certainty'].max() <= 1
     assert table.iloc[-1]['ID1'] == '' and table.iloc[-1]['Most likely'] == ''
     assert side is not None and manual_side is None
+
+
+def test_certainty_agrees_with_the_shown_confidence():
+    """The GUI shows a question mark below 75%, and hides names by their (rounded) confidence"""
+    table = suggestions_table(['a', 'b'], np.array([[.747, .1, .153], [.1, .744, .156]]), ['AVAL', 'AVAR'], {})
+    assert table['Confidence'].tolist() == [.75, .74]
+    assert table['Certainty'].tolist() == [1, 0]

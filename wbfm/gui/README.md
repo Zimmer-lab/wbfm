@@ -131,7 +131,8 @@ The normal workflow is this:
 
 The pipeline can [suggest a name for each neuron](../../docs/red_channel_neuron_ids.md). About 1 in 4 is wrong. The
 suggestions are shown next to **ID1** in the table (read-only), and in the layer **Suggested IDs**. To accept one,
-select **Colored segmentation** and **Ctrl+click** the neuron.
+select **Colored segmentation** and **Ctrl+click** the neuron. The slider **Suggested IDs** hides the less confident names
+in the layer.
 
 To mark a neuron invalid, select **Colored segmentation** or **Neuropal segmentation** and
 **Ctrl+middle-click** the neuron. This adds `Invalid` to **Notes** in that layer's table.

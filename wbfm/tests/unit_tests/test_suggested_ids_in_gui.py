@@ -13,6 +13,7 @@ from PyQt5.QtTest import QTest
 from PyQt5.QtWidgets import QApplication, QLineEdit
 
 import wbfm
+from wbfm.gui.utils.napari_trace_explorer import NapariTraceExplorer
 from wbfm.gui.utils.utils_gui import NeuronNameEditor
 from wbfm.utils.nn_utils.neuron_id_suggestions import suggestions_table
 from wbfm.utils.projects.finished_project_data import ProjectData
@@ -248,6 +249,118 @@ def test_layer_with_suggested_ids(suggestions):
     # Below the manual ID, so that both can be read
     assert set(layer.text.values) == {' \n \nAVAL', ' \n \nAVAR?', ' \n \n'}
     assert set(viewer.layers['Manual IDs'].text.values) == {'', 'RID'}
+
+
+@pytest.fixture
+def open_explorer(tmp_path, monkeypatch):
+    monkeypatch.setenv('QT_QPA_PLATFORM', 'offscreen')
+    app = QApplication.instance() or QApplication([])
+    explorers = []
+
+    def _open(df_suggested_ids):
+        project = layers_project(df_suggested_ids)
+        project.project_config, project.project_dir = SimpleNamespace(has_valid_self_path=False), tmp_path
+        project.is_single_channel = False
+        ui = NapariTraceExplorer(project, app)
+        explorers.append(ui)
+        ui.viewer = ViewerModel()
+        NapariLayerInitializer.add_layers_to_viewer(project, ui.viewer, error_if_missing_layers=False)
+        ui._setup_suggested_id_slider()
+        return ui
+
+    yield _open
+    for ui in explorers:
+        ui.close()
+    del app
+
+
+def names_in_view(ui):
+    layer = ui.viewer.layers['Suggested IDs']
+    return {text.strip() for text in layer._view_text} - {''}
+
+
+def test_slider_hides_uncertain_names(open_explorer, suggestions):
+    ui = open_explorer(suggestions)
+    slider, layer = ui.suggestedIdSlider, ui.viewer.layers['Suggested IDs']
+    # Nothing is hidden at the start, and the layer stays as it was
+    assert (slider.minimum(), slider.value(), slider.maximum()) == (60, 60, 100)
+    assert '60% confident (2 of 2)' in ui.suggestedIdSliderLabel.text() and not layer.visible
+    slider.setValue(61)
+    assert layer.visible and names_in_view(ui) == {'AVAL'}
+    assert '61% confident (1 of 2)' in ui.suggestedIdSliderLabel.text()
+    slider.setValue(90)
+    assert names_in_view(ui) == {'AVAL'}
+    slider.setValue(91)
+    assert names_in_view(ui) == set()
+    slider.setValue(60)
+    assert names_in_view(ui) == {'AVAL', 'AVAR?'}
+    # Other layers are not changed
+    assert ui.viewer.layers['Manual IDs'].shown.all() and not ui.viewer.layers['Manual IDs'].visible
+
+
+def test_slider_if_the_layer_is_removed_and_added_again(open_explorer, suggestions):
+    ui = open_explorer(suggestions)
+    del ui.viewer.layers['Suggested IDs']
+    ui.suggestedIdSlider.setValue(80)
+    NapariLayerInitializer.add_layers_to_viewer(ui.dat, ui.viewer, which_layers=['Suggested IDs'])
+    ui.viewer.layers['Suggested IDs'].visible = True
+    assert names_in_view(ui) == {'AVAL'}
+
+
+def test_slider_with_neurons_edited_by_hand(open_explorer, suggestions):
+    suggestions.loc[2, ['Neuron ID', 'ID1', 'Confidence']] = ['my notes', 'RIS', .5]
+    ui = open_explorer(suggestions)
+    ui.suggestedIdSlider.setValue(80)
+    assert names_in_view(ui) == {'AVAL'}
+
+
+def test_slider_with_confidence_edited_by_hand(open_explorer, suggestions):
+    suggestions = suggestions.astype({'Confidence': object})
+    suggestions.loc[1, 'Confidence'] = 'not sure'
+    ui = open_explorer(suggestions)
+    assert ui.suggestedIdSlider.minimum() == 90
+    ui.suggestedIdSlider.setValue(91)
+    ui.suggestedIdSlider.setValue(90)
+    assert names_in_view(ui) == {'AVAL', 'AVAR?'}
+    suggestions['Confidence'] = ''
+    assert open_explorer(suggestions).suggestedIdSlider.minimum() == 0
+
+
+def test_no_slider_without_suggestions(open_explorer, suggestions):
+    assert open_explorer(None).suggestedIdSlider is None
+    assert open_explorer(suggestions.assign(ID1='', Confidence=np.nan)).suggestedIdSlider is None
+
+
+def manual_labels(ui, name='Manual IDs'):
+    layer = ui.viewer.layers[name]
+    assert layer.text.values.tolist() == layer.properties['custom_label'].tolist()
+    labels = pd.Series(layer.text.values).groupby(layer.properties['automatic_label']).unique()
+    return {i: names.tolist() for i, names in labels.items()}
+
+
+def test_changed_names_are_shown_at_all_time_points(open_explorer, suggestions):
+    ui = open_explorer(suggestions)
+    assert manual_labels(ui) == {1: [''], 2: [''], 3: ['RID']}
+    ui.update_neuron_id_strings_in_layer('neuron_002', '', 'A long name')  # Longer than all names before
+    assert manual_labels(ui) == {1: [''], 2: ['A long name'], 3: ['RID']}
+    ui.update_neuron_id_strings_in_layer('neuron_003', 'RID', '')
+    ui.update_neuron_id_strings_in_layer('neuron_999', '', 'AVEL')  # In the table, but without a position
+    assert manual_labels(ui) == {1: [''], 2: ['A long name'], 3: ['']}
+    # Several at once, e.g. the button to swap left and right
+    ui.update_neuron_id_strings_in_layer(['neuron_002', 'neuron_001'], ['A long name', ''], ['AVAR', 'AVAL'])
+    assert manual_labels(ui) == {1: ['AVAL'], 2: ['AVAR'], 3: ['']}
+    ui.update_neuron_id_strings_in_layer([], [], [])
+    # The other layers are not changed
+    assert set(ui.viewer.layers['Neuron IDs'].text.values) == {'1', '2', '3'}
+    assert set(ui.viewer.layers['Suggested IDs'].properties['custom_label']) == {'AVAL', 'AVAR?', ''}
+
+
+def test_changed_names_in_the_neuropal_layer(open_explorer, suggestions):
+    ui = open_explorer(suggestions)
+    ui.viewer.layers['Neuron IDs'].name = 'Neuropal IDs'
+    ui.update_neuron_id_strings_in_layer('neuron_001', '', 'AVAL', neuropal=True)
+    assert set(ui.viewer.layers['Neuropal IDs'].properties['custom_label']) == {'AVAL', ''}
+    assert manual_labels(ui) == {1: [''], 2: [''], 3: ['RID']}
 
 
 def test_no_layer_without_suggestions():

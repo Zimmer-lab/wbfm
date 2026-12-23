@@ -43,6 +43,17 @@ from wbfm.utils.general.utils_custom_timeseries import (
 # cgitb.enable(format='text')
 
 
+def _values_of_labels(layer, value_of_neuron: dict) -> pd.Series:
+    """
+    One value for each label (neuron and time point) in a layer with neuron names, from one value per neuron
+
+    Labels of other neurons are nan
+    """
+    labels = layer.features['automatic_label']
+    names = {label: int2name_neuron(label, ignore_error=True) for label in labels.unique()}
+    return labels.map({label: value_of_neuron[name] for label, name in names.items() if name in value_of_neuron})
+
+
 def _trace_explorer_modes(project):
     """Return selectable neurons per channel mode, the initial mode and the measurements."""
     table = available_trace_table(project)
@@ -104,6 +115,7 @@ class NapariTraceExplorer(QtWidgets.QWidget):
     _track_path_visible = False
     manualNeuronNameEditor: NeuronNameEditor = None
     shortcutsWindow: QtWidgets.QDialog = None
+    suggestedIdSlider: QtWidgets.QSlider = None  # Only if there are suggested IDs
 
     # All shortcuts, which are also shown in the GUI (button "Show all shortcuts"), except for _unavailable_shortcuts
     # Title -> (key, description, name of the method, keyword arguments of the method)
@@ -306,6 +318,7 @@ class NapariTraceExplorer(QtWidgets.QWidget):
         # More complex groupBoxes:
         self._setup_trace_filtering_buttons()
         self._setup_layer_creation_buttons()
+        self._setup_suggested_id_slider()
         if self.load_tracklets:
             self._setup_tracklet_correction_buttons()
             # self._setup_gt_correction_shortcut_buttons()
@@ -333,6 +346,8 @@ class NapariTraceExplorer(QtWidgets.QWidget):
             self.verticalLayout.addWidget(self.groupBox6SegmentationCorrection)
         self.verticalLayout.addWidget(self.groupBox5LayerCreation)
         self.verticalLayout.addWidget(self.groupBox7SaveData)
+        if self.suggestedIdSlider is not None:
+            self.verticalLayout.addWidget(self.groupBox8SuggestedIds)
 
         try:
             self.initialize_track_layers()
@@ -520,6 +535,60 @@ class NapariTraceExplorer(QtWidgets.QWidget):
         self.formlayout8.addRow("Correlation to reference trace:", self.addReferenceTraceHeatmap)
 
 
+    def _setup_suggested_id_slider(self):
+        """Slider to only show the more confident names in the layer 'Suggested IDs', if there is one"""
+        if self.suggested_id_layer is None:
+            return
+        suggestions = self.dat.df_suggested_ids
+        suggestions = suggestions[suggestions['ID1'] != '']
+        if len(suggestions) == 0:
+            return
+        # In percent. The user may have edited the file: names without a confidence count as the least confident
+        confidence = (pd.to_numeric(suggestions['Confidence'], errors='coerce') * 100).round().clip(0, 100)
+        lowest = 0 if confidence.isna().all() else int(confidence.min())
+        self.confidence_of_suggested_ids = dict(zip(suggestions['Neuron ID'], confidence.fillna(lowest)))
+
+        self.groupBox8SuggestedIds = QtWidgets.QGroupBox("Suggested IDs", self.verticalLayoutWidget)
+        layout = QtWidgets.QVBoxLayout(self.groupBox8SuggestedIds)
+        self.suggestedIdSlider = QtWidgets.QSlider(Qt.Horizontal)
+        self.suggestedIdSlider.setRange(lowest, 100)
+        self.suggestedIdSlider.setPageStep(5)
+        # Otherwise the arrow keys would move the slider after a click on it, and not the time
+        self.suggestedIdSlider.setFocusPolicy(Qt.NoFocus)
+        self.suggestedIdSlider.setToolTip("Hides the less confident names in the layer Suggested IDs. "
+                                          "Does not change the table of neuron names")
+        self.suggestedIdSliderLabel = QtWidgets.QLabel()
+        layout.addWidget(self.suggestedIdSliderLabel)
+        layout.addWidget(self.suggestedIdSlider)
+        self._update_suggested_id_slider_label()
+        self.suggestedIdSlider.valueChanged.connect(self.filter_suggested_ids)
+        # The user can remove the layer and add it again
+        self.viewer.layers.events.inserted.connect(
+            lambda event: self._hide_uncertain_suggested_ids() if event.value.name == 'Suggested IDs' else None)
+
+    def _update_suggested_id_slider_label(self):
+        threshold = self.suggestedIdSlider.value()
+        num_shown = sum(c >= threshold for c in self.confidence_of_suggested_ids.values())
+        self.suggestedIdSliderLabel.setText(f"Show names that are at least {threshold}% confident "
+                                            f"({num_shown} of {len(self.confidence_of_suggested_ids)})")
+
+    def filter_suggested_ids(self):
+        """Only show the suggested IDs that are at least as confident as the slider says. Also shows the layer"""
+        self._update_suggested_id_slider_label()
+        self._hide_uncertain_suggested_ids()
+        layer = self.suggested_id_layer
+        if layer is not None and not layer.visible:  # Would also be drawn again if it is visible already
+            layer.visible = True
+
+    def _hide_uncertain_suggested_ids(self):
+        layer = self.suggested_id_layer
+        if layer is None:
+            return
+        confidence = _values_of_labels(layer, self.confidence_of_suggested_ids)
+        shown = (confidence >= self.suggestedIdSlider.value()).to_numpy()
+        if not np.array_equal(shown, layer.shown):
+            layer.shown = shown
+
     def _setup_general_shortcut_buttons(self):
         self.groupBox3b = QtWidgets.QGroupBox("General shortcuts", self.verticalLayoutWidget)
         self.vbox3b = QtWidgets.QVBoxLayout(self.groupBox3b)
@@ -701,6 +770,10 @@ class NapariTraceExplorer(QtWidgets.QWidget):
             return self.viewer.layers['Manual IDs']
         else:
             return self.viewer.layers['Neuropal IDs']
+
+    @property
+    def suggested_id_layer(self):
+        return self.viewer.layers['Suggested IDs'] if 'Suggested IDs' in self.viewer.layers else None
 
     @property
     def red_data_layer(self):
@@ -1512,57 +1585,37 @@ class NapariTraceExplorer(QtWidgets.QWidget):
             self.remove_tracking_outliers_from_plot()
         self.draw_subplot()
 
-    def update_neuron_id_strings_in_layer(self, original_name: Union[list, str], old_name, new_name: Union[list, str],
-                                          actually_update_gui=True, neuropal=False):
+    def update_neuron_id_strings_in_layer(self, original_name: Union[list, str], old_name: Union[list, str],
+                                          new_name: Union[list, str], neuropal=False):
         """
-        Modify the layer properties to change the displayed name of a neuron (across all time)
+        Modify the layer properties to change the displayed name of one or several neurons (across all time)
 
         Parameters
         ----------
         original_name
         old_name
         new_name
-        actually_update_gui
 
         Returns
         -------
 
         """
+        if not isinstance(original_name, list):
+            original_name, old_name, new_name = [original_name], [old_name], [new_name]
+        assert len(original_name) == len(new_name), "Must have the same number of old and new names"
+        for original, old, new in zip(original_name, old_name, new_name):
+            self.logger.info(f"Changing neuron name {old} to {new} (original name: {original})"
+                             f"{' in neuropal layer' if neuropal else ''}")
 
-        if isinstance(original_name, list):
-            # Assume this is a multi-neuron change, and update the dataframe first before the gui
-            assert len(original_name) == len(new_name), "Must have the same number of old and new names"
-            for o, n in zip(original_name, new_name):
-                self.update_neuron_id_strings_in_layer(o, old_name, n, actually_update_gui=False, neuropal=neuropal)
-            if actually_update_gui:
-                worker = self.refresh_manual_id_layer(neuropal)
-                # worker.start()
-            return
-
-        msg = f"Changing neuron name {old_name} to {new_name} (original name: {original_name})"
-        if neuropal:
-            msg += " in neuropal layer"
-        self.logger.info(msg)
-        # Because the old name may have been blank, we need to use the automatic labels for indexing
+        # The layer has one label per neuron and time point, i.e. often more than 100000. The user waits for this, so do
+        # not loop over them. Because the old name may have been blank, we need to use the automatic labels for indexing
         id_layer = self.get_manual_id_layer(neuropal=neuropal)
-        original_name_series = id_layer.properties['automatic_label']
-        original_name_series = pd.Series([int2name_neuron(n) for n in original_name_series])
-
-        # Only modify the rows that are being changed
-        rows_to_change = original_name_series == original_name
+        new_labels = _values_of_labels(id_layer, dict(zip(original_name, new_name)))
+        rows_to_change = new_labels.notna()
 
         # We need to change the features dataframe, not the properties dict
-        id_layer.features.loc[rows_to_change, 'custom_label'] = new_name
-
-        if actually_update_gui:
-            # This updates the entire text layer including all strings, so it takes a while
-            # Therefore do a new thread
-            worker = self.refresh_manual_id_layer(neuropal)
-            # worker.start()
-
-    def refresh_manual_id_layer(self, neuropal=False):
-        # This decorator makes the function return a worker, even though pycharm doesn't know it
-        self.get_manual_id_layer(neuropal).refresh_text()
+        id_layer.features.loc[rows_to_change, 'custom_label'] = new_labels[rows_to_change]
+        id_layer.refresh_text()
 
     def add_tracking_outliers_to_plot(self):
         # TODO: will improperly jump to selected tracklets when added; should be able to loop over self.tracklet_lines

@@ -34,6 +34,7 @@ python wbfm/gui/trace_explorer.py --project_path /path/to/your/project/project_c
 
 - **Table of neuron names:** the gray columns `Suggested ID`, `Confidence` and `Most likely IDs` are next to `ID1`. They are read-only.
 - **Layer `Suggested IDs`:** the names on the neurons, in yellow, below the manual IDs. Click the eye icon in the layer list to show it. A `?` after the name means less than 75% confident, or a name that we could hardly test (see [Limits](#limits)).
+- **Slider `Suggested IDs`,** at the bottom of the panel on the right: shows the layer, and hides the less confident names in it. The further right, the fewer names, but the more of them are right (see [How good is it?](#how-good-is-it)). It does not change the table, and Ctrl+click also accepts a hidden name.
 
 **To accept a suggestion,** select the layer `Colored segmentation` (Shift+S) and Ctrl+click the neuron, or type the name in `ID1`. Ctrl+click never replaces another ID. To undo it, delete the name in `ID1`.
 
@@ -59,8 +60,11 @@ Tested on 70 recordings with manual IDs, always with networks that were not trai
 |---|---|---|---|
 | Most likely name is the manual ID | 85% | 79% | 60% |
 | `ID1` is right | 81% | 73% | 67% |
-| `ID1` is right, at least 75% confident | 87% | 81% | 79% |
+| `ID1` is right, at least 75% confident | 87% | 81% | 75% |
+| `ID1` is right, at least 90% confident | 93% | 88% | 83% |
 | Suggested names per worm | 70 | 65 | 48 |
+| ... at least 75% confident | 40 | 39 | 11 |
+| ... at least 90% confident | 26 | 24 | 5 |
 | Side the worm is lying on | 36 of 36 | 24 of 24 | 10 of 10 |
 
 For the freely moving and immobilized worms, the networks were also not trained on other recordings from the same day. For NeuroPAL (strain SWF1088) they were, because 8 of the 10 are from one day: expect fewer right names in other NeuroPAL recordings.
