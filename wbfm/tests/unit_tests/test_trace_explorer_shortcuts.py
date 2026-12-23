@@ -126,6 +126,8 @@ EXPECTED = {
     'Shift-r': ('update_trace_or_tracklet_subplot', {}), 'Shift-p': ('refresh_default_napari_layers', {}),
     'Shift-u': ('refresh_segmentation_metadata', {}),
     'Shift-Alt-Ctrl-t': ('remove_all_tracklets_after_current_time', {}),
+    'n': ('go_to_next_suggested_id', {}), 'Shift-n': ('go_to_next_suggested_id', dict(step=-1)),
+    'y': ('accept_suggested_id_of_current_neuron', {}),
 }
 
 
@@ -178,7 +180,7 @@ def test_window_only_shows_what_can_be_used(explorer):
     text, keys = _shown_shortcuts(explorer)
     tracklet_keys = {key for key, *_ in explorer.keyboard_shortcuts['Tracklets']}
     assert len(tracklet_keys) == 14
-    assert keys == {key for key in EXPECTED if key[-1] not in '123'} - tracklet_keys - {'Shift-q'}
+    assert keys == {key for key in EXPECTED if key[-1] not in '123'} - tracklet_keys - {'Shift-q', 'n', 'Shift-n', 'y'}
     for hidden in ['racklet', 'europal', 'uggested', 'layer Raw segmentation']:
         assert hidden not in text
     assert 'Ctrl + middle-click' in text  # Mark as invalid

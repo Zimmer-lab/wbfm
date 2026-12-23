@@ -1,0 +1,230 @@
+"""Going through the neurons with a suggested ID in the trace explorer, and the panel with all buttons"""
+from unittest.mock import Mock
+
+import numpy as np
+import pandas as pd
+import pytest
+from napari.components import ViewerModel
+from PyQt5.QtCore import QPoint, QPointF, Qt
+from PyQt5.QtGui import QWheelEvent
+from PyQt5.QtTest import QTest
+from PyQt5.QtWidgets import QApplication, QComboBox, QLabel, QVBoxLayout, QWidget
+
+from wbfm.gui.utils import napari_trace_explorer
+from wbfm.gui.utils.napari_trace_explorer import NapariTraceExplorer
+from wbfm.gui.utils.utils_gui import NeuronNameEditor, ScrollablePanel
+from wbfm.utils.projects.finished_project_data import ProjectData
+from wbfm.utils.projects.project_config_classes import ModularProjectConfig
+
+NUM_FRAMES = 20
+NEURONS = [f'neuron_{i + 1:03d}' for i in range(6)]
+# neuron_002 is not suggested, neuron_005 has a manual ID
+SUGGESTED = {'neuron_001': ('AVAL', .7), 'neuron_003': ('RIS', .95), 'neuron_004': ('AVAR', .8),
+             'neuron_005': ('RID', .99), 'neuron_006': ('AVBL', .6)}
+
+
+@pytest.fixture
+def messages(monkeypatch):
+    messages = Mock()
+    monkeypatch.setattr(napari_trace_explorer, 'show_info', messages.info)
+    monkeypatch.setattr(napari_trace_explorer, 'show_warning', messages.warning)
+    return messages
+
+
+@pytest.fixture
+def open_explorer(tmp_path, monkeypatch, messages):
+    monkeypatch.setenv('QT_QPA_PLATFORM', 'offscreen')
+    app = QApplication.instance() or QApplication([])
+    opened = []
+
+    def _open(suggested=SUGGESTED, tracked=None):
+        """tracked: neuron -> time points"""
+        traces = {}
+        for i, name in enumerate(NEURONS):
+            traces[name] = pd.DataFrame({'z': 2., 'x': 10. * (i + 1), 'y': 5., 'label': i + 1, 'intensity_image': 1. + i,
+                                         'likelihood': 1.}, index=range(NUM_FRAMES))
+            not_tracked = sorted(set(range(NUM_FRAMES)) - set((tracked or {}).get(name, range(NUM_FRAMES))))
+            traces[name].loc[not_tracked] = np.nan
+        traces = pd.concat(traces, axis=1)
+        project = ProjectData(str(tmp_path), ModularProjectConfig(None), red_traces=traces, green_traces=traces)
+        project.num_frames, project.final_tracks = NUM_FRAMES, traces
+        project.physical_unit_conversion = None
+        project.segmentation = np.zeros((NUM_FRAMES, 3, 80, 10), dtype=int)
+        project.df_suggested_ids = None if suggested is None else pd.DataFrame(
+            [(n, name, 0, confidence, '') for n, (name, confidence) in suggested.items()],
+            columns=['Neuron ID', 'ID1', 'Certainty', 'Confidence', 'Most likely'])
+        editor = NeuronNameEditor(df_suggestions=project.df_suggested_ids)
+        editor.import_dataframe(pd.DataFrame({'Neuron ID': NEURONS, 'ID1': ['', '', '', 'neuron_004', 'RID', ''],
+                                              'Notes': ''}), str(tmp_path / 'ids.xlsx'))
+        project.build_neuron_editor_gui = lambda neuropal_subproject=False: editor
+
+        model = ViewerModel(ndisplay=3)
+        which_layers = ['Colored segmentation', 'Neuron IDs', 'Manual IDs', 'Suggested IDs']
+        project.add_layers_to_viewer(model, which_layers=which_layers[:3 if suggested is None else 4])
+        viewer = Mock(wraps=model, window=Mock())
+        viewer.layers, viewer.dims, viewer.camera = model.layers, model.dims, model.camera
+        ui = NapariTraceExplorer(project, app)
+        opened.extend([ui, editor])
+        ui.setup_ui(viewer)
+        return ui
+
+    yield _open
+    for widget in opened:
+        widget.close()
+    del app
+
+
+def press(ui, key):
+    """Uses the table of all shortcuts, like the real keys"""
+    (_, _, method, kwargs), = [row for rows in ui.keyboard_shortcuts.values() for row in rows if row[0] == key]
+    getattr(ui, method)(**kwargs)
+    QTest.qWait(1)  # The title is updated after the table
+    return ui.changeNeuronDropdown.currentText()
+
+
+def manual_id(ui, neuron):
+    return ui.manualNeuronNameEditor.original2custom()[neuron]
+
+
+def test_go_through_the_suggested_ids(open_explorer):
+    ui = open_explorer()
+    assert not ui.final_track_layer.visible
+    # The most confident one first. Not the neurons without a suggestion or with a manual ID
+    assert press(ui, 'n') == 'neuron_003'
+    assert ui.final_track_layer.visible
+    assert ui.static_ax.get_title().endswith('for neuron_003 (suggested ID: RIS, 95% confident)')
+    assert [press(ui, 'n') for _ in range(4)] == ['neuron_004', 'neuron_001', 'neuron_006', 'neuron_003']
+    assert [press(ui, 'Shift-n') for _ in range(3)] == ['neuron_006', 'neuron_001', 'neuron_004']
+
+    # Accepted: the neuron stays selected, and is left out later
+    assert press(ui, 'y') == 'neuron_004'
+    assert manual_id(ui, 'neuron_004') == 'AVAR'
+    assert ui.static_ax.get_title().endswith('for AVAR')
+    assert press(ui, 'n') == 'neuron_001'
+    assert press(ui, 'Shift-n') == 'neuron_003'
+
+    # Continues from the last suggestion, also if the user looks at another neuron
+    ui.select_neuron('neuron_002')
+    assert ui.static_ax.get_title().endswith('for neuron_002')
+    ui.final_track_layer.visible = False
+    assert press(ui, 'n') == 'neuron_001'
+    assert not ui.final_track_layer.visible  # The user has hidden it
+
+
+def test_first_key_is_the_previous_one(open_explorer):
+    assert press(open_explorer(), 'Shift-n') == 'neuron_006'
+
+
+def test_slider_and_manual_ids_leave_out_neurons(open_explorer, messages):
+    ui = open_explorer()
+    ui.suggestedIdSlider.setValue(75)
+    assert [press(ui, 'n') for _ in range(3)] == ['neuron_003', 'neuron_004', 'neuron_003']
+    editor = ui.manualNeuronNameEditor
+    editor.model.item(2, editor.manual_id_column_idx).setText('RIS_')
+    assert [press(ui, 'n') for _ in range(2)] == ['neuron_004', 'neuron_004']
+    editor.model.item(3, editor.manual_id_column_idx).setText('AVEL')
+    messages.info.assert_not_called()
+    assert press(ui, 'n') == 'neuron_004'  # Stays there
+    assert 'move the slider' in messages.info.call_args[0][0]
+
+    ui.suggestedIdSlider.setValue(0)
+    assert press(ui, 'n') == 'neuron_001'
+    press(ui, 'y')
+    assert press(ui, 'n') == 'neuron_006'
+    press(ui, 'y')
+    press(ui, 'n')
+    assert 'no more neurons' in messages.info.call_args[0][0] and 'slider' not in messages.info.call_args[0][0]
+
+
+def test_accepting_does_not_replace_a_manual_id(open_explorer, messages):
+    ui = open_explorer()
+    ui.select_neuron('neuron_002')
+    press(ui, 'y')
+    assert 'no suggested ID' in messages.warning.call_args[0][0] and manual_id(ui, 'neuron_002') == ''
+    editor = ui.manualNeuronNameEditor
+    editor.model.item(4, editor.manual_id_column_idx).setText('AVBR')
+    ui.select_neuron('neuron_005')
+    press(ui, 'y')
+    assert 'already has the ID AVBR' in messages.warning.call_args[0][0] and manual_id(ui, 'neuron_005') == 'AVBR'
+
+
+def test_goes_to_the_closest_time_with_the_neuron(open_explorer):
+    ui = open_explorer(tracked={'neuron_003': [2, 3, 12, 13], 'neuron_004': range(5, 10), 'neuron_006': []})
+    ui.viewer.dims.set_current_step(0, 9)
+    assert press(ui, 'n') == 'neuron_003' and ui.t == 12
+    assert press(ui, 'n') == 'neuron_004' and ui.t == 9
+    assert press(ui, 'n') == 'neuron_001' and ui.t == 9
+    assert press(ui, 'n') == 'neuron_006' and ui.t == 9  # Never tracked
+
+
+def test_project_without_suggestions(open_explorer, messages):
+    ui = open_explorer(suggested=None)
+    for key in ('n', 'Shift-n', 'y'):
+        messages.reset_mock()
+        assert press(ui, key) == 'neuron_001'
+        messages.warning.assert_called_once()
+    assert ui.static_ax.get_title().endswith('for neuron_001')
+    assert 'suggested ID' not in ui._shortcuts_as_html()
+
+
+def test_help_shows_the_keys(open_explorer):
+    html = open_explorer()._shortcuts_as_html()
+    assert '<h3>Suggested IDs</h3>' in html and '<b>Shift + N</b>' in html
+
+
+def test_segmentation_can_be_clicked_directly_after_opening(open_explorer):
+    ui = open_explorer()
+    assert ui.viewer.layers.selection.active is ui.colored_seg_layer
+    assert ui.colored_seg_layer.visible
+    ui.toggle_colored_segmentation_layer()
+    assert not ui.colored_seg_layer.visible
+
+
+def scroll(widget):
+    position = QPointF(widget.rect().center())
+    event = QWheelEvent(position, QPointF(widget.mapToGlobal(position.toPoint())), QPoint(), QPoint(0, -120), Qt.NoButton,
+                        Qt.NoModifier, Qt.NoScrollPhase, False)
+    QApplication.sendEvent(widget, event)
+
+
+def test_panel_scrolls_if_the_window_is_too_small(monkeypatch):
+    monkeypatch.setenv('QT_QPA_PLATFORM', 'offscreen')
+    app = QApplication.instance() or QApplication([])
+    content, dropdown = QWidget(), QComboBox()
+    layout = QVBoxLayout(content)
+    dropdown.addItems(['a', 'b', 'c'])
+    layout.addWidget(dropdown)
+    for i in range(30):
+        layout.addWidget(QLabel(f'Label {i}'))
+    panel = ScrollablePanel(content)
+    panel.scroll_instead_of_changing_values()
+    panel.resize(panel.sizeHint())
+    panel.show()
+    app.processEvents()
+    # Everything fits: the mouse wheel still changes the dropdown
+    assert panel.verticalScrollBar().maximum() == panel.horizontalScrollBar().maximum() == 0
+    scroll(dropdown)
+    assert dropdown.currentText() == 'b'
+
+    panel.resize(panel.width(), 200)
+    app.processEvents()
+    assert panel.verticalScrollBar().maximum() > 0 and panel.horizontalScrollBar().maximum() == 0
+    scroll(dropdown)
+    assert dropdown.currentText() == 'b' and panel.verticalScrollBar().value() > 0
+    for _ in range(50):  # Further than the end
+        scroll(dropdown)
+        scroll(panel.viewport())
+    assert dropdown.currentText() == 'b' and panel.verticalScrollBar().value() == panel.verticalScrollBar().maximum()
+    panel.close()
+
+
+def test_all_buttons_can_be_reached_in_a_small_window(open_explorer):
+    ui = open_explorer()
+    ui.resize(ui.sizeHint().width(), 300)
+    ui.show()
+    QApplication.processEvents()
+    bar = ui.panel.verticalScrollBar()
+    assert bar.maximum() > 0
+    bar.setValue(bar.maximum())
+    slider = ui.suggestedIdSlider
+    assert ui.panel.viewport().rect().contains(slider.mapTo(ui.panel.viewport(), slider.rect().center()))

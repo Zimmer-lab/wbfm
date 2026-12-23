@@ -9,8 +9,8 @@ import napari
 import numpy as np
 import pandas as pd
 from PyQt5 import QtGui
-from PyQt5.QtCore import pyqtSignal, Qt, QItemSelectionModel
-from PyQt5.QtWidgets import QComboBox, QVBoxLayout, QMessageBox, QStyledItemDelegate
+from PyQt5.QtCore import pyqtSignal, Qt, QEvent, QItemSelectionModel, QSize
+from PyQt5.QtWidgets import QComboBox, QVBoxLayout, QMessageBox, QStyledItemDelegate, QScrollArea, QFrame, QSlider, QAbstractSpinBox
 from PyQt5.QtWidgets import QApplication, QWidget, QGridLayout, QTableView, QAbstractItemView, QListWidget, QLabel, QPushButton
 from PyQt5.QtGui import QStandardItemModel, QStandardItem
 
@@ -287,6 +287,36 @@ def on_close(self, event, widget, callbacks):
         widget.main_window.quit()
     else:
         event.ignore()
+
+
+class ScrollablePanel(QScrollArea):
+    """Shows the content with scroll bars, if it does not fit in the window"""
+    _changed_by_mouse_wheel = (QComboBox, QSlider, QAbstractSpinBox)
+
+    def __init__(self, content: QWidget, parent=None):
+        super().__init__(parent)
+        self.setWidgetResizable(True)
+        self.setFrameShape(QFrame.NoFrame)
+        self.setWidget(content)
+
+    def sizeHint(self):
+        # A normal scroll area would start narrower than the content. A few pixels more for the borders in napari
+        return self.widget().sizeHint() + QSize(self.verticalScrollBar().sizeHint().width() + 6, 0)
+
+    def scroll_instead_of_changing_values(self):
+        """Otherwise scrolling changes e.g. the neuron, if the mouse is over that dropdown. Call this after adding all"""
+        for widget in self.widget().findChildren(self._changed_by_mouse_wheel):
+            widget.installEventFilter(self)
+
+    def eventFilter(self, watched, event):
+        # Qt also uses this function for other widgets, e.g. the scroll bars
+        bar = self.verticalScrollBar()
+        if event.type() == QEvent.Wheel and isinstance(watched, self._changed_by_mouse_wheel) and bar.maximum() > 0:
+            # Do not send the event to the scroll bar: Qt would send it back here, in an endless loop
+            steps = event.angleDelta().y() / 120 * QApplication.wheelScrollLines()
+            bar.setValue(bar.value() - round(steps * bar.singleStep()))
+            return True
+        return super().eventFilter(watched, event)
 
 
 class NonEditableDelegate(QStyledItemDelegate):

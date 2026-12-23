@@ -12,7 +12,7 @@ import napari
 import numpy as np
 import pandas as pd
 from PyQt5 import QtWidgets
-from PyQt5.QtCore import Qt, QSignalBlocker
+from PyQt5.QtCore import Qt, QSignalBlocker, QTimer
 from backports.cached_property import cached_property
 from matplotlib import pyplot as plt
 from napari.utils.notifications import show_info, show_warning
@@ -26,7 +26,7 @@ from wbfm.utils.general.utils_behavior_annotation import BehaviorCodes
 from wbfm.utils.general.utils_paper import channel_mode_requires_two_channels
 from wbfm.utils.external.utils_neuron_names import int2name_neuron
 from wbfm.gui.utils.utils_gui import zoom_using_layer_in_viewer, change_viewer_time_point, \
-    zoom_using_viewer, add_fps_printer, on_close, NeuronNameEditor
+    zoom_using_viewer, add_fps_printer, on_close, NeuronNameEditor, ScrollablePanel
 from wbfm.utils.external.utils_pandas import build_tracks_from_dataframe
 from wbfm.utils.external.custom_errors import NoNeuronsError
 from wbfm.utils.projects.finished_project_data import ProjectData
@@ -116,6 +116,7 @@ class NapariTraceExplorer(QtWidgets.QWidget):
     manualNeuronNameEditor: NeuronNameEditor = None
     shortcutsWindow: QtWidgets.QDialog = None
     suggestedIdSlider: QtWidgets.QSlider = None  # Only if there are suggested IDs
+    _last_suggested_neuron: str = None
 
     # All shortcuts, which are also shown in the GUI (button "Show all shortcuts"), except for _unavailable_shortcuts
     # Title -> (key, description, name of the method, keyword arguments of the method)
@@ -131,6 +132,13 @@ class NapariTraceExplorer(QtWidgets.QWidget):
               for i in range(1, 5)],
             *[(f'{i}', "Jump to the remembered time point", 'jump_time_using_shortcut', dict(i=i))
               for i in range(1, 5)],
+        ],
+        "Suggested IDs": [
+            ('n', "Go to the next neuron that has a suggested ID, but no manual ID. Starts with the most confident one, "
+                  "and leaves out the names that are hidden by the slider Suggested IDs", 'go_to_next_suggested_id', {}),
+            ('Shift-n', "Go back to the previous one", 'go_to_next_suggested_id', dict(step=-1)),
+            ('y', "Accept the suggested ID of the neuron in the plot (never replaces another ID)",
+             'accept_suggested_id_of_current_neuron', {}),
         ],
         "Show or hide layers": [
             ('Shift-s', "Colored segmentation (also selects it, so that you can click on neurons)",
@@ -207,20 +215,11 @@ class NapariTraceExplorer(QtWidgets.QWidget):
         self.dat = project_data
         self.main_window = app
 
-        # https://stackoverflow.com/questions/12781407/how-do-i-resize-the-contents-of-a-qscrollarea-as-more-widgets-are-placed-inside
-        # scroll = QtWidgets.QScrollArea()
-        # scroll.setWidgetResizable(True)  # CRITICAL
-        #
-        # inner = QtWidgets.QFrame()
-        # inner_layout = QtWidgets.QVBoxLayout()
-        # inner.setLayout(inner_layout)
-        # scroll.setWidget(inner)  # CRITICAL
-        #
-        # inner_layout.addWidget(scroll)
-        #
-        # self.verticalLayoutWidget = inner
-        # self.verticalLayout = inner_layout
-        # self.scroll = scroll
+        # On small screens, not all buttons fit
+        self.panel = ScrollablePanel(self.verticalLayoutWidget)
+        layout = QtWidgets.QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(self.panel)
 
         # Helper fields for subplots
         self.tracklet_lines = {}
@@ -244,6 +243,7 @@ class NapariTraceExplorer(QtWidgets.QWidget):
         self.tracklet_mode_calculation_options = ['z', 'volume', 'likelihood', 'brightness_red']
 
         self.dict_of_saved_times = dict()
+        self.confidence_of_suggested_ids = {}  # In percent
         self.list_of_gt_correction_widgets = []
 
         # Load custom timeseries if available
@@ -348,6 +348,8 @@ class NapariTraceExplorer(QtWidgets.QWidget):
         self.verticalLayout.addWidget(self.groupBox7SaveData)
         if self.suggestedIdSlider is not None:
             self.verticalLayout.addWidget(self.groupBox8SuggestedIds)
+        self.verticalLayout.addStretch(1)  # Otherwise the boxes are spread out on large screens
+        self.panel.scroll_instead_of_changing_values()
 
         try:
             self.initialize_track_layers()
@@ -375,6 +377,10 @@ class NapariTraceExplorer(QtWidgets.QWidget):
             update_func = lambda *args: self.update_neuron_id_strings_in_layer(*args, neuropal=False)
             self.manualNeuronNameEditor.annotation_updated.connect(update_func)
             self.manualNeuronNameEditor.multiple_annotations_updated.connect(update_func)
+            # The table is not updated yet when it sends the signal
+            update_title = lambda *args: QTimer.singleShot(0, self.update_subplot_title)
+            self.manualNeuronNameEditor.annotation_updated.connect(update_title)
+            self.manualNeuronNameEditor.multiple_annotations_updated.connect(update_title)
             self.manualNeuronNameEditor.setWindowTitle(f"Fluorescence Neuron Name Editor for project: {self.dat.project_dir}")
             self.manualNeuronNameEditor.show()
         self.add_neuron_selection_callback()
@@ -394,6 +400,11 @@ class NapariTraceExplorer(QtWidgets.QWidget):
             self.add_neuron_selection_callback(neuropal=True)
         else:
             self.manualNeuropalNeuronNameEditor = None
+
+        # To click on the neurons, their layer must be selected and visible. For tracklets, it's another layer
+        if self.colored_seg_layer is not None and not self.load_tracklets:
+            self.viewer.layers.selection.active = self.colored_seg_layer
+            self.colored_seg_layer.visible = True
 
         self.logger.debug("Finished main UI setup")
 
@@ -588,6 +599,55 @@ class NapariTraceExplorer(QtWidgets.QWidget):
         shown = (confidence >= self.suggestedIdSlider.value()).to_numpy()
         if not np.array_equal(shown, layer.shown):
             layer.shown = shown
+
+    def go_to_next_suggested_id(self, step=1):
+        """
+        Selects the next neuron that has a suggested ID (as confident as the slider says), but no manual ID
+
+        Parameters
+        ----------
+        step: 1, or -1 for the previous neuron
+        """
+        if self.manualNeuronNameEditor is None or self.suggestedIdSlider is None:
+            show_warning("There are no suggested IDs in this project.")
+            return
+        manual_ids = self.manualNeuronNameEditor.original2custom()
+        confidence, threshold = self.confidence_of_suggested_ids, self.suggestedIdSlider.value()
+        neurons = sorted(confidence, key=confidence.get, reverse=True)
+        to_do = [n for n in neurons if confidence[n] >= threshold and self.changeNeuronDropdown.findText(n) >= 0
+                 and manual_ids.get(n) in ('', n)]  # Neurons without an ID may have their own name
+        if len(to_do) == 0:
+            message = "There are no more neurons with a suggested ID, but without a manual ID."
+            if threshold > min(confidence.values()):
+                message += " To see less confident names, move the slider Suggested IDs."
+            show_info(message)
+            return
+        # Continue from the last neuron, also if it has an ID now. In a circle
+        if self._last_suggested_neuron in neurons:
+            i = neurons.index(self._last_suggested_neuron)
+            neurons = neurons[i + 1:] + neurons[:i + 1] if step > 0 else neurons[i:] + neurons[:i]
+        neuron = [n for n in neurons if n in to_do][0 if step > 0 else -1]
+        if self._last_suggested_neuron is None and self.final_track_layer is not None:
+            self.final_track_layer.visible = True  # Only once: the user may want to hide it
+        self._last_suggested_neuron = neuron
+        self.select_neuron(neuron)
+        self._go_to_time_with_current_neuron()
+
+    def _go_to_time_with_current_neuron(self):
+        """If the selected neuron is not tracked at this time point, go to the closest one where it is"""
+        if self.final_track_layer is None:
+            return
+        tzxy = np.asarray(self.final_track_layer.data)
+        times = tzxy[np.isfinite(tzxy).all(axis=1) & (tzxy[:, 2:] > 0).all(axis=1), 0]
+        if len(times) > 0 and self.t not in times:
+            change_viewer_time_point(self.viewer, t_target=int(times[np.abs(times - self.t).argmin()]))
+
+    def accept_suggested_id_of_current_neuron(self):
+        if self.manualNeuronNameEditor is None:
+            show_warning("The table of neuron names is not open, so IDs can't be changed.")
+            return
+        accepted, message = self.manualNeuronNameEditor.accept_suggested_id(self.changeNeuronDropdown.currentText())
+        (show_info if accepted else show_warning)(message)
 
     def _setup_general_shortcut_buttons(self):
         self.groupBox3b = QtWidgets.QGroupBox("General shortcuts", self.verticalLayoutWidget)
@@ -1017,9 +1077,11 @@ class NapariTraceExplorer(QtWidgets.QWidget):
             return
         point_layer_data, track_layer_data = self.get_track_data()
 
-        points_opt = dict(face_color='blue', size=4)
+        # A ring around the selected neuron, also if other neurons are in front of it
+        points_opt = dict(symbol='disc', size=18, face_color='transparent', edge_color='white', edge_width=0.12,
+                          blending='translucent_no_depth')
         # Note: the 'final_track' layer is used for visualization as well, e.g. zooming to a neuron
-        self.viewer.add_points(point_layer_data, name="final_track", n_dimensional=True, symbol='cross', **points_opt,
+        self.viewer.add_points(point_layer_data, name="final_track", out_of_slice_display=False, **points_opt,
                                visible=False)
         self._update_track_of_point(track_layer_data)
         self.zoom_using_current_neuron_or_tracklet()
@@ -1147,7 +1209,7 @@ class NapariTraceExplorer(QtWidgets.QWidget):
         if self.neuropal_seg_layer is None:
             unavailable.append("Neuropal segmentation")
         if self.manualNeuronNameEditor is None or self.manualNeuronNameEditor.suggestions is None:
-            unavailable.append("Accept the suggested ID")
+            unavailable += ["Accept the suggested ID", "Suggested IDs"]
         return unavailable
 
     def _shortcuts_as_html(self) -> str:
@@ -1797,7 +1859,13 @@ class NapariTraceExplorer(QtWidgets.QWidget):
         if self.manualNeuronNameEditor is not None:
             mapping = self.manualNeuronNameEditor.original2custom(remove_empty=True)
             ref_name = mapping.get(ref_name, ref_name)
-            neuron_name = mapping.get(neuron_name, neuron_name)
+            manual_id = mapping.get(neuron_name, neuron_name)
+            if manual_id == neuron_name and neuron_name in self.confidence_of_suggested_ids:
+                suggested = self.manualNeuronNameEditor.suggestions[neuron_name][0]
+                confidence = self.confidence_of_suggested_ids[neuron_name]
+                neuron_name = f"{neuron_name} (suggested ID: {suggested}, {confidence:.0f}% confident)"
+            else:
+                neuron_name = manual_id
 
         if traces_or_tracklets == 'tracklets':
             title = f"Tracklets for {neuron_name}"
@@ -1997,6 +2065,13 @@ class NapariTraceExplorer(QtWidgets.QWidget):
         self.draw_subplot()
         y_min, y_max = self.y_min_max_on_plot
         self.logger.debug(f"Autoscaled axis: {np.nanmin(y_min)} and {np.nanmax(y_max)}")
+
+    def update_subplot_title(self):
+        """If the name of a neuron changed"""
+        title = self.get_subplot_title()
+        if self.static_ax.get_title() != title:
+            self.static_ax.set_title(title)
+            self.draw_subplot()
 
     def draw_subplot(self):
         # self.static_ax.update_params()

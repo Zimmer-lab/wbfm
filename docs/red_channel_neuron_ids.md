@@ -36,7 +36,9 @@ python wbfm/gui/trace_explorer.py --project_path /path/to/your/project/project_c
 - **Layer `Suggested IDs`:** the names on the neurons, in yellow, below the manual IDs. Click the eye icon in the layer list to show it. A `?` after the name means less than 75% confident, or a name that we could hardly test (see [Limits](#limits)).
 - **Slider `Suggested IDs`,** at the bottom of the panel on the right: shows the layer, and hides the less confident names in it. The further right, the fewer names, but the more of them are right (see [How good is it?](#how-good-is-it)). It does not change the table, and Ctrl+click also accepts a hidden name.
 
-**To accept a suggestion,** select the layer `Colored segmentation` (Shift+S) and Ctrl+click the neuron, or type the name in `ID1`. Ctrl+click never replaces another ID. To undo it, delete the name in `ID1`.
+**To go through all suggestions,** press **N** in the napari window for the next neuron that has a suggested ID but no name yet (white ring), and **Y** to accept the ID that the title of the plot shows. It starts with the most confident name. **Shift+N** goes back.
+
+**To accept a single suggestion,** select the layer `Colored segmentation` (Shift+S) and Ctrl+click the neuron, or type the name in `ID1`. Ctrl+click never replaces another ID. To undo it, delete the name in `ID1`.
 
 Suggestions that you did not accept are never saved as manual IDs. If you ran the script several times, the GUI shows the file with the highest number. If you change the tracking, run the script again: the old suggestions no longer fit.
 
