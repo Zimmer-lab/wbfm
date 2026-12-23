@@ -5,7 +5,8 @@ import pandas as pd
 from wbfm.utils.external.utils_pandas import check_if_fully_sparse, to_sparse_multiindex
 from wbfm.utils.projects.utils_consolidation import calc_split_dict_z_threshold
 from wbfm.utils.general.high_performance_pandas import get_names_from_df
-from wbfm.utils.tracklets.utils_tracklets import (build_tracklets_dfs, split_all_tracklets_at_once,
+from wbfm.utils.tracklets.utils_tracklets import (build_tracklets_dfs, get_time_overlap_of_candidate_tracklet,
+                                                 split_all_tracklets_at_once,
                                                  split_tracklet_within_sparse_dataframe)
 
 
@@ -71,6 +72,29 @@ class TestTrackletSplitting(unittest.TestCase):
         # Test that they are sparse
         df_split_sparse = to_sparse_multiindex(df_split)
         self.assertTrue(check_if_fully_sparse(df_split_sparse))
+
+    def test_split_and_time_overlap_in_mixed_table(self):
+        # Real tables have unsorted names, and both sparse and dense columns
+        x = np.arange(6.)
+        names = ['tracklet_0000003', 'tracklet_0000001', 'tracklet_0000002']
+        df = pd.DataFrame({(n, c): np.where((x >= a) & (x < b), x, np.nan)
+                           for n, a, b in zip(names, (0, 2, 4), (4, 5, 6)) for c in ('z', 'x')})
+        for c in ('z', 'x'):
+            df[names[1], c] = df[names[1], c].astype(pd.SparseDtype(float, np.nan))
+        before = df.copy()
+
+        overlap = get_time_overlap_of_candidate_tracklet(names[1], [names[0], names[2]], df)
+        self.assertEqual({n: list(t) for n, t in overlap.items()}, {names[0]: [2, 3], names[2]: [4]})
+        self.assertIsNone(get_time_overlap_of_candidate_tracklet(names[0], [names[2]], df))
+
+        success, df_split, old_name, new_name = split_tracklet_within_sparse_dataframe(df, 3, names[1], verbose=0)
+        self.assertTrue(success)
+        self.assertEqual((old_name, new_name), (names[1], 'tracklet_0000004'))
+        pd.testing.assert_frame_equal(df, before)  # The original table is not modified
+        self.assertEqual(list(dict.fromkeys(df_split.columns.get_level_values(0))), [*names, new_name])
+        self.assertEqual([df_split[n, 'z'].dropna().index.tolist() for n in (old_name, new_name)], [[2], [3, 4]])
+        for n in (names[0], names[2]):
+            pd.testing.assert_frame_equal(df_split[n], df[n])
 
     def test_multi_split(self):
 

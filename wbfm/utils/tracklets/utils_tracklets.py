@@ -1,5 +1,6 @@
 import copy
 import logging
+import warnings
 from collections import defaultdict
 from typing import List, Dict, Optional, Set
 import numpy as np
@@ -584,15 +585,13 @@ def get_time_overlap_of_candidate_tracklet(candidate_tracklet_name, current_trac
     -------
 
     """
-    df_candidate_tracklet = df_tracklets[candidate_tracklet_name]
-    times_candidate_tracklet = df_candidate_tracklet['z'].dropna().index
+    # Only get the single column: selecting all columns of a tracklet is slow in a table with many tracklets
+    candidate_exists = ~np.isnan(df_tracklets[(candidate_tracklet_name, 'z')].to_numpy())
     overlap_dict = {}
     for name in current_tracklet_names:
-        current_tracklet = df_tracklets[name]
-        times_current_tracklet = current_tracklet['z'].dropna().index
-        intersection = times_candidate_tracklet.intersection(times_current_tracklet)
-        if len(intersection) > 0:
-            overlap_dict[name] = intersection
+        overlap = candidate_exists & ~np.isnan(df_tracklets[(name, 'z')].to_numpy())
+        if overlap.any():
+            overlap_dict[name] = df_tracklets.index[overlap]
     if len(overlap_dict) == 0:
         return None
     else:
@@ -682,7 +681,15 @@ def split_tracklet_within_sparse_dataframe(all_tracklets, i_split, old_name, rig
         print(f"New non-nan lengths: new: {new_half[new_name]['z'].count()}, "
               f"old:{old_half[old_name]['z'].count()}")
     # Update full dataframe with new tracklet and rename old tracklet
-    all_tracklets = all_tracklets.join(new_half, sort=False)
+    # Same table as all_tracklets.join(new_half), but without copying up to 100,000 columns. The previous table is not
+    # modified, because pandas replaces entire columns
+    all_columns = all_tracklets.columns.append(new_half.columns)
+    all_tracklets = all_tracklets.copy(deep=False)
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore', pd.errors.PerformanceWarning)  # Many blocks are normal for sparse columns
+        for col in new_half.columns:
+            all_tracklets[col] = new_half[col]
+    all_tracklets.columns = all_columns
     all_tracklets[old_name] = old_half[old_name]
     return True, all_tracklets, old_name, new_name
 

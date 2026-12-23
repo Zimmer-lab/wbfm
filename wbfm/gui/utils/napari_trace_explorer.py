@@ -1,5 +1,6 @@
 # Display more informative error messages
 # https://www.tutorialexample.com/fix-pyqt-gui-application-crashed-while-no-error-message-displayed-a-beginner-guide-pyqt-tutorial/
+import gc
 import os
 import signal
 import warnings
@@ -1349,12 +1350,9 @@ class NapariTraceExplorer(QtWidgets.QWidget):
             print(f"{self.changeTraceTrackletDropdown.currentText()} mode, so this option didn't do anything")
 
     def save_segmentation_to_tracklet(self):
+        # If successful, this also calls the tracklet callbacks, i.e. updates the plot and hides the segmentation
         flag = self.dat.tracklet_annotator.attach_current_segmentation_to_current_tracklet()
         self.logger.debug(f"USER: save single segmentation with outcome: {flag}")
-        if flag:
-            # Do callbacks because the tracklet annotator assumes I'm changing tracklets
-            self.modify_current_tracklet()
-            self.set_segmentation_layer_invisible()
 
     def delete_segmentation_from_tracklet(self):
         flag = self.dat.tracklet_annotator.delete_current_segmentation_from_tracklet()
@@ -1502,7 +1500,7 @@ class NapariTraceExplorer(QtWidgets.QWidget):
         self.update_stored_tracklets_for_plotting()
         marker_opt = self.get_marker_opt()
         for name, y in self.y_tracklets_dict.items():
-            new_line = y[field_to_plot].plot(ax=self.static_ax, **marker_opt).lines[0]
+            new_line = self._plot_tracklet_line(y[field_to_plot], **marker_opt)
             self.add_tracklet_to_cache(new_line, name)
         self.update_neuron_in_tracklet_annotator()
         self.invalidate_y_min_max_on_plot()
@@ -1798,15 +1796,17 @@ class NapariTraceExplorer(QtWidgets.QWidget):
 
         field_to_plot = self.changeTraceCalculationDropdown.currentText()
         if which_tracklets_to_update is None:
-            # Replot ALL tracklets; takes time
-            self.static_ax.clear()
-            self.tracklet_lines = {}  # Remove references to old lines
+            # Replot ALL tracklets, but keep the behavior shading, which takes longer to calculate
+            for line in self.tracklet_lines.values():
+                line.remove()
+            self.tracklet_lines = {}
+            self.static_ax.set_prop_cycle(None)  # Start with the first color again
             for name, y in tqdm(self.y_tracklets_dict.items(), leave=False):
-                new_line = y[field_to_plot].plot(ax=self.static_ax, **marker_opt).lines[-1]
+                new_line = self._plot_tracklet_line(y[field_to_plot], **marker_opt)
                 self.add_tracklet_to_cache(new_line, name)
             if self.current_tracklet is not None:
                 y = self.current_tracklet[field_to_plot]
-                new_line = y.plot(ax=self.static_ax, **current_tracklet_opt, **marker_opt).lines[-1]
+                new_line = self._plot_tracklet_line(y, **current_tracklet_opt, **marker_opt)
                 line_name = f"{self.current_tracklet_name}_current"
                 self.add_tracklet_to_cache(new_line, line_name)
             # Not a clear in the other branch
@@ -1840,7 +1840,7 @@ class NapariTraceExplorer(QtWidgets.QWidget):
                         self.logger.debug(f"Tried to plot {tracklet_name}, but it wasn't found")
                         continue
 
-                    new_line = y[field_to_plot].plot(ax=self.static_ax, **extra_opt, **marker_opt).lines[-1]
+                    new_line = self._plot_tracklet_line(y[field_to_plot], **extra_opt, **marker_opt)
                     self.add_tracklet_to_cache(new_line, tracklet_name)
         self.invalidate_y_min_max_on_plot()
         self.add_or_remove_tracking_outliers()
@@ -1850,6 +1850,10 @@ class NapariTraceExplorer(QtWidgets.QWidget):
         # print(self.static_ax.lines)
 
         self.finish_subplot_update_and_draw(preserve_xlims=preserve_xlims)
+
+    def _plot_tracklet_line(self, y: pd.Series, **opt):
+        # Same line as y.plot(ax=self.static_ax), which also recalculates all axis ticks for every single line
+        return self.static_ax.plot(y.index, y.to_numpy(), label=y.name, **opt)[0]
 
     def add_tracklet_to_cache(self, new_line, tracklet_name):
         self.tracklet_lines[tracklet_name] = new_line
@@ -2323,6 +2327,9 @@ def napari_trace_explorer_from_config(project_path: str, app=None,
     # project_data.load_interactive_properties()
     ui, viewer = napari_trace_explorer(project_data, app=app, load_tracklets=load_tracklets, start_time=start_time,
                                        **kwargs)
+
+    # Python's garbage collector would otherwise check all of the loaded data regularly, which stops the gui for 1-2 s
+    gc.freeze()
 
     # Note: don't use this in jupyter
     napari.run()

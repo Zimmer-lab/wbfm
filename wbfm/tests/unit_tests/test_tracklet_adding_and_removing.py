@@ -6,6 +6,9 @@ and neuron_001 (left out at volumes 10-11) and neuron_002 (left out at 20-24) ea
 neurons one.
 """
 import copy
+import logging
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -99,6 +102,30 @@ def test_move_tracklet_to_another_neuron(annotator):
     assert annotator.get_tracklet_attached_at_time(5, 'neuron_001') is None
 
 
+def test_attaching_a_mask_updates_the_plot_once(annotator):
+    from wbfm.gui.utils.napari_trace_explorer import NapariTraceExplorer
+
+    tracklet = annotator.get_tracklet_attached_at_time(5, 'neuron_003')
+    table = annotator.df_tracklet_obj.df_tracklets_zxy
+    before = table[tracklet].copy()
+    mask = int(before['raw_segmentation_id'][5])
+    update_plot = Mock()
+    annotator.segmentation_callbacks, annotator.tracklet_callbacks = [], [update_plot]
+    gui = SimpleNamespace(dat=SimpleNamespace(tracklet_annotator=annotator), logger=logging.getLogger(__name__),
+                          modify_current_tracklet=update_plot, set_segmentation_layer_invisible=Mock())
+
+    annotator.set_current_tracklet(tracklet)
+    annotator.append_segmentation_to_list(5, mask)
+    assert annotator.delete_current_segmentation_from_tracklet()
+    assert annotator.df_tracklet_obj.df_tracklets_zxy[tracklet].loc[5].isna().all()
+
+    annotator.append_segmentation_to_list(5, mask)
+    NapariTraceExplorer.save_segmentation_to_tracklet(gui)
+    update_plot.assert_called_once()
+    after = annotator.df_tracklet_obj.df_tracklets_zxy[tracklet]
+    assert after['raw_segmentation_id'].tolist() == before['raw_segmentation_id'].tolist()
+
+
 @pytest.mark.parametrize('correction', ['split', 'delete mask', 'attach mask'])
 def test_corrections_without_new_matches_are_saved(tmp_path, correction):
     project = make_reference_tracklet_project(tmp_path)
@@ -124,3 +151,33 @@ def test_corrections_without_new_matches_are_saved(tmp_path, correction):
     reopened = _load_like_gui(project).df_all_tracklets
     assert list(reopened.columns) == list(expected.columns)
     np.testing.assert_array_equal(reopened.to_numpy(dtype=float), expected.to_numpy(dtype=float))
+
+
+def test_plot_and_masks_in_the_complete_gui(tracklet_project, monkeypatch):
+    monkeypatch.setenv('QT_QPA_PLATFORM', 'offscreen')
+    from PyQt5.QtWidgets import QApplication
+    from wbfm.gui.utils import napari_trace_explorer as gui
+
+    monkeypatch.setattr(gui, 'show_project_sanity_problems', Mock())
+    app = QApplication.instance() or QApplication([])
+    ui, viewer = gui.napari_trace_explorer(_load_like_gui(tracklet_project), app=app, load_tracklets=True)
+    try:
+        ui.changeTraceTrackletDropdown.setCurrentText('tracklets')
+        for neuron, num_tracklets in (('neuron_003', 1), ('neuron_001', 2), ('neuron_003', 1)):
+            ui.changeNeuronDropdown.setCurrentText(neuron)
+            ui.update_trace_or_tracklet_subplot()
+            assert set(ui.static_ax.lines) == {*ui.tracklet_lines.values(), ui.time_line}
+            assert len(ui.tracklet_lines) == num_tracklets
+        assert ui.time_line.get_animated()  # Can be moved without drawing the plot, which is slow
+
+        # One mask is highlighted after a ctrl-click, until the time changes
+        ui.raw_seg_layer.show_selected_label = True
+        for ndisplay in (2, 3):
+            viewer.dims.ndisplay = ndisplay
+            assert ui.raw_seg_layer.show_selected_label
+        ui.zoom_next()
+        assert not ui.raw_seg_layer.show_selected_label
+        assert ui.time_line.get_xdata()[0] == viewer.dims.current_step[0]
+    finally:
+        ui.close()
+        viewer.window._qt_window.deleteLater()
