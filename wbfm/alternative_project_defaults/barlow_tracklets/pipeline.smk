@@ -109,6 +109,7 @@ def _cleanup_helper(output_path):
 raw_masks_zip = os.path.join(project_dir, "1-segmentation/masks.zarr.zip")
 raw_masks_folder = os.path.join(project_dir, "1-segmentation/masks.zarr")
 raw_masks_metadata = os.path.join(project_dir, "1-segmentation/metadata.pickle")
+lying_side_file = os.path.join(project_dir, "1-segmentation/lying_side.yaml")
 
 
 def _raw_segmentation_masks():
@@ -154,6 +155,7 @@ def _choose_tracker():
 rule traces_and_behavior:
     input:
         traces=os.path.join(project_dir, "4-traces/green_traces.h5"),
+        lying_side=lying_side_file,
         trace_summary=os.path.join(output_visualization_directory, "heatmap_with_behavior.mp4"),
         beh_figure=f"{output_behavior_dir}/behavioral_summary_figure.pdf",
         beh_hilbert=f"{output_behavior_dir}/hilbert_inst_amplitude.csv"
@@ -161,7 +163,8 @@ rule traces_and_behavior:
 # This is important for immobilized worms, which don't have behavior
 rule traces:
     input:
-        traces=os.path.join(project_dir, "4-traces/green_traces.h5")
+        traces=os.path.join(project_dir, "4-traces/green_traces.h5"),
+        lying_side=lying_side_file
 
 rule behavior:
     input:
@@ -297,6 +300,20 @@ rule extract_full_traces:
     run:
         shell("ml p7zip")  # Needed as of May 2025
         _run_helper("4-make_final_traces", str(input.cfg))
+
+
+#
+# Lying side (left / right)
+#
+
+# After the traces, so that a finished project only runs this step and never repeats the segmentation or tracking for it
+rule lying_side:
+    input:
+        traces=os.path.join(project_dir, "4-traces/green_traces.h5")
+    output:
+        lying_side_file
+    run:
+        _run_helper("postprocessing.1+find_lying_side", str(project_cfg_fname))
 
 
 # TODO: FINISH

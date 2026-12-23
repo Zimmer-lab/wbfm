@@ -118,7 +118,8 @@ def test_curation_records_selected_tracks(finished_curation_project, monkeypatch
     monkeypatch.chdir(Path(cfg.project_dir) / 'snakemake')
     messages = []
     assert snakemake('pipeline.smk', targets=['traces'], cores=1, dryrun=True, log_handler=[messages.append])
-    assert not [m['name'] for m in messages if m['level'] == 'job_info']
+    # Only the quick check of the left / right IDs, which may have changed
+    assert sorted(m['name'] for m in messages if m['level'] == 'job_info') == ['lying_side', 'traces']
     assert all(selected in Persistence().input(str(p)) for p in _trace_products(cfg))
 
 
@@ -207,7 +208,7 @@ def test_workflow_logs_detected_project_folder(workflow_project, caplog):
     from snakemake import snakemake
     with caplog.at_level(logging.INFO):
         assert snakemake('pipeline.smk', targets=['traces'], dryrun=True, cores=1,
-                         allowed_rules=['traces', 'extract_full_traces'])
+                         allowed_rules=['traces', 'extract_full_traces', 'lying_side'])
     assert f'Detected project folder: {workflow_project.project_dir}' in caplog.messages
 
 

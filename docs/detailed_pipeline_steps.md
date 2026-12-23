@@ -165,6 +165,16 @@ Look in `4-traces/` for the following files.
 1. all_matches.pickle, the matches between the DLC tracking and the original segmentation
 2. `red_traces.h5` and `green_traces.h5`, the final fluorescence traces for each channel
 
+### Lying side (left / right)
+
+Command:
+```bash
+python scripts/postprocessing/1+find_lying_side.py with project_path=PATH-TO-YOUR-PROJECT
+```
+
+Output: `1-segmentation/lying_side.yaml`. This tells which side of the worm is at the higher z planes, and warns if the left / right
+labels of the manual IDs look mirrored. See [Which side is the worm lying on?](lying_side.md)
+
 
 ## Visualization of results
 
