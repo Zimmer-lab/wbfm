@@ -13,7 +13,7 @@ from PyQt5.QtCore import pyqtSignal, Qt, QItemSelectionModel
 from PyQt5.QtWidgets import QComboBox, QVBoxLayout, QMessageBox, QStyledItemDelegate
 from PyQt5.QtWidgets import QApplication, QWidget, QGridLayout, QTableView, QAbstractItemView, QListWidget, QLabel, QPushButton
 from PyQt5.QtCore import QEvent, QSize
-from PyQt5.QtWidgets import QScrollArea, QFrame, QSlider, QAbstractSpinBox
+from PyQt5.QtWidgets import QAbstractButton, QScrollArea, QFrame, QSlider, QAbstractSpinBox
 from PyQt5.QtGui import QStandardItemModel, QStandardItem
 
 
@@ -304,16 +304,23 @@ class ScrollablePanel(QScrollArea):
         super().__init__(parent)
         self.setWidgetResizable(True)
         self.setFrameShape(QFrame.NoFrame)
+        self.setFocusPolicy(Qt.NoFocus)  # Otherwise it uses the arrow keys, which should change the time in napari
         self.setWidget(content)
 
     def sizeHint(self):
         # A normal scroll area would start narrower than the content. A few pixels more for the borders in napari
         return self.widget().sizeHint() + QSize(self.verticalScrollBar().sizeHint().width() + 6, 0)
 
-    def scroll_instead_of_changing_values(self):
-        """Otherwise scrolling changes e.g. the neuron, if the mouse is over that dropdown. Call this after adding all"""
+    def set_up_wheel_and_keys(self):
+        """
+        Call this after adding all widgets. Changes two things:
+        - The mouse wheel scrolls the panel, and not e.g. the dropdown with the neurons, if the mouse is over it
+        - The keys always work in napari. Otherwise a dropdown gets them after it was used, e.g. "n" for the next entry
+        """
         for widget in self.widget().findChildren(self._changed_by_mouse_wheel):
             widget.installEventFilter(self)
+        for widget in self.widget().findChildren((QComboBox, QSlider, QAbstractButton)):
+            widget.setFocusPolicy(Qt.NoFocus)
 
     def eventFilter(self, watched, event):
         # Qt also uses this function for other widgets, e.g. the scroll bars

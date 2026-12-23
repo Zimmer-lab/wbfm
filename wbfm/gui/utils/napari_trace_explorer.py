@@ -349,7 +349,7 @@ class NapariTraceExplorer(QtWidgets.QWidget):
         if self.suggestedIdSlider is not None:
             self.verticalLayout.addWidget(self.groupBox8SuggestedIds)
         self.verticalLayout.addStretch(1)  # Otherwise the boxes are spread out on large screens
-        self.panel.scroll_instead_of_changing_values()
+        self.panel.set_up_wheel_and_keys()
 
         try:
             self.initialize_track_layers()
@@ -405,6 +405,9 @@ class NapariTraceExplorer(QtWidgets.QWidget):
         if self.colored_seg_layer is not None and not self.load_tracklets:
             self.viewer.layers.selection.active = self.colored_seg_layer
             self.colored_seg_layer.visible = True
+
+        # The plot was made before the table, so its title does not have the manual or suggested ID yet
+        self.update_subplot_title()
 
         self.logger.debug("Finished main UI setup")
 
@@ -630,6 +633,8 @@ class NapariTraceExplorer(QtWidgets.QWidget):
         if self._last_suggested_neuron is None and self.final_track_layer is not None:
             self.final_track_layer.visible = True  # Only once: the user may want to hide it
         self._last_suggested_neuron = neuron
+        if neuron == self.changeNeuronDropdown.currentText():
+            self.zoom_using_current_neuron_or_tracklet()  # Selecting it again would do nothing
         self.select_neuron(neuron)
         self._go_to_time_with_current_neuron()
 

@@ -8,7 +8,7 @@ from napari.components import ViewerModel
 from PyQt5.QtCore import QPoint, QPointF, Qt
 from PyQt5.QtGui import QWheelEvent
 from PyQt5.QtTest import QTest
-from PyQt5.QtWidgets import QApplication, QComboBox, QLabel, QVBoxLayout, QWidget
+from PyQt5.QtWidgets import QApplication, QComboBox, QLabel, QLineEdit, QVBoxLayout, QWidget
 
 from wbfm.gui.utils import napari_trace_explorer
 from wbfm.gui.utils.napari_trace_explorer import NapariTraceExplorer
@@ -111,6 +111,35 @@ def test_go_through_the_suggested_ids(open_explorer):
     assert not ui.final_track_layer.visible  # The user has hidden it
 
 
+def test_title_shows_the_suggestion_directly_after_opening(open_explorer):
+    """Y accepts it, so the user must see it"""
+    ui = open_explorer()
+    assert ui.static_ax.get_title().endswith('for neuron_001 (suggested ID: AVAL, 70% confident)')
+    press(ui, 'y')
+    assert ui.static_ax.get_title().endswith('for AVAL')
+    ui.manualNeuronNameEditor.swapLRButton.click()
+    QTest.qWait(1)
+    assert ui.static_ax.get_title().endswith('for AVAR')
+
+
+def test_marker_of_the_selected_neuron(open_explorer):
+    ui = open_explorer()
+    press(ui, 'n')
+    layer = ui.final_track_layer
+    np.testing.assert_array_equal(layer._view_data, [[2, 30, 5]])  # Only this time point
+    assert layer.edge_color[0][-1] == 1 and layer.edge_width[0] > 0 and layer.size[0] > 10
+    assert layer.face_color[0][-1] == 0  # The neuron can be seen
+
+
+def test_centers_the_only_neuron_again(open_explorer):
+    ui = open_explorer(suggested={'neuron_003': ('RIS', .9)})
+    press(ui, 'n')
+    center = ui.viewer.camera.center
+    ui.viewer.camera.center = (0, 1, 2)
+    assert press(ui, 'n') == 'neuron_003'
+    assert ui.viewer.camera.center == center
+
+
 def test_first_key_is_the_previous_one(open_explorer):
     assert press(open_explorer(), 'Shift-n') == 'neuron_006'
 
@@ -180,6 +209,29 @@ def test_segmentation_can_be_clicked_directly_after_opening(open_explorer):
     assert not ui.colored_seg_layer.visible
 
 
+def test_keys_stay_in_napari_after_using_the_panel(open_explorer):
+    ui = open_explorer()
+    window = QWidget()
+    layout, napari = QVBoxLayout(window), QLineEdit()
+    layout.addWidget(napari)
+    layout.addWidget(ui)
+    window.show()
+    window.activateWindow()
+    napari.setFocus()
+    QApplication.processEvents()
+    assert QApplication.focusWidget() is napari
+    for widget in (ui.changeTraceOutlierCheckBox, ui.suggestedIdSlider, ui.groupBox1NeuronSelection, ui.panel.viewport()):
+        QTest.mouseClick(widget, Qt.LeftButton)
+        assert QApplication.focusWidget() is napari
+    ui.changeNeuronDropdown.showPopup()
+    QTest.keyClick(ui.changeNeuronDropdown.view(), Qt.Key_Down)
+    QTest.keyClick(ui.changeNeuronDropdown.view(), Qt.Key_Return)
+    assert ui.changeNeuronDropdown.currentText() == 'neuron_002'
+    assert QApplication.focusWidget() is napari
+    ui.setParent(None)
+    window.close()
+
+
 def scroll(widget):
     position = QPointF(widget.rect().center())
     event = QWheelEvent(position, QPointF(widget.mapToGlobal(position.toPoint())), QPoint(), QPoint(0, -120), Qt.NoButton,
@@ -197,7 +249,7 @@ def test_panel_scrolls_if_the_window_is_too_small(monkeypatch):
     for i in range(30):
         layout.addWidget(QLabel(f'Label {i}'))
     panel = ScrollablePanel(content)
-    panel.scroll_instead_of_changing_values()
+    panel.set_up_wheel_and_keys()
     panel.resize(panel.sizeHint())
     panel.show()
     app.processEvents()
@@ -225,6 +277,10 @@ def test_all_buttons_can_be_reached_in_a_small_window(open_explorer):
     QApplication.processEvents()
     bar = ui.panel.verticalScrollBar()
     assert bar.maximum() > 0
+    bar.setValue(bar.maximum())
+    bar.setValue(0)
+    scroll(ui.changeNeuronDropdown)
+    assert bar.value() > 0 and ui.changeNeuronDropdown.currentText() == 'neuron_001'
     bar.setValue(bar.maximum())
     slider = ui.suggestedIdSlider
     assert ui.panel.viewport().rect().contains(slider.mapTo(ui.panel.viewport(), slider.rect().center()))
