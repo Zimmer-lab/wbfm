@@ -85,7 +85,7 @@ cd /path/to/this/repo/wbfm/scripts/postprocessing
 python 4+suggest_neuron_ids.py with project_path=/path/to/your/project/project_config.yaml use_activity=True
 ```
 
-This writes a new `suggested_neuron_ids-1.xlsx` etc., which the GUI then shows. **You can see in the file that the activity was used:** it has the additional column `ID1 without activity`. In the GUI, the title of the column is `Suggested ID (uses activity)`. Where it differs from `ID1`, the name comes from the activity. To go back, delete the file or run the script again without `use_activity`.
+This writes a new `suggested_neuron_ids-1.xlsx` etc., which the GUI then shows. **You can see in the file that the activity was used:** it has the additional column `ID1 without activity`. In the GUI, the title of the column is `Suggested ID (uses activity)`. Where `ID1` is different from `ID1 without activity`, the name comes from the activity. To go back, delete the file or run the script again without `use_activity`.
 
 **Accepted names are not marked:** once you accept a suggestion, it is a manual ID like any other. Write it in **Notes** if a name comes from the activity.
 
