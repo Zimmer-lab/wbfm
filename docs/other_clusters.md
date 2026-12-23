@@ -86,6 +86,19 @@ This checks the environment, the networks, and if SLURM would accept each step. 
 
 For many recordings, see [Creating multiple projects](running_the_pipeline_zimmer_lab.md#creating-multiple-projects). There, `-t` is the folder that contains the recordings, not a recording.
 
+## Optional: the Barlow tracker
+
+The [Barlow tracker](https://github.com/Zimmer-lab/barlow_track) (`use_barlow_tracker: true`) needs more packages and its own network. For the versions of pytorch and CUDA in `wbfm.yaml`:
+
+```bash
+pip install torch-geometric==2.6.1
+pip install torch-scatter==2.1.2 torch-sparse==0.6.18 -f https://data.pyg.org/whl/torch-2.1.2+cu121.html
+pip install --no-deps git+https://github.com/Zimmer-lab/barlow_track@main
+python -m wbfm.scripts.check_installation --barlow
+```
+
+Set the path of the network as `barlow_model_path`, in `snakemake/snakemake_config.yaml` of each project. To change it for all new projects, copy this file from `/shared/wbfm/wbfm/new_project_defaults/snakemake` to `/shared/wbfm_settings/new_project_defaults/snakemake`, and change it there.
+
 ## Common problems
 
 | Message or problem | Solution |

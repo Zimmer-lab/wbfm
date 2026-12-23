@@ -43,7 +43,7 @@ fi
     return tmp_path
 
 
-def test_everything_is_ready(cluster, capsys):
+def test_everything_is_ready(cluster, capsys, monkeypatch):
     assert check_installation.main([]) == 0
     output = capsys.readouterr().out
     assert 'PROBLEM' not in output and 'No problems found' in output
@@ -58,6 +58,7 @@ def test_everything_is_ready(cluster, capsys):
     assert "srun --job-name=wbfm_check --time=0-0:10:00 --cpus-per-task=2 --mem=16G --gres=gpu:1 " \
            "'--constraint=l40s|a30|t4|l4' python -m wbfm.scripts.check_installation --gpu" in output
 
+    monkeypatch.setattr(check_installation, 'SCRIPTS_FOR_BARLOW', ())  # Need a package that may not be installed
     assert check_installation.main(['--barlow', '--behavior']) == 0
     output = capsys.readouterr().out
     # All rules that have settings
