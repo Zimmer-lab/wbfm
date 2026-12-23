@@ -145,7 +145,7 @@ def correct_trace_using_linear_model(df_red: pd.DataFrame,
                                      predictor_names: Optional[list]=None,
                                      target_name='intensity_image',
                                      remove_intercept=True,
-                                     model=LinearRegression(),
+                                     model=None,
                                      bleach_correct=False,
                                      DEBUG=False):
     """
@@ -165,12 +165,14 @@ def correct_trace_using_linear_model(df_red: pd.DataFrame,
     neuron_name - Optional. If not passed, assumes the dataframe is not multiindexed
     predictor_names - list of column names to extract from df_red
     remove_intercept - whether to remove the intercept of the linear model
-    model
+    model - Optional. Default: a new LinearRegression for each call, because it stores the fit
 
     Returns
     -------
 
     """
+    if model is None:
+        model = LinearRegression()
     if predictor_names is None:
         predictor_names = ["t", "intensity_image", "area", "x", "y"]
     if df_green is None:
