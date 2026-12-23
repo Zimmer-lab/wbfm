@@ -7,6 +7,7 @@ neurons one.
 """
 import copy
 
+import numpy as np
 import pytest
 
 from wbfm.tests.fixtures.reference_tracklet_project import _load_like_gui, make_reference_tracklet_project
@@ -96,3 +97,30 @@ def test_move_tracklet_to_another_neuron(annotator):
     assert annotator._add_tracklet_to_neuron(moved, 'neuron_002')
     assert annotator.get_tracklet_attached_at_time(5, 'neuron_002') == moved
     assert annotator.get_tracklet_attached_at_time(5, 'neuron_001') is None
+
+
+@pytest.mark.parametrize('correction', ['split', 'delete mask', 'attach mask'])
+def test_corrections_without_new_matches_are_saved(tmp_path, correction):
+    project = make_reference_tracklet_project(tmp_path)
+    annotator = _load_like_gui(project).tracklet_annotator
+    annotator.segmentation_callbacks, annotator.tracklet_callbacks = [], []  # Only filled by the GUI
+    assert annotator.save_manual_matches_to_disk() is None  # Nothing to save yet
+
+    tracklet = annotator.get_tracklet_attached_at_time(5, 'neuron_003')
+    mask = int(annotator.df_tracklet_obj.df_tracklets_zxy[tracklet]['raw_segmentation_id'][5])
+    annotator.set_current_tracklet(tracklet)
+    if correction == 'split':
+        assert annotator.split_current_tracklet(5, verbose=0)
+    else:
+        annotator.append_segmentation_to_list(5, mask)
+        assert annotator.delete_current_segmentation_from_tracklet()
+    if correction == 'attach mask':
+        annotator._tracklets_updated = False
+        annotator.append_segmentation_to_list(5, mask)
+        assert annotator.attach_current_segmentation_to_current_tracklet()
+
+    assert annotator.save_manual_matches_to_disk()
+    expected = annotator.df_tracklet_obj.df_tracklets_zxy
+    reopened = _load_like_gui(project).df_all_tracklets
+    assert list(reopened.columns) == list(expected.columns)
+    np.testing.assert_array_equal(reopened.to_numpy(dtype=float), expected.to_numpy(dtype=float))

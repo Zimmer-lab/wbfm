@@ -1107,6 +1107,7 @@ class TrackletAndSegmentationAnnotator:
 
             # Update the dataframe in our subclass
             self.df_tracklet_obj.df_tracklets_zxy = all_tracklets
+            self.update_tracklets_updated_flag(True)
 
             # Update the current tracklet
             self.set_current_tracklet(new_name)
@@ -1299,6 +1300,7 @@ class TrackletAndSegmentationAnnotator:
             self.df_tracklet_obj.update_tracklet_metadata_using_segmentation_metadata(
                 t, tracklet_name, mask_ind=mask_ind, likelihood=1.0
             )
+            self.update_tracklets_updated_flag(True)
 
         self.clear_currently_selected_segmentations(do_callbacks=False)
         self.segmentation_updated_callbacks()
@@ -1320,6 +1322,7 @@ class TrackletAndSegmentationAnnotator:
 
         with self.saving_lock:
             self.df_tracklet_obj.delete_data_from_tracklet_at_time(t, tracklet_name)
+            self.update_tracklets_updated_flag(True)
 
         self.clear_currently_selected_segmentations(do_callbacks=False)
         self.segmentation_updated_callbacks()
