@@ -5,6 +5,8 @@ Two networks look at a few volumes, and their probabilities are averaged:
 1. RedAutoCellLabeler (autocelllabeler.py), retrained on our manual IDs: uses the image of the head
 2. PositionClassifier: uses only the positions of all neurons around the head
 
+Optionally, the activity is also used (neuron_id_activity.py). Off by default
+
 See docs/red_channel_neuron_ids.md for the accuracy and limits
 """
 from pathlib import Path
@@ -19,6 +21,8 @@ from torch import nn
 
 from wbfm.utils.nn_utils.autocelllabeler import HeadPose, RedAutoCellLabeler, find_head_pose, predict_neurons, \
     to_network_frame
+from wbfm.utils.nn_utils.neuron_id_activity import ActivityPatterns, activity_correlations, add_activity, \
+    load_activity_patterns
 
 # The head direction and the side the worm lies on are not known: each volume is used in all four orientations that a
 # rotation by 180 degrees can give, as (z, y, x)
@@ -28,6 +32,7 @@ HEAD_WINDOW_UM = 136.5
 MIN_NEURONS = 30  # in a volume, to use it
 CONFIDENT = 0.75
 MAX_CONFIDENCE_UNTESTED = 0.5
+WITHOUT_ACTIVITY = 'ID1 without activity'  # This column is only in the table if the activity was used
 
 
 class PositionClassifier(nn.Module):
@@ -248,21 +253,29 @@ def suggestions_table(neurons: Sequence[str], probabilities: np.ndarray, names: 
     return pd.DataFrame(rows)
 
 
-def suggest_neuron_ids(project_data, networks: NeuronIdNetworks, num_volumes=8, min_confidence=0.5) \
+def suggest_neuron_ids(project_data, networks: NeuronIdNetworks, num_volumes=8, min_confidence=0.5,
+                       activity_patterns: Optional[ActivityPatterns] = None) \
         -> Tuple[pd.DataFrame, Optional[LyingSide], Optional[LyingSide]]:
     """
     Suggested IDs of all tracked neurons in a project. Does not change the project
+
+    With activity_patterns, the activity is also used, and the table has one more column: the ID1 without the activity
 
     Returns
     -------
     table with one row per neuron, the side the worm lies on, and the same side according to the manual IDs (if any)
     """
     logger = project_data.logger
+    if activity_patterns is not None and list(activity_patterns.names) != list(networks.names):
+        raise ValueError("The activity patterns were made for other networks: they have different names")
     tracks = project_data.final_tracks
     if tracks is None or 'raw_segmentation_id' not in tracks.columns.get_level_values(1):
         raise ValueError("The project has no final tracks with the column raw_segmentation_id: finish tracking first")
     neurons = list(dict.fromkeys(tracks.columns.get_level_values(0)))
     labels_of = tracks.loc[:, (slice(None), 'raw_segmentation_id')].droplevel(1, axis=1)[neurons]
+    if activity_patterns is not None:
+        logger.info("Calculating the correlations between all neurons, to also use the activity")
+        correlations = activity_correlations(project_data, neurons)
     units = project_data.physical_unit_conversion
     voxel_size_um = (units.zimmer_um_per_pixel_z,) + 2 * (units.zimmer_fluroscence_um_per_pixel_xy,)
     # The channel with the nuclei
@@ -297,6 +310,12 @@ def suggest_neuron_ids(project_data, networks: NeuronIdNetworks, num_volumes=8, 
     manual_ids = {n: str(name).strip() for n, (name, _) in project_data.dict_numbers_to_neuron_names().items()}
     table = suggestions_table(neurons, probabilities, networks.names, manual_ids, min_confidence,
                               networks.untested_names)
+    if activity_patterns is not None:
+        without_activity = table['ID1']
+        probabilities = add_activity(probabilities, correlations, activity_patterns)
+        table = suggestions_table(neurons, probabilities, networks.names, manual_ids, min_confidence,
+                                  networks.untested_names)
+        table[WITHOUT_ACTIVITY] = without_activity
     # The side only from the positions: more reliable in unusual recordings
     side = lying_side(combine_predictions(from_position), mean_depth, networks.names)
     manual_side = lying_side_from_ids({i: manual_ids[n] for i, n in enumerate(neurons) if manual_ids.get(n)},
@@ -305,16 +324,25 @@ def suggest_neuron_ids(project_data, networks: NeuronIdNetworks, num_volumes=8, 
 
 
 def suggest_neuron_ids_using_config(project_config, networks_path: Union[str, Path], num_volumes=8,
-                                    min_confidence=0.5, device=None) -> Path:
-    """Writes 3-tracking/suggested_neuron_ids.xlsx (or -1.xlsx etc.), and logs the side the worm is lying on"""
+                                    min_confidence=0.5, device=None,
+                                    activity_patterns_path: Optional[Union[str, Path]] = None) -> Path:
+    """
+    Writes 3-tracking/suggested_neuron_ids.xlsx (or -1.xlsx etc.), and logs the side the worm is lying on
+
+    Only uses the activity if activity_patterns_path is given
+    """
     from wbfm.utils.projects.finished_project_data import ProjectData
 
     networks = load_neuron_id_networks(networks_path, device)
+    patterns = None if activity_patterns_path is None else load_activity_patterns(activity_patterns_path)
     project_data = ProjectData.load_final_project_data(project_config, allow_hybrid_loading=True)
-    table, side, manual_side = suggest_neuron_ids(project_data, networks, num_volumes, min_confidence)
+    table, side, manual_side = suggest_neuron_ids(project_data, networks, num_volumes, min_confidence, patterns)
     fname = project_data.get_suggested_ids_fname(new=True)  # the user may have edited an earlier one
     table.to_excel(fname, index=False)
     project_config.logger.info(f"Suggested IDs for {(table['ID1'] != '').sum()} of {len(table)} neurons: {fname}")
+    if patterns is not None:
+        num_changed = (table['ID1'] != table[WITHOUT_ACTIVITY]).sum()
+        project_config.logger.info(f"The activity changed {num_changed} of them: see the column '{WITHOUT_ACTIVITY}'")
     for line in describe_side(side, manual_side):
         project_config.logger.info(line)
     return fname

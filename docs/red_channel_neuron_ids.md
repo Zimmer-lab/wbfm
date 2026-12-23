@@ -22,7 +22,7 @@ WARNING: the manual IDs say right instead (12 pairs). Left and right may be swap
 
 **No suggestions?** Look for `suggest neuron IDs` in the newest `log/step_4*.log` in the project. It tells you the reason. The traces are not affected.
 
-**Outside the Zimmer lab:** the networks are not part of this repository. Set the path of the file as `red_channel_networks` in the section `neuron_id_paths` of your wbfm config file (`~/.wbfm/config.yaml`), or pass it to the script with `networks_path=`. Without it, the pipeline does not suggest IDs.
+**Outside the Zimmer lab:** the networks are not part of this repository. Set the path of the file as `red_channel_networks` in the section `neuron_id_paths` of your wbfm config file (`~/.wbfm/config.yaml`), or pass it to the script with `networks_path=`. Without it, the pipeline does not suggest IDs. The same goes for the file for the activity (`activity_patterns`, or `activity_patterns_path=`).
 
 ## See the suggestions in the GUI
 
@@ -49,6 +49,7 @@ Suggestions that you did not accept are never saved as manual IDs. If you ran th
 | `Confidence` | Of the suggested name, 0 to 1. At most 0.5 for the 47 names that we could hardly test (see [Limits](#limits)) |
 | `Most likely` | The best three names (at least 5% likely). The right name is usually here, also if `ID1` is wrong |
 | `Manual ID` | The name in your manual annotation file, to compare |
+| `ID1 without activity` | Only if the [activity was used](#optional-also-use-the-activity): the name without it |
 
 `Neuron ID`, `Finished?`, `ID1`, `ID2` and `Certainty` are the same columns as in the manual annotation file.
 
@@ -73,9 +74,37 @@ The rows for `ID1` also count a name as wrong if it was given to a neuron withou
 
 The manual IDs of five of the immobilized recordings were used with left and right exchanged: they have the opposite handedness of all other recordings.
 
+## Optional: also use the activity
+
+**Don't use this if you want to analyze the activity of these neurons by name.** A neuron that gets the name DB01 because it behaves like DB01 will always look like DB01 in your analysis. That is why this is off by default, and why the pipeline never does it.
+
+It helps to find candidates that you then check by other means (position, NeuroPAL colors), above all for DB01, VB03, RIB, RIM and AUA. To use it, run the script with `use_activity=True`. The project needs traces (step 4):
+
+```bash
+cd /path/to/this/repo/wbfm/scripts/postprocessing
+python 4+suggest_neuron_ids.py with project_path=/path/to/your/project/project_config.yaml use_activity=True
+```
+
+This writes a new `suggested_neuron_ids-1.xlsx` etc., which the GUI then shows. **You can see in the file that the activity was used:** it has the additional column `ID1 without activity`. Where it differs from `ID1`, the name comes from the activity. To go back, delete the file or run the script again without `use_activity`.
+
+Change compared to the tables above, tested in the same way (95% confidence interval over worms):
+
+| | Freely moving (36) | Immobilized (24) | NeuroPAL (10) |
+|---|---|---|---|
+| Most likely name is the manual ID | +2.5 points (1.8 to 3.2) | +3.2 points (1.8 to 4.5) | +2.2 points (1.1 to 3.2) |
+| `ID1` is right | +2.0 points (0.8 to 3.2) | +1.8 points (0.0 to 3.6) | +2.7 points (0.4 to 5.6) |
+| Names per worm, at least 75% confident | 40 → 44 | 38 → 43 | 11 → 13 |
+| ... of these right | 87% → 88% | 81% → 80% | 75% → 80% |
+
+- **Most of the gain is in a few names:** DB01 (2 → 21 of 29 right), VB03 (9 → 19 of 26), RIB (23 → 37 of 56), RIM (62 → 76 of 88) and AUA (36 → 43 of 61). DB01 is no longer confused with DA01, nor VB03 with VA02: one is active in forward, the other in reverse movement.
+- **These numbers may be too good:** people also look at the activity when they ID neurons. NeuroPAL IDs come from the colors, so that column is the fairer test, but it has few worms, and hardly any DB01, VB03 or AUA. With typical correlations from the other 60 recordings only, its gain was +1.5 points (0.3 to 2.7).
+- **It needs typical activity.** It was tested in worms with normal activity, some with oxygen stimuli. In mutants or with silenced neurons, the names can get worse.
+
+It compares the correlations of each neuron with all other neurons to the typical correlations of each name, for example with AVA. It starts with the names from the networks, not with your manual IDs.
+
 ## Limits
 
-- **Often confused:** neighboring or similar neurons, e.g. IL1 / IL2, DB01 / DA01, VB03 / VA02, RMDD / SMDD, AUAR / RIMR. DB01 and VB03 are almost never right.
+- **Often confused:** neighboring or similar neurons, e.g. IL1 / IL2, DB01 / DA01, VB03 / VA02, RMDD / SMDD, AUAR / RIMR. DB01 and VB03 are almost never right (better if the [activity is used](#optional-also-use-the-activity)).
 - **47 of the 123 names could hardly be tested in worms without NeuroPAL**, because people rarely ID these neurons there: ADA, ADE, AIML, AIN, AIZR, ASER, AVDR, AVJ, CEP, FLP, I1 to I6, IL1 and IL2 dorsal and ventral, the M neurons, MC, MI, NSM, OLL, RIC, RMGL and URAVL. They are always shown as uncertain. In the NeuroPAL worms, the most likely name was right for 180 of 282 of these neurons.
 - **Only names that were in the training data**, mostly in the head. The tail has only PQR.
 - **Strains with labeled muscles:** the side is right, but only about half of the names were (52 neurons in 5 recordings).

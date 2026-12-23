@@ -89,6 +89,11 @@ def neuron_id_networks_path() -> Optional[str]:
     return (load_hardcoded_neural_network_paths().get('neuron_id_paths') or {}).get('red_channel_networks')
 
 
+def neuron_id_activity_patterns_path() -> Optional[str]:
+    """Typical correlations between neurons, to also use the activity; None if not set in the config file"""
+    return (load_hardcoded_neural_network_paths().get('neuron_id_paths') or {}).get('activity_patterns')
+
+
 def is_zimmer_lab():
     """Loose check to see if the code is running on the lisc cluster, from the zimmer lab"""
     return Path('/lisc/data/scratch/neurobiology/zimmer').exists()

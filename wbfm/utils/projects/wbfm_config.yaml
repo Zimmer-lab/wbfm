@@ -23,6 +23,8 @@ tracking_paths:
 # Suggested neuron IDs (optional; see docs/red_channel_neuron_ids.md). If empty, step 4 does not suggest IDs
 neuron_id_paths:
     red_channel_networks: /lisc/data/scratch/neurobiology/zimmer/fieseler/neuron_id_networks/red_channel_neuron_ids.pt
+    # Only used with use_activity=True in 4+suggest_neuron_ids.py; never by step 4
+    activity_patterns: /lisc/data/scratch/neurobiology/zimmer/fieseler/neuron_id_networks/activity_patterns.npz
 
 # Behavior pipeline networks and PCA model (not needed if only analyzing traces)
 behavior_paths:
