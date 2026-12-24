@@ -86,8 +86,7 @@ bash RUNME.sh -c
 ```
 
 For a more computationally efficient workflow, we run on a cluster via slurm.
-However, the exact cluster parameters can change dramatically across clusters, particularly for using gpu partitions.
-Please check with your local admin and modify the `cluster_config.yaml` file (in this snakemake folder) according to their advice.
+The default settings only work in the Zimmer lab. For all other clusters, see [Running wbfm on the cluster of another lab](other_clusters.md).
 To run on a cluster (using slurm), no flags are needed:
 
 ```commandline

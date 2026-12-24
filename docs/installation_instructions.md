@@ -35,6 +35,7 @@ For running the full pipeline you need the environment found here:
 conda-environments/wbfm.yaml
 
 This installs the public packages and the Zimmer lab libraries directly from GitHub.
+To run the pipeline on a cluster outside the Zimmer lab, see [Running wbfm on the cluster of another lab](other_clusters.md).
 
 #### Installing repositories from github (not needed if using our wbfm.yaml file)
 

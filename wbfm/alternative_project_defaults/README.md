@@ -5,6 +5,9 @@ See that script for help and more details.
 
 Custom config files can be created for specific project types, and then copied in the same way.
 
+## Settings for the clusters of other labs
+The folder other_cluster is different: it is a template for the environment variable WBFM_NEW_PROJECT_DEFAULTS, see [Running wbfm on the cluster of another lab](../../docs/other_clusters.md).
+
 ## Increase the runtime of snakemake rules for longer recordings
 The runtime for each snakemake rule is determined by the cluster_config.yaml file which is located in the snakemake folder of your project. You could change the runtimes manually but if you have to increase or decrease it for multiple projects it is easier to just copy a pre-exisiting template, provided in the .. folder.
 

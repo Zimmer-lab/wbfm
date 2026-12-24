@@ -18,18 +18,16 @@ There are two places with default parameters: wbfm_config.yaml and the project s
 ### wbfm_config.yaml
 
 This is a configuration file that contains hardcoded paths to neural networks, required for segmentation, tracking, and behavior.
-If you want to change these defaults, then you should copy this file with desired modifications to: 
-```~/.wbfm/config.yaml```
+If you want to change these defaults, copy this file, change it, and set the environment variable `WBFM_CONFIG_PATH` to your file.
+Or save it as `~/.wbfm/config.yaml`, which is used if the environment variable is not set.
 
 Note that you can get the raw file via a local installation, or directly from github [here](https://github.com/Zimmer-lab/wbfm/blob/main/wbfm/utils/projects/wbfm_config.yaml)
 
 ### new_project_defaults
 
 This is a project structure which initializes any newly created project.
-If you want to change these defaults, there is not a simple beginner-friendly way to do so, but it is not so complicated.
-Fundamentally you must modify the project structure wherever it is installed:
-1. If you installed via the conda environment file, then the repo will be (on linux) here: ```ENVIRONMENT_NAME/lib/python3.8/site-packages/wbfm```
-2. If you installed the repo locally with an editable install, then you should know where it is
+If you want to change these defaults, make a folder that only contains the files that you want to change, with the same names and subfolders as in [new_project_defaults](../wbfm/new_project_defaults), and set the environment variable `WBFM_NEW_PROJECT_DEFAULTS` to this folder.
+For example, for other cluster settings: `snakemake/cluster_config.yaml`. All other files still come from the installed code.
 
 
 

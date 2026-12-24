@@ -24,7 +24,9 @@ See [GUI README](wbfm/gui/README.md)
 
 ## Running the full pipeline (non-Zimmer)
 
-See: [Running the pipeline](docs/running_the_pipeline.md)
+First set it up on your cluster: [Running wbfm on the cluster of another lab](docs/other_clusters.md)
+
+Then see: [Running the pipeline](docs/running_the_pipeline.md)
 
 
 ## Dev installation (local, for editing)
