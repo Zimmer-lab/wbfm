@@ -10,8 +10,26 @@ from stardist.models import StarDist3D, StarDist2D
 import os
 from csbdeep.utils import Path, normalize
 from wbfm.utils.external.custom_errors import IncompleteConfigFileError
-from wbfm.utils.general.utils_hardcoded import load_hardcoded_neural_network_paths
+from wbfm.utils.general.utils_hardcoded import check_network_exists, find_wbfm_config_file, \
+    load_hardcoded_neural_network_paths
 from wbfm.utils.general.utils_filenames import is_absolute_in_any_os
+
+
+# Name of the model -> name of its folder
+STARDIST_FOLDERS = {'lukas': 'stardistNiklas', 'lukas_3d_zarr': 'Lukas3d_zarr',
+                    'students_and_lukas_3d_zarr': 'Students_and_Lukas_3d_zarr',
+                    'lukas_3d_zarr_25': 'Lukas3d_zarr_25percentile'}
+
+
+def get_stardist_folder(model_name: str, parent_folder: str = None) -> str:
+    """The folder of our own StarDist models (see STARDIST_FOLDERS). An error explains what to do if it is missing"""
+    if parent_folder is None:
+        parent_folder = load_hardcoded_neural_network_paths()['segmentation_paths']['model_parent_folder']
+    path = os.path.join(parent_folder, STARDIST_FOLDERS[model_name.lower()])
+    for file in (path, os.path.join(path, 'config.json')):
+        check_network_exists(file, 'segmentation',
+                             f"{find_wbfm_config_file()} (segmentation_paths: model_parent_folder)")
+    return path
 
 
 def get_stardist_model(model_name: str = 'students_and_lukas_3d_zarr',
@@ -59,7 +77,8 @@ def get_stardist_model(model_name: str = 'students_and_lukas_3d_zarr',
                 logging.warning(f'Model name from config file ({_model_name}) does not match the requested '
                                 f'model name ({model_name})! Using requested model name.')
         except IncompleteConfigFileError:
-            pass
+            if os.name != 'nt':
+                raise
 
     # Deprecated: use hardcoded paths
     if folder is None:
@@ -77,18 +96,20 @@ def get_stardist_model(model_name: str = 'students_and_lukas_3d_zarr',
 
     # create aliases for each model_name
     model_name = model_name.lower()
+    if model_name in STARDIST_FOLDERS and not is_full_path:
+        get_stardist_folder(model_name, folder)  # Raises an error if it is missing
     if model_name == 'versatile':
         model = StarDist2D.from_pretrained('2D_versatile_fluo')
     elif model_name == 'demo_3d':
         model = StarDist3D.from_pretrained('3D_demo')
     elif model_name == 'lukas':
-        model = StarDist2D(None, name='stardistNiklas', basedir=folder)
+        model = StarDist2D(None, name=STARDIST_FOLDERS[model_name], basedir=folder)
     elif model_name == 'lukas_3d_zarr':
-        model = StarDist3D(None, name='Lukas3d_zarr', basedir=folder)
+        model = StarDist3D(None, name=STARDIST_FOLDERS[model_name], basedir=folder)
     elif model_name == 'students_and_lukas_3d_zarr':
-        model = StarDist3D(None, name='Students_and_Lukas_3d_zarr', basedir=folder)
+        model = StarDist3D(None, name=STARDIST_FOLDERS[model_name], basedir=folder)
     elif model_name == 'lukas_3d_zarr_25':
-        model = StarDist3D(None, name='Lukas3d_zarr_25percentile', basedir=folder)
+        model = StarDist3D(None, name=STARDIST_FOLDERS[model_name], basedir=folder)
     elif model_name == 'lukas_3d_zarr_local':
         model = StarDist3D(None, name='Lukas3d_zarr_local', basedir=folder_local)
     elif is_full_path:

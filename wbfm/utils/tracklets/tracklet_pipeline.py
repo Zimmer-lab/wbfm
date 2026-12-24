@@ -25,7 +25,7 @@ from wbfm.utils.tracklets.utils_tracklets import build_tracklets_dfs, \
 from wbfm.utils.projects.project_config_classes import ModularProjectConfig, SubfolderConfigFile
 from wbfm.utils.general.utils_filenames import pickle_load_binary
 from wbfm.utils.projects.utils_project import safe_cd
-from wbfm.utils.general.utils_hardcoded import load_hardcoded_neural_network_paths
+from wbfm.utils.general.utils_hardcoded import get_tracking_network_path
 
 ###
 ### For use with produces tracklets (step 2 of traces)
@@ -84,15 +84,7 @@ def matching_changes_frames(frame_pair_options: FramePairOptions) -> bool:
 def build_frame_pairs_using_superglue(all_frame_dict, frame_pair_options, project_data,
                                       match_using_additional_methods=True):
     # Load hardcoded path to model
-    path_dict = load_hardcoded_neural_network_paths()
-    superglue_parent_folder = path_dict['tracking_paths']['model_parent_folder']
-    superglue_model_name = path_dict['tracking_paths']['tracklet_model_name']
-    superglue_path = os.path.join(superglue_parent_folder, superglue_model_name)
-
-    if os.path.exists(superglue_path):
-        path_to_model = superglue_path
-    else:
-        raise FileNotFoundError(superglue_path)
+    path_to_model = get_tracking_network_path('tracklet_model_name')
 
     superglue_unpacker = SuperGlueUnpackerWithTemplate(project_data=project_data)
     tracker = SuperGlueFullVideoTrackerWithTemplate(superglue_unpacker=superglue_unpacker, path_to_model=path_to_model)

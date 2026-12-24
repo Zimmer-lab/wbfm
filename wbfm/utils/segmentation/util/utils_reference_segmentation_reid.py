@@ -67,16 +67,12 @@ def superglue_votes(frames_a, frames_b, model=None, alpha: Optional[float] = Non
     """(i, j) -> number of frame pairs (frames_a[n], frames_b[n]) in which SuperGlue matches mask row i of A with
     row j of B. alpha: preprocessing gain for the VGG features. source_dtype: recording dtype before segment_frames
     promotes volumes to float32."""
-    import os
     import torch
     from wbfm.utils.neuron_matching.class_reference_frame import ReferenceFrame
     from wbfm.utils.nn_utils.superglue import SuperGlueModel, SuperGlueUnpackerWithTemplate
     if model is None:
-        from wbfm.utils.general.utils_hardcoded import load_hardcoded_neural_network_paths
-        paths = load_hardcoded_neural_network_paths()['tracking_paths']
-        model = SuperGlueModel.load_from_checkpoint(
-            os.path.join(paths['model_parent_folder'], paths['global_tracking_model_name']), map_location='cpu',
-            device='cpu')
+        from wbfm.utils.general.utils_hardcoded import get_tracking_network_path
+        model = SuperGlueModel.load_from_checkpoint(get_tracking_network_path(), map_location='cpu', device='cpu')
     model.eval()
     unp = SuperGlueUnpackerWithTemplate(project_data=None)
 
