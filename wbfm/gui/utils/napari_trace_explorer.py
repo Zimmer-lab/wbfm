@@ -2547,15 +2547,18 @@ def set_initial_sizes(viewer: napari.Viewer, plot_dock: QtWidgets.QDockWidget,
             fit_viewer_window_to_screen(viewer)
         _set_initial_panel_sizes(viewer, plot_dock, panel_dock)
 
-    set_sizes()
-    # Again after the window has its final size: maximizing and the title bar take a moment after the program is running
-    # The timers are deleted with the window, i.e. they never run after closing it
-    when_running, after_a_moment = QTimer(viewer.window._qt_window), QTimer(viewer.window._qt_window)
-    for timer in (when_running, after_a_moment):
-        timer.setSingleShot(True)
-    when_running.timeout.connect(lambda: after_a_moment.start(200))
-    after_a_moment.timeout.connect(set_sizes)
-    when_running.start(0)
+    try:
+        set_sizes()
+        # Again after the window has its final size: maximizing and the title bar take a moment after the program is
+        # running. The timers are deleted with the window, i.e. they never run after closing it
+        when_running, after_a_moment = QTimer(viewer.window._qt_window), QTimer(viewer.window._qt_window)
+        for timer in (when_running, after_a_moment):
+            timer.setSingleShot(True)
+        when_running.timeout.connect(lambda: after_a_moment.start(200))
+        after_a_moment.timeout.connect(set_sizes)
+        when_running.start(0)
+    except Exception as e:  # The GUI should open anyway
+        logging.warning("Could not set the initial size of the window and panels: %s", e)
 
 
 def _set_initial_panel_sizes(viewer, plot_dock, panel_dock):
