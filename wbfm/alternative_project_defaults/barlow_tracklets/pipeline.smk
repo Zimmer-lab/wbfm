@@ -182,7 +182,9 @@ rule preprocessing:
         os.path.join(project_dir, "dat/bounding_boxes.pickle")
     run:
         try:
-            shell("ml p7zip")  # Needed on the cluster as of May 2025
+            # Not needed anymore: no step uses 7z, so ignore messages about ml or p7zip. This line is only still here because
+            # snakemake would repeat this step in finished projects if the code of the rule changed
+            shell("ml p7zip")
         except:
             # Then we are running locally, so ignore
             pass
@@ -298,7 +300,9 @@ rule extract_full_traces:
         masks=os.path.join(project_dir, "4-traces/reindexed_masks.zarr.zip")
     threads: 56
     run:
-        shell("ml p7zip")  # Needed as of May 2025
+        # Not needed anymore: no step uses 7z. If this line fails on your cluster, delete it. It is only still here because
+        # snakemake would repeat this step in finished projects if the code of the rule changed
+        shell("ml p7zip")
         _run_helper("4-make_final_traces", str(input.cfg))
 
 

@@ -48,8 +48,21 @@ fi
 COMMAND="$(dirname "${BASH_SOURCE[0]}")/../0a-create_new_project.py"
 
 # Only direct child directories are recordings. The parent itself may be named "worms".
+# Folders of single channels (*_Ch0, *_Ch1, *_Ch0-BH, *_BH) are part of a recording
 readarray -d '' -t folders < <(find "$DATA_PARENT_FOLDER" -mindepth 1 -maxdepth 1 -type d \
-    \( -name '*worm*' -o -name '*animal*' \) -print0)
+    \( -name '*worm*' -o -name '*animal*' \) -not -name '*_Ch[0-9]' -not -name '*[_-]BH' -print0)
+channel_folders=$(find "$DATA_PARENT_FOLDER" -mindepth 1 -maxdepth 1 -type d \
+    \( -name '*_Ch[0-9]' -o -name '*[_-]BH' \) -printf '  %f\n')
+if [ -n "$channel_folders" ]; then
+    echo "Skipping folders of single channels in $DATA_PARENT_FOLDER:" >&2
+    echo "$channel_folders" >&2
+fi
+if [ "${#folders[@]}" -eq 0 ] && [ -n "$channel_folders" ]; then
+    echo "$DATA_PARENT_FOLDER looks like one recording, but -t needs the folder that contains the recordings:" >&2
+    echo "  -t $(dirname "$DATA_PARENT_FOLDER")" >&2
+    echo "To create a project only for this recording, use 0a-create_new_project.py" >&2
+    exit 1
+fi
 if [ "${#folders[@]}" -eq 0 ]; then
     echo "No recording folders matching *worm* or *animal* in $DATA_PARENT_FOLDER" >&2
     exit 1

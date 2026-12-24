@@ -1,0 +1,138 @@
+# SLURM settings of each step, for clusters outside the Zimmer lab
+#
+# How to use this file: copy the folder other_cluster to your own place, change the settings, and set the environment
+# variable WBFM_NEW_PROJECT_DEFAULTS to your folder. New projects then use your settings.
+#
+# Empty settings are not used. Ask your cluster support, or use these commands to find the values:
+#   slurm_partition      sinfo -s
+#   slurm_account        sacctmgr show assoc user=$USER format=account,partition
+#   gres (GPU)           sinfo -o "%P %G"
+#   constraint           sinfo -o "%P %f"
+#   largest cpus_per_task, mem and time    sinfo -o "%P %c %m %l"
+#
+# Write times as days-hours:minutes:seconds, e.g. 0-12:00:00. Never without the days: 12:00:00 would become 30 days
+
+# Settings of all steps, unless they are changed below
+__default__:
+    slurm_partition: ""
+    slurm_account: ""
+    slurm_extra: ""  # Any other options of sbatch, e.g. "--qos=long"
+    gres: ""
+    constraint: ""
+    time: 0-6:00:00
+    cpus_per_task: 16
+    mem: 128G
+    output: log_snakemake_step-%j.out
+
+# Settings of all steps that need a GPU
+gpu_steps: &gpu
+    gres: gpu:1  # Or a certain type, e.g. gpu:A100:1
+    # slurm_partition: gpu  # If the GPUs have their own partition
+    # constraint: "l40s|a30"  # If only some of the GPUs can be used
+
+preprocessing:
+    time: 1-12:00:00
+    cpus_per_task: 40
+    mem: 120G
+
+segmentation:
+    time: 1-12:00:00
+    cpus_per_task: 40
+    mem: 256G
+
+alt_segmentation:
+    time: 1-12:00:00
+    cpus_per_task: 40
+    mem: 256G
+
+match_frame_pairs:
+    <<: *gpu
+    time: 0-12:00:00
+    mem: 128G
+
+build_frame_objects:
+    <<: *gpu
+    time: 0-12:00:00
+    cpus_per_task: 20
+    mem: 128G
+
+alt_build_frame_objects:
+    <<: *gpu
+    time: 0-12:00:00
+    cpus_per_task: 20
+    mem: 128G
+
+postprocess_matches_to_tracklets:
+    <<: *gpu
+    time: 0-2:00:00
+    cpus_per_task: 1
+
+combine_tracking_and_tracklets:
+    time: 0-18:00:00
+    cpus_per_task: 20
+
+tracking:
+    <<: *gpu
+    cpus_per_task: 16
+
+barlow_tracking:
+    cpus_per_task: 32
+
+barlow_embedding:
+    <<: *gpu
+    cpus_per_task: 16
+
+alt_barlow_embedding:
+    <<: *gpu
+    cpus_per_task: 16
+
+# Behavior (only for the targets behavior and traces_and_behavior)
+subtract_background:
+    time: 0-08:00:00
+    cpus_per_task: 2
+    mem: 4G
+
+tiff2avi:
+    time: 0-18:00:00
+    cpus_per_task: 2
+
+dlc_analyze_videos:
+    <<: *gpu
+    time: 0-08:00:00
+    cpus_per_task: 24
+
+create_centerline:
+    time: 0-12:00:00
+    cpus_per_task: 2
+    mem: 8G
+
+normalize_img:
+    time: 0-06:00:00
+    cpus_per_task: 2
+    mem: 4G
+
+worm_unet:
+    <<: *gpu
+    time: 0-08:00:00
+    cpus_per_task: 24
+
+sam2_segment:
+    <<: *gpu
+    time: 0-12:00:00
+    cpus_per_task: 2
+
+coil_unet:
+    <<: *gpu
+    time: 0-08:00:00
+    cpus_per_task: 2
+
+binarize:
+    time: 0-06:00:00
+    cpus_per_task: 2
+
+extract_full_traces:
+    <<: *gpu
+
+lying_side:
+    time: 0-1:00:00
+    cpus_per_task: 2
