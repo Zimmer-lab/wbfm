@@ -15,6 +15,14 @@ import pandas as pd
 
 
 class PlotQWidget(QWidget):
+    """
+    A matplotlib canvas with a toolbar.
+
+    Artists with animated=True (e.g. a line that shows the current time) are drawn on top of a saved picture of all
+    other artists, so they can be moved without drawing the entire plot; call draw_animated_artists after moving them.
+    See https://matplotlib.org/stable/users/explain/animations/blitting.html
+    """
+
     def __init__(self, *args, **kwargs):
         QWidget.__init__(self, *args, **kwargs)
         self.setLayout(QVBoxLayout())
@@ -22,9 +30,28 @@ class PlotQWidget(QWidget):
         self.toolbar = NavigationToolbar(self.canvas, self)
         self.layout().addWidget(self.toolbar)
         self.layout().addWidget(self.canvas)
+        self._background = None
+        self.canvas.mpl_connect('draw_event', self._save_background)
 
     def draw(self):
-        self.canvas.draw()
+        # Several calls before the GUI is idle again are combined into one drawing
+        self.canvas.draw_idle()
+
+    def _save_background(self, event):
+        is_on_screen = self.canvas.fig.canvas is self.canvas  # Not while saving as e.g. pdf
+        if is_on_screen and not self.canvas.is_saving():
+            self._background = self.canvas.copy_from_bbox(self.canvas.fig.bbox)
+            self.draw_animated_artists()
+
+    def draw_animated_artists(self):
+        if self._background is None:
+            return  # Not drawn yet
+        self.canvas.restore_region(self._background)
+        for ax in self.canvas.fig.axes:
+            for artist in ax.get_children():
+                if artist.get_animated():
+                    ax.draw_artist(artist)
+        self.canvas.update()
 
 
 class PlotCanvas(FigureCanvas):
@@ -119,6 +146,7 @@ class ClickableGridPlot:
             if editor is not None:
                 editor.setWindowTitle(f"Neuron Name Editor for project: {self.project_data.project_dir}")
                 editor.show()
+                editor.offer_to_restore_unsaved_changes()
         
         if editor is None:
             project_data.logger.warning("No editor available; grid plot will operate without editor integration (metadata syncing to Notes column will be disabled)")
@@ -422,9 +450,9 @@ class ClickableGridPlot:
         if self.editor is not None:
             try:
                 print("Saving editor annotations...")
-                self.editor.save_df_to_disk(also_save_h5=True)
-                print("Editor annotations saved successfully")
-                editor_saved_successfully = True
+                editor_saved_successfully = self.editor.save_df_to_disk(also_save_h5=True)
+                if editor_saved_successfully:
+                    print("Editor annotations saved successfully")
             except PermissionError as e:
                 print(f"Warning: Failed to save editor annotations (file may be open in another program): {e}")
                 editor_saved_successfully = False
@@ -432,6 +460,8 @@ class ClickableGridPlot:
                 print(f"Warning: Failed to save editor annotations: {e}")
                 editor_saved_successfully = False
             finally:
+                if not editor_saved_successfully:
+                    self.editor.warn_that_saving_failed()
                 # Close the editor window after saving
                 self.editor.close()
         

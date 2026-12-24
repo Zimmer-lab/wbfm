@@ -642,10 +642,12 @@ def test_explorer_plots_channel_roi_memberships(tmp_path, monkeypatch, signal_ro
     ui = NapariTraceExplorer(project, app)
     try:
         # Build the controls and compute their plot without opening a napari window.
-        viewer = Mock(layers={}, dims=Mock(current_step=(0, 0, 0, 0)))
+        layers = type('Layers', (dict,), dict(events=Mock()))()
+        viewer = Mock(layers=layers, dims=Mock(current_step=(0, 0, 0, 0)))
         ui.setup_ui(viewer)
+        assert viewer.bind_key.called and ui.verticalLayout.indexOf(ui.showShortcutsButton) >= 0
         overlap = 1 in signal_rois
-        assert ui.changeChannelDropdown.currentText() == ('ratio' if overlap else 'green')
+        assert ui.current_trace_channel == ('ratio' if overlap else 'green')
         assert ('ratio' in ui.trace_channels) == overlap
         ui.changeBleachCorrectionCheckBox.setChecked(False)
         ui.changeTraceFilteringDropdown.setCurrentText('no_filtering')
@@ -656,18 +658,18 @@ def test_explorer_plots_channel_roi_memberships(tmp_path, monkeypatch, signal_ro
         if overlap:
             views.insert(0, ('ratio', [NEURONS[1]], signal[:, :1] / reference[:, 1:]))
         for channel, names, expected in views:
-            ui.changeChannelDropdown.setCurrentText(channel)
+            ui.changeChannelDropdown.setCurrentIndex(ui.changeChannelDropdown.findData(channel))
             assert [ui.changeNeuronDropdown.itemText(i) for i in range(ui.changeNeuronDropdown.count())] == names
             for i, name in enumerate(names):
                 ui.select_neuron(name)
                 np.testing.assert_allclose(ui.trace_line.get_ydata(), expected[:, i])
                 ui.changeReferenceTrace.setCurrentText(name)
                 np.testing.assert_allclose(ui.reference_line.get_ydata(), expected[:, i])
-        ui.changeChannelDropdown.setCurrentText('red')
+        ui.changeChannelDropdown.setCurrentIndex(ui.changeChannelDropdown.findData('red'))
         assert ui.changeReferenceTrace.currentText() == 'None'
 
         # A fluorescence ROI can also be absent from the spatial overlay.
-        ui.changeChannelDropdown.setCurrentText('green')
+        ui.changeChannelDropdown.setCurrentIndex(ui.changeChannelDropdown.findData('green'))
         ui.select_neuron(NEURONS[2])
         viewer.layers['final_track'] = Mock()
         ui.update_track_layers()
@@ -704,7 +706,7 @@ def test_explorer_ppca_uses_signal_positions(tmp_path, monkeypatch):
         plot = SimpleNamespace(dat=project, tspan=signal.index, y_min_max_on_plot=(y, y), logger=project.logger,
                                static_ax=Figure().subplots(), remove_tracking_outliers_from_plot=lambda: None,
                                changeNeuronDropdown=SimpleNamespace(currentText=lambda: neuron),
-                               changeChannelDropdown=SimpleNamespace(currentText=lambda: 'green'))
+                               current_trace_channel='green')
         NapariTraceExplorer.add_tracking_outliers_to_plot(plot)
         if expected_mask[:, i].any():
             np.testing.assert_array_equal(plot.outlier_line.get_ydata(), y[expected_mask[:, i]])
@@ -1033,8 +1035,10 @@ def open_explorer():
     app = QApplication.instance() or QApplication([])
     windows = []
 
-    def open_ui(project, **kwargs):
+    def open_ui(project, layers=(), **kwargs):
         model = ViewerModel()
+        if layers:
+            project.add_layers_to_viewer(model, which_layers=layers)
         viewer = Mock(wraps=model, window=Mock())
         viewer.layers, viewer.dims = model.layers, model.dims
         ui = NapariTraceExplorer(project, app, **kwargs)
@@ -1050,6 +1054,34 @@ def open_explorer():
         ui.close()
 
 
+@pytest.mark.parametrize('with_suggestions', [True, False])
+def test_explorer_with_slider_for_suggested_ids(tmp_path, open_explorer, with_suggestions):
+    from PyQt5.QtCore import Qt
+
+    p, _, _ = _roi_project(tmp_path)
+    p.physical_unit_conversion = None
+    p.red_traces = pd.concat({n: pd.DataFrame({'z': 1., 'x': 5., 'y': 5., 'label': i + 1, 'intensity_image': 1.},
+                                              index=range(T)) for i, n in enumerate(NEURONS[:2])}, axis=1)
+    # Not in the order of the neurons, and with a row that the user added
+    p.df_suggested_ids = None if not with_suggestions else pd.DataFrame(
+        {'Neuron ID': ['', NEURONS[1], NEURONS[0]], 'ID1': ['my notes', 'AVAR', 'AVAL'], 'Certainty': [0, 0, 1],
+         'Confidence': ['', .58, .91], 'Most likely': ''})
+    ui = open_explorer(p, layers=['Neuron IDs', 'Suggested IDs'])
+    assert (ui.suggestedIdSlider is not None) == with_suggestions
+    if not with_suggestions:
+        return
+    # Last in the panel
+    layout = ui.verticalLayout
+    widgets = [layout.itemAt(i).widget() for i in range(layout.count()) if layout.itemAt(i).widget() is not None]
+    assert widgets[-1].isAncestorOf(ui.suggestedIdSlider)
+    assert ui.suggestedIdSlider.focusPolicy() == Qt.NoFocus
+    layer = ui.viewer.layers['Suggested IDs']
+    both = {'AVAL', 'AVAR?'}
+    for threshold, names in [(58, both), (59, {'AVAL'}), (91, {'AVAL'}), (92, set()), (58, both)]:
+        ui.suggestedIdSlider.setValue(threshold)
+        assert {text.strip() for text in layer.text.values[layer.shown]} - {''} == names
+
+
 @pytest.mark.parametrize('control', ['predictors', 'measurements'])
 def test_measurements_follow_selected_channel(tmp_path, open_explorer, control):
     p, _, signal = _roi_project(tmp_path)
@@ -1059,10 +1091,10 @@ def test_measurements_follow_selected_channel(tmp_path, open_explorer, control):
     if control == 'predictors':
         assert 'linear_model' not in ui.trace_channels  # Missing x and y predictors.
         return
-    ui.changeChannelDropdown.setCurrentText('red')
+    ui.changeChannelDropdown.setCurrentIndex(ui.changeChannelDropdown.findData('red'))
     ui.changeTraceCalculationDropdown.setCurrentText('volume')
     np.testing.assert_array_equal(ui.trace_line.get_ydata(), np.full(T, 12.))
-    ui.changeChannelDropdown.setCurrentText('green')
+    ui.changeChannelDropdown.setCurrentIndex(ui.changeChannelDropdown.findData('green'))
     assert ui.changeTraceCalculationDropdown.findText('volume') < 0
     assert ui.changeTraceCalculationDropdown.currentText() == 'integration'
     np.testing.assert_array_equal(ui.trace_line.get_ydata(), signal[:, 0])
@@ -1084,7 +1116,7 @@ def test_trace_redraw_with_unavailable_track(tmp_path, open_explorer, monkeypatc
     ui = open_explorer(p, use_track_of_point=overlay == 'optional_tracks')
     np.testing.assert_allclose(ui.final_track_layer.data[:, 1], tracks['z'] * p.physical_unit_conversion.z_to_xy_ratio)
     np.testing.assert_array_equal(p.final_tracks[NEURONS[1], 'z'], tracks['z'])
-    ui.changeChannelDropdown.setCurrentText('green')
+    ui.changeChannelDropdown.setCurrentIndex(ui.changeChannelDropdown.findData('green'))
     if overlay == 'layer_error':
         def unavailable(*args):
             raise RuntimeError("Layer unavailable")
@@ -1115,7 +1147,7 @@ def test_tracklet_switch_keeps_editable_green_neuron(tmp_path, open_explorer, mo
     intensity = pd.concat({'intensity_image': sp.activity + 100}, axis=1).swaplevel(axis=1)
     p.red_traces, p.green_traces = intensity[NEURONS[:2]], intensity[NEURONS[1:]]
     ui = open_explorer(p, load_tracklets=True)
-    ui.changeChannelDropdown.setCurrentText('green')
+    ui.changeChannelDropdown.setCurrentIndex(ui.changeChannelDropdown.findData('green'))
     ui.select_neuron(NEURONS[2])
     attached = p.tracklet_annotator.combined_global2tracklet_dict
     assert attached[NEURONS[2]]

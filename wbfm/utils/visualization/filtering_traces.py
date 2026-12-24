@@ -1,4 +1,6 @@
 import logging
+from functools import lru_cache
+
 import numpy as np
 import pandas as pd
 from sklearn.linear_model import LinearRegression
@@ -145,7 +147,7 @@ def correct_trace_using_linear_model(df_red: pd.DataFrame,
                                      predictor_names: Optional[list]=None,
                                      target_name='intensity_image',
                                      remove_intercept=True,
-                                     model=LinearRegression(),
+                                     model=None,
                                      bleach_correct=False,
                                      DEBUG=False):
     """
@@ -165,12 +167,14 @@ def correct_trace_using_linear_model(df_red: pd.DataFrame,
     neuron_name - Optional. If not passed, assumes the dataframe is not multiindexed
     predictor_names - list of column names to extract from df_red
     remove_intercept - whether to remove the intercept of the linear model
-    model
+    model - Optional. Default: a new LinearRegression for each call, because it stores the fit
 
     Returns
     -------
 
     """
+    if model is None:
+        model = LinearRegression()
     if predictor_names is None:
         predictor_names = ["t", "intensity_image", "area", "x", "y"]
     if df_green is None:
@@ -273,6 +277,21 @@ def correct_trace_using_linear_model(df_red: pd.DataFrame,
     return y_result_including_na
 
 
+@lru_cache(maxsize=1024)
+def _bleach_correct_cached(values: bytes, values_dtype, index: bytes, index_dtype):
+    y = pd.Series(np.frombuffer(values, values_dtype).copy(), index=np.frombuffer(index, index_dtype))
+    return detrend_exponential_lmfit(y, restore_mean_value=True)[0]
+
+
+def _bleach_correct(y: pd.Series) -> pd.Series:
+    """
+    Divide by an exponential fit. The fit is slow and the same trace is needed for several channel modes and filters, so
+    remember the results. They only depend on the data, which are the key of the cache, so they can not be outdated
+    """
+    y_corrected = _bleach_correct_cached(y.to_numpy().tobytes(), y.dtype, y.index.to_numpy().tobytes(), y.index.dtype)
+    return pd.Series(y_corrected).copy()
+
+
 def trace_from_dataframe_factory(calculation_mode, background_per_pixel, bleach_correct,
                                  preprocess_volume_correction, column_name='intensity_image') -> callable:
     """
@@ -322,7 +341,7 @@ def trace_from_dataframe_factory(calculation_mode, background_per_pixel, bleach_
                     y = y_raw
 
                 if bleach_correct:
-                    y = pd.Series(detrend_exponential_lmfit(y, restore_mean_value=True)[0])
+                    y = _bleach_correct(y)
 
             _check_valid(y, background_per_pixel)
             return y

@@ -253,16 +253,21 @@ class DetectedTrackletsAndNeurons:
         subcolumn_to_check = 'raw_segmentation_id'
         names = get_names_from_df(self.df_tracklets_zxy)
         logging.info("Prebuilding clickback dictionary (segmentation to tracklet), will take ~ 1 minute")
+        # Select the subcolumn only once, because selecting a tracklet is slow
+        df_ids = self.df_tracklets_zxy.xs(subcolumn_to_check, axis=1, level=1)
         for n in tqdm(names, leave=False):
-            self.update_callback_dictionary_for_single_tracklet(n, subcolumn_to_check)
+            self._add_to_callback_dictionary(n, df_ids[n])
 
         self.interactive_mode = True
 
     def update_callback_dictionary_for_single_tracklet(self, n, subcolumn_to_check='raw_segmentation_id'):
         # Note: doesn't remove matches that may be out of date; those will have to removed by updating another tracklet
-        col = self.df_tracklets_zxy[n][subcolumn_to_check].dropna(axis=0)
-        idx = col.index
-        for t, value in zip(idx, col):
+        self._add_to_callback_dictionary(n, self.df_tracklets_zxy[n][subcolumn_to_check])
+
+    def _add_to_callback_dictionary(self, n, segmentation_ids: pd.Series):
+        values = segmentation_ids.to_numpy(dtype=float)
+        is_valid = ~np.isnan(values)
+        for t, value in zip(segmentation_ids.index[is_valid], values[is_valid]):
             self.segmentation_id_to_tracklet_name_database[(t, int(value))] = {n}
 
     @property

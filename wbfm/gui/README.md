@@ -105,6 +105,8 @@ See the main [README](../../README.md) file for instructions, or use a pre-gener
 
 ## Trace_explorer GUI: two workflows
 
+The button **Show all shortcuts** (top right) lists all keyboard and mouse shortcuts that you can use in the current project.
+
 First, open the trace explorer gui:
 
 ```commandline
@@ -122,10 +124,23 @@ Rarely, it simply won't open; if it takes longer than 5 minutes, quit it and try
 Neurons can be identified using the additional excel-style table that opens with the trace_explorer GUI.
 The normal workflow is this:
 1. Identify a neuron (how to do this is outside the scope of this repo)
-2. Select the **Colored segmentation** layer in napari with **Shift+S**
+2. Make sure that the layer **Colored segmentation** is shown and selected in napari. It is when you open the GUI;
+   **Shift+S** hides it or brings it back
 3. If the neuron was not tracked at the current time point, change time points to find it
 4. Middle-mouse click on the neuron, which will highlight the correct cell in excel-style table
 5. Type in the neuron name
+
+The pipeline can [suggest a name for each neuron](../../docs/red_channel_neuron_ids.md). About 1 in 4 is wrong. The
+suggestions are shown next to **ID1** in the table (read-only), and in the layer **Suggested IDs**. To accept one,
+select **Colored segmentation** and **Ctrl+click** the neuron. The slider **Suggested IDs** hides the less confident names
+in the layer.
+
+To go through the suggestions quickly, use these keys in the napari window:
+
+- **N**: go to the next neuron that has a suggested ID, but no name yet. It is in the center, in 3D with a white ring around it
+  (layer **final_track**). It starts with the most confident name, and leaves out the names that are hidden by the
+  slider. **Shift+N** goes back.
+- **Y**: accept the suggested ID. The title of the plot shows which one it is.
 
 To mark a neuron invalid, select **Colored segmentation** or **Neuropal segmentation** and
 **Ctrl+middle-click** the neuron. This adds `Invalid` to **Notes** in that layer's table.
@@ -134,7 +149,13 @@ Repeating the shortcut leaves the neuron marked invalid. To undo, remove `Invali
 Use **Save all to disk** to save changes during a session.
 
 At the end of a session, you can simply close the GUI. 
-This will save everything by default.
+This will save everything by default. If something can't be saved, e.g. because the table is open in Excel, you get a
+warning before the GUI closes.
+
+If the GUI crashes, open the project again: it offers to restore the neuron names that were not saved yet.
+
+If left and right are exchanged in the whole worm, use **Swap L/R** below the table. It also changes uncertain names
+(`AVAL_` or `AVAL?`). **Duplicated IDs** next to the table treats `AVAL` and `AVAL_` as the same name.
 
 #### Updating traces with IDs
 
@@ -170,7 +191,7 @@ The trace explorer and dashboard support loading user-defined timeseries for cor
 
 **Trace Explorer (napari):**
 - Select a custom timeseries from the **Reference trace** dropdown to overlay it on the subplot
-- Click **Add Layer** next to **Correlation to reference trace** to create a colored heatmap layer showing per-neuron correlations (red = positive, blue = negative)
+- Click **Add Layer** next to **Correlation to reference trace** to create a colored heatmap layer showing per-neuron correlations (blue = positive, red = negative)
 
 #### Notes
 
@@ -207,11 +228,19 @@ First I will explain the Napari layers:
 #### Top level - entire body
 
 The following layers below to this level:
-1. Red data - Raw mscarlet layer
-2. Green data - Raw gcamp layer
+1. Reference (Ch0) - the reference channel (usually mScarlet), used for segmentation and tracking
+2. Signal (Ch1) - the activity channel (usually GCaMP)
 3. Neuron IDs - Numbers displayed on top of the neurons
 4. Colored segmentation - Segmentation as colored by tracks. This is a subset of the next layer (Raw segmentation) 
 5. Raw segmentation - Original segmentation, before tracking. Note that this layer can be interactive
+
+The channel in brackets is the raw channel folder (`..._Ch0`, `..._Ch1`) that the layer shows; it is left out if it is
+not known, e.g. for a project made from an NWB file. In a single-channel project both layers show the same recording,
+e.g. `Signal (Ch0)` and `Reference (Ch0, same data as signal)`.
+
+The "Trace calculation mode" dropdown also says what each trace shows, e.g. `Ratio: signal / reference (Ch1 / Ch0)`,
+or `Fluorescence (Ch0)` for a single-channel project. For neurons whose activity indicator is in the reference
+channel and whose reference is in the signal channel, use `Inverted ratio` or `Inverted dR/R` (reference / signal).
 
 #### Detailed level - Single neuron
 

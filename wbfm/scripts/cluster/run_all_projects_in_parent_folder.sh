@@ -41,9 +41,24 @@ do
     esac
 done
 
-# Shared setup for each command
-conda_setup_cmd="conda activate /lisc/data/scratch/neurobiology/zimmer/.conda/envs/wbfm/"
+# Command that activates the conda environment in the cluster job
+# Default: the shared environment of the Zimmer lab. On other clusters: the environment that is active now. Can be set
+# with WBFM_CONDA_SETUP, e.g. ". /path/to/conda/etc/profile.d/conda.sh && conda activate wbfm"
+# (with "." and not "source", because the job uses sh, which is not always bash)
+ZIMMER_LAB_ENV="/lisc/data/scratch/neurobiology/zimmer/.conda/envs/wbfm/"
+if [ -n "$WBFM_CONDA_SETUP" ]; then
+    conda_setup_cmd="$WBFM_CONDA_SETUP"
+elif [ -d "$ZIMMER_LAB_ENV" ]; then
+    conda_setup_cmd="conda activate $ZIMMER_LAB_ENV"
+elif [ -n "$CONDA_PREFIX" ] && conda_root=$(conda info --base 2>/dev/null); then
+    # The job doesn't read ~/.bashrc, so conda has to be loaded first
+    conda_setup_cmd=". '$conda_root/etc/profile.d/conda.sh' && conda activate '$CONDA_PREFIX'"
+elif [ -z "$is_dry_run" ] && [[ "$RUNME_ARGS" != *"-c"* ]]; then
+    echo "Error: activate the conda environment of wbfm first, or set WBFM_CONDA_SETUP" >&2
+    exit 1
+fi
 
+num_failed=0
 loop_through_and_analyze_folder() {
     folder_of_projects=$1
     local recursion_level
@@ -99,12 +114,14 @@ loop_through_and_analyze_folder() {
                             bash $snakemake_cmd &
                         else
                             full_cmd="$conda_setup_cmd; bash $snakemake_cmd"
-                            sbatch --time 3-00:00:00 \
+                            # This job only submits and watches the others. sbatch itself uses the variables for
+                            # the partition and account (SBATCH_PARTITION and SBATCH_ACCOUNT)
+                            sbatch --time "${SBATCH_TIMELIMIT:-3-00:00:00}" \
                                 --cpus-per-task 1 \
                                 --mem 24G \
                                 --mail-type=FAIL,TIME_LIMIT,END \
                                 --wrap="$full_cmd" \
-                                --job-name="$JOB_NAME"
+                                --job-name="$JOB_NAME" || num_failed=$((num_failed + 1))
                             sleep .1  # Avoid overloading the scheduler
                         fi
                     fi
@@ -126,4 +143,8 @@ if [ -z "$folder_of_projects" ]; then
 else
     recursion_level=0
     loop_through_and_analyze_folder "$folder_of_projects" $recursion_level
+    if [ $num_failed -gt 0 ]; then
+        echo "Error: $num_failed projects were not started, see the messages above" >&2
+        exit 1
+    fi
 fi

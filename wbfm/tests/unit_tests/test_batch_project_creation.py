@@ -117,3 +117,20 @@ def test_failed_preset_copy_keeps_project_out_of_batch(tmp_path, monkeypatch):
         init.build_project_structure(dict(project_dir=str(tmp_path), preset='immobilized_reference'))
     assert not list(tmp_path.glob('*/project_config.yaml'))
     assert list(tmp_path.glob('*/project_config.incomplete.yaml'))
+
+
+def test_batch_skips_folders_of_single_channels(batch):
+    source, command, log = batch
+    channels = ['2026_worm3_Ch0', '2026_worm3_Ch1', '2026_worm3_Ch0-BH', '2026_worm3_BH']
+    for name in channels:
+        (source / name).mkdir()
+    # -t is one recording and not the folder with the recordings
+    result = subprocess.run(command, capture_output=True, text=True)
+    assert result.returncode == 1 and not log.exists()
+    assert 'looks like one recording' in result.stderr and f'-t {source.parent}\n' in result.stderr
+
+    (source / 'worm1_Ch0_and_more').mkdir()
+    result = subprocess.run(command, capture_output=True, text=True, check=True)
+    assert all(name in result.stderr for name in channels)
+    names = [arg for arg in log.read_text().splitlines() if arg.startswith('experimenter=')]
+    assert names == ['experimenter=worm1_Ch0_and_more']

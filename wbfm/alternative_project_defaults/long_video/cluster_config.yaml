@@ -116,3 +116,7 @@ binarize:
 extract_full_traces:
     gres: gpu:1
     constraint: "l40s|a30|t4|l4"
+
+lying_side:
+    time: 0-1:00:00
+    cpus_per_task: 2

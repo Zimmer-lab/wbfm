@@ -251,7 +251,7 @@ def test_explorer_selects_and_plots_signal_only_nwb(synthetic_nwb, tmp_path, ser
                 assert ui.max_time == N_TIMES - 1
                 ui.zoom_next()
                 ui.zoom_previous()
-            assert ui.changeChannelDropdown.currentText() == default
+            assert ui.current_trace_channel == default
             assert 'red' not in ui.trace_channels and 'ratio' not in ui.trace_channels
             assert ui.traces_mode_calculation_options == (['stored'] if series == 'SignalDFoF' else ['integration', 'z'])
             ui.changeBleachCorrectionCheckBox.setChecked(False)

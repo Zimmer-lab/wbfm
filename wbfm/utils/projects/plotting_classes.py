@@ -31,7 +31,7 @@ from wbfm.utils.visualization.filtering_traces import trace_from_dataframe_facto
     filter_trace_using_mode
 from wbfm.utils.external.bleach_correction import bleach_correct_gaussian_moving_average
 from wbfm.utils.visualization.filtering_traces import correct_trace_using_linear_model
-from wbfm.utils.general.utils_paper import raise_if_two_channel_mode_on_single_channel
+from wbfm.utils.general.utils_paper import raise_if_two_channel_mode_on_single_channel, INVERTED_TRACE_MODES
 
 
 @dataclass
@@ -118,7 +118,7 @@ class TracePlotter:
                        'green_rolling_ransac', 'ratio_rolling_ransac',
                        'top_pixels_10_percent',
                        'linear_model_only_fast', 'linear_model_fast_and_slow',
-                       'tmac']
+                       'tmac'] + list(INVERTED_TRACE_MODES)
         assert (self.channel_mode in valid_modes), \
             f"Unknown channel mode {self.channel_mode}, must be one of {valid_modes}"
         if self.calculation_mode != 'likelihood':
@@ -166,7 +166,7 @@ class TracePlotter:
 
         elif self.channel_mode in ['red', 'green', 'df_over_f_20', 'df_over_f_50']:
             # Second: use a single traces dataframe (red OR green)
-            df = self.get_single_dataframe_for_traces()
+            df = self.get_single_dataframe_for_traces(neuron_name)
 
             if self.channel_mode in ['red', 'green']:
                 def calc_y(i) -> pd.Series:
@@ -180,12 +180,27 @@ class TracePlotter:
             else:
                 raise NotImplementedError
 
+        elif self.channel_mode in INVERTED_TRACE_MODES:
+            # The same ratio with the channels swapped: red over green
+            if not trace_tables_share_neuron_ids(self.red_traces, self.green_traces):
+                raise ValueError(f"{self.channel_mode} requires corresponding red and green ROIs")
+            df_red, df_green = self.get_two_dataframes_for_traces()
+            quantile = {'ratio': None, 'dr_over_r_20': 0.2, 'dr_over_r_50': 0.5}[INVERTED_TRACE_MODES[self.channel_mode]]
+
+            def calc_y(i) -> pd.Series:
+                ratio = single_trace_preprocessed(i, df_red) / single_trace_preprocessed(i, df_green)
+                if quantile is None:
+                    return ratio
+                r0 = np.nanquantile(ratio, quantile)
+                return pd.Series((ratio - r0) / r0)
+
         elif self.channel_mode in ['ratio', 'tmac'] or \
                 'linear_model' in self.channel_mode or 'ransac' in self.channel_mode or '_over_' in self.channel_mode:
             # Third: use both traces dataframes (red AND green)
             if not trace_tables_share_neuron_ids(self.red_traces, self.green_traces):
                 raise ValueError(f"{self.channel_mode} requires corresponding red and green ROIs")
-            df_red, df_green = self.get_two_dataframes_for_traces()
+            # tmac needs all neurons at the same time
+            df_red, df_green = self.get_two_dataframes_for_traces(None if self.channel_mode == 'tmac' else neuron_name)
 
             if self.channel_mode == 'ratio':
                 def calc_y(i) -> pd.Series:
@@ -408,8 +423,8 @@ class TracePlotter:
 
         return df_red_full, df_green_full
 
-    def get_single_dataframe_for_traces(self):
-        """If the trace uses only a single dataframe, this switches between which base"""
+    def get_single_dataframe_for_traces(self, neuron_name: str):
+        """If the trace uses only a single dataframe, this switches between which base. Only copies one neuron"""
         if self.alternate_dataframe_mode is None:
             if self.channel_mode == 'red':
                 df = self.red_traces
@@ -421,14 +436,20 @@ class TracePlotter:
                 df = df_red
             else:
                 df = df_green
-        return df.copy()
+        return df[[neuron_name]].copy()
 
-    def get_two_dataframes_for_traces(self):
-        """If the trace uses both dataframes, this switches between which base"""
+    def get_two_dataframes_for_traces(self, neuron_name: str = None):
+        """
+        If the trace uses both dataframes, this switches between which base
+
+        Copying all neurons is slow, so pass the neuron_name if only one is needed
+        """
         if self.alternate_dataframe_mode is None:
             df_red, df_green = self.red_traces, self.green_traces
         else:
             df_red, df_green = self.alternate_dataframes
+        if neuron_name is not None:
+            df_red, df_green = df_red[[neuron_name]], df_green[[neuron_name]]
         return df_red.copy(), df_green.copy()
 
 
@@ -569,6 +590,8 @@ class TrackletAndSegmentationAnnotator:
     def initialize_gt_model_mismatches(self, project_data):
         """Used to visualize mismatches between the ground truth and the model, if ground truth exists"""
         from wbfm.utils.projects.finished_project_data import calc_all_mismatches_between_ground_truth_and_pairs
+        if not project_data.finished_neuron_names():
+            return  # No ground truth; do not load the matches (~1 GB)
         try:
             self.gt_mismatches = calc_all_mismatches_between_ground_truth_and_pairs(project_data, minimum_confidence=0.7)
         except ModuleNotFoundError:
@@ -929,6 +952,7 @@ class TrackletAndSegmentationAnnotator:
     def remove_tracklets_with_time_conflicts(self):
         tracklet_name = self.current_tracklet_name
         all_overlap_dict = self.get_dict_of_tracklet_time_conflicts(tracklet_name)
+        conflicting_names = []
         if all_overlap_dict is not None:
             with self.saving_lock:
                 conflicting_names = list(all_overlap_dict.keys())
@@ -946,7 +970,8 @@ class TrackletAndSegmentationAnnotator:
         self.logger.warning(f"Removing all tracklets attached to {self.current_neuron} after t={t}")
         conflicting_names = []
         with self.saving_lock:
-            for tracklet_name in self.combined_global2tracklet_dict[self.current_neuron]:
+            # A copy, because this removes entries from the list
+            for tracklet_name in list(self.combined_global2tracklet_dict[self.current_neuron]):
                 t_start = self.df_tracklet_obj.df_tracklets_zxy[tracklet_name].first_valid_index()
                 if t_start > t:
                     self.remove_tracklet_from_neuron(tracklet_name, self.current_neuron)
@@ -1107,6 +1132,7 @@ class TrackletAndSegmentationAnnotator:
 
             # Update the dataframe in our subclass
             self.df_tracklet_obj.df_tracklets_zxy = all_tracklets
+            self.update_tracklets_updated_flag(True)
 
             # Update the current tracklet
             self.set_current_tracklet(new_name)
@@ -1299,6 +1325,7 @@ class TrackletAndSegmentationAnnotator:
             self.df_tracklet_obj.update_tracklet_metadata_using_segmentation_metadata(
                 t, tracklet_name, mask_ind=mask_ind, likelihood=1.0
             )
+            self.update_tracklets_updated_flag(True)
 
         self.clear_currently_selected_segmentations(do_callbacks=False)
         self.segmentation_updated_callbacks()
@@ -1320,6 +1347,7 @@ class TrackletAndSegmentationAnnotator:
 
         with self.saving_lock:
             self.df_tracklet_obj.delete_data_from_tracklet_at_time(t, tracklet_name)
+            self.update_tracklets_updated_flag(True)
 
         self.clear_currently_selected_segmentations(do_callbacks=False)
         self.segmentation_updated_callbacks()

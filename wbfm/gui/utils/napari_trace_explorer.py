@@ -1,18 +1,20 @@
 # Display more informative error messages
 # https://www.tutorialexample.com/fix-pyqt-gui-application-crashed-while-no-error-message-displayed-a-beginner-guide-pyqt-tutorial/
+import gc
 import os
 import signal
 import warnings
 import logging
 import sys
+from collections import defaultdict
 from functools import partial
-from typing import List, Tuple, Union
+from typing import Dict, List, Optional, Tuple, Union
 
 import napari
 import numpy as np
 import pandas as pd
 from PyQt5 import QtWidgets
-from PyQt5.QtCore import Qt, QSignalBlocker
+from PyQt5.QtCore import Qt, QSignalBlocker, QTimer
 from backports.cached_property import cached_property
 from matplotlib import pyplot as plt
 from napari.utils.notifications import show_info, show_warning
@@ -23,11 +25,12 @@ from wbfm.gui.utils.utils_gui_matplot import PlotQWidget
 from wbfm.utils.external.custom_errors import NoBehaviorAnnotationsError
 from wbfm.utils.general.postures.centerline_classes import WormFullVideoPosture
 from wbfm.utils.general.utils_behavior_annotation import BehaviorCodes
-from wbfm.utils.general.utils_paper import channel_mode_requires_two_channels
+from wbfm.utils.general.utils_paper import channel_mode_requires_two_channels, trace_mode_label
+from wbfm.utils.visualization.napari_from_project_data_class import image_layer_names, raw_channel_names
 from wbfm.utils.external.utils_neuron_names import int2name_neuron
-from wbfm.gui.utils.utils_gui import zoom_using_layer_in_viewer, change_viewer_time_point, \
+from wbfm.gui.utils.utils_gui import ScrollablePanel, zoom_using_layer_in_viewer, change_viewer_time_point, \
     zoom_using_viewer, add_fps_printer, on_close, NeuronNameEditor
-from wbfm.utils.external.utils_pandas import build_tracks_from_dataframe
+from wbfm.utils.external.utils_pandas import build_tracks_from_dataframe, correlate_columns
 from wbfm.utils.external.custom_errors import NoNeuronsError
 from wbfm.utils.projects.finished_project_data import ProjectData
 from wbfm.utils.projects.utils_project_status import (available_trace_table, check_traces_and_segmentation_sanity,
@@ -41,6 +44,17 @@ from wbfm.utils.general.utils_custom_timeseries import (
 )
 
 # cgitb.enable(format='text')
+
+
+def _values_of_labels(layer, value_of_neuron: dict) -> pd.Series:
+    """
+    One value for each label (neuron and time point) in a layer with neuron names, from one value per neuron
+
+    Labels of other neurons are nan
+    """
+    labels = layer.features['automatic_label']
+    names = {label: int2name_neuron(label, ignore_error=True) for label in labels.unique()}
+    return labels.map({label: value_of_neuron[name] for label, name in names.items() if name in value_of_neuron})
 
 
 def _trace_explorer_modes(project):
@@ -60,8 +74,8 @@ def _trace_explorer_modes(project):
     else:
         shared = trace_neuron_names(project, 'ratio')
         linear = trace_neuron_names(project, 'linear_model')
-        channels = {'green': green, 'red': red, 'ratio': shared, 'linear_model': linear,
-                    'df_over_f_20': green, 'dr_over_r_20': shared}
+        channels = {'green': green, 'red': red, 'ratio': shared, 'inverted_ratio': shared, 'linear_model': linear,
+                    'df_over_f_20': green, 'dr_over_r_20': shared, 'inverted_dr_over_r_20': shared}
         channels = {mode: names for mode, names in channels.items() if names}
         default = 'ratio' if shared else 'green'
     measurements = _trace_measurements(project, default, channels[default])
@@ -103,6 +117,89 @@ class NapariTraceExplorer(QtWidgets.QWidget):
     use_track_of_point: bool = False
     _track_path_visible = False
     manualNeuronNameEditor: NeuronNameEditor = None
+    manualNeuropalNeuronNameEditor: NeuronNameEditor = None
+    shortcutsWindow: QtWidgets.QDialog = None
+    suggestedIdSlider: QtWidgets.QSlider = None  # Only if there are suggested IDs
+    _last_suggested_neuron: str = None
+    plot_dock: QtWidgets.QDockWidget = None  # Around the plot, below the 3D view
+
+    # All shortcuts, which are also shown in the GUI (button "Show all shortcuts"), except for _unavailable_shortcuts
+    # Title -> (key, description, name of the method, keyword arguments of the method)
+    keyboard_shortcuts = {
+        "Time": [
+            ('d', "Next time point", 'zoom_next', {}),
+            ('a', "Previous time point", 'zoom_previous', {}),
+            ('Shift-d', "5 time points forward", 'zoom_next', dict(dt=5)),
+            ('Shift-a', "5 time points back", 'zoom_previous', dict(dt=5)),
+            ('Shift-z', "Return to where you were before the last change of time", 'zoom_last_time_point', {}),
+            ('f', "Jump to just before the next gap in the plot", 'zoom_to_next_nan', {}),
+            *[(f'Ctrl-{i}', "Remember this time point as number 1 to 4", 'save_time_as_shortcut', dict(i=i))
+              for i in range(1, 5)],
+            *[(f'{i}', "Jump to the remembered time point", 'jump_time_using_shortcut', dict(i=i))
+              for i in range(1, 5)],
+        ],
+        "Suggested IDs": [
+            ('n', "Go to the next neuron that has a suggested ID, but no manual ID. Starts with the most confident one, "
+                  "and leaves out the names that are hidden by the slider Suggested IDs", 'go_to_next_suggested_id', {}),
+            ('Shift-n', "Go back to the previous one", 'go_to_next_suggested_id', dict(step=-1)),
+            ('y', "Accept the suggested ID of the neuron in the plot (never replaces another ID)",
+             'accept_suggested_id_of_current_neuron', {}),
+        ],
+        "Show or hide layers": [
+            ('Shift-s', "Colored segmentation (also selects it, so that you can click on neurons)",
+             'toggle_colored_segmentation_layer', {}),
+            ('s', "Raw segmentation (also selects it)", 'toggle_raw_segmentation_layer', {}),
+            ('Shift-q', "Neuropal segmentation (also selects it)", 'toggle_neuropal_segmentation_layer', {}),
+            ('Shift-e', "Manual IDs", 'toggle_manual_ids', {}),
+            ('Shift-w', "Neuron IDs (the numbers)", 'toggle_neuron_ids', {}),
+        ],
+        "Tracklets": [
+            ('j', "Jump to the end of the current tracklet", 'zoom_to_end_of_current_tracklet', {}),
+            ('h', "Jump to the start of the current tracklet", 'zoom_to_start_of_current_tracklet', {}),
+            ('g', "Jump to the next conflict of the current tracklet", 'zoom_to_next_conflict', {}),
+            ('q', "Split the current tracklet and keep the past (only if the plot shows tracklets)", 'split_current_tracklet_keep_left', {}),
+            ('e', "Split the current tracklet and keep the future (only if the plot shows tracklets)", 'split_current_tracklet_keep_right', {}),
+            ('c', "Save the current tracklet to the neuron, if there is no conflict (only if the plot shows tracklets)",
+             'save_current_tracklet_to_neuron', {}),
+            ('w', "Clear the current tracklet", 'clear_current_tracklet', {}),
+            ('Shift-c', "Select the tracklet that the neuron has at this time point",
+             'change_tracklet_to_currently_attached_tracklet', {}),
+            ('x', "Save the selected segmentation to the current tracklet", 'save_segmentation_to_tracklet', {}),
+            ('r', "Clear the selected segmentations", 'clear_current_segmentations', {}),
+            ('v', "Print the tracklets of the neuron in the terminal", 'print_tracklets', {}),
+            ('Shift-t', "Remove the layers of all tracklets", 'remove_all_tracklet_napari_layers', {}),
+            ('Shift-f', "Jump to the next difference to the ground truth", 'zoom_to_next_ground_truth_conflict', {}),
+            ('Shift-Alt-Ctrl-t', "Careful: remove all tracklets of the neuron after this time point",
+             'remove_all_tracklets_after_current_time', {}),
+        ],
+        "Rarely needed": [
+            ('Shift-r', "Draw the plot again", 'update_trace_or_tracklet_subplot', {}),
+            ('Shift-p', "Add the default layers that are missing", 'refresh_default_napari_layers', {}),
+            ('Shift-u', "Careful: calculate the segmentation metadata of this time point again",
+             'refresh_segmentation_metadata', {}),
+        ],
+    }
+    # Title -> (click, description); see add_neuron_selection_callback and connect_tracklet_clicking_callback
+    mouse_shortcuts = {
+        "Click on a neuron in the layer Colored segmentation (select the layer first)": [
+            ("Click", "Show the trace of the neuron"),
+            ("Right-click", "Use the neuron as the reference trace"),
+            ("Middle-click", "Go to the neuron in the table of neuron names, to type an ID"),
+            ("Ctrl + click", "Accept the suggested ID (never replaces another ID)"),
+            ("Ctrl + middle-click", "Mark the neuron as invalid, in the column Notes"),
+        ],
+        "Click on a neuron in the layer Neuropal segmentation": [
+            ("Middle-click", "Go to the neuron in the (blue) Neuropal table of neuron names"),
+            ("Ctrl + middle-click", "Mark the neuron as invalid, in the column Notes"),
+        ],
+        "Click on a neuron in the layer Raw segmentation (turn on interactivity first)": [
+            ("Click", "Select the tracklet"),
+            ("Ctrl + click", "Select the segmentation"),
+        ],
+        "Click on the plot": [
+            ("Click", "Jump to this time point"),
+        ],
+    }
 
     logger: logging.Logger = None
     custom_timeseries: pd.DataFrame = None
@@ -123,20 +220,11 @@ class NapariTraceExplorer(QtWidgets.QWidget):
         self.dat = project_data
         self.main_window = app
 
-        # https://stackoverflow.com/questions/12781407/how-do-i-resize-the-contents-of-a-qscrollarea-as-more-widgets-are-placed-inside
-        # scroll = QtWidgets.QScrollArea()
-        # scroll.setWidgetResizable(True)  # CRITICAL
-        #
-        # inner = QtWidgets.QFrame()
-        # inner_layout = QtWidgets.QVBoxLayout()
-        # inner.setLayout(inner_layout)
-        # scroll.setWidget(inner)  # CRITICAL
-        #
-        # inner_layout.addWidget(scroll)
-        #
-        # self.verticalLayoutWidget = inner
-        # self.verticalLayout = inner_layout
-        # self.scroll = scroll
+        # On small screens, not all buttons fit
+        self.panel = ScrollablePanel(self.verticalLayoutWidget)
+        layout = QtWidgets.QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(self.panel)
 
         # Helper fields for subplots
         self.tracklet_lines = {}
@@ -160,7 +248,14 @@ class NapariTraceExplorer(QtWidgets.QWidget):
         self.tracklet_mode_calculation_options = ['z', 'volume', 'likelihood', 'brightness_red']
 
         self.dict_of_saved_times = dict()
+        self.confidence_of_suggested_ids = {}  # In percent
         self.list_of_gt_correction_widgets = []
+
+        # Traces that were already calculated: {options: {neuron name: trace}}
+        self._calculated_traces = defaultdict(dict)
+        self._idle_timer = QTimer(self)
+        self._idle_timer.setSingleShot(True)
+        self._idle_timer.timeout.connect(self._calculate_other_traces)
 
         # Load custom timeseries if available
         self._load_custom_timeseries()
@@ -234,6 +329,7 @@ class NapariTraceExplorer(QtWidgets.QWidget):
         # More complex groupBoxes:
         self._setup_trace_filtering_buttons()
         self._setup_layer_creation_buttons()
+        self._setup_suggested_id_slider()
         if self.load_tracklets:
             self._setup_tracklet_correction_buttons()
             # self._setup_gt_correction_shortcut_buttons()
@@ -249,6 +345,10 @@ class NapariTraceExplorer(QtWidgets.QWidget):
             msg = f"Masks, Tracklets, and {msg}"
         self.formlayout7.addRow(msg, self.mainSaveButton)
 
+        self.showShortcutsButton = QtWidgets.QPushButton("Show all shortcuts")
+        self.showShortcutsButton.pressed.connect(self.show_all_shortcuts)
+        self.verticalLayout.addWidget(self.showShortcutsButton)
+
         self.verticalLayout.addWidget(self.groupBox1NeuronSelection)
         self.verticalLayout.addWidget(self.groupBox2TraceCalculation)
         if self.load_tracklets:
@@ -257,6 +357,10 @@ class NapariTraceExplorer(QtWidgets.QWidget):
             self.verticalLayout.addWidget(self.groupBox6SegmentationCorrection)
         self.verticalLayout.addWidget(self.groupBox5LayerCreation)
         self.verticalLayout.addWidget(self.groupBox7SaveData)
+        if self.suggestedIdSlider is not None:
+            self.verticalLayout.addWidget(self.groupBox8SuggestedIds)
+        self.verticalLayout.addStretch(1)  # Otherwise the boxes are spread out on large screens
+        self.panel.set_up_wheel_and_keys()
 
         try:
             self.initialize_track_layers()
@@ -284,8 +388,13 @@ class NapariTraceExplorer(QtWidgets.QWidget):
             update_func = lambda *args: self.update_neuron_id_strings_in_layer(*args, neuropal=False)
             self.manualNeuronNameEditor.annotation_updated.connect(update_func)
             self.manualNeuronNameEditor.multiple_annotations_updated.connect(update_func)
+            # The table is not updated yet when it sends the signal
+            update_title = lambda *args: QTimer.singleShot(0, self.update_subplot_title)
+            self.manualNeuronNameEditor.annotation_updated.connect(update_title)
+            self.manualNeuronNameEditor.multiple_annotations_updated.connect(update_title)
             self.manualNeuronNameEditor.setWindowTitle(f"Fluorescence Neuron Name Editor for project: {self.dat.project_dir}")
             self.manualNeuronNameEditor.show()
+            self.manualNeuronNameEditor.offer_to_restore_unsaved_changes()
         self.add_neuron_selection_callback()
 
         # Optional: add neuropal layer interactivity
@@ -299,10 +408,19 @@ class NapariTraceExplorer(QtWidgets.QWidget):
                 # Change the background to light blue to differentiate from the other window
                 self.manualNeuropalNeuronNameEditor.setStyleSheet("background-color: lightblue;")
                 self.manualNeuropalNeuronNameEditor.show()
+                self.manualNeuropalNeuronNameEditor.offer_to_restore_unsaved_changes()
 
             self.add_neuron_selection_callback(neuropal=True)
         else:
             self.manualNeuropalNeuronNameEditor = None
+
+        # To click on the neurons, their layer must be selected and visible. For tracklets, it's another layer
+        if self.colored_seg_layer is not None and not self.load_tracklets:
+            self.viewer.layers.selection.active = self.colored_seg_layer
+            self.colored_seg_layer.visible = True
+
+        # The plot was made before the table, so its title does not have the manual or suggested ID yet
+        self.update_subplot_title()
 
         self.logger.debug("Finished main UI setup")
 
@@ -311,9 +429,11 @@ class NapariTraceExplorer(QtWidgets.QWidget):
         self.groupBox2TraceCalculation = QtWidgets.QGroupBox("Trace calculation options", self.verticalLayoutWidget)
         self.formlayout3 = QtWidgets.QFormLayout(self.groupBox2TraceCalculation)
 
+        # Each entry says what it shows (e.g. 'Ratio: signal / reference (Ch1 / Ch0)'); its data is the trace mode
         self.changeChannelDropdown = QtWidgets.QComboBox()
-        self.changeChannelDropdown.addItems(self.trace_channels)
-        self.changeChannelDropdown.setCurrentText(self.initial_channel)
+        for mode in self.trace_channels:
+            self.changeChannelDropdown.addItem(self.trace_mode_label(mode), mode)
+        self.changeChannelDropdown.setCurrentIndex(self.changeChannelDropdown.findData(self.initial_channel))
         stored = self.initial_channel == 'SignalDFoF'
         self.changeChannelDropdown.currentIndexChanged.connect(self._change_trace_channel)
         self.formlayout3.addRow("Trace calculation mode:", self.changeChannelDropdown)
@@ -411,7 +531,7 @@ class NapariTraceExplorer(QtWidgets.QWidget):
                 dropdown.setCurrentText(previous)
 
     def _set_trace_choices(self):
-        channel = self.changeChannelDropdown.currentText()
+        channel = self.current_trace_channel
         names = self.neurons_by_channel[channel]
         self._set_neuron_choices(names)
         self.traces_mode_calculation_options = _trace_measurements(self.dat, channel, names)
@@ -421,6 +541,15 @@ class NapariTraceExplorer(QtWidgets.QWidget):
             dropdown.clear()
             dropdown.addItems(self.traces_mode_calculation_options)
             dropdown.setCurrentText(previous)
+
+    @property
+    def current_trace_channel(self) -> str:
+        """The trace mode selected in the dropdown, e.g. 'ratio'"""
+        return self.changeChannelDropdown.currentData()
+
+    def trace_mode_label(self, mode) -> str:
+        red, green = raw_channel_names(self.dat)
+        return trace_mode_label(mode, red, green, single_channel=self.dat.is_single_channel)
 
     def _change_trace_channel(self):
         if self.changeTraceTrackletDropdown.currentText() == 'traces':
@@ -443,6 +572,111 @@ class NapariTraceExplorer(QtWidgets.QWidget):
         self.addReferenceTraceHeatmap.pressed.connect(self.add_layer_colored_by_correlation_to_reference_trace)
         self.formlayout8.addRow("Correlation to reference trace:", self.addReferenceTraceHeatmap)
 
+
+    def _setup_suggested_id_slider(self):
+        """Slider to only show the more confident names in the layer 'Suggested IDs', if there is one"""
+        if self.suggested_id_layer is None:
+            return
+        suggestions = self.dat.df_suggested_ids
+        suggestions = suggestions[suggestions['ID1'] != '']
+        if len(suggestions) == 0:
+            return
+        # In percent. The user may have edited the file: names without a confidence count as the least confident
+        confidence = (pd.to_numeric(suggestions['Confidence'], errors='coerce') * 100).round().clip(0, 100)
+        lowest = 0 if confidence.isna().all() else int(confidence.min())
+        self.confidence_of_suggested_ids = dict(zip(suggestions['Neuron ID'], confidence.fillna(lowest)))
+
+        self.groupBox8SuggestedIds = QtWidgets.QGroupBox("Suggested IDs", self.verticalLayoutWidget)
+        layout = QtWidgets.QVBoxLayout(self.groupBox8SuggestedIds)
+        self.suggestedIdSlider = QtWidgets.QSlider(Qt.Horizontal)
+        self.suggestedIdSlider.setRange(lowest, 100)
+        self.suggestedIdSlider.setPageStep(5)
+        # Otherwise the arrow keys would move the slider after a click on it, and not the time
+        self.suggestedIdSlider.setFocusPolicy(Qt.NoFocus)
+        self.suggestedIdSlider.setToolTip("Hides the less confident names in the layer Suggested IDs. "
+                                          "Does not change the table of neuron names")
+        self.suggestedIdSliderLabel = QtWidgets.QLabel()
+        layout.addWidget(self.suggestedIdSliderLabel)
+        layout.addWidget(self.suggestedIdSlider)
+        self._update_suggested_id_slider_label()
+        self.suggestedIdSlider.valueChanged.connect(self.filter_suggested_ids)
+        # The user can remove the layer and add it again
+        self.viewer.layers.events.inserted.connect(
+            lambda event: self._hide_uncertain_suggested_ids() if event.value.name == 'Suggested IDs' else None)
+
+    def _update_suggested_id_slider_label(self):
+        threshold = self.suggestedIdSlider.value()
+        num_shown = sum(c >= threshold for c in self.confidence_of_suggested_ids.values())
+        self.suggestedIdSliderLabel.setText(f"Show names that are at least {threshold}% confident "
+                                            f"({num_shown} of {len(self.confidence_of_suggested_ids)})")
+
+    def filter_suggested_ids(self):
+        """Only show the suggested IDs that are at least as confident as the slider says. Also shows the layer"""
+        self._update_suggested_id_slider_label()
+        self._hide_uncertain_suggested_ids()
+        layer = self.suggested_id_layer
+        if layer is not None and not layer.visible:  # Would also be drawn again if it is visible already
+            layer.visible = True
+
+    def _hide_uncertain_suggested_ids(self):
+        layer = self.suggested_id_layer
+        if layer is None:
+            return
+        confidence = _values_of_labels(layer, self.confidence_of_suggested_ids)
+        shown = (confidence >= self.suggestedIdSlider.value()).to_numpy()
+        if not np.array_equal(shown, layer.shown):
+            layer.shown = shown
+
+    def go_to_next_suggested_id(self, step=1):
+        """
+        Selects the next neuron that has a suggested ID (as confident as the slider says), but no manual ID
+
+        Parameters
+        ----------
+        step: 1, or -1 for the previous neuron
+        """
+        if self.manualNeuronNameEditor is None or self.suggestedIdSlider is None:
+            show_warning("There are no suggested IDs in this project.")
+            return
+        manual_ids = self.manualNeuronNameEditor.original2custom()
+        confidence, threshold = self.confidence_of_suggested_ids, self.suggestedIdSlider.value()
+        neurons = sorted(confidence, key=confidence.get, reverse=True)
+        to_do = [n for n in neurons if confidence[n] >= threshold and self.changeNeuronDropdown.findText(n) >= 0
+                 and manual_ids.get(n) in ('', n)]  # Neurons without an ID may have their own name
+        if len(to_do) == 0:
+            message = "There are no more neurons with a suggested ID, but without a manual ID."
+            if threshold > min(confidence.values()):
+                message += " To see less confident names, move the slider Suggested IDs."
+            show_info(message)
+            return
+        # Continue from the last neuron, also if it has an ID now. In a circle
+        if self._last_suggested_neuron in neurons:
+            i = neurons.index(self._last_suggested_neuron)
+            neurons = neurons[i + 1:] + neurons[:i + 1] if step > 0 else neurons[i:] + neurons[:i]
+        neuron = [n for n in neurons if n in to_do][0 if step > 0 else -1]
+        if self._last_suggested_neuron is None and self.final_track_layer is not None:
+            self.final_track_layer.visible = True  # Only once: the user may want to hide it
+        self._last_suggested_neuron = neuron
+        if neuron == self.changeNeuronDropdown.currentText():
+            self.zoom_using_current_neuron_or_tracklet()  # Selecting it again would do nothing
+        self.select_neuron(neuron)
+        self._go_to_time_with_current_neuron()
+
+    def _go_to_time_with_current_neuron(self):
+        """If the selected neuron is not tracked at this time point, go to the closest one where it is"""
+        if self.final_track_layer is None:
+            return
+        tzxy = np.asarray(self.final_track_layer.data)
+        times = tzxy[np.isfinite(tzxy).all(axis=1) & (tzxy[:, 2:] > 0).all(axis=1), 0]
+        if len(times) > 0 and self.t not in times:
+            change_viewer_time_point(self.viewer, t_target=int(times[np.abs(times - self.t).argmin()]))
+
+    def accept_suggested_id_of_current_neuron(self):
+        if self.manualNeuronNameEditor is None:
+            show_warning("The table of neuron names is not open, so IDs can't be changed.")
+            return
+        accepted, message = self.manualNeuronNameEditor.accept_suggested_id(self.changeNeuronDropdown.currentText())
+        (show_info if accepted else show_warning)(message)
 
     def _setup_general_shortcut_buttons(self):
         self.groupBox3b = QtWidgets.QGroupBox("General shortcuts", self.verticalLayoutWidget)
@@ -627,8 +861,12 @@ class NapariTraceExplorer(QtWidgets.QWidget):
             return self.viewer.layers['Neuropal IDs']
 
     @property
+    def suggested_id_layer(self):
+        return self.viewer.layers['Suggested IDs'] if 'Suggested IDs' in self.viewer.layers else None
+
+    @property
     def red_data_layer(self):
-        return self.viewer.layers['Red data']
+        return self.viewer.layers[image_layer_names(self.dat)['Red data']]
 
     @property
     def final_track_layer(self):
@@ -806,9 +1044,15 @@ class NapariTraceExplorer(QtWidgets.QWidget):
         for widget in self.list_of_gt_correction_widgets:
             widget.setEnabled(to_be_interactive)
 
-    def save_everything_to_disk(self):
+    def save_everything_to_disk(self, is_closing=False) -> bool:
         """
         Saves the tracklet dataframe, segmentation metadata, and manual IDs (the segmentation itself is read-only)
+
+        If something can't be saved, the user sees a warning. If is_closing, it asks whether to quit anyway
+
+        Returns
+        -------
+        If everything was saved, or the user wants to quit anyway
         """
         # For some reason the progress bar doesn't show up until after the first segmentation_metadata call,
         # ... even if I add sleep and etc.
@@ -829,14 +1073,15 @@ class NapariTraceExplorer(QtWidgets.QWidget):
         progress.setWindowModality(Qt.WindowModal)
 
         import time
-        all_flags = {}
+        all_flags, errors = {}, {}
         for i, (name, callback) in enumerate(dict_of_saving_callbacks.items()):
             progress.setValue(i)
             try:
                 flag = callback()
-            except PermissionError as e:
-                self.logger.warning(f"Failed to save {name} to disk (other steps should succeed): {e}")
+            except Exception as e:  # The other steps should still be saved
+                self.logger.error(f"Failed to save {name} to disk (other steps should succeed): {e}", exc_info=True)
                 flag = False
+                errors[name] = e
             all_flags[name] = flag
             # Sleep to make sure that the progress bar is updated
             time.sleep(0.1)
@@ -844,7 +1089,7 @@ class NapariTraceExplorer(QtWidgets.QWidget):
         if len(all_flags) == 0:
             self.logger.error("No saving steps were attempted!")
             self.logger.error("If this is a NWB project, then modifications cannot be saved yet!")
-            return
+            return True
 
         with self.dat.tracklet_annotator.saving_lock:
             # Set any None values to True; this means nothing was done
@@ -858,6 +1103,48 @@ class NapariTraceExplorer(QtWidgets.QWidget):
                 self.logger.info("Saving successful!")
                 self.logger.info("================================================================")
             progress.setValue(len(all_flags))
+        failed = {name: errors.get(name) for name, flag in all_flags.items() if not flag}
+        if not self.load_tracklets:
+            # Is written each time, also if there are no changes: often only the owner of the project can do that
+            failed.pop('segmentation_metadata', None)
+        return len(failed) == 0 or self._warn_about_failed_saving(failed, is_closing)
+
+    def _warn_about_failed_saving(self, failed: Dict[str, Optional[Exception]], is_closing: bool) -> bool:
+        """
+        Parameters
+        ----------
+        failed: name of the step -> error, if known
+        is_closing: if the user should decide whether to quit without saving
+
+        Returns
+        -------
+        True if the user wants to quit
+        """
+        editors = {'manual_ids': self.manualNeuronNameEditor, 'neuropal_ids': self.manualNeuropalNeuronNameEditor}
+        message = ["Not everything was saved!"]
+        for name, error in failed.items():
+            if name not in editors:
+                message.append(f"The {name.replace('_', ' ')} could not be saved: {error or 'see the terminal'}")
+                continue
+            editor = editors[name]
+            message.append(f"The neuron names could not be saved in\n{editor.filename}")
+            if error is None or isinstance(error, PermissionError):
+                message.append("Is this file open in another program, e.g. Excel? Close it there, and save again.")
+            else:
+                message.append(f"The reason is: {error}")
+            if editor.write_unsaved_copy():
+                message.append(f"The names are also in {editor.unsaved_filename.name}. If you quit now, you can restore "
+                               f"them the next time you open this project.")
+            else:
+                message.append("They could not be saved in another file either. If you quit now, your changes are lost!")
+        if not is_closing:
+            QtWidgets.QMessageBox.warning(self, "Not everything was saved", '\n\n'.join(message))
+            return False
+        message.append("Do you want to quit anyway?")
+        options = QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No
+        choice = QtWidgets.QMessageBox.warning(self, "Not everything was saved", '\n\n'.join(message), options,
+                                               QtWidgets.QMessageBox.No)
+        return choice == QtWidgets.QMessageBox.Yes
 
     def clear_current_segmentations(self):
         self.remove_layer_of_candidate_segmentation()
@@ -868,9 +1155,11 @@ class NapariTraceExplorer(QtWidgets.QWidget):
             return
         point_layer_data, track_layer_data = self.get_track_data()
 
-        points_opt = dict(face_color='blue', size=4)
+        # A ring around the selected neuron, also if other neurons are in front of it
+        points_opt = dict(symbol='disc', size=18, face_color='transparent', edge_color='white', edge_width=0.12,
+                          blending='translucent_no_depth')
         # Note: the 'final_track' layer is used for visualization as well, e.g. zooming to a neuron
-        self.viewer.add_points(point_layer_data, name="final_track", n_dimensional=True, symbol='cross', **points_opt,
+        self.viewer.add_points(point_layer_data, name="final_track", out_of_slice_display=False, **points_opt,
                                visible=False)
         self._update_track_of_point(track_layer_data)
         self.zoom_using_current_neuron_or_tracklet()
@@ -910,7 +1199,13 @@ class NapariTraceExplorer(QtWidgets.QWidget):
             if neuron_name is None:
                 return
 
-            if event.button == 1:
+            if event.button == 1 and modifiers == {'control'}:
+                if self.manualNeuronNameEditor is None:
+                    show_warning("The table of neuron names is not open, so IDs can't be changed.")
+                    return
+                accepted, message = self.manualNeuronNameEditor.accept_suggested_id(neuron_name)
+                (show_info if accepted else show_warning)(message)
+            elif event.button == 1:
                 self.select_neuron(neuron_name)
             elif event.button == 2:
                 self.changeReferenceTrace.setCurrentText(neuron_name)
@@ -953,162 +1248,70 @@ class NapariTraceExplorer(QtWidgets.QWidget):
             self.time_changed_callbacks()
 
     def initialize_shortcuts(self):
-        viewer = self.viewer
+        """Binds all keys in keyboard_shortcuts, also in each layer: napari would use its own shortcuts of the selected
+        layer first (e.g. 1 to erase in a segmentation)"""
+        def make_shortcut(method_name, kwargs, description, is_available):
+            def shortcut(viewer):
+                if is_available:
+                    getattr(self, method_name)(**kwargs)
+                else:
+                    show_warning("This key only works for correcting tracklets. To use it, open the trace explorer with "
+                                 "--load_tracklets")
+            shortcut.__doc__ = description
+            return shortcut
 
-        @viewer.bind_key('r', overwrite=True)
-        def clear_segmentation(viewer):
-            self.clear_current_segmentations()
+        shortcuts = {key: make_shortcut(method_name, kwargs, description, self.load_tracklets or title != "Tracklets")
+                     for title, rows in self.keyboard_shortcuts.items() for key, description, method_name, kwargs in rows}
 
-        @viewer.bind_key('Shift-r', overwrite=True)
-        def refresh_subplot(viewer):
-            self.update_trace_or_tracklet_subplot()
+        def bind_all(viewer_or_layer):
+            for key, shortcut in shortcuts.items():
+                viewer_or_layer.bind_key(key, shortcut, overwrite=True)
 
-        @viewer.bind_key('Shift-t', overwrite=True)
-        def remove_tracklets(viewer):
-            self.remove_all_tracklet_napari_layers()
+        for target in [self.viewer, *self.viewer.layers]:
+            bind_all(target)
+        self.viewer.layers.events.inserted.connect(lambda event: bind_all(event.value))
 
-        @viewer.bind_key('d', overwrite=True)
-        def zoom_next(viewer):
-            self.zoom_next()
+    def show_all_shortcuts(self):
+        """Opens a window with all shortcuts. The user can keep it open while working"""
+        if self.shortcutsWindow is None:
+            self.shortcutsWindow = QtWidgets.QDialog(self)
+            self.shortcutsWindow.setWindowTitle("Keyboard and mouse shortcuts")
+            text = QtWidgets.QTextBrowser()
+            text.setHtml(self._shortcuts_as_html())
+            QtWidgets.QVBoxLayout(self.shortcutsWindow).addWidget(text)
+            self.shortcutsWindow.resize(750, min(900, QApplication.primaryScreen().availableGeometry().height() - 40))
+        self.shortcutsWindow.show()
+        self.shortcutsWindow.raise_()
 
-        @viewer.bind_key('Shift-d', overwrite=True)
-        def zoom_previous(viewer):
-            self.zoom_next(dt=5)
+    def _unavailable_shortcuts(self) -> List[str]:
+        """Parts of the titles and descriptions of shortcuts that do nothing in this project, or as the GUI was opened"""
+        unavailable = []
+        if not self.load_tracklets:
+            unavailable += ["Tracklets", "layer Raw segmentation"]
+        if self.neuropal_seg_layer is None:
+            unavailable.append("Neuropal segmentation")
+        if self.manualNeuronNameEditor is None or self.manualNeuronNameEditor.suggestions is None:
+            unavailable += ["Accept the suggested ID", "Suggested IDs"]
+        return unavailable
 
-        @viewer.bind_key('a', overwrite=True)
-        def zoom_previous(viewer):
-            self.zoom_previous()
-
-        @viewer.bind_key('Shift-a', overwrite=True)
-        def zoom_previous(viewer):
-            self.zoom_previous(dt=5)
-
-        @viewer.bind_key('Shift-z', overwrite=True)
-        def zoom_last_time_point(viewer):
-            self.zoom_last_time_point()
-
-        @viewer.bind_key('Ctrl-1', overwrite=True)
-        def save_time1(viewer):
-            self.save_time_as_shortcut(1)
-
-        @viewer.bind_key('1', overwrite=True)
-        def jump_time1(viewer):
-            self.jump_time_using_shortcut(1)
-
-        @viewer.bind_key('Ctrl-2', overwrite=True)
-        def save_time2(viewer):
-            self.save_time_as_shortcut(2)
-
-        @viewer.bind_key('2', overwrite=True)
-        def jump_time2(viewer):
-            self.jump_time_using_shortcut(2)
-
-        @viewer.bind_key('Ctrl-3', overwrite=True)
-        def save_time3(viewer):
-            self.save_time_as_shortcut(3)
-
-        @viewer.bind_key('3', overwrite=True)
-        def jump_time3(viewer):
-            self.jump_time_using_shortcut(3)
-
-        @viewer.bind_key('Ctrl-4', overwrite=True)
-        def save_time4(viewer):
-            self.save_time_as_shortcut(4)
-
-        @viewer.bind_key('4', overwrite=True)
-        def jump_time4(viewer):
-            self.jump_time_using_shortcut(4)
-
-        @viewer.bind_key('f', overwrite=True)
-        def zoom_to_next_nan(viewer):
-            self.zoom_to_next_nan()
-
-        @viewer.bind_key('shift-f', overwrite=True)
-        def zoom_to_next_ground_truth_conflict(viewer):
-            self.zoom_to_next_ground_truth_conflict()
-
-        # @viewer.bind_key('shift-w', overwrite=True)
-        # def resolve_current_ground_truth_conflict(viewer):
-        #     self.resolve_current_ground_truth_conflict()
-
-        @viewer.bind_key('Shift-e', overwrite=True)
-        def toggle_manual_ids(viewer):
-            self.toggle_manual_ids()
-
-        @viewer.bind_key('g', overwrite=True)
-        def zoom_to_next_nan(viewer):
-            self.zoom_to_next_conflict()
-
-        @viewer.bind_key('j', overwrite=True)
-        def zoom_to_tracklet_end(viewer):
-            self.zoom_to_end_of_current_tracklet()
-
-        @viewer.bind_key('h', overwrite=True)
-        def zoom_to_tracklet_end(viewer):
-            self.zoom_to_start_of_current_tracklet()
-
-        @viewer.bind_key('e', overwrite=True)
-        def split_current_tracklet(viewer):
-            self.split_current_tracklet_keep_right()
-
-        @viewer.bind_key('q', overwrite=True)
-        def split_current_tracklet(viewer):
-            self.split_current_tracklet_keep_left()
-
-        @viewer.bind_key('w', overwrite=True)
-        def clear_current_tracklet(viewer):
-            self.clear_current_tracklet()
-
-        @viewer.bind_key('Shift-w', overwrite=True)
-        def toggle_neuron_ids(viewer):
-            self.toggle_neuron_ids()
-
-        @viewer.bind_key('s', overwrite=True)
-        def toggle_seg(viewer):
-            self.toggle_raw_segmentation_layer()
-
-        @viewer.bind_key('Shift-s', overwrite=True)
-        def toggle_neuron_ids(viewer):
-            self.toggle_colored_segmentation_layer()
-
-        @viewer.bind_key('Shift-q', overwrite=True)
-        def toggle_neuron_ids(viewer):
-            self.toggle_neuropal_segmentation_layer()
-
-        @viewer.bind_key('c', overwrite=True)
-        def save_tracklet(viewer):
-            self.save_current_tracklet_to_neuron()
-
-        @viewer.bind_key('Shift-c', overwrite=True)
-        def change_tracklet_to_currently_attached_tracklet(viewer):
-            self.change_tracklet_to_currently_attached_tracklet()
-
-        @viewer.bind_key('v', overwrite=True)
-        def print_tracklet_status(viewer):
-            self.print_tracklets()
-
-        # @viewer.bind_key('z', overwrite=True)
-        # def remove_conflict(viewer):
-        #     pass
-            # self.remove_time_conflicts()
-
-        @viewer.bind_key('x', overwrite=True)
-        def remove_tracklet(viewer):
-            self.save_segmentation_to_tracklet()
-            
-        # Undocumented shortcuts just for my use
-        @viewer.bind_key('Shift-p', overwrite=True)
-        def refresh_napari(viewer):
-            self.refresh_default_napari_layers()
-
-        @viewer.bind_key('Shift-u', overwrite=True)
-        def refresh_napari(viewer):
-            self.refresh_segmentation_metadata()
-
-        # DANGER
-        @viewer.bind_key('Shift-Alt-Ctrl-t', overwrite=True)
-        def refresh_napari(viewer):
-            self.remove_all_tracklets_after_current_time()
+    def _shortcuts_as_html(self) -> str:
+        html = ["<p>The keyboard shortcuts work in the napari window, not in the table of neuron names. "
+                "On a Mac, use Cmd instead of Ctrl.</p>"]
+        tables = {title: [(key.replace('-', ' + ').title(), description) for key, description, _, _ in shortcuts]
+                  for title, shortcuts in self.keyboard_shortcuts.items()}
+        unavailable = self._unavailable_shortcuts()
+        for title, rows in [*self.mouse_shortcuts.items(), *tables.items()]:
+            if any(text in title for text in unavailable):
+                continue
+            rows = [row for row in rows if not any(text in row[1] for text in unavailable)]
+            # One row for keys that do the same, e.g. 1 to 4
+            keys = {}
+            for key, description in rows:
+                keys.setdefault(description, []).append(key)
+            cells = [f"<tr><td width='200'><b>{', '.join(k)}</b></td><td>{description}</td></tr>"
+                     for description, k in keys.items()]
+            html.append(f"<h3>{title}</h3><table cellpadding='3'>{''.join(cells)}</table>")
+        return ''.join(html)
 
     @property
     def max_time(self):
@@ -1328,7 +1531,8 @@ class NapariTraceExplorer(QtWidgets.QWidget):
         self.get_manual_id_layer().visible = not self.get_manual_id_layer().visible
 
     def _toggle_layer(self, layer):
-        if self.viewer.layers.selection.active == layer:
+        # The layer can be hidden although it is selected, e.g. after selecting a tracklet
+        if self.viewer.layers.selection.active == layer and layer.visible:
             self.viewer.layers.selection.clear()
             layer.visible = False
         else:
@@ -1349,12 +1553,9 @@ class NapariTraceExplorer(QtWidgets.QWidget):
             print(f"{self.changeTraceTrackletDropdown.currentText()} mode, so this option didn't do anything")
 
     def save_segmentation_to_tracklet(self):
+        # If successful, this also calls the tracklet callbacks, i.e. updates the plot and hides the segmentation
         flag = self.dat.tracklet_annotator.attach_current_segmentation_to_current_tracklet()
         self.logger.debug(f"USER: save single segmentation with outcome: {flag}")
-        if flag:
-            # Do callbacks because the tracklet annotator assumes I'm changing tracklets
-            self.modify_current_tracklet()
-            self.set_segmentation_layer_invisible()
 
     def delete_segmentation_from_tracklet(self):
         flag = self.dat.tracklet_annotator.delete_current_segmentation_from_tracklet()
@@ -1386,7 +1587,7 @@ class NapariTraceExplorer(QtWidgets.QWidget):
             self.viewer.layers.remove(layer_name)
 
     def print_tracklets(self):
-        self.dat.tracklet_annotator.print_current_status()
+        print(self.dat.tracklet_annotator.current_status_string())
 
     def remove_time_conflicts(self):
         conflicting_names = self.dat.tracklet_annotator.remove_tracklets_with_time_conflicts()
@@ -1455,7 +1656,8 @@ class NapariTraceExplorer(QtWidgets.QWidget):
         if self.time_line is not None:
             self.time_line.remove()
             del self.time_line
-        time_line_options = self.calculate_time_line_options()
+        # Animated: can be moved without drawing the entire plot, see PlotQWidget
+        time_line_options = dict(self.calculate_time_line_options(), animated=True)
         self.logger.debug(f"Initializing subplot post clear with time line: {time_line_options}")
         try:
             self.time_line = self.static_ax.axvline(**time_line_options)
@@ -1473,15 +1675,16 @@ class NapariTraceExplorer(QtWidgets.QWidget):
                 self.time_line = None
 
         # Try to preserve the xlimits
-        self.static_ax.set_ylabel(self.changeTraceCalculationDropdown.currentText())
+        if self.changeTraceTrackletDropdown.currentText() == 'traces':
+            self.static_ax.set_ylabel(self.changeChannelDropdown.currentText())
+        else:
+            self.static_ax.set_ylabel(self.changeTraceCalculationDropdown.currentText())
         self.color_using_behavior()
         if self.current_subplot_xlim is not None:
             self.static_ax.set_xlim(self.current_subplot_xlim)
         else:
             self.static_ax.set_xlim(self.main_subplot_xlim)
         self.subplot_is_initialized = True
-        # Add additional annotations
-        self.color_using_behavior()
 
     def initialize_trace_subplot(self):
         self.update_stored_trace_time_series()
@@ -1503,7 +1706,7 @@ class NapariTraceExplorer(QtWidgets.QWidget):
         self.update_stored_tracklets_for_plotting()
         marker_opt = self.get_marker_opt()
         for name, y in self.y_tracklets_dict.items():
-            new_line = y[field_to_plot].plot(ax=self.static_ax, **marker_opt).lines[0]
+            new_line = self._plot_tracklet_line(y[field_to_plot], **marker_opt)
             self.add_tracklet_to_cache(new_line, name)
         self.update_neuron_in_tracklet_annotator()
         self.invalidate_y_min_max_on_plot()
@@ -1526,63 +1729,43 @@ class NapariTraceExplorer(QtWidgets.QWidget):
             self.remove_tracking_outliers_from_plot()
         self.draw_subplot()
 
-    def update_neuron_id_strings_in_layer(self, original_name: Union[list, str], old_name, new_name: Union[list, str],
-                                          actually_update_gui=True, neuropal=False):
+    def update_neuron_id_strings_in_layer(self, original_name: Union[list, str], old_name: Union[list, str],
+                                          new_name: Union[list, str], neuropal=False):
         """
-        Modify the layer properties to change the displayed name of a neuron (across all time)
+        Modify the layer properties to change the displayed name of one or several neurons (across all time)
 
         Parameters
         ----------
         original_name
         old_name
         new_name
-        actually_update_gui
 
         Returns
         -------
 
         """
+        if not isinstance(original_name, list):
+            original_name, old_name, new_name = [original_name], [old_name], [new_name]
+        assert len(original_name) == len(new_name), "Must have the same number of old and new names"
+        for original, old, new in zip(original_name, old_name, new_name):
+            self.logger.info(f"Changing neuron name {old} to {new} (original name: {original})"
+                             f"{' in neuropal layer' if neuropal else ''}")
 
-        if isinstance(original_name, list):
-            # Assume this is a multi-neuron change, and update the dataframe first before the gui
-            assert len(original_name) == len(new_name), "Must have the same number of old and new names"
-            for o, n in zip(original_name, new_name):
-                self.update_neuron_id_strings_in_layer(o, old_name, n, actually_update_gui=False, neuropal=neuropal)
-            if actually_update_gui:
-                worker = self.refresh_manual_id_layer(neuropal)
-                # worker.start()
-            return
-
-        msg = f"Changing neuron name {old_name} to {new_name} (original name: {original_name})"
-        if neuropal:
-            msg += " in neuropal layer"
-        self.logger.info(msg)
-        # Because the old name may have been blank, we need to use the automatic labels for indexing
+        # The layer has one label per neuron and time point, i.e. often more than 100000. The user waits for this, so do
+        # not loop over them. Because the old name may have been blank, we need to use the automatic labels for indexing
         id_layer = self.get_manual_id_layer(neuropal=neuropal)
-        original_name_series = id_layer.properties['automatic_label']
-        original_name_series = pd.Series([int2name_neuron(n) for n in original_name_series])
-
-        # Only modify the rows that are being changed
-        rows_to_change = original_name_series == original_name
+        new_labels = _values_of_labels(id_layer, dict(zip(original_name, new_name)))
+        rows_to_change = new_labels.notna()
 
         # We need to change the features dataframe, not the properties dict
-        id_layer.features.loc[rows_to_change, 'custom_label'] = new_name
-
-        if actually_update_gui:
-            # This updates the entire text layer including all strings, so it takes a while
-            # Therefore do a new thread
-            worker = self.refresh_manual_id_layer(neuropal)
-            # worker.start()
-
-    def refresh_manual_id_layer(self, neuropal=False):
-        # This decorator makes the function return a worker, even though pycharm doesn't know it
-        self.get_manual_id_layer(neuropal).refresh_text()
+        id_layer.features.loc[rows_to_change, 'custom_label'] = new_labels[rows_to_change]
+        id_layer.refresh_text()
 
     def add_tracking_outliers_to_plot(self):
         # TODO: will improperly jump to selected tracklets when added; should be able to loop over self.tracklet_lines
 
         self.remove_tracking_outliers_from_plot()
-        flags = self.dat.ppca_flags_for_channel(self.changeChannelDropdown.currentText())
+        flags = self.dat.ppca_flags_for_channel(self.current_trace_channel)
         neuron_name = self.changeNeuronDropdown.currentText()
         if neuron_name not in flags or len(flags) != len(self.tspan):
             return
@@ -1651,7 +1834,7 @@ class NapariTraceExplorer(QtWidgets.QWidget):
         if not self.subplot_is_initialized:
             self.init_subplot_post_clear()
             # Finally, add the traces to napari
-            self.viewer.window.add_dock_widget(self.mpl_widget, area='bottom')
+            self.plot_dock = self.viewer.window.add_dock_widget(self.mpl_widget, area='bottom')
         # Additional annotations
         self.add_or_remove_tracking_outliers()
         self.finish_subplot_update_and_draw()
@@ -1758,12 +1941,18 @@ class NapariTraceExplorer(QtWidgets.QWidget):
         if self.manualNeuronNameEditor is not None:
             mapping = self.manualNeuronNameEditor.original2custom(remove_empty=True)
             ref_name = mapping.get(ref_name, ref_name)
-            neuron_name = mapping.get(neuron_name, neuron_name)
+            manual_id = mapping.get(neuron_name, neuron_name)
+            if manual_id == neuron_name and neuron_name in self.confidence_of_suggested_ids:
+                suggested = self.manualNeuronNameEditor.suggestions[neuron_name][0]
+                confidence = self.confidence_of_suggested_ids[neuron_name]
+                neuron_name = f"{neuron_name} (suggested ID: {suggested}, {confidence:.0f}% confident)"
+            else:
+                neuron_name = manual_id
 
         if traces_or_tracklets == 'tracklets':
             title = f"Tracklets for {neuron_name}"
         else:
-            title = f"{red_green_or_ratio} trace for {integration_or_not} mode for {neuron_name}"
+            title = f"{neuron_name}: {red_green_or_ratio} ({integration_or_not})"
             if ref_name != "None":
                 title = f"{title} with reference {ref_name}"
 
@@ -1799,15 +1988,17 @@ class NapariTraceExplorer(QtWidgets.QWidget):
 
         field_to_plot = self.changeTraceCalculationDropdown.currentText()
         if which_tracklets_to_update is None:
-            # Replot ALL tracklets; takes time
-            self.static_ax.clear()
-            self.tracklet_lines = {}  # Remove references to old lines
+            # Replot ALL tracklets, but keep the behavior shading, which takes longer to calculate
+            for line in self.tracklet_lines.values():
+                line.remove()
+            self.tracklet_lines = {}
+            self.static_ax.set_prop_cycle(None)  # Start with the first color again
             for name, y in tqdm(self.y_tracklets_dict.items(), leave=False):
-                new_line = y[field_to_plot].plot(ax=self.static_ax, **marker_opt).lines[-1]
+                new_line = self._plot_tracklet_line(y[field_to_plot], **marker_opt)
                 self.add_tracklet_to_cache(new_line, name)
             if self.current_tracklet is not None:
                 y = self.current_tracklet[field_to_plot]
-                new_line = y.plot(ax=self.static_ax, **current_tracklet_opt, **marker_opt).lines[-1]
+                new_line = self._plot_tracklet_line(y, **current_tracklet_opt, **marker_opt)
                 line_name = f"{self.current_tracklet_name}_current"
                 self.add_tracklet_to_cache(new_line, line_name)
             # Not a clear in the other branch
@@ -1841,7 +2032,7 @@ class NapariTraceExplorer(QtWidgets.QWidget):
                         self.logger.debug(f"Tried to plot {tracklet_name}, but it wasn't found")
                         continue
 
-                    new_line = y[field_to_plot].plot(ax=self.static_ax, **extra_opt, **marker_opt).lines[-1]
+                    new_line = self._plot_tracklet_line(y[field_to_plot], **extra_opt, **marker_opt)
                     self.add_tracklet_to_cache(new_line, tracklet_name)
         self.invalidate_y_min_max_on_plot()
         self.add_or_remove_tracking_outliers()
@@ -1851,6 +2042,10 @@ class NapariTraceExplorer(QtWidgets.QWidget):
         # print(self.static_ax.lines)
 
         self.finish_subplot_update_and_draw(preserve_xlims=preserve_xlims)
+
+    def _plot_tracklet_line(self, y: pd.Series, **opt):
+        # Same line as y.plot(ax=self.static_ax), which also recalculates all axis ticks for every single line
+        return self.static_ax.plot(y.index, y.to_numpy(), label=y.name, **opt)[0]
 
     def add_tracklet_to_cache(self, new_line, tracklet_name):
         self.tracklet_lines[tracklet_name] = new_line
@@ -1932,6 +2127,8 @@ class NapariTraceExplorer(QtWidgets.QWidget):
         # Check to make sure there was actually a change
         if self.current_time_point_before_callback != self.t:
             self.last_time_point = self.current_time_point_before_callback
+            if self._idle_timer.isActive():
+                self._idle_timer.start(1000)  # Not idle
             self.current_time_point_before_callback = self.t
             self.zoom_using_current_neuron_or_tracklet()
         self.set_segmentation_layer_do_not_show_selected_label()
@@ -1959,6 +2156,13 @@ class NapariTraceExplorer(QtWidgets.QWidget):
         y_min, y_max = self.y_min_max_on_plot
         self.logger.debug(f"Autoscaled axis: {np.nanmin(y_min)} and {np.nanmax(y_max)}")
 
+    def update_subplot_title(self):
+        """If the name of a neuron changed"""
+        title = self.get_subplot_title()
+        if self.static_ax.get_title() != title:
+            self.static_ax.set_title(title)
+            self.draw_subplot()
+
     def draw_subplot(self):
         # self.static_ax.update_params()
         self.mpl_widget.draw()
@@ -1982,7 +2186,7 @@ class NapariTraceExplorer(QtWidgets.QWidget):
             # Sometimes a graphics error causes the time line to fail to be initialized; if so just ignore it
             self.logger.warning("Failed to update time line; probably a graphics error; ignoring it")
             self.logger.debug(f"Error when updating time line: {e}")
-        self.mpl_widget.draw()
+        self.mpl_widget.draw_animated_artists()
 
     @property
     def t(self):
@@ -2010,6 +2214,7 @@ class NapariTraceExplorer(QtWidgets.QWidget):
         t, y = self.calculate_trace()
         self.y_trace_mode: pd.Series = y
         self.tspan = t
+        self._idle_timer.start(1000)
 
     def calculate_trace(self, trace_name=None) -> Tuple[List, pd.Series]:
         """
@@ -2029,8 +2234,7 @@ class NapariTraceExplorer(QtWidgets.QWidget):
             trace_name = self.current_neuron_name
 
         if self.changeNeuronDropdown.findText(trace_name) >= 0:
-            # Calculate the entire dataframe, because some options require it
-            y = self.df_of_current_traces[trace_name]
+            y = self._calculate_current_traces([trace_name])[trace_name]
             t = self.dat.x_for_plots
             # t, y = self.dat.calculate_traces(neuron_name=trace_name, **trace_opt)
         elif trace_name.startswith("custom:"):
@@ -2050,7 +2254,7 @@ class NapariTraceExplorer(QtWidgets.QWidget):
         return t, y
 
     def get_trace_opt(self):
-        channel = self.changeChannelDropdown.currentText()
+        channel = self.current_trace_channel
         calc_mode = self.changeTraceCalculationDropdown.currentText()
         min_confidence = None
         remove_outliers_activity = self.changeTraceOutlierCheckBox.isChecked()
@@ -2076,13 +2280,45 @@ class NapariTraceExplorer(QtWidgets.QWidget):
     @property
     def df_of_current_traces(self):
         """
-        Dataframe of traces with current options
+        Dataframe of the traces of all neurons with current options
 
-        Note that the project data class caches these dataframes, so they should only be slow once
+        Note that the traces are remembered, so they should only be slow once; see also _calculate_other_traces
+        """
+        return self._calculate_current_traces(self.neurons_by_channel[self.get_trace_opt()['channel_mode']])
+
+    def _calculate_current_traces(self, names) -> pd.DataFrame:
+        trace_opt = self.get_trace_opt()
+        calculated = self._calculated_traces[tuple(trace_opt.items())]
+        missing = [name for name in names if name not in calculated]
+        if missing:
+            if trace_opt['residual_mode'] != 'none':
+                # The modes to subtract are calculated from all neurons; otherwise the neurons are independent
+                missing = self.neurons_by_channel[trace_opt['channel_mode']]
+            calculated.update(self.dat.calc_default_traces(**trace_opt, neuron_names=tuple(missing), min_nonnan=None))
+        return pd.DataFrame({name: calculated[name] for name in sorted(names)})
+
+    def _calculate_other_traces(self):
+        """
+        While the user does nothing: calculate the traces of all neurons, one by one so that the GUI still reacts
+
+        They are only needed for the correlation layers, but would take several seconds then
         """
         trace_opt = self.get_trace_opt()
-        names = self.neurons_by_channel[trace_opt['channel_mode']]
-        return self.dat.calc_default_traces(**trace_opt, neuron_names=tuple(names), min_nonnan=None)
+        # Removing PPCA outliers may need a slow fit (~20 s) for each call, if the result can not be saved
+        if self.changeTraceTrackletDropdown.currentText() != 'traces' or trace_opt['nan_using_ppca_manifold']:
+            return
+        calculated = self._calculated_traces[tuple(trace_opt.items())]
+        missing = [name for name in self.neurons_by_channel[trace_opt['channel_mode']] if name not in calculated]
+        if missing:
+            try:
+                with warnings.catch_warnings():
+                    warnings.simplefilter('ignore')  # Napari would show them, but the user did not ask for this neuron
+                    self._calculate_current_traces(missing[:1])
+            except Exception as e:
+                # The user gets this error when the trace is needed
+                self.logger.debug(f"Could not calculate the trace of {missing[0]} in advance: {e}")
+                return
+            self._idle_timer.start(5)
 
     def update_stored_tracklets_for_plotting(self):
         name = self.current_neuron_name
@@ -2099,6 +2335,10 @@ class NapariTraceExplorer(QtWidgets.QWidget):
         return self.build_tracks_from_name()
 
     def color_using_behavior(self):
+        # The shading is the same for all neurons and options, so it stays until the axis is cleared or
+        # update_behavior_shading removes it
+        if self.static_ax.patches:
+            return
         if self.dat.worm_posture_class.has_beh_annotation:
             additional_shaded_state = self.changeSubplotShading.currentText()
             # Convert to BehaviorCodes, if valid
@@ -2173,7 +2413,7 @@ class NapariTraceExplorer(QtWidgets.QWidget):
 
     def build_tracks_from_name(self):
         neuron_name = self.current_neuron_name
-        traces = available_trace_table(self.dat, self.changeChannelDropdown.currentText())
+        traces = available_trace_table(self.dat, self.current_trace_channel)
         if (neuron_name not in self.dat.final_tracks or
                 (self.changeTraceTrackletDropdown.currentText() == 'traces'
                  and not trace_tables_share_neuron_ids(traces, self.dat.final_tracks))):
@@ -2193,11 +2433,11 @@ class NapariTraceExplorer(QtWidgets.QWidget):
     def _add_correlation_heatmap_layer(self, y, layer_name):
         """Shared helper: color neurons by correlation to a given timeseries y."""
         df = self.df_of_current_traces
-        traces = available_trace_table(self.dat, self.changeChannelDropdown.currentText())
+        traces = available_trace_table(self.dat, self.current_trace_channel)
         if not trace_tables_share_neuron_ids(traces, available_trace_table(self.dat)):
             self.logger.warning("No corresponding segmentation labels for this ROI table")
             return
-        val_to_plot = df.corrwith(y)
+        val_to_plot = correlate_columns(df, y)
         # Square but keep the sign; de-emphasizes very small correlations
         val_to_plot = val_to_plot * np.abs(val_to_plot)
         which_layers = [('heatmap', 'custom_val_to_plot', layer_name)]
@@ -2205,10 +2445,10 @@ class NapariTraceExplorer(QtWidgets.QWidget):
         self.logger.debug(f'Calculated correlation values: {val_to_plot}')
         self.dat.add_layers_to_viewer(self.viewer, which_layers=which_layers, heatmap_kwargs=heatmap_kwargs,
                                       layer_opt=dict(opacity=1.0))
-        # Move manual_ids to top, so they are not obscured
-        if 'Manual IDs' in self.viewer.layers:
-            i_manual_id_layer = self.viewer.layers.index(self.get_manual_id_layer())
-            self.viewer.layers.move(i_manual_id_layer, -1)
+        # Move the IDs to the top, so they are not obscured
+        for name in ('Suggested IDs', 'Manual IDs'):
+            if name in self.viewer.layers:
+                self.viewer.layers.move(self.viewer.layers.index(self.viewer.layers[name]), -1)
 
     def add_layer_colored_by_correlation_to_current_neuron(self):
         """
@@ -2262,26 +2502,82 @@ def show_project_sanity_problems(problems: List[str], parent=None, fatal: bool =
         logging.error("Failed to show problem dialog: %s", e)
 
 
-def fit_viewer_window_to_screen(viewer: napari.Viewer):
+def fit_viewer_window_to_screen(viewer: napari.Viewer, min_width: int = 0, min_height: int = 0):
     """
     Resize/reposition the napari window so it fits on the current screen.
 
     On smaller displays (e.g. standard 14" laptops) the default window geometry can
     place the bottom trace plot dock off-screen, so traces appear "missing" until the
     window is dragged up.
+
+    If the window is smaller than min_width or min_height, it is made larger, as far as the screen allows.
     """
     try:
-        screen = QApplication.primaryScreen().availableGeometry()
         qt_window = viewer.window._qt_window
-        new_width = min(qt_window.width(), screen.width())
-        new_height = min(qt_window.height(), screen.height())
+        if qt_window.isMaximized() or qt_window.isFullScreen():
+            return
+        screen = qt_window.screen().availableGeometry()
+        # The title bar and borders also need space, but are not part of the window size
+        frame = qt_window.frameGeometry().size() - qt_window.size()
+        max_width, max_height = screen.width() - frame.width(), screen.height() - frame.height()
+        new_width = min(max(qt_window.width(), min_width), max_width)
+        new_height = min(max(qt_window.height(), min_height), max_height)
         qt_window.resize(new_width, new_height)
         # Clamp position so the whole window is on-screen
-        x = min(max(qt_window.x(), screen.x()), screen.x() + screen.width() - new_width)
-        y = min(max(qt_window.y(), screen.y()), screen.y() + screen.height() - new_height)
+        x = min(max(qt_window.x(), screen.x()), screen.x() + max_width - new_width)
+        y = min(max(qt_window.y(), screen.y()), screen.y() + max_height - new_height)
         qt_window.move(x, y)
     except Exception as e:
         logging.warning("Could not fit napari window to screen: %s", e)
+
+
+def set_initial_sizes(viewer: napari.Viewer, plot_dock: QtWidgets.QDockWidget,
+                      panel_dock: QtWidgets.QDockWidget = None):
+    """
+    Give the napari window and our panels a useful size when the GUI opens, so that nobody has to drag them larger
+
+    The default window of napari is too small for our panels: the plot was only 50 pixels high. If the panels fit into
+    the window (napari remembers the last size), its size is not changed.
+    """
+    def set_sizes():
+        qt_window = viewer.window._qt_window
+        if qt_window.width() < 1200 or qt_window.height() < 800:
+            fit_viewer_window_to_screen(viewer, min_width=1500, min_height=1000)
+        else:
+            fit_viewer_window_to_screen(viewer)
+        _set_initial_panel_sizes(viewer, plot_dock, panel_dock)
+
+    try:
+        set_sizes()
+        # Again after the window has its final size: maximizing and the title bar take a moment after the program is
+        # running. The timers are deleted with the window, i.e. they never run after closing it
+        when_running, after_a_moment = QTimer(viewer.window._qt_window), QTimer(viewer.window._qt_window)
+        for timer in (when_running, after_a_moment):
+            timer.setSingleShot(True)
+        when_running.timeout.connect(lambda: after_a_moment.start(200))
+        after_a_moment.timeout.connect(set_sizes)
+        when_running.start(0)
+    except Exception as e:  # The GUI should open anyway
+        logging.warning("Could not set the initial size of the window and panels: %s", e)
+
+
+def _set_initial_panel_sizes(viewer, plot_dock, panel_dock):
+    try:
+        qt_window = viewer.window._qt_window
+        height = qt_window.height()
+        plot_height = int(min(max(plot_dock.sizeHint().height(), 0.3 * height), 0.45 * height))
+        # On small screens, the layer lists on the left need the full height, so the plot starts to the right of them
+        layer_docks = [viewer.window._qt_viewer.dockLayerControls, viewer.window._qt_viewer.dockLayerList]
+        height_of_layers = sum(dock.minimumSizeHint().height() for dock in layer_docks if dock.isVisible())
+        height_of_bars = qt_window.menuBar().height() + qt_window.statusBar().height()
+        has_space_below_layers = height_of_layers + plot_height + height_of_bars <= height
+        qt_window.setCorner(Qt.BottomLeftCorner,
+                            Qt.BottomDockWidgetArea if has_space_below_layers else Qt.LeftDockWidgetArea)
+        qt_window.resizeDocks([plot_dock], [plot_height], Qt.Vertical)
+        if panel_dock is not None:
+            qt_window.resizeDocks([panel_dock], [panel_dock.sizeHint().width()], Qt.Horizontal)
+    except Exception as e:
+        logging.warning("Could not set the initial size of the panels: %s", e)
 
 
 def napari_trace_explorer_from_config(project_path: str, app=None,
@@ -2306,7 +2602,6 @@ def napari_trace_explorer_from_config(project_path: str, app=None,
                                                        to_load_tracklets=load_tracklets,
                                                        to_load_interactivity=load_tracklets,
                                                        to_load_segmentation_metadata=True,
-                                                       to_load_frames=load_tracklets,  # This is used for ground truth comparison, which requires tracklets
                                                        initialization_kwargs=initialization_kwargs, allow_hybrid_loading=True)
     if DEBUG:
         logging.debug(project_data)
@@ -2315,6 +2610,9 @@ def napari_trace_explorer_from_config(project_path: str, app=None,
     # project_data.load_interactive_properties()
     ui, viewer = napari_trace_explorer(project_data, app=app, load_tracklets=load_tracklets, start_time=start_time,
                                        **kwargs)
+
+    # Python's garbage collector would otherwise check all of the loaded data regularly, which stops the gui for 1-2 s
+    gc.freeze()
 
     # Note: don't use this in jupyter
     napari.run()
@@ -2355,13 +2653,13 @@ def napari_trace_explorer(project_data: ProjectData,
 
     # Actually dock my additional gui elements
     ui.setup_ui(viewer)
-    viewer.window.add_dock_widget(ui)
+    panel_dock = viewer.window.add_dock_widget(ui)
     ui.show()
     change_viewer_time_point(viewer, t_target=10)
 
-    # On small displays (e.g. 14" laptops) the default geometry can push the bottom
-    # trace-plot dock off-screen; clamp the window so traces are visible on open
-    fit_viewer_window_to_screen(viewer)
+    set_initial_sizes(viewer, plot_dock=ui.plot_dock, panel_dock=panel_dock)
+    # Napari would remember the size when closing, but the trace explorer replaces that function (see on_close)
+    QApplication.instance().aboutToQuit.connect(viewer.window._qt_window._save_current_window_settings)
 
     if to_print_fps:
         add_fps_printer(viewer)
@@ -2421,7 +2719,8 @@ def napari_behavior_explorer_from_config(project_path, fluorescence_fps=True, DE
         vmin = np.nanquantile(df_kymo.values, 0.01)
         vmax = np.nanquantile(df_kymo.values, 0.99)
         static_ax.imshow(df_kymo.T, aspect=aspect, vmin=vmin, vmax=vmax, cmap='RdBu')
-    viewer.window.add_dock_widget(mpl_widget, area='bottom')
+    plot_dock = viewer.window.add_dock_widget(mpl_widget, area='bottom')
+    set_initial_sizes(viewer, plot_dock=plot_dock)
 
     # Callback: click on the kymograph to change the viewer time
     def on_subplot_click(event):

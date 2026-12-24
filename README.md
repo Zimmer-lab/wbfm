@@ -24,7 +24,9 @@ See [GUI README](wbfm/gui/README.md)
 
 ## Running the full pipeline (non-Zimmer)
 
-See: [Running the pipeline](docs/running_the_pipeline.md)
+First set it up on your cluster: [Running wbfm on the cluster of another lab](docs/other_clusters.md)
+
+Then see: [Running the pipeline](docs/running_the_pipeline.md)
 
 
 ## Dev installation (local, for editing)
@@ -95,6 +97,8 @@ Please also check (via search) the open and closed issues on github.
 
 [Known issues](docs/faq.md#known-issues-including-warnings)
 
+[Which side is the worm lying on? (left / right, check of IDs)](docs/lying_side.md)
+
 [Folder organization](docs/data_folder_organization.md)
 
 [Updating and migrating existing projects (config values, snakemake folder, old project formats)](docs/updating_existing_projects.md)
@@ -102,5 +106,7 @@ Please also check (via search) the open and closed issues on github.
 [NWB file format (axis order, channel naming)](docs/nwb_format.md)
 
 [Paper datasets (GCaMP, GFP, mutant, immobilized; FAQ and Excel summaries)](docs/paper_datasets.md)
+
+[Suggested neuron IDs from the red channel, and the side the worm is lying on](docs/red_channel_neuron_ids.md)
 
 If you would like to contribute, see [how to contribute](docs/how_to_contribute.md) and the [integration test](docs/integration_test.md)

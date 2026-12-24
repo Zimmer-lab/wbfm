@@ -5,7 +5,7 @@ import re
 import shutil
 from contextlib import contextmanager
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import pandas as pd
@@ -217,15 +217,30 @@ def read_if_exists(filename: str, reader=pandas_read_any_filetype, raise_warning
     return output
 
 
+class _OldPandasUnpickler(pickle.Unpickler):
+    """
+    Also reads pickles from before pandas 2.0, which removed the numeric index classes
+
+    Same replacement as pandas.read_pickle, which however needs three passes and an unpickler in pure python
+    """
+    def find_class(self, module, name):
+        try:
+            return super().find_class(module, name)
+        except ModuleNotFoundError:
+            if module == 'pandas.core.indexes.numeric':
+                return pd.Index
+            raise
+
+
 def pickle_load_binary(fname, verbose=0):
     with open(fname, 'rb') as f:
         try:
-            dat = pickle.load(f)
+            dat = _OldPandasUnpickler(f).load()
         except (ValueError, AttributeError):
             # Pickle saved in 3.8 has a new protocol
             import pickle5
             dat = pickle5.load(f)
-        except ModuleNotFoundError:
+        except (ModuleNotFoundError, TypeError):
             # Pandas 2.0.0 can break compatibility
             # https://stackoverflow.com/questions/75953279/modulenotfounderror-no-module-named-pandas-core-indexes-numeric-using-metaflo
             dat = pd.read_pickle(fname)
@@ -297,6 +312,27 @@ def load_file_according_to_precedence(fname_precedence: list,
         data = None
         fname = None
     return data, fname
+
+
+def load_newest_readable_file(fnames: Sequence[Union[str, Path]], reader_func: Callable = read_if_exists, **kwargs) \
+        -> Tuple[Any, Optional[str]]:
+    """
+    Loads the most recently modified file. If it can't be read, e.g. because it is empty, uses the next one
+
+    Returns
+    -------
+    data and name of the file; None, None if there is no readable file
+    """
+    fnames = [str(f) for f in fnames if f is not None and os.path.exists(f)]
+    for fname in sorted(fnames, key=os.path.getmtime, reverse=True):
+        try:
+            data = reader_func(fname, **kwargs)
+        except Exception as e:
+            logging.error(f"Could not read {fname}; trying other versions of this file. Full error: {e}")
+            continue
+        if data is not None:
+            return data, fname
+    return None, None
 
 
 def get_most_recently_modified(possible_fnames: Dict[str, str]) -> str:

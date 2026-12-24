@@ -224,6 +224,16 @@ def get_split_points_at_nans_and_delete_singles(df_working_copy, original_name, 
     return split_list
 
 
+def to_dense(df: pd.DataFrame) -> pd.DataFrame:
+    """Like df.sparse.to_dense(), but also if some or all columns are already dense"""
+    dense = {i: df.iloc[:, i].sparse.to_dense() for i, dtype in enumerate(df.dtypes) if isinstance(dtype, pd.SparseDtype)}
+    if len(dense) == 0:
+        return df
+    result = pd.concat([dense.get(i, df.iloc[:, i]) for i in range(df.shape[1])], axis=1)
+    result.columns = df.columns
+    return result
+
+
 def insert_value_in_sparse_df(df: pd.DataFrame, index: Union[int, str, list], columns: pd.MultiIndex, val):
     """ Insert data in a DataFrame with SparseDtype format
 
@@ -255,12 +265,7 @@ def insert_value_in_sparse_df(df: pd.DataFrame, index: Union[int, str, list], co
                         f"Ignore this warning if val is nan: {val}")
         tmp_cols = df[[columns]].copy()
 
-    try:
-        tmp_cols = tmp_cols.sparse.to_dense()
-    except AttributeError:
-        # Then it should already be dense
-        # tmp_cols = to_sparse_multiindex(tmp_cols)
-        pass
+    tmp_cols = to_dense(tmp_cols)
 
     # Do a normal insertion with .loc[]
     tmp_cols.loc[index, columns] = val
@@ -491,12 +496,7 @@ def get_next_name_generator(df, name_mode):
 
 
 def split_single_sparse_tracklet(i_split, this_tracklet: pd.DataFrame):
-    if hasattr(this_tracklet, 'sparse'):
-        this_tracklet = this_tracklet.sparse.to_dense()
-    else:
-        # logging.warning(f"Tracklet {this_tracklet} was already dense")
-        pass
-
+    this_tracklet = to_dense(this_tracklet)
     left_half = this_tracklet.copy()
     right_half = this_tracklet.copy()
     left_half.iloc[i_split:] = np.nan
@@ -509,8 +509,7 @@ def split_single_sparse_tracklet(i_split, this_tracklet: pd.DataFrame):
 
 def split_multiple_tracklets(this_tracklet: pd.DataFrame, split_list: list):
     """Splits tracklet into multiple pieces, each with the same name as the original"""
-    if hasattr(this_tracklet, 'sparse'):
-        this_tracklet = this_tracklet.sparse.to_dense()
+    this_tracklet = to_dense(this_tracklet)
 
     new_tracklets_list = []
     split_list_copy = split_list.copy()

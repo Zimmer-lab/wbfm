@@ -1,7 +1,7 @@
 import logging
 import os
 from dataclasses import dataclass
-from typing import Union, List
+from typing import Dict, List, Optional, Tuple, Union
 import numpy as np
 import pandas as pd
 import zarr
@@ -9,6 +9,7 @@ from tqdm.auto import tqdm
 import dask.array as da
 
 from wbfm.gui.utils.utils_gui import change_viewer_time_point
+from wbfm.utils.external.utils_zarr import read_ahead_if_zarr
 from wbfm.utils.projects.utils_project_status import available_trace_table
 from wbfm.utils.external.custom_errors import MissingAnalysisError, NoBehaviorAnnotationsError
 from wbfm.utils.neuron_matching.class_frame_pair import FramePair
@@ -17,7 +18,16 @@ try:
     from napari.utils.colormaps import DirectLabelColormap
 except ImportError:
     # napari < 0.4.19
-    DirectLabelColormap = None
+    DirectLabelColormap = LabelColors = None
+else:
+    class LabelColors(DirectLabelColormap):
+        """Same colors as DirectLabelColormap, which first compiles code (2 s) and then loops over all 65536 labels"""
+        def _map_without_cache(self, values: np.ndarray) -> np.ndarray:
+            mapped = np.full(values.shape + (4,), self.default_color, dtype=np.float32)
+            for label, color in self.color_dict.items():
+                if label is not None:
+                    mapped[values == label] = color
+            return mapped
 
 from wbfm.utils.general.utils_filenames import get_sequential_filename
 from wbfm.utils.visualization.utils_napari import napari_labels_from_traces_dataframe, NapariPropertyHeatMapper, \
@@ -33,7 +43,7 @@ def _set_direct_label_colormap(layer, color_dict):
     background = layer.colormap.background_value
     color[background] = color.get(background, 'transparent')
     color[None] = color.get(None, 'black')
-    layer.colormap = DirectLabelColormap(color_dict=color)
+    layer.colormap = LabelColors(color_dict=color)
 
 
 @dataclass
@@ -161,12 +171,16 @@ class NapariLayerInitializer:
 
         basic_valid_layers = ['Red data', 'Green data', 'Raw segmentation',
                               'Colored segmentation', 'Neuron IDs', 'Manual IDs', 'Intermediate global IDs']
+        if which_layers == 'all' and project_data.df_suggested_ids is not None:
+            basic_valid_layers.append('Suggested IDs')
         if which_layers == 'all':
             which_layers = basic_valid_layers
+        layer_names = image_layer_names(project_data)
         if check_if_layers_already_exist:
             # NOTE: only works if the layer names are the same as these convenience names
-            new_layers = set(which_layers) - set([layer.name for layer in viewer.layers])
-            which_layers = list(new_layers)
+            existing = {layer.name for layer in viewer.layers}
+            which_layers = [name for name in which_layers
+                            if name not in existing and layer_names.get(name, name) not in existing]
 
         project_data.logger.info(f"Finished loading data, trying to add following layers: {which_layers}")
         layers_actually_added = []
@@ -198,26 +212,26 @@ class NapariLayerInitializer:
 
         # Normal (processed) data
         if 'Red data' in which_layers and project_data.red_data is not None:
-            layer_name = 'Red data'
+            layer_name = layer_names['Red data']
             contrast_high = NapariLayerInitializer._get_contrast_limits(project_data, red_not_green=True)
-            viewer.add_image(project_data.red_data, name=layer_name, opacity=0.5, colormap='PiYG',
+            viewer.add_image(read_ahead_if_zarr(project_data.red_data), name=layer_name, opacity=0.5, colormap='PiYG',
                              contrast_limits=[0, contrast_high],
                              scale=scale,
                              experimental_clipping_planes=clipping_list)
-            layers_actually_added.append(layer_name)
+            layers_actually_added.append('Red data')
         if 'Green data' in which_layers and project_data.green_data is not None:
-            layer_name = 'Green data'
+            layer_name = layer_names['Green data']
             contrast_high = NapariLayerInitializer._get_contrast_limits(project_data, red_not_green=False)
-            viewer.add_image(project_data.green_data, name=layer_name, opacity=0.5, colormap='green',
+            viewer.add_image(read_ahead_if_zarr(project_data.green_data), name=layer_name, opacity=0.5, colormap='green',
                              visible=force_all_visible,
                              contrast_limits=[0, contrast_high],
                              scale=scale,
                              experimental_clipping_planes=clipping_list)
-            layers_actually_added.append(layer_name)
+            layers_actually_added.append('Green data')
         if 'Raw segmentation' in which_layers:
             if project_data.raw_segmentation is not None:
                 layer_name = 'Raw segmentation'
-                layer = viewer.add_labels(project_data.raw_segmentation, name=layer_name,
+                layer = viewer.add_labels(read_ahead_if_zarr(project_data.raw_segmentation), name=layer_name,
                                           scale=scale, opacity=0.8, visible=force_all_visible,
                                           rendering='translucent')
                 layer.editable = False
@@ -229,7 +243,7 @@ class NapariLayerInitializer:
             if project_data.segmentation is None:
                 project_data.logger.warning("Colored segmentation requested but not available, skipping")
             else:
-                viewer.add_labels(project_data.segmentation, name=layer_name,
+                viewer.add_labels(read_ahead_if_zarr(project_data.segmentation), name=layer_name,
                                   scale=scale, opacity=0.4, visible=force_all_visible)
                 layers_actually_added.append(layer_name)
                 viewer.layers[layer_name].blending = 'translucent_no_depth'
@@ -266,6 +280,26 @@ class NapariLayerInitializer:
             except (KeyError, AttributeError):
                 # Some nwb files may not have xyz information
                 project_data.logger.warning("Could not add neuron IDs; no xyz information available")
+
+        # Text overlay with suggested IDs, which are not checked by a person
+        if 'Suggested IDs' in which_layers and project_data.df_suggested_ids is not None:
+            df = project_data.red_traces if project_data.red_traces is not None else project_data.green_traces
+            suggestions = project_data.df_suggested_ids
+            suggestions = suggestions[suggestions['ID1'] != '']
+            names = {neuron: name if certainty >= 1 else f'{name}?' for neuron, name, certainty in
+                     zip(suggestions['Neuron ID'], suggestions['ID1'], suggestions['Certainty'])}
+            try:
+                options = napari_labels_from_traces_dataframe(df, z_to_xy_ratio=z_to_xy_ratio, neuron_name_dict=names,
+                                                              automatic_label_by_default=False)
+                options['visible'] = force_all_visible
+                options['name'] = 'Suggested IDs'
+                # Two blank lines move it below the manual ID: napari ignores the text anchor in 3d. The spaces are
+                # needed, because vispy shifts the first letter after a completely empty line
+                options['text'].update(string=' \n \n{custom_label}', color='yellow')
+                viewer.add_points(**options)
+                layers_actually_added.append(options['name'])
+            except (KeyError, AttributeError):
+                project_data.logger.warning("Could not add suggested IDs; no xyz information available")
 
         if 'GT IDs' in which_layers:
             # Not added by default!
@@ -379,7 +413,7 @@ class NapariLayerInitializer:
                 continue
             label_table = available_trace_table(project_data)
             num_frames = len(label_table)
-            if project_data.worm_posture_class.has_full_kymograph:
+            if 'corrcoef_kymo' in layer_tuple and project_data.worm_posture_class.has_full_kymograph:
                 try:
                     curvature = project_data.worm_posture_class.curvature(fluorescence_fps=True).iloc[0:num_frames]
                 except NoBehaviorAnnotationsError:
@@ -435,6 +469,30 @@ class NapariLayerInitializer:
             return 2 * np.max(data[0] + 1)
         elif isinstance(data, da.Array):
             return 2 * np.max(data[0].compute() + 1)
+
+
+def raw_channel_names(project_data) -> Tuple[Optional[str], Optional[str]]:
+    """The raw channels (e.g. 'Ch0', 'Ch1') stored as red and green; None where unknown"""
+    cfg = getattr(project_data, 'project_config', None)
+    if cfg is None or not getattr(cfg, 'has_valid_self_path', False):
+        return None, None
+    return cfg.raw_channel_name(red_not_green=True), cfg.raw_channel_name(red_not_green=False)
+
+
+def image_layer_names(project_data) -> Dict[str, str]:
+    """
+    Napari names of the 'Red data' and 'Green data' layers, which say what each layer shows, e.g.
+    {'Red data': 'Reference (Ch0)', 'Green data': 'Signal (Ch1)'}
+
+    In a single-channel project both layers show the same channel.
+    """
+    red, green = raw_channel_names(project_data)
+    if getattr(project_data, 'is_single_channel', False):
+        channel = red or green
+        return {'Red data': f"Reference ({channel}, same data as signal)" if channel else "Reference (same data as signal)",
+                'Green data': f"Signal ({channel})" if channel else "Signal"}
+    return {'Red data': f"Reference ({red})" if red else "Reference",
+            'Green data': f"Signal ({green})" if green else "Signal"}
 
 
 def take_screenshot_using_project(project_data, additional_layers: List[list], base_layers=None, t_target=None,

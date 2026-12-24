@@ -40,6 +40,10 @@ done
 
 # Unpack the flag into an actual command
 CMD_DIR="/lisc/data/scratch/neurobiology/zimmer/wbfm/code/wbfm/wbfm/scripts"
+if [ ! -d "$CMD_DIR" ]; then
+  # Not the cluster of the Zimmer lab: use the installed code
+  CMD_DIR=$(python -c "import os, wbfm.scripts; print(os.path.dirname(wbfm.scripts.__file__))") || exit 1
+fi
 
 declare -A CMD_DICT
 CMD_DICT["0b"]="0b-preprocess_working_copy_of_data.py"

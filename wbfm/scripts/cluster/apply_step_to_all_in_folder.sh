@@ -26,6 +26,10 @@ done
 
 # Path to the command directory
 CMD_DIR="/lisc/data/scratch/neurobiology/zimmer/wbfm/code/wbfm/wbfm/scripts/cluster"
+if [ ! -d "$CMD_DIR" ]; then
+  # Not the cluster of the Zimmer lab: use the folder of this script
+  CMD_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+fi
 
 # Loop through the parent folder, then try to get the config file within each of these parent folders
 for f in "$folder_of_projects"/*; do

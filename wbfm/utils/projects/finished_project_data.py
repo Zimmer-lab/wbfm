@@ -24,7 +24,7 @@ from wbfm.utils.general.utils_behavior_annotation import BehaviorCodes
 from wbfm.utils.external.utils_jupyter import executing_in_notebook
 from wbfm.utils.external.utils_zarr import get_unzipped_zarr_path, resolve_zarr_path, zarr_reader_folder_or_zipstore
 from wbfm.utils.external.custom_errors import NoMatchesError, NoNeuronsError, NoBehaviorAnnotationsError, \
-    IncompleteConfigFileError, DataSynchronizationError, MissingAnalysisError
+    IncompleteConfigFileError, MissingAnalysisError
 from wbfm.utils.general.postprocessing.utils_imputation import impute_missing_values_in_dataframe
 from wbfm.utils.general.postures.centerline_classes import WormFullVideoPosture
 from wbfm.utils.neuron_matching.class_reference_frame import ReferenceFrame
@@ -32,6 +32,7 @@ from wbfm.utils.neuron_matching.matches_class import MatchesWithConfidence, get_
 from wbfm.utils.external.utils_neuron_names import int2name_neuron
 from wbfm.utils.general.utils_paper import behavior_name_mapping
 import os
+import re
 from dataclasses import dataclass
 from typing import Tuple, Dict, Union, List, Optional
 import numpy as np
@@ -61,7 +62,7 @@ from wbfm.utils.segmentation.util.utils_metadata import DetectedNeurons
 from wbfm.utils.projects.project_config_classes import ModularProjectConfig, SubfolderConfigFile
 from wbfm.utils.nwb.nwb_names import UNTRACKED_SEGMENTATION_NAME
 from wbfm.utils.general.utils_filenames import add_name_suffix, read_if_exists, pickle_load_binary, \
-    load_file_according_to_precedence, pandas_read_any_filetype, get_sequential_filename, atomic_output_path
+    load_file_according_to_precedence, load_newest_readable_file, pandas_read_any_filetype, get_sequential_filename, atomic_output_path
 from wbfm.utils.projects.utils_project import safe_cd
 # from functools import cached_property # Only from python>=3.8
 from backports.cached_property import cached_property
@@ -475,7 +476,12 @@ class ProjectData:
             # if not check_if_fully_sparse(df_all_tracklets):
             self.logger.warning("Casting tracklets as sparse, may take a minute")
             # df_all_tracklets = to_sparse_multiindex(df_all_tracklets)
-            df_all_tracklets = df_all_tracklets.astype(pd.SparseDtype("float", np.nan))
+            # Same result as df_all_tracklets.astype(dtype), which is several times slower for this many columns
+            dtype, columns = pd.SparseDtype("float", np.nan), df_all_tracklets.columns
+            df_all_tracklets = pd.DataFrame({i: col.array.astype(dtype)
+                                             for i, (_, col) in enumerate(df_all_tracklets.items())},
+                                            index=df_all_tracklets.index)
+            df_all_tracklets.columns = columns
             # if True:
             #     self.logger.warning("Casting tracklets as sparse, may take a minute")
             #     # df_all_tracklets = to_sparse_multiindex(df_all_tracklets)
@@ -621,7 +627,6 @@ class ProjectData:
     def load_tracklet_related_properties(self):
         """Helper function for loading cached properties"""
         _ = self.df_all_tracklets
-        _ = self.tracked_worm_class
 
     def load_interactive_properties(self):
         """Helper function for loading cached properties"""
@@ -1703,7 +1708,7 @@ class ProjectData:
     @lru_cache(maxsize=16)
     def calc_raw_traces(self, neuron_names: tuple, **opt: dict):
         """
-        Calculates traces for a list of neurons in parallel
+        Calculates traces for a list of neurons
         Similar to calc_default_traces, but does not do any post-processing
 
         Parameters
@@ -1715,15 +1720,10 @@ class ProjectData:
         -------
 
         """
-        # Initialize the trace calculator class and get the initial dataframe
-        _ = self.calculate_traces(neuron_name=neuron_names[0], **opt)
-        trace_dict = dict()
-        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as executor:
-            futures = {executor.submit(self._trace_plotter.calculate_traces, n): n for n in neuron_names}
-            for future in concurrent.futures.as_completed(futures):
-                name = futures[future]
-                trace_dict[name] = future.result()
-        df = pd.DataFrame(trace_dict)
+        # The first call also initializes the trace calculator class with these options
+        _, y = self.calculate_traces(neuron_name=neuron_names[0], **opt)
+        # Threads would be slower, because this is mostly python code
+        df = pd.DataFrame({neuron_names[0]: y, **{n: self._trace_plotter.calculate_traces(n) for n in neuron_names[1:]}})
         df = df.reindex(sorted(df.columns), axis=1)
         return df
 
@@ -2080,6 +2080,8 @@ class ProjectData:
             'Green data',
             'Raw segmentation',
             'Neuron IDs',
+            'Manual IDs',
+            'Suggested IDs' (only if there are any; see docs/red_channel_neuron_ids.md),
             'Intermediate global IDs']
 
         An additional option that is not added:
@@ -2149,39 +2151,57 @@ class ProjectData:
         except ValueError:
             self.df_manual_tracking_fname = ''
             return None
-        possible_fnames = {k: str(v) for k, v in possible_fnames.items()}
-        # fname_precedence = ['excel', 'csv', 'h5']  # This precedence is used because humans may have added things
-        fname_precedence = ['newest']
-        try:
-            df_manual_tracking, fname = load_file_according_to_precedence(fname_precedence, possible_fnames,
-                                                                          reader_func=read_if_exists, na_filter=False)
-        except ValueError:
-            # Then the file was corrupted... try to load from the h5 file (don't worry about other file types)
-            fname = possible_fnames['h5_backup']
-            if Path(fname).exists():
-                df_manual_tracking = pd.read_hdf(fname)
-                # Confirm that the excel file exists but was corrupt
-                if Path(excel_fname).exists():
-                    try:
-                        _ = pd.read_excel(excel_fname)
-                        raise DataSynchronizationError("Corrupt excel file, but was able to read it the second time")
-                    except ValueError:
-                        # This is expected from the first read, and we want to fix the file
-                        df_manual_tracking.to_excel(excel_fname, index=False)
-                        self.logger.warning(
-                            f"Found corrupted manual annotation file ({excel_fname}), overwriting from h5 file")
-
-                        # And then actually read this file, so we don't touch the backup
-                        df_manual_tracking, fname = load_file_according_to_precedence(fname_precedence, possible_fnames,
-                                                                                      reader_func=read_if_exists, na_filter=False)
-            else:
-                self.logger.warning(
-                    f"Found corrupted manual annotation file ({excel_fname}), with no backup h5 file; returning None")
-
-                fname = ''
-                df_manual_tracking = None
+        # The newest, because humans may have added things
+        df_manual_tracking, fname = load_newest_readable_file(list(possible_fnames.values()), na_filter=False)
+        if df_manual_tracking is None and any(Path(f).exists() for f in possible_fnames.values()):
+            # There are files, but they can't be read. The backup is from the last time the GUI was opened
+            df_manual_tracking, backup_fname = load_newest_readable_file([add_name_suffix(excel_fname, '_backup')],
+                                                                         na_filter=False)
+            if df_manual_tracking is not None:
+                fname = excel_fname
+                self.logger.warning(f"Could not read the manual annotation file ({excel_fname}), so using the older "
+                                    f"names in {backup_fname}")
         self.df_manual_tracking_fname = fname
         return df_manual_tracking
+
+    def get_suggested_ids_fname(self, new=False) -> Optional[Path]:
+        """
+        The file of the latest suggested neuron IDs (None if there are none), or the name for new ones
+
+        suggested_neuron_ids.xlsx, then suggested_neuron_ids-1.xlsx, -2 etc.; the highest number is the latest
+        """
+        base = Path(self.project_config.get_tracking_config().resolve_relative_path('suggested_neuron_ids.xlsx',
+                                                                                    prepend_subfolder=True))
+        fnames = {}
+        for fname in base.parent.glob(f'{base.stem}*{base.suffix}'):
+            suffix = fname.stem[len(base.stem):]
+            if suffix == '' or re.fullmatch(r'-\d+', suffix):
+                fnames[int(suffix[1:] or 0)] = fname
+        if new:
+            return base.with_name(f'{base.stem}-{max(fnames) + 1}{base.suffix}') if fnames else base
+        return fnames[max(fnames)] if fnames else None
+
+    @cached_property
+    def df_suggested_ids(self) -> Optional[pd.DataFrame]:
+        """The latest suggested neuron IDs, not checked by a person; see docs/red_channel_neuron_ids.md"""
+        if self.project_config is None or not self.project_config.has_valid_self_path:
+            return None
+        fname = self.get_suggested_ids_fname()
+        if fname is None:
+            return None
+        try:
+            df = pd.read_excel(fname, na_filter=False)
+            missing = {'Neuron ID', 'ID1', 'Certainty', 'Confidence', 'Most likely'} - set(df.columns)
+            if missing:
+                raise ValueError(f"missing columns {sorted(missing)}")
+            # The user may have edited the file
+            df['ID1'] = df['ID1'].astype(str).str.strip()
+            df['Certainty'] = pd.to_numeric(df['Certainty'], errors='coerce').fillna(0)
+        except Exception as e:  # An unreadable optional file should not stop the GUI
+            self.logger.warning(f"Could not read the suggested neuron IDs ({fname}): {e}")
+            return None
+        self.logger.info(f"Found suggested neuron IDs: {fname}")
+        return df
 
     def get_default_manual_annotation_fname(self, neuropal_subproject=False) -> Optional[str]:
         if self.project_config is None:
@@ -2220,6 +2240,20 @@ class ProjectData:
                 fname = self.get_default_manual_annotation_fname(neuropal_subproject=neuropal_subproject)
             except IncompleteConfigFileError:
                 return None
+            # If there are files, they could not be read. Do not overwrite them with an empty table: maybe somebody can
+            # repair them, or it was only a problem with the connection
+            unreadable_fnames = [f for f in (fname, str(Path(fname).with_suffix('.h5'))) if Path(f).exists()]
+            if len(unreadable_fnames) > 0:
+                unreadable_fnames.append(add_name_suffix(fname, '_backup'))
+            for unreadable in unreadable_fnames:
+                if Path(unreadable).exists():
+                    renamed = get_sequential_filename(add_name_suffix(unreadable, '_unreadable'), verbose=0)
+                    self.logger.error(f"Could not read the manual annotation file {unreadable}: renaming it to {renamed}")
+                    try:
+                        os.rename(unreadable, renamed)
+                    except OSError as e:
+                        self.logger.error(f"Could not rename it, so the table of neuron names will not be opened: {e}")
+                        return None
         else:
             # Ensure formatting of output name
             if neuropal_subproject:
@@ -2262,14 +2296,17 @@ class ProjectData:
 
         # Actually build the class
         try:
-            from wbfm.gui.utils.utils_gui import NeuronNameEditor
-            manual_neuron_name_editor = NeuronNameEditor(neurons_to_id=neurons_to_id)
+            from wbfm.gui.utils.utils_gui import NeuronNameEditor, overwrite_safely
+            manual_neuron_name_editor = NeuronNameEditor(
+                neurons_to_id=neurons_to_id, df_suggestions=None if neuropal_subproject else self.df_suggested_ids)
             manual_neuron_name_editor.import_dataframe(df, fname)
-            # Create a backup excel file in the same folder, in case of corruption
-            fname_backup = add_name_suffix(fname, '_backup')
-            df.to_excel(fname_backup, index=False)
+            try:
+                # Create a backup excel file in the same folder, in case of corruption
+                overwrite_safely(add_name_suffix(fname, '_backup'), lambda name: df.to_excel(name, index=False))
+            except OSError as e:
+                self.logger.warning(f"Could not write the backup of the manual annotation file: {e}")
 
-        except (PermissionError, tables.exceptions.HDF5ExtError):
+        except (OSError, tables.exceptions.HDF5ExtError):
             self.logger.warning(f"Could not open manual annotation file at ({fname}); "
                                 f"will not be able to save, thus this GUI will not be opened")
             manual_neuron_name_editor = None

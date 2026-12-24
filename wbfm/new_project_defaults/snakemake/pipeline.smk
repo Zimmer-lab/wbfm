@@ -192,6 +192,8 @@ if not owns_traces:
                     traces_cfg.resolve_relative_path(channels.get('green')) or green_path,
                     str(resolve_zarr_path(reindexed_zip))]
 
+lying_side_file = os.path.join(project_dir, "1-segmentation/lying_side.yaml")
+
 reference_outputs, local_reference_outputs = reference_tracking_outputs(project_config) if write_reference_tracks else ([], [])
 
 
@@ -278,12 +280,14 @@ if owns_segmentation:
 # This is important for immobilized worms, which don't have behavior
 rule traces:
     input:
-        traces=trace_inputs
+        traces=trace_inputs,
+        lying_side=lying_side_file
 
 # Many projects will also want to run behavior
 rule traces_and_behavior:
     input:
         traces=trace_inputs,
+        lying_side=lying_side_file,
         #trace_summary=os.path.join(output_visualization_directory, "heatmap_with_behavior.mp4"),
         beh_figure=f"{output_behavior_dir}/behavioral_summary_figure.pdf",
         beh_hilbert=f"{output_behavior_dir}/hilbert_inst_amplitude.csv"
@@ -305,7 +309,9 @@ rule preprocessing:
         os.path.join(project_dir, "dat/bounding_boxes.pickle")
     run:
         try:
-            shell("ml p7zip")  # Needed on the cluster as of May 2025
+            # Not needed anymore: no step uses 7z, so ignore messages about ml or p7zip. This line is only still here because
+            # snakemake would repeat this step in finished projects if the code of the rule changed
+            shell("ml p7zip")
         except:
             # Then we are running locally, so ignore
             pass
@@ -502,11 +508,27 @@ if owns_traces:
         threads: 56
         run:
             try:
-                shell("ml p7zip")  # Needed on the cluster as of May 2025
+                # Not needed anymore: no step uses 7z, so ignore messages about ml or p7zip. This line is only still here because
+                # snakemake would repeat this step in finished projects if the code of the rule changed
+                shell("ml p7zip")
             except:
                 # Then we are running locally, so ignore
                 pass
             _run_helper("4-make_final_traces", str(input.cfg))
+
+
+#
+# Lying side (left / right)
+#
+
+# After the traces, so that a finished project only runs this step and never repeats the segmentation or tracking for it
+rule lying_side:
+    input:
+        traces=trace_inputs
+    output:
+        lying_side_file
+    run:
+        _run_helper("postprocessing.1+find_lying_side", str(project_cfg_fname))
 
 
 # TODO: FINISH
